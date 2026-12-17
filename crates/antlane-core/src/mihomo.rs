@@ -65425,14 +65425,21 @@ rules:
         };
         mgr.mark_current_profile_applied_for_test();
 
-        let stale_live = LiveProxySelections::from_selected(HashMap::from([
-            ("GLOBAL".to_string(), "Proxy".to_string()),
-            ("Proxy".to_string(), "ProvNode".to_string()),
-        ]))
-        .with_provider_node_types(HashMap::from([(
+        let init_snap = fetch_controller_proxies_all_groups(port, "", MihomoMode::Rule)
+            .await
+            .unwrap();
+        let mut stale_live = LiveProxySelections::default();
+        sync_live_selections_from_snapshot(&mut stale_live, &init_snap);
+        stale_live.provider_node_types.insert(
             "sub1".to_string(),
             HashMap::from([("ProvNode".to_string(), Some("Socks5".to_string()))]),
-        )]));
+        );
+        let mut noop_check = stale_live.clone();
+        sync_live_selections_from_snapshot(&mut noop_check, &init_snap);
+        assert_eq!(
+            noop_check, stale_live,
+            "test precondition: stale_live must match /proxies snapshot so live_selections == prev_live_selections"
+        );
         let stale_sig = mgr
             .evaluate_strict_state_for_live(&base_cfg, &stale_live)
             .unwrap()
@@ -65657,14 +65664,21 @@ rules:
         };
         mgr.mark_current_profile_applied_for_test();
 
-        let stale_live = LiveProxySelections::from_selected(HashMap::from([
-            ("GLOBAL".to_string(), "Proxy".to_string()),
-            ("Proxy".to_string(), "ProvNode".to_string()),
-        ]))
-        .with_provider_node_types(HashMap::from([(
+        let init_snap = fetch_controller_proxies_all_groups(port, "", MihomoMode::Rule)
+            .await
+            .unwrap();
+        let mut stale_live = LiveProxySelections::default();
+        sync_live_selections_from_snapshot(&mut stale_live, &init_snap);
+        stale_live.provider_node_types.insert(
             "sub1".to_string(),
             HashMap::from([("ProvNode".to_string(), Some("Socks5".to_string()))]),
-        )]));
+        );
+        let mut noop_check = stale_live.clone();
+        sync_live_selections_from_snapshot(&mut noop_check, &init_snap);
+        assert_eq!(
+            noop_check, stale_live,
+            "test precondition: stale_live must match /proxies snapshot so live_selections == prev_live_selections"
+        );
         let stale_sig = mgr
             .evaluate_strict_state_for_live(&base_cfg, &stale_live)
             .unwrap()
