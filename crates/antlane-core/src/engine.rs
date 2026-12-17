@@ -7254,6 +7254,7 @@ impl AntlaneEngine {
         PresetRegistrySnapshot {
             active_preset_id: active_id,
             revision: reg.revision,
+            started_at_ms: self.started_at_ms,
             presets,
         }
     }

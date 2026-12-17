@@ -496,9 +496,11 @@ impl TrayRuntimeState {
     }
 
     fn apply_preset_registry(&mut self, snapshot: &PresetRegistrySnapshot) {
-        if !self.should_accept_snapshot(None, Some(snapshot.revision)) {
+        let incoming_started = (snapshot.started_at_ms > 0).then_some(snapshot.started_at_ms);
+        if !self.should_accept_snapshot(incoming_started, Some(snapshot.revision)) {
             return;
         }
+        self.update_service_started_at(incoming_started, Some(snapshot.revision));
         let preset_or_rev_changed = self.active_preset_id != snapshot.active_preset_id
             || self.presets_revision != Some(snapshot.revision);
         let active_summary = snapshot
@@ -2941,6 +2943,7 @@ mod tests {
 
         let newer_reg = PresetRegistrySnapshot {
             revision: 6,
+            started_at_ms: 0,
             active_preset_id: preset_b,
             presets: vec![
                 make_summary(preset_a, "PresetA", MihomoMode::Rule),
@@ -2956,6 +2959,7 @@ mod tests {
 
         let stale_reg = PresetRegistrySnapshot {
             revision: 4,
+            started_at_ms: 0,
             active_preset_id: preset_a,
             presets: vec![
                 make_summary(preset_a, "PresetA", MihomoMode::Global),
@@ -3030,6 +3034,37 @@ mod tests {
             }
         };
 
+        let make_reg = |started_at_ms: u64, rev: u64, preset_id: Uuid, name: &str, mode: MihomoMode| {
+            PresetRegistrySnapshot {
+                active_preset_id: preset_id,
+                revision: rev,
+                started_at_ms,
+                presets: vec![antlane_common::PresetSummary {
+                    id: preset_id,
+                    name: name.to_string(),
+                    is_builtin: false,
+                    is_active: true,
+                    default_app_policy: antlane_common::DefaultAppPolicy::Direct,
+                    rules_count: 0,
+                    enabled_rules_count: 0,
+                    active_profile_id: None,
+                    active_profile_name: None,
+                    active_routing_template_id: None,
+                    active_routing_template_name: None,
+                    mihomo_mode: mode,
+                    group_selections_count: 0,
+                    group_selections_state: antlane_common::GroupSelectionsState::FreshBlank,
+                    allow_standard_user_switch: true,
+                    profile_valid: true,
+                    template_valid: true,
+                    proxies_valid: true,
+                    reference_errors: vec![],
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                }],
+            }
+        };
+
         // Initial service instance started at 1000, advanced to rev 3 on PresetB/Direct.
         state.apply_engine_status(
             AppLocale::En,
@@ -3040,9 +3075,10 @@ mod tests {
         assert_eq!(state.active_preset_id, preset_b);
         assert_eq!(state.mihomo_mode, MihomoMode::Direct);
 
-        // Stale rev 2 updates from ALL partial/full entry points must be rejected.
+        // Stale rev 2 updates from ALL partial/full/registry entry points must be rejected.
         state.apply_minimal_status(&make_minimal(1000, Some(2), preset_a, "Default", MihomoMode::Rule));
         state.apply_presets_from_minimal(&make_minimal(1000, Some(2), preset_a, "Default", MihomoMode::Rule));
+        state.apply_preset_registry(&make_reg(1000, 2, preset_a, "Default", MihomoMode::Rule));
         state.apply_engine_status(
             AppLocale::En,
             &make_engine(1000, 2, preset_a, "Default", MihomoMode::Rule),
@@ -3058,15 +3094,34 @@ mod tests {
         assert_eq!(state.active_preset_id, preset_a);
         assert_eq!(state.mihomo_mode, MihomoMode::Rule);
 
-        // Out-of-order response from old service instance (started_at_ms = 1000) with HIGHER rev 99 must be rejected.
+        // Out-of-order responses (including late PresetRegistrySnapshot) from old service instance
+        // (started_at_ms = 1000) with HIGHER rev 99 must be rejected, and subsequent refreshes
+        // from the new service instance must remain unaffected.
         state.apply_engine_status(
             AppLocale::En,
             &make_engine(1000, 99, preset_b, "OldInstance", MihomoMode::Global),
         );
         state.apply_presets_from_minimal(&make_minimal(1000, Some(99), preset_b, "OldInstance", MihomoMode::Global));
+        state.apply_preset_registry(&make_reg(1000, 99, preset_b, "OldInstance", MihomoMode::Global));
         assert_eq!(state.service_started_at_ms, Some(2000));
         assert_eq!(state.presets_revision, Some(1));
         assert_eq!(state.active_preset_id, preset_a);
         assert_eq!(state.mihomo_mode, MihomoMode::Rule);
+
+        state.apply_engine_status(
+            AppLocale::En,
+            &make_engine(2000, 1, preset_a, "Restarted", MihomoMode::Rule),
+        );
+        assert_eq!(state.service_started_at_ms, Some(2000));
+        assert_eq!(state.presets_revision, Some(1));
+        assert_eq!(state.active_preset_id, preset_a);
+        assert_eq!(state.mihomo_mode, MihomoMode::Rule);
+
+        // Newer restarted service instance via apply_preset_registry must also be accepted.
+        state.apply_preset_registry(&make_reg(3000, 1, preset_b, "Restarted3", MihomoMode::Direct));
+        assert_eq!(state.service_started_at_ms, Some(3000));
+        assert_eq!(state.presets_revision, Some(1));
+        assert_eq!(state.active_preset_id, preset_b);
+        assert_eq!(state.mihomo_mode, MihomoMode::Direct);
     }
 }

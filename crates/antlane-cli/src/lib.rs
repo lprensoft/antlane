@@ -785,6 +785,7 @@ mod tests {
         let snap = PresetRegistrySnapshot {
             active_preset_id: antlane_common::DEFAULT_PRESET_ID,
             revision: 7,
+            started_at_ms: 0,
             presets: vec![default_p, work_p],
         };
         let formatted = format_preset_list(&snap);

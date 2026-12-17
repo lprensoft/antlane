@@ -527,6 +527,7 @@ export interface PresetSummary {
 export interface PresetRegistrySnapshot {
   active_preset_id: string;
   revision: number;
+  started_at_ms?: number;
   presets: PresetSummary[];
 }
 

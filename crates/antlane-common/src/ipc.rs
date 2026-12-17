@@ -1094,6 +1094,8 @@ pub struct PresetRegistrySnapshot {
     #[serde(default = "default_revision_one")]
     pub revision: u64,
     #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
     pub presets: Vec<PresetSummary>,
 }
 
