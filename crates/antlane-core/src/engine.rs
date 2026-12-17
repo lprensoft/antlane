@@ -8491,8 +8491,13 @@ impl AntlaneEngine {
             let presets_snapshot = self.presets.read().unwrap().clone();
             let automation_snapshot = match load_automation_config_if_exists(&self.config_path) {
                 Ok(cfg) => cfg,
+                Err(e) if encrypted => {
+                    return Err(anyhow!(
+                        "无法读取或解析 Wi-Fi 自动化配置 (automation.json)，已中止完整备份导出以防数据丢失: {e}"
+                    ));
+                }
                 Err(e) => {
-                    warn!("Failed reading automation config during backup export: {}", e);
+                    warn!("Failed reading automation config during sanitized backup export: {}", e);
                     None
                 }
             };
@@ -23401,19 +23406,30 @@ rules:
             Some(prof_b.id)
         );
 
-        // If post-Mihomo write fails (automation.json blocked), profiles.json active ID must roll back to Sub-B (pre-import baseline here after switch back to A).
+        // If post-Mihomo write fails (automation.json readable for pre-import snapshot, but locked against replacement),
+        // profiles.json, Mihomo config/runtime, and presets.json must genuinely roll back to Sub-A.
         restarted.activate_mihomo_profile(prof_a.id).await.unwrap();
         assert_eq!(restarted.list_mihomo_profiles().1, Some(prof_a.id));
         let auto_path = automation_config_path(&cfg_path);
-        if auto_path.exists() {
-            std::fs::remove_file(&auto_path).unwrap();
-        }
-        std::fs::create_dir_all(&auto_path).unwrap();
+        assert!(auto_path.is_file());
+        let lock_auto = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&auto_path)
+                .unwrap()
+        };
         let err = restarted
             .import_backup(sanitized_json, None)
             .await
-            .expect_err("import_backup must fail when automation.json is a directory");
-        assert!(err.to_string().contains("automation.json"));
+            .expect_err("import_backup must fail when automation.json cannot be replaced");
+        drop(lock_auto);
+        assert!(
+            err.to_string()
+                .contains("写入导入 Wi-Fi 自动化配置 (automation.json) 失败"),
+            "import must reach post-Mihomo automation.json write stage to exercise real rollback, got: {err}"
+        );
         let disk_reg_after_rb = crate::mihomo_profiles::load_or_migrate_registry(
             &crate::mihomo::mihomo_home_dir(&cfg_path),
             None,
@@ -23423,8 +23439,23 @@ rules:
         assert_eq!(disk_reg_after_rb.active_profile_id, Some(prof_a.id));
         assert_eq!(restarted.list_mihomo_profiles().1, Some(prof_a.id));
         assert_eq!(restarted.mihomo.config().active_profile_id, Some(prof_a.id));
+        let (eff_yaml_after_rb, has_prof_after_rb) =
+            restarted.mihomo.read_effective_profile_yaml().unwrap();
+        assert!(has_prof_after_rb);
+        let eff_str = eff_yaml_after_rb.unwrap();
+        assert!(eff_str.contains("NodeA"), "expected NodeA after rollback, got: {eff_str}");
+        assert!(!eff_str.contains("NodeB"));
+        let disk_presets_after_rb =
+            load_presets_registry(&presets_path(&cfg_path)).unwrap().unwrap();
+        assert_eq!(
+            disk_presets_after_rb.presets[0].active_profile_id,
+            Some(prof_a.id)
+        );
+        assert_eq!(
+            restarted.list_presets().presets[0].active_profile_id,
+            Some(prof_a.id)
+        );
 
-        let _ = std::fs::remove_dir_all(&auto_path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -23584,7 +23615,14 @@ rules:
             "unexpected switch error: {switch_err}"
         );
 
-        // Rebind Work preset to the valid local profile & None template -> switching now succeeds.
+        // Full encrypted backup export must fail BEFORE rebinding instead of producing an un-importable backup.
+        let export_err = engine
+            .export_backup(true, Some("BackupPass123!".into()), None, true)
+            .await
+            .expect_err("encrypted backup export must fail when an inactive preset retains missing refs");
+        assert!(export_err.to_string().contains("Work"), "err={export_err}");
+
+        // Rebind Work preset to the valid local profile & None template -> switching and encrypted export now succeed.
         let saved = engine
             .save_preset(
                 ConfigPresetInput {
@@ -23607,6 +23645,23 @@ rules:
         let switched = engine.switch_preset(work_id).await.unwrap();
         assert!(switched.committed);
         assert_eq!(switched.active_preset_id, work_id);
+
+        let encrypted_json = engine
+            .export_backup(true, Some("BackupPass123!".into()), None, true)
+            .await
+            .unwrap();
+        engine
+            .preview_backup(encrypted_json.clone(), Some("BackupPass123!".into()))
+            .await
+            .unwrap();
+        crate::backup::prepare_backup_import(
+            &encrypted_json,
+            Some("BackupPass123!"),
+            19081,
+            &[],
+            None,
+        )
+        .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -23829,6 +23884,76 @@ rules:
         std::fs::remove_file(&auto_path).unwrap();
         engine.delete_preset(extra_id).await.unwrap();
         assert!(!engine.list_presets().presets.iter().any(|p| p.id == extra_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn encrypted_export_fails_closed_when_automation_config_unreadable_or_corrupted_and_succeeds_when_missing() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-export-auto-fail-closed-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        engine
+            .save_automation_config(AutomationConfig {
+                enabled: true,
+                fallback: antlane_common::AutomationFallback::KeepCurrent,
+                wifi_rules: vec![antlane_common::WifiAutomationRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    ssid: "Corp-5G".into(),
+                    target_preset_id: DEFAULT_PRESET_ID,
+                }],
+            })
+            .await
+            .unwrap();
+
+        let auto_path = automation_config_path(&cfg_path);
+
+        // 1) Exclusively locked automation.json must abort encrypted export rather than silently dropping rules.
+        let exclusive_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&auto_path)
+            .unwrap();
+        let lock_err = engine
+            .export_backup(true, Some("BackupPass123!".into()), None, true)
+            .await
+            .expect_err("encrypted export must fail when automation.json is unreadable");
+        assert!(lock_err.to_string().contains("automation.json"), "err={lock_err}");
+        drop(exclusive_lock);
+
+        // 2) Corrupted JSON in automation.json must abort encrypted export.
+        std::fs::write(&auto_path, "{corrupted-json").unwrap();
+        let parse_err = engine
+            .export_backup(true, Some("BackupPass123!".into()), None, true)
+            .await
+            .expect_err("encrypted export must fail when automation.json is corrupted");
+        assert!(parse_err.to_string().contains("automation.json"), "err={parse_err}");
+
+        // 3) Missing automation.json (NotFound) succeeds cleanly.
+        std::fs::remove_file(&auto_path).unwrap();
+        let ok_json = engine
+            .export_backup(true, Some("BackupPass123!".into()), None, true)
+            .await
+            .unwrap();
+        let prepared = crate::backup::prepare_backup_import(
+            &ok_json,
+            Some("BackupPass123!"),
+            19081,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(!prepared.automation.enabled);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

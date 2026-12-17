@@ -589,6 +589,54 @@ pub fn build_backup_json_v3(
         }
     });
 
+    if encrypted {
+        if let Some(ref reg) = clean_presets {
+            if let Some(ref prof_payload) = clean_profiles {
+                let valid_prof_ids: HashSet<Uuid> =
+                    prof_payload.items.iter().map(|p| p.id).collect();
+                for preset in &reg.presets {
+                    if let Some(pid) = preset.active_profile_id {
+                        if !valid_prof_ids.contains(&pid) {
+                            bail!(
+                                "配置方案「{}」引用的订阅（{}）在本机不存在，无法导出完整加密备份；请先为该方案重新绑定订阅或删除该方案后再重试",
+                                preset.name,
+                                pid
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(ref tpl_payload) = clean_routing_templates {
+                let valid_tpl_ids: HashSet<Uuid> =
+                    tpl_payload.items.iter().map(|t| t.id).collect();
+                for preset in &reg.presets {
+                    if let Some(tid) = preset.active_routing_template_id {
+                        if !is_builtin_template_id(tid) && !valid_tpl_ids.contains(&tid) {
+                            bail!(
+                                "配置方案「{}」引用的自定义规则模板（{}）在本机不存在，无法导出完整加密备份；请先为该方案重新绑定模板或删除该方案后再重试",
+                                preset.name,
+                                tid
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(ref auto) = clean_automation {
+                let valid_preset_ids: HashSet<Uuid> =
+                    reg.presets.iter().map(|p| p.id).collect();
+                for rule in &auto.wifi_rules {
+                    if !valid_preset_ids.contains(&rule.target_preset_id) {
+                        bail!(
+                            "Wi-Fi 自动化规则「{}」引用的配置方案（{}）不存在，无法导出完整加密备份；请先修复或删除该自动化规则后再重试",
+                            rule.ssid,
+                            rule.target_preset_id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let payload = BackupPayload {
         app_config: clean_app,
         mihomo_config: clean_mihomo,
@@ -4265,5 +4313,131 @@ mod tests {
             err.to_string().contains("系统保留的应用规则 ID"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn encrypted_v3_export_rejects_dangling_preset_profile_template_and_automation_refs() {
+        let (app, mihomo, snap, prefs) = sample_configs();
+        let valid_pid = snap.0.active_profile_id.unwrap();
+        let missing_pid = Uuid::new_v4();
+        let missing_tid = Uuid::new_v4();
+        let builtin_tid = crate::mihomo_templates::builtin_templates()[0].0.id;
+        let work_id = Uuid::new_v4();
+
+        let base_presets = PresetRegistry {
+            active_preset_id: DEFAULT_PRESET_ID,
+            revision: 2,
+            presets: vec![
+                ConfigPreset {
+                    id: DEFAULT_PRESET_ID,
+                    name: "Default".to_string(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    rules: Vec::new(),
+                    active_profile_id: Some(valid_pid),
+                    active_routing_template_id: Some(builtin_tid),
+                    mihomo_mode: MihomoMode::Rule,
+                    group_selections: HashMap::new(),
+                    group_selections_state: GroupSelectionsState::FreshBlank,
+                    allow_standard_user_switch: false,
+                    pending_selection_caller_elevated: None,
+                    pending_unverified_groups: Vec::new(),
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                },
+                ConfigPreset {
+                    id: work_id,
+                    name: "Work".to_string(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    rules: Vec::new(),
+                    active_profile_id: Some(missing_pid),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    group_selections: HashMap::new(),
+                    group_selections_state: GroupSelectionsState::FreshBlank,
+                    allow_standard_user_switch: false,
+                    pending_selection_caller_elevated: None,
+                    pending_unverified_groups: Vec::new(),
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                },
+            ],
+        };
+
+        // 1) Missing profile reference on inactive preset must fail encrypted export.
+        let err_prof = build_backup_json_v3(
+            &app,
+            &mihomo,
+            Some(snap.clone()),
+            Some((RoutingTemplateRegistry::default(), HashMap::new())),
+            Some(&base_presets),
+            None,
+            Some(prefs.clone()),
+            true,
+            Some("SecretPass123!"),
+        )
+        .expect_err("encrypted export must reject preset referencing missing profile");
+        assert!(err_prof.to_string().contains("Work"));
+        assert!(err_prof.to_string().contains(&missing_pid.to_string()));
+
+        // 2) Missing custom routing template reference on inactive preset must fail encrypted export.
+        let mut tpl_presets = base_presets.clone();
+        tpl_presets.presets[1].active_profile_id = Some(valid_pid);
+        tpl_presets.presets[1].active_routing_template_id = Some(missing_tid);
+        let err_tpl = build_backup_json_v3(
+            &app,
+            &mihomo,
+            Some(snap.clone()),
+            Some((RoutingTemplateRegistry::default(), HashMap::new())),
+            Some(&tpl_presets),
+            None,
+            Some(prefs.clone()),
+            true,
+            Some("SecretPass123!"),
+        )
+        .expect_err("encrypted export must reject preset referencing missing custom template");
+        assert!(err_tpl.to_string().contains("Work"));
+        assert!(err_tpl.to_string().contains(&missing_tid.to_string()));
+
+        // 3) Automation rule referencing nonexistent preset must fail encrypted export.
+        let mut valid_presets = base_presets;
+        valid_presets.presets[1].active_profile_id = Some(valid_pid);
+        let bad_auto = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::KeepCurrent,
+            wifi_rules: vec![antlane_common::WifiAutomationRule {
+                id: Uuid::new_v4(),
+                enabled: true,
+                ssid: "Office-5G".to_string(),
+                target_preset_id: Uuid::new_v4(),
+            }],
+        };
+        let err_auto = build_backup_json_v3(
+            &app,
+            &mihomo,
+            Some(snap.clone()),
+            Some((RoutingTemplateRegistry::default(), HashMap::new())),
+            Some(&valid_presets),
+            Some(&bad_auto),
+            Some(prefs.clone()),
+            true,
+            Some("SecretPass123!"),
+        )
+        .expect_err("encrypted export must reject automation rule referencing missing preset");
+        assert!(err_auto.to_string().contains("Office-5G"));
+
+        // 4) Valid refs + built-in template ID succeed and roundtrip through prepare_backup_import.
+        let ok_json = build_backup_json_v3(
+            &app,
+            &mihomo,
+            Some(snap),
+            Some((RoutingTemplateRegistry::default(), HashMap::new())),
+            Some(&valid_presets),
+            None,
+            Some(prefs),
+            true,
+            Some("SecretPass123!"),
+        )
+        .unwrap();
+        prepare_backup_import(&ok_json, Some("SecretPass123!"), 19081, &[], None).unwrap();
     }
 }
