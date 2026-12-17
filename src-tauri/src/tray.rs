@@ -444,14 +444,29 @@ impl TrayRuntimeState {
     }
 
     fn apply_preset_registry(&mut self, snapshot: &PresetRegistrySnapshot) {
-        self.active_preset_id = snapshot.active_preset_id;
-        self.presets_revision = Some(snapshot.revision);
-        self.active_preset_name = snapshot
+        if let Some(cur) = self.presets_revision {
+            if snapshot.revision < cur {
+                return;
+            }
+        }
+        let preset_or_rev_changed = self.active_preset_id != snapshot.active_preset_id
+            || self.presets_revision != Some(snapshot.revision);
+        let active_summary = snapshot
             .presets
             .iter()
-            .find(|p| p.id == snapshot.active_preset_id)
+            .find(|p| p.id == snapshot.active_preset_id);
+        self.active_preset_id = snapshot.active_preset_id;
+        self.presets_revision = Some(snapshot.revision);
+        self.active_preset_name = active_summary
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "Default".to_string());
+        if let Some(active) = active_summary {
+            self.mihomo_mode = active.mihomo_mode;
+        }
+        if preset_or_rev_changed {
+            self.active_profile_name = None;
+            self.active_node_name = None;
+        }
         self.presets = snapshot
             .presets
             .iter()
@@ -2825,6 +2840,77 @@ mod tests {
             ..newer_minimal
         };
         state.apply_presets_from_minimal(&stale_minimal);
+        assert_eq!(state.active_preset_id, preset_b);
+        assert_eq!(state.presets_revision, Some(6));
+        assert_eq!(state.mihomo_mode, MihomoMode::Direct);
+    }
+
+    #[test]
+    fn apply_preset_registry_syncs_mode_and_ignores_stale_revision() {
+        let preset_a = Uuid::new_v4();
+        let preset_b = Uuid::new_v4();
+        let mut state = TrayRuntimeState {
+            service_online: true,
+            engine_enabled: true,
+            mihomo_enabled: true,
+            mihomo_running: true,
+            mihomo_mode: MihomoMode::Rule,
+            active_profile_name: Some("ProfileA".into()),
+            active_node_name: Some("NodeA".into()),
+            active_preset_id: preset_a,
+            active_preset_name: "PresetA".into(),
+            presets_revision: Some(5),
+            ..Default::default()
+        };
+
+        let make_summary = |id: Uuid, name: &str, mode: MihomoMode| antlane_common::PresetSummary {
+            id,
+            name: name.to_string(),
+            is_builtin: false,
+            is_active: id == preset_b,
+            default_app_policy: antlane_common::DefaultAppPolicy::Direct,
+            rules_count: 0,
+            enabled_rules_count: 0,
+            active_profile_id: None,
+            active_profile_name: None,
+            active_routing_template_id: None,
+            active_routing_template_name: None,
+            mihomo_mode: mode,
+            group_selections_count: 0,
+            group_selections_state: antlane_common::GroupSelectionsState::FreshBlank,
+            allow_standard_user_switch: true,
+            profile_valid: true,
+            template_valid: true,
+            proxies_valid: true,
+            reference_errors: vec![],
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+
+        let newer_reg = PresetRegistrySnapshot {
+            revision: 6,
+            active_preset_id: preset_b,
+            presets: vec![
+                make_summary(preset_a, "PresetA", MihomoMode::Rule),
+                make_summary(preset_b, "PresetB", MihomoMode::Direct),
+            ],
+        };
+        state.apply_preset_registry(&newer_reg);
+        assert_eq!(state.active_preset_id, preset_b);
+        assert_eq!(state.presets_revision, Some(6));
+        assert_eq!(state.mihomo_mode, MihomoMode::Direct);
+        assert_eq!(state.active_profile_name, None);
+        assert_eq!(state.active_node_name, None);
+
+        let stale_reg = PresetRegistrySnapshot {
+            revision: 4,
+            active_preset_id: preset_a,
+            presets: vec![
+                make_summary(preset_a, "PresetA", MihomoMode::Global),
+                make_summary(preset_b, "PresetB", MihomoMode::Direct),
+            ],
+        };
+        state.apply_preset_registry(&stale_reg);
         assert_eq!(state.active_preset_id, preset_b);
         assert_eq!(state.presets_revision, Some(6));
         assert_eq!(state.mihomo_mode, MihomoMode::Direct);

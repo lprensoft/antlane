@@ -285,8 +285,12 @@ impl AutomationCoordinator {
         passphrase: Option<String>,
     ) -> Result<antlane_common::BackupImportResult> {
         let mut state = self.state.lock().await;
-        let result = self.engine.import_backup(json_content, passphrase).await?;
-        self.sync_after_backup_import_locked(&mut state).await;
+        let (result, committed_automation) = self
+            .engine
+            .import_backup_with_automation(json_content, passphrase)
+            .await?;
+        self.sync_after_backup_import_locked(&mut state, Some(committed_automation))
+            .await;
         Ok(result)
     }
 
@@ -301,7 +305,7 @@ impl AutomationCoordinator {
     async fn sync_after_emergency_unlock_locked(&self, state: &mut CoordinatorState) {
         let (probe_seq, outcome) = self.probe_now_sequenced().await;
         let finish_seq = self.next_seq();
-        state.min_probe_seq = state.min_probe_seq.max(finish_seq);
+        state.min_probe_seq = state.min_probe_seq.max(probe_seq);
         state.last_config_write_seq = state.last_config_write_seq.max(finish_seq);
         state.last_probe_seq = probe_seq;
         if let Ok(cfg) = self.engine.load_automation_config() {
@@ -319,34 +323,62 @@ impl AutomationCoordinator {
         self.sync_summary(state);
     }
 
-    async fn sync_after_backup_import_locked(&self, state: &mut CoordinatorState) {
+    async fn sync_after_backup_import_locked(
+        &self,
+        state: &mut CoordinatorState,
+        committed_config: Option<AutomationConfig>,
+    ) {
         let (probe_seq, outcome) = self.probe_now_sequenced().await;
         let finish_seq = self.next_seq();
-        state.min_probe_seq = state.min_probe_seq.max(finish_seq);
+        // Fence config writes through finish_seq while fencing WLAN probes only up to probe_seq
+        // so newer WLAN events completed while the recovery probe was in flight are preserved.
+        state.min_probe_seq = state.min_probe_seq.max(probe_seq);
         state.last_config_write_seq = state.last_config_write_seq.max(finish_seq);
-        if let Ok(cfg) = self.engine.load_automation_config() {
-            state.config = cfg;
-            // Reset the state machine so pre-backup match history, manual overrides, and
-            // deferred config re-evals cannot trigger spurious fallback on the restored config.
-            state.sm = AutomationStateMachine::new();
-            state.last_probe = Some(outcome.clone());
-            state.last_probe_seq = probe_seq;
-            let preset_snap = self.engine.list_presets();
-            let decision = state.sm.evaluate_outcome(
-                &state.config,
-                preset_snap.active_preset_id,
-                &outcome,
-            );
-            self.apply_decision(state, &decision, Some(preset_snap.revision))
-                .await;
-            self.sync_summary(state);
+        // Always reset the state machine so pre-backup match history, manual overrides, and
+        // deferred config re-evals cannot leak into the restored state even if disk reload fails.
+        state.sm = AutomationStateMachine::new();
+        state.last_probe = Some(outcome.clone());
+        state.last_probe_seq = probe_seq;
+
+        let next_cfg = match committed_config {
+            Some(cfg) => Ok(cfg),
+            None => self.engine.load_automation_config(),
+        };
+        match next_cfg {
+            Ok(cfg) => {
+                state.config = cfg;
+                let preset_snap = self.engine.list_presets();
+                let decision = state.sm.evaluate_outcome(
+                    &state.config,
+                    preset_snap.active_preset_id,
+                    &outcome,
+                );
+                self.apply_decision(state, &decision, Some(preset_snap.revision))
+                    .await;
+                self.sync_summary(state);
+            }
+            Err(err) => {
+                let msg = format!("备份恢复后读取自动化配置失败，已暂停自动化：{err}");
+                warn!("{}", msg);
+                state.config = AutomationConfig::default();
+                let preset_snap = self.engine.list_presets();
+                let _ = state.sm.evaluate_outcome(
+                    &state.config,
+                    preset_snap.active_preset_id,
+                    &outcome,
+                );
+                state
+                    .sm
+                    .record_switch_failure(&AutomationDecision::Noop, msg);
+                self.sync_summary(state);
+            }
         }
     }
 
     /// Synchronizes coordinator state after a backup import replaced `automation.json`.
     pub async fn sync_after_backup_import(&self) {
         let mut state = self.state.lock().await;
-        self.sync_after_backup_import_locked(&mut state).await;
+        self.sync_after_backup_import_locked(&mut state, None).await;
     }
 
     #[cfg(test)]
@@ -1196,5 +1228,239 @@ mod tests {
         assert!(coord.is_manual_override_active().await);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_after_backup_import_fails_closed_when_automation_file_unreadable() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let src_dir = std::env::temp_dir().join(format!(
+            "antlane-coord-unreadable-auto-src-{}",
+            Uuid::new_v4()
+        ));
+        let dst_dir = std::env::temp_dir().join(format!(
+            "antlane-coord-unreadable-auto-dst-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_engine = Arc::new(AntlaneEngine::new_offline_for_test(src_dir.join("config.json")));
+        src_engine.set_mock_wfp_sync_error_for_test(None);
+        let protected_id = src_engine
+            .save_preset(
+                ConfigPresetInput {
+                    name: "Protected".into(),
+                    default_app_policy: antlane_common::DefaultAppPolicy::Block,
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+        assert!(
+            src_engine
+                .switch_preset_for_caller(protected_id, true, None)
+                .await
+                .unwrap()
+                .committed
+        );
+        let backup_json = src_engine
+            .export_backup(true, Some("BackupPass123!".into()), None, true)
+            .await
+            .unwrap();
+        drop(src_engine);
+
+        let dst_cfg_path = dst_dir.join("config.json");
+        let dst_engine = Arc::new(AntlaneEngine::new_offline_for_test(dst_cfg_path.clone()));
+        dst_engine.set_mock_wfp_sync_error_for_test(None);
+        let coord = AutomationCoordinator::new_with_probe(
+            Arc::clone(&dst_engine),
+            Arc::new(|| WlanProbeOutcome {
+                wlan_supported: true,
+                state: WlanProbeState::Connected {
+                    ssids: vec!["Office".into()],
+                },
+            }),
+        );
+        coord
+            .save_config(AutomationConfig {
+                enabled: true,
+                fallback: AutomationFallback::KeepCurrent,
+                wifi_rules: vec![WifiAutomationRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    ssid: "Office".into(),
+                    target_preset_id: DEFAULT_PRESET_ID,
+                }],
+            })
+            .await
+            .unwrap();
+
+        dst_engine
+            .import_backup(backup_json, Some("BackupPass123!".into()))
+            .await
+            .unwrap();
+
+        // Lock automation.json before coordinator sync runs to simulate transient read failure.
+        let auto_path = antlane_core::presets::automation_config_path(&dst_cfg_path);
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&auto_path)
+            .unwrap();
+        coord.sync_after_backup_import().await;
+        drop(lock_file);
+
+        let snap = coord.get_status().await;
+        assert!(!snap.config.enabled);
+        assert!(snap.config.wifi_rules.is_empty());
+        assert!(snap.runtime.last_error.is_some());
+        assert!(!dst_engine.get_automation_runtime_summary().enabled);
+
+        // Subsequent WLAN evaluations must NOT run stale pre-backup Office -> Default/Direct rules.
+        coord.evaluate_current_wlan().await;
+        let status = dst_engine.get_status().await;
+        assert_eq!(status.active_preset_name, "Protected");
+        assert_eq!(
+            status.active_default_policy,
+            antlane_common::DefaultAppPolicy::Block
+        );
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[tokio::test]
+    async fn wlan_event_newer_than_backup_recovery_probe_is_not_discarded() {
+        use std::sync::atomic::AtomicUsize;
+
+        let src_dir = std::env::temp_dir().join(format!(
+            "antlane-coord-newer-probe-src-{}",
+            Uuid::new_v4()
+        ));
+        let dst_dir = std::env::temp_dir().join(format!(
+            "antlane-coord-newer-probe-dst-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        // Backup: Default (Direct) active, automation Office -> Protected (Block).
+        let src_engine = Arc::new(AntlaneEngine::new_offline_for_test(src_dir.join("config.json")));
+        src_engine.set_mock_wfp_sync_error_for_test(None);
+        let protected_id = src_engine
+            .save_preset(
+                ConfigPresetInput {
+                    name: "Protected".into(),
+                    default_app_policy: antlane_common::DefaultAppPolicy::Block,
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+        src_engine
+            .save_automation_config(AutomationConfig {
+                enabled: true,
+                fallback: AutomationFallback::KeepCurrent,
+                wifi_rules: vec![WifiAutomationRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    ssid: "Office".into(),
+                    target_preset_id: protected_id,
+                }],
+            })
+            .await
+            .unwrap();
+        let backup_json = src_engine
+            .export_backup(true, Some("BackupPass123!".into()), None, true)
+            .await
+            .unwrap();
+        drop(src_engine);
+
+        let call_idx = Arc::new(AtomicUsize::new(0));
+        let (recovery_entered_tx, recovery_entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (recovery_release_tx, recovery_release_rx) = std::sync::mpsc::channel::<()>();
+        let (newer_probed_tx, newer_probed_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let rec_entered = std::sync::Mutex::new(Some(recovery_entered_tx));
+        let rec_release = std::sync::Mutex::new(Some(recovery_release_rx));
+        let new_probed = std::sync::Mutex::new(Some(newer_probed_tx));
+        let call_idx_probe = Arc::clone(&call_idx);
+
+        let dst_engine = Arc::new(AntlaneEngine::new_offline_for_test(dst_dir.join("config.json")));
+        dst_engine.set_mock_wfp_sync_error_for_test(None);
+        let coord = Arc::new(AutomationCoordinator::new_with_probe(
+            Arc::clone(&dst_engine),
+            Arc::new(move || {
+                let idx = call_idx_probe.fetch_add(1, Ordering::SeqCst);
+                match idx {
+                    0 => {
+                        if let Some(tx) = rec_entered.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = rec_release.lock().unwrap().take() {
+                            let _ = rx.recv();
+                        }
+                        WlanProbeOutcome {
+                            wlan_supported: true,
+                            state: WlanProbeState::Connected {
+                                ssids: vec!["Home".into()],
+                            },
+                        }
+                    }
+                    _ => {
+                        if let Some(tx) = new_probed.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        WlanProbeOutcome {
+                            wlan_supported: true,
+                            state: WlanProbeState::Connected {
+                                ssids: vec!["Office".into()],
+                            },
+                        }
+                    }
+                }
+            }),
+        ));
+
+        let coord_import = Arc::clone(&coord);
+        let import_task = tokio::spawn(async move {
+            coord_import
+                .import_backup(backup_json, Some("BackupPass123!".into()))
+                .await
+        });
+        recovery_entered_rx.await.unwrap();
+
+        // While recovery probe (Home) is in flight, a newer WLAN transition (Office) completes its probe.
+        let coord_eval = Arc::clone(&coord);
+        let eval_task = tokio::spawn(async move { coord_eval.evaluate_current_wlan().await });
+        newer_probed_rx.await.unwrap();
+
+        // Release recovery probe after the newer probe completed -> newer probe must still run next!
+        recovery_release_tx.send(()).unwrap();
+        import_task.await.unwrap().unwrap();
+        let _ = eval_task.await.unwrap();
+
+        let status = dst_engine.get_status().await;
+        assert_eq!(status.active_preset_name, "Protected");
+        assert_eq!(
+            status.active_default_policy,
+            antlane_common::DefaultAppPolicy::Block
+        );
+        assert_eq!(status.automation.current_ssids, vec!["Office"]);
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
     }
 }

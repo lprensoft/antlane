@@ -2406,14 +2406,15 @@ impl AntlaneEngine {
     pub async fn get_minimal_status(&self) -> MinimalEngineStatus {
         let engine_enabled = self.state.config.read().unwrap().engine_enabled;
         let mihomo = self.mihomo.status().await;
-        let (active_preset_id, active_preset_name, presets, presets_revision) = {
+        let (active_preset_id, active_preset_name, mihomo_mode, presets, presets_revision) = {
             let reg = self.presets.read().unwrap();
-            let active_name = reg
-                .presets
-                .iter()
-                .find(|p| p.id == reg.active_preset_id)
+            let active = reg.presets.iter().find(|p| p.id == reg.active_preset_id);
+            let active_name = active
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| "Default".to_string());
+            let mihomo_mode = active
+                .map(|p| p.mihomo_mode)
+                .unwrap_or(mihomo.config.mode);
             let items = reg
                 .presets
                 .iter()
@@ -2423,7 +2424,13 @@ impl AntlaneEngine {
                     allow_standard_user_switch: p.allow_standard_user_switch,
                 })
                 .collect();
-            (reg.active_preset_id, active_name, items, reg.revision)
+            (
+                reg.active_preset_id,
+                active_name,
+                mihomo_mode,
+                items,
+                reg.revision,
+            )
         };
 
         MinimalEngineStatus {
@@ -2434,7 +2441,7 @@ impl AntlaneEngine {
             persistent_kill_switch_rules: self.persistent_rules.load(Ordering::Relaxed),
             mihomo_enabled: mihomo.config.enabled,
             mihomo_running: mihomo.running,
-            mihomo_mode: mihomo.config.mode,
+            mihomo_mode,
             mixed_port_enabled: mihomo.config.mixed_port_enabled,
             mixed_port: mihomo.mixed_port.or(Some(mihomo.config.mixed_port)),
             started_at_ms: self.started_at_ms,
@@ -8590,6 +8597,16 @@ impl AntlaneEngine {
         json_content: String,
         passphrase: Option<String>,
     ) -> Result<BackupImportResult> {
+        self.import_backup_with_automation(json_content, passphrase)
+            .await
+            .map(|(res, _)| res)
+    }
+
+    pub async fn import_backup_with_automation(
+        &self,
+        json_content: String,
+        passphrase: Option<String>,
+    ) -> Result<(BackupImportResult, AutomationConfig)> {
         // Deliberately do NOT call ensure_config_writable(): importing a valid backup recovers from corrupted config.json.
         let initial_relay_port = self
             .interceptor
@@ -9219,16 +9236,19 @@ impl AntlaneEngine {
             profiles_preserved_existing
         );
 
-        Ok(BackupImportResult {
-            rules_imported,
-            custom_proxies_imported,
-            custom_rules_imported,
-            profiles_imported,
-            profiles_preserved_existing,
-            ui_prefs: prepared.ui_prefs,
-            rollback_backup_path,
-            warnings,
-        })
+        Ok((
+            BackupImportResult {
+                rules_imported,
+                custom_proxies_imported,
+                custom_rules_imported,
+                profiles_imported,
+                profiles_preserved_existing,
+                ui_prefs: prepared.ui_prefs,
+                rollback_backup_path,
+                warnings,
+            },
+            prepared.automation,
+        ))
     }
 
     fn collect_effective_privileged_proxy_ids(&self, cfg: &AppConfig) -> HashSet<Uuid> {
@@ -24220,5 +24240,66 @@ rules:
         srv.abort();
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[tokio::test]
+    async fn get_minimal_status_projects_consistent_mode_under_concurrent_preset_switches() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-minimal-status-mode-sync-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(dir.join("config.json")));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let direct_b = engine
+            .save_preset(
+                ConfigPresetInput {
+                    name: "DirectB".into(),
+                    mihomo_mode: MihomoMode::Direct,
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_poller = Arc::clone(&done);
+        let engine_poller = Arc::clone(&engine);
+        let poller = tokio::spawn(async move {
+            let mut observed = 0usize;
+            while !done_poller.load(Ordering::Relaxed) || observed < 20 {
+                let minimal = engine_poller.get_minimal_status().await;
+                if minimal.active_preset_id == direct_b {
+                    assert_eq!(minimal.mihomo_mode, MihomoMode::Direct);
+                } else {
+                    assert_eq!(minimal.active_preset_id, DEFAULT_PRESET_ID);
+                    assert_eq!(minimal.mihomo_mode, MihomoMode::Rule);
+                }
+                observed += 1;
+                tokio::task::yield_now().await;
+            }
+            observed
+        });
+
+        for i in 0..12 {
+            let target = if i % 2 == 0 {
+                direct_b
+            } else {
+                DEFAULT_PRESET_ID
+            };
+            assert!(engine.switch_preset(target).await.unwrap().committed);
+            tokio::task::yield_now().await;
+        }
+        done.store(true, Ordering::Relaxed);
+        let count = poller.await.unwrap();
+        assert!(count >= 20);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
