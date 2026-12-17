@@ -12359,6 +12359,7 @@ impl MihomoManager {
         live: &mut LiveProxySelections,
         timeout: Duration,
     ) {
+        live.provider_node_types.clear();
         live.provider_enrichment_incomplete = false;
         self.seed_fresh_provider_types(active_profile_id, live);
         let mut newly_fetched = Vec::new();
@@ -23072,30 +23073,38 @@ impl MihomoManager {
                 } else {
                     rb_errs.push("回滚运行态时 Mihomo Controller 不可用".to_string());
                 }
-            } else if let Err(e) = self
-                .reload_locked_internal(
-                    block_ipv6_on_proxy,
-                    Some(&rb.prev_group_selections),
-                    true,
-                )
-                .await
-            {
-                rb_errs.push(format!("重载回滚 Mihomo 运行态失败: {e}"));
             } else {
-                let ctrl = self.published_controller.read().unwrap().clone();
-                if let Some((port, secret)) = ctrl {
-                    rollback_targets_opt = self
-                        .restore_and_verify_rollback_selections(
-                            port,
-                            &secret,
-                            rb.prev_mode,
-                            &rb.prev_controller_selections,
-                            &mut rb_errs,
-                            "重载回滚",
-                        )
-                        .await;
+                let mut prev_live_for_reload = rb.prev_group_selections.clone();
+                prev_live_for_reload.provider_node_types.clear();
+                self.seed_fresh_provider_types(
+                    rb.prev_config.active_profile_id,
+                    &mut prev_live_for_reload,
+                );
+                if let Err(e) = self
+                    .reload_locked_internal(
+                        block_ipv6_on_proxy,
+                        Some(&prev_live_for_reload),
+                        true,
+                    )
+                    .await
+                {
+                    rb_errs.push(format!("重载回滚 Mihomo 运行态失败: {e}"));
                 } else {
-                    rb_errs.push("重载回滚运行态后 Mihomo Controller 不可用".to_string());
+                    let ctrl = self.published_controller.read().unwrap().clone();
+                    if let Some((port, secret)) = ctrl {
+                        rollback_targets_opt = self
+                            .restore_and_verify_rollback_selections(
+                                port,
+                                &secret,
+                                rb.prev_mode,
+                                &rb.prev_controller_selections,
+                                &mut rb_errs,
+                                "重载回滚",
+                            )
+                            .await;
+                    } else {
+                        rb_errs.push("重载回滚运行态后 Mihomo Controller 不可用".to_string());
+                    }
                 }
             }
 
@@ -23126,10 +23135,15 @@ impl MihomoManager {
                                                 Duration::from_secs(1),
                                             )
                                             .await;
-                                            *self.group_selections.write().unwrap() =
-                                                live_selections.clone();
+                                        } else {
+                                            live_selections.provider_node_types.clear();
+                                            live_selections.provider_enrichment_incomplete = true;
                                         }
+                                    } else {
+                                        live_selections.provider_node_types.clear();
                                     }
+                                    *self.group_selections.write().unwrap() =
+                                        live_selections.clone();
                                     let cur_dns = self.last_dns_strategy.read().unwrap().clone();
                                     let cur_strict =
                                         *self.last_strict_yaml_signature.read().unwrap();
@@ -23161,10 +23175,8 @@ impl MihomoManager {
                                         });
                                     if !dns_changed && !strict_changed {
                                         if live_selections.provider_enrichment_incomplete {
-                                            if rb.prev_config.dns.scope != DnsProxyScope::Off {
-                                                self.dns_alignment_pending
-                                                    .store(true, Ordering::Release);
-                                            }
+                                            self.dns_alignment_pending
+                                                .store(true, Ordering::Release);
                                         } else {
                                             self.dns_alignment_pending.store(
                                                 rb.prev_dns_alignment_pending,
@@ -24116,7 +24128,12 @@ impl MihomoManager {
                             Duration::from_secs(1),
                         )
                         .await;
+                    } else {
+                        live_selections.provider_node_types.clear();
+                        live_selections.provider_enrichment_incomplete = true;
                     }
+                } else {
+                    live_selections.provider_node_types.clear();
                 }
             }
             let cur_dns = self.last_dns_strategy.read().unwrap().clone();
@@ -24210,7 +24227,13 @@ impl MihomoManager {
             self.proxies_cache_epoch.load(Ordering::Acquire),
             filter_proxies_snapshot_for_ui(verified_snap, plan.target_mode),
         );
+        let enrichment_incomplete = live_selections.provider_enrichment_incomplete;
         *self.group_selections.write().unwrap() = live_selections;
+        if enrichment_incomplete
+            && (target_cfg_now.dns.scope != DnsProxyScope::Off || !plan.target_ks_rules.is_empty())
+        {
+            self.dns_alignment_pending.store(true, Ordering::Release);
+        }
 
         pending_unverified.sort();
         pending_unverified.dedup();
@@ -24333,6 +24356,8 @@ impl MihomoManager {
                     Duration::from_secs(1),
                 )
                 .await;
+            } else {
+                projected_live.provider_node_types.clear();
             }
         }
         let Some((projected_dns, projected_strict_opt)) = self.evaluate_preset_switch_dns_and_strict(
@@ -24500,7 +24525,12 @@ impl MihomoManager {
                             Duration::from_secs(1),
                         )
                         .await;
+                    } else {
+                        projected_live.provider_node_types.clear();
+                        projected_live.provider_enrichment_incomplete = true;
                     }
+                } else {
+                    projected_live.provider_node_types.clear();
                 }
             }
             let cur_dns_now = self.last_dns_strategy.read().unwrap().clone();
@@ -24600,7 +24630,13 @@ impl MihomoManager {
             final_strict_eval = None;
         }
 
+        let enrichment_incomplete = projected_live.provider_enrichment_incomplete;
         *self.group_selections.write().unwrap() = projected_live;
+        if enrichment_incomplete
+            && (next_cfg.dns.scope != DnsProxyScope::Off || !plan.target_ks_rules.is_empty())
+        {
+            self.dns_alignment_pending.store(true, Ordering::Release);
+        }
         if !reloaded_for_policy {
             *self.last_applied_mode.write().unwrap() = Some(plan.target_mode);
             if let Some(eval) = final_strict_eval {
@@ -24802,6 +24838,8 @@ impl MihomoManager {
                         Duration::from_secs(1),
                     )
                     .await;
+                } else {
+                    live_selections.provider_node_types.clear();
                 }
             }
             let Some((next_dns, next_strict)) = self.evaluate_preset_switch_dns_and_strict(
@@ -24863,7 +24901,12 @@ impl MihomoManager {
             self.proxies_cache_epoch.load(Ordering::Acquire),
             filter_proxies_snapshot_for_ui(verified_snap, preset.mihomo_mode),
         );
+        let enrichment_incomplete = live_selections.provider_enrichment_incomplete;
         *self.group_selections.write().unwrap() = live_selections;
+        if enrichment_incomplete && (cfg_now.dns.scope != DnsProxyScope::Off || !ks_rules.is_empty())
+        {
+            self.dns_alignment_pending.store(true, Ordering::Release);
+        }
 
         close_all_controller_connections(port, &secret).await?;
 
@@ -25335,8 +25378,10 @@ impl MihomoManager {
                                     Duration::from_secs(1),
                                 )
                                 .await;
-                                *self.group_selections.write().unwrap() = live_selections.clone();
+                            } else {
+                                live_selections.provider_node_types.clear();
                             }
+                            *self.group_selections.write().unwrap() = live_selections.clone();
                         }
                         let Some((next_dns, next_strict)) = self
                             .evaluate_preset_switch_dns_and_strict(
@@ -25369,12 +25414,20 @@ impl MihomoManager {
                                 .as_ref()
                                 .is_some_and(|e| Some(e.strict_yaml_signature) != cur_strict);
                         if !dns_changed && !strict_changed {
+                            if live_selections.provider_enrichment_incomplete
+                                && (cfg.dns.scope != DnsProxyScope::Off || !ks_rules.is_empty())
+                            {
+                                self.dns_alignment_pending.store(true, Ordering::Release);
+                            }
                             state.needs_policy_alignment = false;
                             break;
                         }
                         if attempt == 2 {
                             post_apply_failed = true;
-                            if dns_changed && cfg.dns.scope != DnsProxyScope::Off {
+                            if (dns_changed && cfg.dns.scope != DnsProxyScope::Off)
+                                || (live_selections.provider_enrichment_incomplete
+                                    && (cfg.dns.scope != DnsProxyScope::Off || !ks_rules.is_empty()))
+                            {
                                 self.dns_alignment_pending.store(true, Ordering::Release);
                             }
                             warnings.push(
@@ -64898,6 +64951,551 @@ rules:
             Some(DnsOutboundStrategy::RespectRules)
         );
         assert!(!mgr.dns_alignment_pending.load(Ordering::Acquire));
+
+        drop(life);
+        mgr.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hot_switch_clears_hard_expired_provider_node_types_and_falls_back_to_strict_block() {
+        use std::sync::atomic::{AtomicU8, AtomicUsize};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_hot_switch_prov_ttl_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let yaml = r#"
+proxies:
+  - name: FallbackDirect
+    type: ss
+    server: 198.51.100.1
+    port: 443
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: Proxy
+    type: select
+    use:
+      - sub1
+rules:
+  - MATCH,Proxy
+"#;
+        let pid = Uuid::new_v4();
+        write_profile_yaml(&mgr.home_dir, pid, yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: pid,
+                name: "ProvProfile".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(pid);
+        }
+
+        // mode 0 => Direct, mode 1 => HTTP 500, mode 2 => Socks5
+        let provider_type_mode = Arc::new(AtomicU8::new(0));
+        let provider_query_count = Arc::new(AtomicUsize::new(0));
+        let mode_srv = Arc::clone(&provider_type_mode);
+        let qcount_srv = Arc::clone(&provider_query_count);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode = Arc::clone(&mode_srv);
+                let qcount = Arc::clone(&qcount_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    if method == "GET" && path == "/proxies" {
+                        let body = r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"Proxy","all":["Proxy"]},"Proxy":{"type":"Selector","now":"ProvNode","all":["ProvNode"]}}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if method == "GET" && path == "/providers/proxies" {
+                        let body = r#"{"providers":{"sub1":{"proxies":[{"name":"ProvNode","dialer-proxy":""}]}}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if method == "GET" && path == "/providers/proxies/sub1/ProvNode" {
+                        qcount.fetch_add(1, Ordering::SeqCst);
+                        match mode.load(Ordering::SeqCst) {
+                            0 => {
+                                let body = r#"{"name":"ProvNode","provider-name":"sub1","type":"Direct"}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = s.write_all(resp.as_bytes()).await;
+                            }
+                            2 => {
+                                let body = r#"{"name":"ProvNode","provider-name":"sub1","type":"Socks5"}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = s.write_all(resp.as_bytes()).await;
+                            }
+                            _ => {
+                                let _ = s
+                                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail")
+                                    .await;
+                            }
+                        }
+                    } else if method == "PUT" || method == "DELETE" {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mock_bin = dir.join("mock_mihomo.exe");
+        fs::write(&mock_bin, b"dummy").unwrap();
+        mgr.attach_mock_runtime_for_test(&mock_bin, port, pid).await;
+        mgr.set_test_custom_binary_path(Some(mock_bin.to_string_lossy().to_string()));
+        mgr.set_skip_binary_validation_for_test(true);
+
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("Proxy".into()),
+            allow_quic: false,
+        }];
+        *mgr.kill_switch_rules.write().unwrap() = ks_rules.clone();
+
+        let base_cfg = {
+            let mut mcfg = mgr.config();
+            mcfg.mode = MihomoMode::Rule;
+            mcfg.dns.scope = DnsProxyScope::Off;
+            mcfg.active_profile_id = Some(pid);
+            mgr.set_test_config(mcfg.clone());
+            mcfg
+        };
+        mgr.mark_current_profile_applied_for_test();
+
+        let stale_live = LiveProxySelections::from_selected(HashMap::from([
+            ("GLOBAL".to_string(), "Proxy".to_string()),
+            ("Proxy".to_string(), "ProvNode".to_string()),
+        ]))
+        .with_provider_node_types(HashMap::from([(
+            "sub1".to_string(),
+            HashMap::from([("ProvNode".to_string(), Some("Socks5".to_string()))]),
+        )]));
+        let init_eval = mgr
+            .evaluate_strict_state_for_live(&base_cfg, &stale_live)
+            .unwrap();
+        assert!(
+            init_eval.direct_blocked_rules.is_empty(),
+            "stale Socks5 node type must evaluate to 0 blocked rules"
+        );
+        let stale_sig = init_eval.strict_yaml_signature;
+
+        let reset_stale_state = |cache_age_secs: Option<u64>| {
+            *mgr.group_selections.write().unwrap() = stale_live.clone();
+            {
+                let mut cache = mgr.provider_node_type_cache.write().unwrap();
+                cache.clear();
+                if let Some(age) = cache_age_secs {
+                    if let Some(ts) = Instant::now().checked_sub(Duration::from_secs(age)) {
+                        cache.insert(
+                            (Some(pid), "sub1".to_string(), "ProvNode".to_string()),
+                            (Some("Socks5".to_string()), ts),
+                        );
+                    }
+                }
+            }
+            *mgr.last_strict_yaml_signature.write().unwrap() = Some(stale_sig);
+            *mgr.published_direct_blocked_rules.write().unwrap() = Vec::new();
+            mgr.set_dns_alignment_pending_for_test(false);
+        };
+
+        let plan = PresetMihomoSwitchPlan {
+            target_profile_id: Some(pid),
+            target_profile_name: Some("ProvProfile".to_string()),
+            target_template_id: None,
+            target_template_name: None,
+            target_mode: MihomoMode::Rule,
+            target_group_selections: HashMap::from([
+                ("GLOBAL".to_string(), "Proxy".to_string()),
+                ("Proxy".to_string(), "ProvNode".to_string()),
+            ]),
+            target_group_selections_state: GroupSelectionsState::Snapshot,
+            target_rule_bindings: Vec::new(),
+            target_ks_rules: ks_rules.clone(),
+            target_non_ks_allow_quic_auto: false,
+            block_ipv6_on_proxy: false,
+            caller_elevated: true,
+            target_effective_yaml: Some(yaml.to_string()),
+            has_target_profile: true,
+            wsl_proxy: WslProxyConfig::default(),
+            default_proxy_id: None,
+            custom_proxies: Vec::new(),
+        };
+
+        let life = mgr.lock_lifecycle().await;
+
+        // Subcase A: hard-expired (>90s) Socks5 + stale live type, server now returns Direct -> must fall back to full reload and block 1 rule
+        provider_type_mode.store(0, Ordering::SeqCst);
+        provider_query_count.store(0, Ordering::SeqCst);
+        reset_stale_state(Some(120));
+        let mut rb_a = mgr.capture_preset_rollback_state();
+        let out_a = mgr
+            .switch_preset_runtime_locked(&life, &plan, &mut rb_a)
+            .await
+            .expect("Subcase A should succeed with full reload fallback");
+        assert!(
+            !out_a.hot_switched,
+            "changed provider node type Socks5 -> Direct must prevent hot switch and trigger full reload"
+        );
+        assert!(provider_query_count.load(Ordering::SeqCst) > 0);
+        assert_eq!(
+            mgr.runtime_direct_blocked_rules().len(),
+            1,
+            "strict protection must block Proxy rule when ProvNode changed to Direct"
+        );
+        assert_eq!(
+            mgr.group_selections
+                .read()
+                .unwrap()
+                .provider_node_types
+                .get("sub1")
+                .and_then(|m| m.get("ProvNode"))
+                .cloned(),
+            Some(Some("Direct".to_string()))
+        );
+        assert!(!mgr.dns_alignment_pending.load(Ordering::Acquire));
+
+        // Subcase B: hard-expired (>90s) Socks5 + live provider HTTP 500 -> must evict stale Socks5, fail closed (1 blocked rule), and set dns_alignment_pending
+        provider_type_mode.store(1, Ordering::SeqCst);
+        provider_query_count.store(0, Ordering::SeqCst);
+        reset_stale_state(Some(120));
+        let mut rb_b = mgr.capture_preset_rollback_state();
+        let out_b = mgr
+            .switch_preset_runtime_locked(&life, &plan, &mut rb_b)
+            .await
+            .expect("Subcase B should fail closed via full reload");
+        assert!(
+            !out_b.hot_switched,
+            "hard-expired provider type with failed query must fail closed via full reload"
+        );
+        assert!(provider_query_count.load(Ordering::SeqCst) > 0);
+        assert_eq!(
+            mgr.runtime_direct_blocked_rules().len(),
+            1,
+            "unknown provider node type must strictly block Proxy rule"
+        );
+        assert!(
+            mgr.group_selections
+                .read()
+                .unwrap()
+                .provider_node_types
+                .get("sub1")
+                .and_then(|m| m.get("ProvNode"))
+                .is_none(),
+            "hard-expired Socks5 must be cleared from group_selections when re-query fails"
+        );
+        assert!(
+            mgr.dns_alignment_pending.load(Ordering::Acquire),
+            "incomplete provider enrichment under KS rules must mark dns_alignment_pending"
+        );
+
+        // Subcase C: fresh cache (<25s) avoids re-querying controller and stays on hot switch
+        provider_type_mode.store(0, Ordering::SeqCst);
+        provider_query_count.store(0, Ordering::SeqCst);
+        reset_stale_state(Some(0));
+        let mut rb_c = mgr.capture_preset_rollback_state();
+        let out_c = mgr
+            .switch_preset_runtime_locked(&life, &plan, &mut rb_c)
+            .await
+            .expect("Subcase C should stay hot using fresh cache");
+        assert!(out_c.hot_switched, "fresh cache must allow hot switch");
+        assert_eq!(
+            provider_query_count.load(Ordering::SeqCst),
+            0,
+            "fresh cache must avoid querying provider endpoint"
+        );
+        assert!(mgr.runtime_direct_blocked_rules().is_empty());
+        assert!(!mgr.dns_alignment_pending.load(Ordering::Acquire));
+
+        // Subcase D: soft-expired cache (25s < age < 90s) + live HTTP 500 -> attempts query, falls back to soft TTL Socks5, sets dns_alignment_pending
+        if Instant::now().checked_sub(Duration::from_secs(40)).is_some() {
+            provider_type_mode.store(1, Ordering::SeqCst);
+            provider_query_count.store(0, Ordering::SeqCst);
+            reset_stale_state(Some(40));
+            let mut rb_d = mgr.capture_preset_rollback_state();
+            let out_d = mgr
+                .switch_preset_runtime_locked(&life, &plan, &mut rb_d)
+                .await
+                .expect("Subcase D should stay hot using soft-expired fallback");
+            assert!(
+                provider_query_count.load(Ordering::SeqCst) > 0,
+                "soft-expired cache must trigger live re-query"
+            );
+            assert!(
+                out_d.hot_switched,
+                "soft-expired fallback within 90s should keep hot switch"
+            );
+            assert!(mgr.runtime_direct_blocked_rules().is_empty());
+            assert!(
+                mgr.dns_alignment_pending.load(Ordering::Acquire),
+                "transient query failure on soft-expired entry must mark dns_alignment_pending"
+            );
+        }
+
+        drop(life);
+        mgr.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rollback_clears_hard_expired_provider_node_types_and_realigns_strict_block() {
+        use std::sync::atomic::AtomicU8;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_rollback_prov_ttl_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let yaml = r#"
+proxies:
+  - name: FallbackDirect
+    type: ss
+    server: 198.51.100.1
+    port: 443
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: Proxy
+    type: select
+    use:
+      - sub1
+rules:
+  - MATCH,Proxy
+"#;
+        let pid = Uuid::new_v4();
+        write_profile_yaml(&mgr.home_dir, pid, yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: pid,
+                name: "ProvProfile".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(pid);
+        }
+
+        // mode 0 => Direct, mode 1 => HTTP 500
+        let provider_type_mode = Arc::new(AtomicU8::new(0));
+        let mode_srv = Arc::clone(&provider_type_mode);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode = Arc::clone(&mode_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    if method == "GET" && path == "/proxies" {
+                        let body = r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"Proxy","all":["Proxy"]},"Proxy":{"type":"Selector","now":"ProvNode","all":["ProvNode"]}}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if method == "GET" && path == "/providers/proxies/sub1/ProvNode" {
+                        if mode.load(Ordering::SeqCst) == 0 {
+                            let body = r#"{"name":"ProvNode","provider-name":"sub1","type":"Direct"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        } else {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail")
+                                .await;
+                        }
+                    } else if method == "PUT" || method == "DELETE" {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mock_bin = dir.join("mock_mihomo.exe");
+        fs::write(&mock_bin, b"dummy").unwrap();
+        mgr.attach_mock_runtime_for_test(&mock_bin, port, pid).await;
+        mgr.set_test_custom_binary_path(Some(mock_bin.to_string_lossy().to_string()));
+        mgr.set_skip_binary_validation_for_test(true);
+
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("Proxy".into()),
+            allow_quic: false,
+        }];
+        *mgr.kill_switch_rules.write().unwrap() = ks_rules;
+
+        let base_cfg = {
+            let mut mcfg = mgr.config();
+            mcfg.mode = MihomoMode::Rule;
+            mcfg.dns.scope = DnsProxyScope::Off;
+            mcfg.active_profile_id = Some(pid);
+            mgr.set_test_config(mcfg.clone());
+            mcfg
+        };
+        mgr.mark_current_profile_applied_for_test();
+
+        let stale_live = LiveProxySelections::from_selected(HashMap::from([
+            ("GLOBAL".to_string(), "Proxy".to_string()),
+            ("Proxy".to_string(), "ProvNode".to_string()),
+        ]))
+        .with_provider_node_types(HashMap::from([(
+            "sub1".to_string(),
+            HashMap::from([("ProvNode".to_string(), Some("Socks5".to_string()))]),
+        )]));
+        let stale_sig = mgr
+            .evaluate_strict_state_for_live(&base_cfg, &stale_live)
+            .unwrap()
+            .strict_yaml_signature;
+
+        let reset_and_capture = |hot_switched: bool| {
+            *mgr.group_selections.write().unwrap() = stale_live.clone();
+            {
+                let mut cache = mgr.provider_node_type_cache.write().unwrap();
+                cache.clear();
+                if let Some(ts) = Instant::now().checked_sub(Duration::from_secs(120)) {
+                    cache.insert(
+                        (Some(pid), "sub1".to_string(), "ProvNode".to_string()),
+                        (Some("Socks5".to_string()), ts),
+                    );
+                }
+            }
+            *mgr.last_strict_yaml_signature.write().unwrap() = Some(stale_sig);
+            *mgr.published_direct_blocked_rules.write().unwrap() = Vec::new();
+            mgr.set_dns_alignment_pending_for_test(false);
+            let mut rb = mgr.capture_preset_rollback_state();
+            rb.hot_switched = hot_switched;
+            rb
+        };
+
+        let life = mgr.lock_lifecycle().await;
+
+        // Subcase 1: non-hot-switch rollback with hard-expired Socks5 while controller reports Direct
+        provider_type_mode.store(0, Ordering::SeqCst);
+        let rb1 = reset_and_capture(false);
+        mgr.rollback_preset_runtime_locked(&life, &rb1, false)
+            .await
+            .expect("rollback should realign strict protection to Direct");
+        assert_eq!(mgr.runtime_direct_blocked_rules().len(), 1);
+        assert_eq!(
+            mgr.group_selections
+                .read()
+                .unwrap()
+                .provider_node_types
+                .get("sub1")
+                .and_then(|m| m.get("ProvNode"))
+                .cloned(),
+            Some(Some("Direct".to_string()))
+        );
+        assert!(!mgr.dns_alignment_pending.load(Ordering::Acquire));
+
+        // Subcase 2: hot-switch rollback with hard-expired Socks5 and live query HTTP 500 -> fail closed + pending alignment
+        provider_type_mode.store(1, Ordering::SeqCst);
+        let rb2 = reset_and_capture(true);
+        mgr.rollback_preset_runtime_locked(&life, &rb2, false)
+            .await
+            .expect("rollback should fail closed when provider query fails");
+        assert_eq!(mgr.runtime_direct_blocked_rules().len(), 1);
+        assert!(
+            mgr.group_selections
+                .read()
+                .unwrap()
+                .provider_node_types
+                .get("sub1")
+                .and_then(|m| m.get("ProvNode"))
+                .is_none(),
+            "rollback must evict hard-expired Socks5 when re-query fails"
+        );
+        assert!(
+            mgr.dns_alignment_pending.load(Ordering::Acquire),
+            "incomplete provider enrichment during KS-only rollback must mark dns_alignment_pending"
+        );
 
         drop(life);
         mgr.detach_mock_runtime_for_test().await;
