@@ -12126,7 +12126,7 @@ impl MihomoManager {
         Ok(Some((tpl_id, content)))
     }
 
-    fn read_effective_profile_yaml(&self) -> Result<(Option<String>, bool)> {
+    pub(crate) fn read_effective_profile_yaml(&self) -> Result<(Option<String>, bool)> {
         let raw_profile = self.read_profile_yaml()?;
         let has_raw_profile = raw_profile.is_some();
         let tpl = self.read_active_routing_template_yaml()?;
@@ -15293,7 +15293,19 @@ impl MihomoManager {
         Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
         Option<(RoutingTemplateRegistry, HashMap<Uuid, String>)>,
     )> {
-        let _life = self.lifecycle_lock.lock().await;
+        let life = self.lifecycle_lock.lock().await;
+        self.export_backup_snapshot_locked(&life, include_profiles)
+    }
+
+    pub(crate) fn export_backup_snapshot_locked(
+        &self,
+        _life: &tokio::sync::MutexGuard<'_, ()>,
+        include_profiles: bool,
+    ) -> Result<(
+        MihomoConfig,
+        Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
+        Option<(RoutingTemplateRegistry, HashMap<Uuid, String>)>,
+    )> {
         let cfg = self.config.read().unwrap().clone();
         if !include_profiles {
             return Ok((cfg, None, None));
@@ -15447,9 +15459,19 @@ impl MihomoManager {
                 new_cfg.active_profile_id = existing_cfg.active_profile_id;
                 new_cfg.active_profile_name = existing_cfg.active_profile_name.clone();
             } else {
-                new_cfg.active_profile_id = existing_reg.active_profile_id;
-                new_cfg.active_profile_name = existing_reg
-                    .active_profile_id
+                let target_profile_id = match new_cfg.active_profile_id {
+                    Some(pid)
+                        if existing_reg.profiles.iter().any(|p| p.id == pid)
+                            && read_profile_yaml_by_id(&self.home_dir, pid)
+                                .is_some_and(|y| !y.trim().is_empty()) =>
+                    {
+                        Some(pid)
+                    }
+                    None => None,
+                    Some(_) => existing_reg.active_profile_id,
+                };
+                new_cfg.active_profile_id = target_profile_id;
+                new_cfg.active_profile_name = target_profile_id
                     .and_then(|aid| existing_reg.profiles.iter().find(|p| p.id == aid))
                     .map(|p| p.name.clone());
             }
@@ -15460,7 +15482,11 @@ impl MihomoManager {
                 .active_profile_id
                 .and_then(|aid| yaml_files.get(&aid))
                 .cloned(),
-            None => self.read_profile_yaml().ok().flatten(),
+            None if existing_reg_err.is_some() => self.read_profile_yaml().ok().flatten(),
+            None => new_cfg
+                .active_profile_id
+                .and_then(|aid| read_profile_yaml_by_id(&self.home_dir, aid))
+                .filter(|y| !y.trim().is_empty()),
         };
         let has_candidate_profile = candidate_yaml.is_some();
 
@@ -15525,6 +15551,9 @@ impl MihomoManager {
 
         self.prepare_home_dir_and_geoip();
 
+        let need_profile_reg_snapshot = new_profiles.is_some()
+            || (existing_reg_err.is_none()
+                && existing_reg.active_profile_id != new_cfg.active_profile_id);
         let (existing_profile_reg_raw, existing_yamls): (
             Option<Vec<u8>>,
             HashMap<Uuid, Option<String>>,
@@ -15562,6 +15591,10 @@ impl MihomoManager {
                 }
             }
             (raw_reg, map)
+        } else if need_profile_reg_snapshot {
+            let reg_file = registry_path(&self.home_dir);
+            let raw_reg = Self::read_optional_file_bytes(&reg_file, "订阅索引")?;
+            (raw_reg, HashMap::new())
         } else {
             (None, HashMap::new())
         };
@@ -15649,6 +15682,21 @@ impl MihomoManager {
             }
             *self.profiles.write().unwrap() = reg.clone();
             *self.registry_error.write().unwrap() = None;
+        } else if existing_reg_err.is_none()
+            && existing_reg.active_profile_id != new_cfg.active_profile_id
+        {
+            let mut next_reg = existing_reg.clone();
+            next_reg.active_profile_id = new_cfg.active_profile_id;
+            if let Err(e) = save_registry(&self.home_dir, &next_reg) {
+                return Err(self.report_backup_rollback_failure(
+                    "保存订阅索引",
+                    e,
+                    Vec::new(),
+                ));
+            }
+            wrote_profile_reg = true;
+            self.invalidate_profile_yaml_hash_cache();
+            *self.profiles.write().unwrap() = next_reg;
         }
 
         let mut written_tpl_ids: Vec<Uuid> = Vec::new();
@@ -15684,7 +15732,7 @@ impl MihomoManager {
                     existing_tpl_reg_err,
                 );
                 let mut recovery_errors = tpl_rb.disk_errors;
-                if new_profiles.is_some() {
+                if new_profiles.is_some() || wrote_profile_reg {
                     let prof_rb = Self::rollback_profiles_state(
                         &self.home_dir,
                         &existing_reg,
@@ -15712,7 +15760,7 @@ impl MihomoManager {
                 next.active_template_id = new_cfg.active_routing_template_id;
                 if let Err(e) = save_template_registry(&self.home_dir, &next) {
                     let mut recovery_errors = Vec::new();
-                    if new_profiles.is_some() {
+                    if new_profiles.is_some() || wrote_profile_reg {
                         let prof_rb = Self::rollback_profiles_state(
                             &self.home_dir,
                             &existing_reg,
@@ -15768,7 +15816,7 @@ impl MihomoManager {
                 }
                 errs
             };
-            if new_profiles.is_some() {
+            if new_profiles.is_some() || wrote_profile_reg {
                 let prof_rb = Self::rollback_profiles_state(
                     &self.home_dir,
                     &existing_reg,
@@ -15881,7 +15929,7 @@ impl MihomoManager {
                                 .disk_errors
                                 .push(format!("恢复 mihomo 配置文件失败: {cfg_err}"));
                         }
-                        let prof_rb = if new_profiles.is_some() {
+                        let prof_rb = if new_profiles.is_some() || wrote_profile_reg {
                             let rb = Self::rollback_profiles_state(
                                 &self.home_dir,
                                 &existing_reg,
@@ -22329,6 +22377,16 @@ impl MihomoManager {
     #[cfg(test)]
     pub(crate) fn pending_deferred_post_apply_for_test(&self) -> Option<DeferredPostApplyState> {
         self.pending_deferred_post_apply.read().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rule_bindings_for_test(&self) -> Vec<RuleTargetBinding> {
+        self.rule_bindings.read().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn non_ks_allow_quic_auto_for_test(&self) -> bool {
+        *self.non_ks_allow_quic_auto.read().unwrap()
     }
 
     pub(crate) fn snapshot_local_registries(

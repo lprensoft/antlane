@@ -803,30 +803,75 @@ fn run_unlock_all() -> Result<()> {
     )
 }
 
-fn spawn_automation_worker(
-    automation: std::sync::Arc<AutomationCoordinator>,
+const WIFI_WATCHER_RETRY_INITIAL: Duration = Duration::from_secs(5);
+const WIFI_WATCHER_RETRY_MAX: Duration = Duration::from_secs(60);
+
+async fn run_automation_worker_loop<W, StartFn, EvalFn, EvalFut>(
+    mut start_watcher: StartFn,
+    mut evaluate_wlan: EvalFn,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        // Note: This runs strictly AFTER `AntlaneEngine::start` has completed startup recovery
-        // (`pending_emergency_unlock.marker`, `pending_preset_switch.journal.json`, and presets reconciliation).
-        let watcher_started = WifiWatcher::start();
-        let (watcher, mut wlan_rx) = match watcher_started {
-            Ok(pair) => pair,
-            Err(e) => {
-                warn!("Wi-Fi watcher unavailable (degrading gracefully): {}", e);
-                let _ = automation.evaluate_current_wlan().await;
-                loop {
-                    if *shutdown_rx.borrow() || shutdown_rx.changed().await.is_err() {
-                        break;
-                    }
+    debounce: Duration,
+    retry_initial: Duration,
+    retry_max: Duration,
+) where
+    StartFn: FnMut() -> Result<(W, tokio::sync::mpsc::Receiver<antlane_core::wifi_watcher::WlanNotificationEvent>)>,
+    EvalFn: FnMut() -> EvalFut,
+    EvalFut: std::future::Future<Output = ()>,
+{
+    let mut retry_delay = retry_initial;
+    let mut consecutive_failures = 0u32;
+    let mut evaluated_on_start_failure = false;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let (watcher, mut wlan_rx) = match start_watcher() {
+            Ok(pair) => {
+                if consecutive_failures > 0 {
+                    info!(
+                        "Wi-Fi watcher recovered after {} failed attempt(s)",
+                        consecutive_failures
+                    );
                 }
-                return;
+                consecutive_failures = 0;
+                retry_delay = retry_initial;
+                evaluated_on_start_failure = false;
+                pair
+            }
+            Err(e) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures == 1 {
+                    warn!("Wi-Fi watcher unavailable (will retry with backoff): {}", e);
+                } else {
+                    tracing::debug!(
+                        "Wi-Fi watcher still unavailable (attempt {}): {}",
+                        consecutive_failures,
+                        e
+                    );
+                }
+                if !evaluated_on_start_failure {
+                    evaluated_on_start_failure = true;
+                    evaluate_wlan().await;
+                }
+                tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(retry_delay) => {}
+                }
+                retry_delay = retry_delay.saturating_mul(2).min(retry_max);
+                continue;
             }
         };
 
-        let _ = automation.evaluate_current_wlan().await;
+        evaluate_wlan().await;
 
+        let mut should_retry = false;
         loop {
             tokio::select! {
                 biased;
@@ -835,16 +880,17 @@ fn spawn_automation_worker(
                         break;
                     }
                 }
-                batch = wait_debounced_wlan_batch(&mut wlan_rx, WLAN_EVENT_DEBOUNCE) => {
+                batch = wait_debounced_wlan_batch(&mut wlan_rx, debounce) => {
                     match batch {
                         Some(_count) => {
                             if *shutdown_rx.borrow() {
                                 break;
                             }
-                            let _ = automation.evaluate_current_wlan().await;
+                            evaluate_wlan().await;
                         }
                         None => {
-                            warn!("Wi-Fi watcher notification channel closed");
+                            warn!("Wi-Fi watcher notification channel closed; will re-initialize");
+                            should_retry = true;
                             break;
                         }
                     }
@@ -852,6 +898,44 @@ fn spawn_automation_worker(
             }
         }
         drop(watcher);
+        if !should_retry || *shutdown_rx.borrow() {
+            break;
+        }
+        consecutive_failures = consecutive_failures.saturating_add(1);
+        tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(retry_delay) => {}
+        }
+        retry_delay = retry_delay.saturating_mul(2).min(retry_max);
+    }
+}
+
+fn spawn_automation_worker(
+    automation: std::sync::Arc<AutomationCoordinator>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // Note: This runs strictly AFTER `AntlaneEngine::start` has completed startup recovery
+        // (`pending_emergency_unlock.marker`, `pending_preset_switch.journal.json`, and presets reconciliation).
+        run_automation_worker_loop(
+            WifiWatcher::start,
+            || {
+                let auto = std::sync::Arc::clone(&automation);
+                async move {
+                    let _ = auto.evaluate_current_wlan().await;
+                }
+            },
+            shutdown_rx,
+            WLAN_EVENT_DEBOUNCE,
+            WIFI_WATCHER_RETRY_INITIAL,
+            WIFI_WATCHER_RETRY_MAX,
+        )
+        .await;
     })
 }
 
@@ -2811,5 +2895,178 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn automation_worker_retries_initial_watcher_failure_recovers_and_handles_events() {
+        use antlane_core::wifi_watcher::WlanNotificationEvent;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let start_attempts = Arc::new(AtomicUsize::new(0));
+        let eval_count = Arc::new(AtomicUsize::new(0));
+        let active_tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<WlanNotificationEvent>>>> =
+            Arc::new(Mutex::new(None));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let start_attempts_c = Arc::clone(&start_attempts);
+        let active_tx_c = Arc::clone(&active_tx);
+        let eval_count_c = Arc::clone(&eval_count);
+
+        let handle = tokio::spawn(async move {
+            run_automation_worker_loop(
+                move || {
+                    let n = start_attempts_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n <= 2 {
+                        Err(anyhow!("wlansvc not ready yet (attempt {n})"))
+                    } else {
+                        let (tx, rx) = tokio::sync::mpsc::channel(8);
+                        *active_tx_c.lock().unwrap() = Some(tx);
+                        Ok(((), rx))
+                    }
+                },
+                move || {
+                    let ec = Arc::clone(&eval_count_c);
+                    async move {
+                        ec.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+                shutdown_rx,
+                Duration::from_millis(10),
+                Duration::from_millis(15),
+                Duration::from_millis(60),
+            )
+            .await;
+        });
+
+        // Wait until recovery succeeds (attempt 3) -> eval_count reaches 2 (1 on initial fail + 1 on recovery).
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if start_attempts.load(Ordering::SeqCst) >= 3
+                    && eval_count.load(Ordering::SeqCst) >= 2
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker must recover after initial watcher failures");
+        assert_eq!(eval_count.load(Ordering::SeqCst), 2);
+
+        // Send a WLAN event and confirm it is processed after recovery.
+        let tx = active_tx.lock().unwrap().clone().unwrap();
+        tx.send(WlanNotificationEvent::ConnectionComplete)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if eval_count.load(Ordering::SeqCst) >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("recovered watcher must evaluate WLAN events");
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn automation_worker_recovers_after_channel_close_and_exits_promptly_on_shutdown() {
+        use antlane_core::wifi_watcher::WlanNotificationEvent;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let start_attempts = Arc::new(AtomicUsize::new(0));
+        let eval_count = Arc::new(AtomicUsize::new(0));
+        let active_tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<WlanNotificationEvent>>>> =
+            Arc::new(Mutex::new(None));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let start_attempts_c = Arc::clone(&start_attempts);
+        let active_tx_c = Arc::clone(&active_tx);
+        let eval_count_c = Arc::clone(&eval_count);
+
+        let handle = tokio::spawn(async move {
+            run_automation_worker_loop(
+                move || {
+                    start_attempts_c.fetch_add(1, Ordering::SeqCst);
+                    let (tx, rx) = tokio::sync::mpsc::channel(8);
+                    *active_tx_c.lock().unwrap() = Some(tx);
+                    Ok(((), rx))
+                },
+                move || {
+                    let ec = Arc::clone(&eval_count_c);
+                    async move {
+                        ec.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+                shutdown_rx,
+                Duration::from_millis(10),
+                Duration::from_millis(15),
+                Duration::from_millis(60),
+            )
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if eval_count.load(Ordering::SeqCst) >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Drop sender to simulate notification channel closing -> must re-init and re-evaluate.
+        let _ = active_tx.lock().unwrap().take();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if start_attempts.load(Ordering::SeqCst) >= 2
+                    && eval_count.load(Ordering::SeqCst) >= 2
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker must re-initialize watcher when channel closes");
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Verify prompt shutdown exit during a long backoff sleep.
+        let (shutdown_tx2, shutdown_rx2) = tokio::sync::watch::channel(false);
+        let handle2 = tokio::spawn(async move {
+            run_automation_worker_loop(
+                || -> Result<((), tokio::sync::mpsc::Receiver<WlanNotificationEvent>)> {
+                    Err(anyhow!("persistent wlan error"))
+                },
+                || async {},
+                shutdown_rx2,
+                Duration::from_millis(10),
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+            )
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = shutdown_tx2.send(true);
+        tokio::time::timeout(Duration::from_millis(500), handle2)
+            .await
+            .expect("shutdown must interrupt backoff sleep promptly")
+            .unwrap();
     }
 }

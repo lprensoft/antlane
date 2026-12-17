@@ -666,6 +666,16 @@ fn startup_reconcile_config_and_presets(
     }
 }
 
+fn initialize_mihomo_startup_policies(mihomo: &MihomoManager, config: &AppConfig) {
+    mihomo.set_initial_custom_proxies(config.proxies.clone());
+    mihomo.set_initial_rule_policies(
+        extract_mihomo_rule_bindings_with_default(&config.rules, &config.default_app_policy),
+        extract_mihomo_kill_switch_rules(&config.rules),
+        has_non_ks_allow_quic_auto_with_default(&config.rules, &config.default_app_policy),
+    );
+    mihomo.set_initial_system_updater(config.system_updater.clone(), config.default_proxy_id);
+}
+
 impl AntlaneEngine {
     pub fn default_config_path() -> PathBuf {
         if let Ok(program_data) = std::env::var("ProgramData") {
@@ -951,13 +961,7 @@ impl AntlaneEngine {
             }
         }
 
-        mihomo.set_initial_custom_proxies(config.proxies.clone());
-        mihomo.set_initial_rule_policies(
-            extract_mihomo_rule_bindings(&config.rules),
-            extract_mihomo_kill_switch_rules(&config.rules),
-            has_non_ks_allow_quic_auto_rules(&config.rules),
-        );
-        mihomo.set_initial_system_updater(config.system_updater.clone(), config.default_proxy_id);
+        initialize_mihomo_startup_policies(&mihomo, &config);
         let initial_wsl_env = crate::wsl::detect_wsl_environment();
         if !config_load_failed
             && migrate_wsl_proxy_startup_config(
@@ -1185,13 +1189,7 @@ impl AntlaneEngine {
         {
             let _ = remove_emergency_unlock_marker(&config_path);
         }
-        mihomo.set_initial_custom_proxies(config.proxies.clone());
-        mihomo.set_initial_rule_policies(
-            extract_mihomo_rule_bindings_with_default(&config.rules, &config.default_app_policy),
-            extract_mihomo_kill_switch_rules(&config.rules),
-            has_non_ks_allow_quic_auto_with_default(&config.rules, &config.default_app_policy),
-        );
-        mihomo.set_initial_system_updater(config.system_updater.clone(), config.default_proxy_id);
+        initialize_mihomo_startup_policies(&mihomo, &config);
         mihomo.set_initial_wsl_proxy(
             config.wsl_proxy.clone(),
             Vec::new(),
@@ -7380,8 +7378,11 @@ impl AntlaneEngine {
             existing.updated_at_ms = now_ms;
             saved_id = edit_id;
             touched_active = edit_id == next.active_preset_id;
-            need_runtime_realign =
-                touched_active && (profile_or_tpl_changed || mode_changed || policy_changed);
+            need_runtime_realign = touched_active
+                && (profile_or_tpl_changed
+                    || mode_changed
+                    || policy_changed
+                    || sanitized_rules > 0);
         } else {
             if next.presets.len() >= MAX_PRESETS {
                 return Err(anyhow!(
@@ -7551,7 +7552,10 @@ impl AntlaneEngine {
         if !prev.presets.iter().any(|p| p.id == preset_id) {
             return Err(anyhow!("找不到指定的预设 ({preset_id})"));
         }
-        if let Ok(Some(auto)) = load_automation_config_if_exists(&self.config_path) {
+        let auto_opt = load_automation_config_if_exists(&self.config_path).map_err(|e| {
+            anyhow!("无法校验 Wi-Fi 自动化配置引用，已阻止删除预设以防产生悬空引用: {e}")
+        })?;
+        if let Some(auto) = auto_opt {
             if let Some(rule) = auto
                 .wifi_rules
                 .iter()
@@ -7658,12 +7662,15 @@ impl AntlaneEngine {
         preset: &ConfigPreset,
         block_ipv6: bool,
     ) -> Result<()> {
+        let mut apply_errs: Vec<String> = Vec::new();
         let next_app_cfg = {
             let mut presets_guard = self.presets.write().unwrap();
             let mut cfg_guard = self.state.config.write().unwrap();
             let mut next_cfg = cfg_guard.clone();
             materialize_app_config_from_preset(&mut next_cfg, preset);
-            save_config(&self.config_path, &next_cfg)?;
+            if let Err(e) = save_config(&self.config_path, &next_cfg) {
+                apply_errs.push(format!("写入 config.json 投影失败: {e}"));
+            }
             if let Some(p) = presets_guard.presets.iter_mut().find(|p| p.id == preset.id) {
                 *p = preset.clone();
             }
@@ -7714,54 +7721,66 @@ impl AntlaneEngine {
             default_proxy_id: next_app_cfg.default_proxy_id,
             custom_proxies: next_app_cfg.proxies.clone(),
         };
-        let outcome = self
+        match self
             .mihomo
             .switch_preset_runtime_locked(&mihomo_life, &plan, &mut rb)
-            .await?;
-        for w in outcome.warnings {
-            warn!("{}", w);
-        }
-        let save_presets_res = {
-            let mut presets_guard = self.presets.write().unwrap();
-            let mut next_reg = presets_guard.clone();
-            if let Some(p) = next_reg.presets.iter_mut().find(|p| p.id == preset.id) {
-                p.group_selections = outcome.resolved_selections;
-                p.group_selections_state = outcome.resolved_selections_state;
-                p.pending_selection_caller_elevated = outcome.pending_selection_caller_elevated;
-                p.pending_unverified_groups = outcome.pending_unverified_groups;
-                p.updated_at_ms = now_unix_ms();
-            }
-            match save_presets_registry(&presets_path(&self.config_path), &next_reg) {
-                Ok(()) => {
-                    *presets_guard = next_reg;
-                    Ok(())
+            .await
+        {
+            Ok(outcome) => {
+                for w in outcome.warnings {
+                    warn!("{}", w);
                 }
-                Err(e) => Err(e),
+                let save_presets_res = {
+                    let mut presets_guard = self.presets.write().unwrap();
+                    let mut next_reg = presets_guard.clone();
+                    if let Some(p) = next_reg.presets.iter_mut().find(|p| p.id == preset.id) {
+                        p.group_selections = outcome.resolved_selections;
+                        p.group_selections_state = outcome.resolved_selections_state;
+                        p.pending_selection_caller_elevated =
+                            outcome.pending_selection_caller_elevated;
+                        p.pending_unverified_groups = outcome.pending_unverified_groups;
+                        p.updated_at_ms = now_unix_ms();
+                    }
+                    match save_presets_registry(&presets_path(&self.config_path), &next_reg) {
+                        Ok(()) => {
+                            *presets_guard = next_reg;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                if let Err(e) = save_presets_res {
+                    let _ = self
+                        .mihomo
+                        .rollback_preset_runtime_locked(&mihomo_life, &rb, block_ipv6)
+                        .await;
+                    apply_errs.push(format!("保存策略组选点快照失败: {e}"));
+                } else {
+                    self.mihomo.clear_pending_deferred_post_apply();
+                    if let Err(e) = self.mihomo.apply_preset_projection_to_mihomo_locked(
+                        &mihomo_life,
+                        preset.active_profile_id,
+                        prof_name,
+                        preset.active_routing_template_id,
+                        tpl_name,
+                        preset.mihomo_mode,
+                        bindings,
+                        ks_rules,
+                        non_ks_quic,
+                    ) {
+                        apply_errs.push(format!("写入 Mihomo 投影失败: {e}"));
+                    }
+                    if self.mihomo.config().enabled {
+                        if let Err(e) = self.mihomo.close_all_controller_connections().await {
+                            apply_errs.push(format!("关闭存量 Mihomo 连接失败: {e}"));
+                        }
+                    }
+                    self.clear_mihomo_policy_resync_pending();
+                }
             }
-        };
-        if let Err(e) = save_presets_res {
-            let _ = self
-                .mihomo
-                .rollback_preset_runtime_locked(&mihomo_life, &rb, block_ipv6)
-                .await;
-            return Err(e);
-        }
-        self.mihomo.clear_pending_deferred_post_apply();
-        self.mihomo.apply_preset_projection_to_mihomo_locked(
-            &mihomo_life,
-            preset.active_profile_id,
-            prof_name,
-            preset.active_routing_template_id,
-            tpl_name,
-            preset.mihomo_mode,
-            bindings,
-            ks_rules,
-            non_ks_quic,
-        )?;
-        let mut apply_errs: Vec<String> = Vec::new();
-        if self.mihomo.config().enabled {
-            if let Err(e) = self.mihomo.close_all_controller_connections().await {
-                apply_errs.push(format!("关闭存量 Mihomo 连接失败: {e}"));
+            Err(e) => {
+                self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
+                apply_errs.push(format!("Mihomo 策略同步失败: {e}"));
             }
         }
         drop(mihomo_life);
@@ -8465,13 +8484,30 @@ impl AntlaneEngine {
         caller_elevated: bool,
     ) -> Result<String> {
         ensure_backup_export_authorized(encrypted, caller_elevated)?;
-        let app_config = self.state.config.read().unwrap().clone();
-        let presets_snapshot = self.presets.read().unwrap().clone();
-        let automation_snapshot = load_automation_config_if_exists(&self.config_path)
-            .ok()
-            .flatten();
-        let (mihomo_cfg, profiles_snapshot, templates_snapshot) =
-            self.mihomo.export_backup_snapshot(encrypted).await?;
+        let (app_config, presets_snapshot, automation_snapshot, mihomo_cfg, profiles_snapshot, templates_snapshot) = {
+            let _rule_guard = self.rule_mutation_lock.lock().await;
+            let mihomo_life = self.mihomo.lock_lifecycle().await;
+            let app_config = self.state.config.read().unwrap().clone();
+            let presets_snapshot = self.presets.read().unwrap().clone();
+            let automation_snapshot = match load_automation_config_if_exists(&self.config_path) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    warn!("Failed reading automation config during backup export: {}", e);
+                    None
+                }
+            };
+            let (mihomo_cfg, profiles_snapshot, templates_snapshot) = self
+                .mihomo
+                .export_backup_snapshot_locked(&mihomo_life, encrypted)?;
+            (
+                app_config,
+                presets_snapshot,
+                automation_snapshot,
+                mihomo_cfg,
+                profiles_snapshot,
+                templates_snapshot,
+            )
+        };
         tokio::task::spawn_blocking(move || {
             crate::backup::build_backup_json_v3(
                 &app_config,
@@ -8555,11 +8591,45 @@ impl AntlaneEngine {
         let mihomo_life_guard = self.mihomo.lock_lifecycle().await;
 
         if prepared.profiles.is_none() || prepared.routing_templates.is_none() {
-            let (local_profiles, local_templates) = self.mihomo.snapshot_local_registries();
+            let (mut local_profiles, mut local_templates) = self.mihomo.snapshot_local_registries();
+            local_profiles
+                .profiles
+                .retain(|p| self.mihomo.profile_exists_and_non_empty(p.id).is_ok());
+            let valid_local_profile_ids: HashSet<Uuid> =
+                local_profiles.profiles.iter().map(|p| p.id).collect();
+            local_profiles.active_profile_id = local_profiles
+                .active_profile_id
+                .filter(|id| valid_local_profile_ids.contains(id));
+
+            local_templates
+                .templates
+                .retain(|t| self.mihomo.template_exists(t.id).is_ok());
+            let valid_local_template_ids: HashSet<Uuid> =
+                local_templates.templates.iter().map(|t| t.id).collect();
+            local_templates.active_template_id = local_templates.active_template_id.filter(|id| {
+                crate::mihomo_templates::is_builtin_template_id(*id)
+                    || valid_local_template_ids.contains(id)
+            });
+
+            let reconcile_profiles = match prepared.profiles.as_ref() {
+                Some(p) => crate::mihomo_profiles::MihomoProfileRegistry {
+                    active_profile_id: p.active_profile_id,
+                    profiles: p.items.clone(),
+                },
+                None => local_profiles,
+            };
+            let reconcile_templates = match prepared.routing_templates.as_ref() {
+                Some(t) => crate::mihomo_templates::RoutingTemplateRegistry {
+                    active_template_id: t.active_template_id,
+                    templates: t.items.clone(),
+                },
+                None => local_templates,
+            };
+
             crate::backup::reconcile_imported_presets_with_local_registries(
                 &mut prepared.presets,
-                &local_profiles,
-                &local_templates,
+                &reconcile_profiles,
+                &reconcile_templates,
                 &mut prepared.preview.warnings,
             );
             if let Some(active_preset) = prepared
@@ -8569,12 +8639,22 @@ impl AntlaneEngine {
                 .find(|p| p.id == prepared.presets.active_preset_id)
             {
                 materialize_app_config_from_preset(&mut prepared.app_config, active_preset);
-                let prof_name = active_preset
-                    .active_profile_id
-                    .and_then(|pid| self.mihomo.profile_name_by_id(pid));
-                let tpl_name = active_preset
-                    .active_routing_template_id
-                    .and_then(|tid| self.mihomo.template_name_by_id(tid));
+                let prof_name = active_preset.active_profile_id.and_then(|pid| {
+                    prepared
+                        .profiles
+                        .as_ref()
+                        .and_then(|p| p.items.iter().find(|item| item.id == pid))
+                        .map(|item| item.name.clone())
+                        .or_else(|| self.mihomo.profile_name_by_id(pid))
+                });
+                let tpl_name = active_preset.active_routing_template_id.and_then(|tid| {
+                    prepared
+                        .routing_templates
+                        .as_ref()
+                        .and_then(|t| t.items.iter().find(|item| item.id == tid))
+                        .map(|item| item.name.clone())
+                        .or_else(|| self.mihomo.template_name_by_id(tid))
+                });
                 materialize_mihomo_config_from_preset(
                     &mut prepared.mihomo_config,
                     active_preset,
@@ -8625,12 +8705,15 @@ impl AntlaneEngine {
         let had_config_error = self.config_error.read().unwrap().is_some();
         let journal_path = pending_backup_import_journal_path(&self.config_path);
         let mihomo_snapshot_path = pending_backup_import_mihomo_snapshot_path(&self.config_path);
+        let prev_active_profile_id = self.mihomo.list_profiles().1;
+        let needs_profiles_snapshot = prepared.profiles.is_some()
+            || prev_active_profile_id != prepared.mihomo_config.active_profile_id;
         let (baseline_raw, mut active_journal, created_new_journal, prefer_raw_from_prior_journal) =
             match prepare_backup_import_journal_and_snapshot(
                 &self.config_path,
                 &journal_path,
                 &mihomo_snapshot_path,
-                prepared.profiles.is_some(),
+                needs_profiles_snapshot,
                 prepared.routing_templates.is_some(),
             ) {
                 Ok(prepared_journal) => prepared_journal,
@@ -8654,6 +8737,16 @@ impl AntlaneEngine {
             )
         };
         let prev_presets_snapshot = self.presets.read().unwrap().clone();
+        let disk_prev_revision = prev_presets_raw
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<PresetRegistry>(bytes).ok())
+            .map(|r| r.revision)
+            .unwrap_or(0);
+        prepared.presets.revision = prev_presets_snapshot
+            .revision
+            .max(disk_prev_revision)
+            .saturating_add(1)
+            .max(1);
         let prev_auto_snapshot = load_automation_config_if_exists(&self.config_path)
             .ok()
             .flatten();
@@ -8828,6 +8921,25 @@ impl AntlaneEngine {
                 return Err(rollback_err);
             }
         };
+
+        let final_mihomo_cfg = self.mihomo.config();
+        if let Some(active_preset) = prepared
+            .presets
+            .presets
+            .iter_mut()
+            .find(|p| p.id == prepared.presets.active_preset_id)
+        {
+            if active_preset.active_profile_id != final_mihomo_cfg.active_profile_id
+                || active_preset.active_routing_template_id
+                    != final_mihomo_cfg.active_routing_template_id
+            {
+                active_preset.active_profile_id = final_mihomo_cfg.active_profile_id;
+                active_preset.active_routing_template_id =
+                    final_mihomo_cfg.active_routing_template_id;
+                active_preset.group_selections.clear();
+                active_preset.group_selections_state = GroupSelectionsState::FreshBlank;
+            }
+        }
 
         let post_mihomo_err = if let Err(preset_save_err) =
             save_presets_registry(&presets_path(&self.config_path), &prepared.presets)
@@ -23138,6 +23250,586 @@ rules:
         let _ = std::fs::remove_dir_all(&p_path);
         engine.mihomo.detach_mock_runtime_for_test().await;
         srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn startup_policy_initialization_includes_default_app_policy_target_and_allow_quic_after_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-startup-default-policy-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        // 1) Targeted DefaultAppPolicy::Proxy preserves DEFAULT_POLICY_RULE_ID binding across restart.
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        engine.set_mock_wfp_sync_error_for_test(None);
+        engine
+            .set_default_app_policy(
+                DefaultAppPolicy::Proxy {
+                    mihomo_target: Some("US-Node".into()),
+                    allow_quic: false,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        drop(engine);
+
+        let restarted = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        let bindings = restarted.mihomo.rule_bindings_for_test();
+        assert!(
+            bindings.iter().any(|b| {
+                b.rule_id == antlane_common::DEFAULT_POLICY_RULE_ID && b.target == "US-Node"
+            }),
+            "restarted engine must initialize DEFAULT_POLICY_RULE_ID binding; got {bindings:?}"
+        );
+        assert!(!restarted.mihomo.non_ks_allow_quic_auto_for_test());
+
+        // Direct call to the shared startup helper matches the restarted engine state.
+        let direct_mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let cfg_snapshot = restarted.state.config.read().unwrap().clone();
+        initialize_mihomo_startup_policies(&direct_mgr, &cfg_snapshot);
+        assert_eq!(direct_mgr.rule_bindings_for_test(), bindings);
+        assert_eq!(
+            direct_mgr.non_ks_allow_quic_auto_for_test(),
+            restarted.mihomo.non_ks_allow_quic_auto_for_test()
+        );
+
+        // 2) Auto DefaultAppPolicy::Proxy with allow_quic=true initializes non_ks_allow_quic_auto.
+        restarted
+            .set_default_app_policy(
+                DefaultAppPolicy::Proxy {
+                    mihomo_target: None,
+                    allow_quic: true,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        drop(restarted);
+
+        let restarted_quic = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        assert!(restarted_quic.mihomo.rule_bindings_for_test().is_empty());
+        assert!(restarted_quic.mihomo.non_ks_allow_quic_auto_for_test());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sanitized_backup_import_keeps_active_profile_consistent_across_presets_mihomo_status_and_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-sanitized-profile-consistency-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let yaml_a = "proxies:\n  - { name: NodeA, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: a }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [NodeA] }\nrules:\n  - MATCH,Proxy\n";
+        let yaml_b = "proxies:\n  - { name: NodeB, type: ss, server: 2.2.2.2, port: 443, cipher: aes-128-gcm, password: b }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [NodeB] }\nrules:\n  - MATCH,Proxy\n";
+
+        let prof_a = engine
+            .import_mihomo_local_yaml("Sub-A".into(), yaml_a.into())
+            .await
+            .unwrap();
+        let prof_b = engine
+            .import_mihomo_local_yaml("Sub-B".into(), yaml_b.into())
+            .await
+            .unwrap();
+
+        // Local state currently uses Sub-A on Default preset.
+        engine.activate_mihomo_profile(prof_a.id).await.unwrap();
+        assert_eq!(engine.list_mihomo_profiles().1, Some(prof_a.id));
+
+        // Build a sanitized v3 backup whose active preset points to Sub-B.
+        let mut backup_app = engine.state.config.read().unwrap().clone();
+        backup_app.rules.clear();
+        let mut backup_mihomo = engine.mihomo.config();
+        backup_mihomo.enabled = false;
+        backup_mihomo.active_profile_id = Some(prof_b.id);
+        backup_mihomo.active_profile_name = Some("Sub-B".into());
+        let mut backup_presets = engine.presets.read().unwrap().clone();
+        backup_presets.presets[0].active_profile_id = Some(prof_b.id);
+        let sanitized_json = crate::backup::build_backup_json_v3(
+            &backup_app,
+            &backup_mihomo,
+            None,
+            None,
+            Some(&backup_presets),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        engine.import_backup(sanitized_json.clone(), None).await.unwrap();
+
+        assert_eq!(
+            engine.list_presets().presets[0].active_profile_id,
+            Some(prof_b.id)
+        );
+        assert_eq!(engine.list_mihomo_profiles().1, Some(prof_b.id));
+        assert_eq!(engine.mihomo.config().active_profile_id, Some(prof_b.id));
+        let (eff_yaml, has_prof) = engine.mihomo.read_effective_profile_yaml().unwrap();
+        assert!(has_prof);
+        assert!(eff_yaml.unwrap().contains("NodeB"));
+        assert_eq!(
+            engine.get_status().await.mihomo.active_profile_id,
+            Some(prof_b.id)
+        );
+        let disk_reg = crate::mihomo_profiles::load_or_migrate_registry(
+            &crate::mihomo::mihomo_home_dir(&cfg_path),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(disk_reg.active_profile_id, Some(prof_b.id));
+
+        // Simulated restart preserves Sub-B across all views.
+        drop(engine);
+        let restarted = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        assert_eq!(restarted.list_mihomo_profiles().1, Some(prof_b.id));
+        assert_eq!(restarted.mihomo.config().active_profile_id, Some(prof_b.id));
+        assert_eq!(
+            restarted.list_presets().presets[0].active_profile_id,
+            Some(prof_b.id)
+        );
+
+        // If post-Mihomo write fails (automation.json blocked), profiles.json active ID must roll back to Sub-B (pre-import baseline here after switch back to A).
+        restarted.activate_mihomo_profile(prof_a.id).await.unwrap();
+        assert_eq!(restarted.list_mihomo_profiles().1, Some(prof_a.id));
+        let auto_path = automation_config_path(&cfg_path);
+        if auto_path.exists() {
+            std::fs::remove_file(&auto_path).unwrap();
+        }
+        std::fs::create_dir_all(&auto_path).unwrap();
+        let err = restarted
+            .import_backup(sanitized_json, None)
+            .await
+            .expect_err("import_backup must fail when automation.json is a directory");
+        assert!(err.to_string().contains("automation.json"));
+        let disk_reg_after_rb = crate::mihomo_profiles::load_or_migrate_registry(
+            &crate::mihomo::mihomo_home_dir(&cfg_path),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(disk_reg_after_rb.active_profile_id, Some(prof_a.id));
+        assert_eq!(restarted.list_mihomo_profiles().1, Some(prof_a.id));
+        assert_eq!(restarted.mihomo.config().active_profile_id, Some(prof_a.id));
+
+        let _ = std::fs::remove_dir_all(&auto_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_import_advances_revision_monotonically_above_local_revision() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-backup-monotonic-rev-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        // Export an older backup at low revision (revision = 1).
+        let old_backup_json = engine
+            .export_backup(false, None, None, true)
+            .await
+            .unwrap();
+
+        // Advance local preset revision several times.
+        for i in 0..4 {
+            engine
+                .set_default_app_policy(
+                    if i % 2 == 0 {
+                        DefaultAppPolicy::Block
+                    } else {
+                        DefaultAppPolicy::Direct
+                    },
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let rev_before_import = engine.list_presets().revision;
+        assert!(rev_before_import >= 5);
+
+        engine.import_backup(old_backup_json, None).await.unwrap();
+        let rev_after_import = engine.list_presets().revision;
+        assert_eq!(rev_after_import, rev_before_import + 1);
+
+        // Stale window still carrying revision=1 or rev_before_import must be rejected.
+        let stale_err = engine
+            .set_default_app_policy(
+                DefaultAppPolicy::Block,
+                Some(DEFAULT_PRESET_ID),
+                Some(rev_before_import),
+            )
+            .await
+            .expect_err("stale expected_revision after backup import must be rejected");
+        assert!(stale_err.to_string().contains("PRESET_CHANGED_CONFLICT"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sanitized_backup_missing_profile_on_inactive_preset_blocks_switch_until_rebound() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-sanitized-missing-ref-block-switch-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let local_yaml = "proxies:\n  - { name: LocalNode, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [LocalNode] }\nrules:\n  - MATCH,Proxy\n";
+        let local_prof = engine
+            .import_mihomo_local_yaml("LocalSub".into(), local_yaml.into())
+            .await
+            .unwrap();
+
+        let missing_profile_id = Uuid::new_v4();
+        let missing_tpl_id = Uuid::new_v4();
+        let work_id = Uuid::new_v4();
+        let app_cfg = AppConfig::default();
+        let mut mihomo_cfg = MihomoConfig::default();
+        mihomo_cfg.enabled = false;
+        let presets = PresetRegistry {
+            active_preset_id: DEFAULT_PRESET_ID,
+            revision: 3,
+            presets: vec![
+                ConfigPreset {
+                    id: DEFAULT_PRESET_ID,
+                    name: "Default".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    rules: Vec::new(),
+                    active_profile_id: Some(local_prof.id),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    group_selections: HashMap::new(),
+                    group_selections_state: GroupSelectionsState::FreshBlank,
+                    allow_standard_user_switch: false,
+                    pending_selection_caller_elevated: None,
+                    pending_unverified_groups: Vec::new(),
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                },
+                ConfigPreset {
+                    id: work_id,
+                    name: "Work".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    rules: Vec::new(),
+                    active_profile_id: Some(missing_profile_id),
+                    active_routing_template_id: Some(missing_tpl_id),
+                    mihomo_mode: MihomoMode::Rule,
+                    group_selections: HashMap::new(),
+                    group_selections_state: GroupSelectionsState::FreshBlank,
+                    allow_standard_user_switch: false,
+                    pending_selection_caller_elevated: None,
+                    pending_unverified_groups: Vec::new(),
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                },
+            ],
+        };
+        let sanitized_json = crate::backup::build_backup_json_v3(
+            &app_cfg,
+            &mihomo_cfg,
+            None,
+            None,
+            Some(&presets),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let import_res = engine.import_backup(sanitized_json, None).await.unwrap();
+        assert!(import_res
+            .warnings
+            .iter()
+            .any(|w| w.code == "presets_missing_local_profiles"));
+        assert!(import_res
+            .warnings
+            .iter()
+            .any(|w| w.code == "presets_missing_local_templates"));
+
+        let snap = engine.list_presets();
+        let work_summary = snap.presets.iter().find(|p| p.id == work_id).unwrap();
+        assert!(!work_summary.profile_valid);
+        assert!(!work_summary.template_valid);
+        assert_eq!(work_summary.active_profile_id, Some(missing_profile_id));
+        assert_eq!(
+            work_summary.active_routing_template_id,
+            Some(missing_tpl_id)
+        );
+
+        let switch_err = engine
+            .switch_preset(work_id)
+            .await
+            .expect_err("switching to preset with missing profile/template must fail");
+        assert!(
+            switch_err.to_string().contains(&missing_profile_id.to_string()),
+            "unexpected switch error: {switch_err}"
+        );
+
+        // Rebind Work preset to the valid local profile & None template -> switching now succeeds.
+        let saved = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(work_id),
+                    name: "Work".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(local_prof.id),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: false,
+                },
+                None,
+                Some(DEFAULT_PRESET_ID),
+                Some(snap.revision),
+            )
+            .await
+            .unwrap();
+        assert!(saved.preset.profile_valid);
+        assert!(saved.preset.template_valid);
+        let switched = engine.switch_preset(work_id).await.unwrap();
+        assert!(switched.committed);
+        assert_eq!(switched.active_preset_id, work_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_preset_active_edit_still_clears_caches_and_syncs_runtime_when_config_projection_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-save-preset-cfg-fail-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        engine.set_mock_wfp_sync_error_for_test(Some("wfp-sync-invoked".into()));
+
+        // Block config.json writes by replacing it with a directory while presets.json remains writable.
+        if cfg_path.exists() {
+            std::fs::remove_file(&cfg_path).unwrap();
+        }
+        std::fs::create_dir_all(&cfg_path).unwrap();
+
+        let snap = engine.list_presets();
+        let bypass_key = (
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
+            50000,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+            443,
+        );
+        engine
+            .state
+            .tcp_bypass
+            .insert(bypass_key, std::time::Instant::now());
+
+        let res = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "Default".into(),
+                    default_app_policy: DefaultAppPolicy::Proxy {
+                        mihomo_target: Some("HK-01".into()),
+                        allow_quic: false,
+                    },
+                    active_profile_id: None,
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: false,
+                },
+                None,
+                Some(DEFAULT_PRESET_ID),
+                Some(snap.revision),
+            )
+            .await
+            .unwrap();
+
+        assert!(res.persisted);
+        let err_msg = res
+            .apply_error
+            .as_deref()
+            .expect("apply_error must report config.json & WFP sync failures");
+        assert!(err_msg.contains("config.json"), "err={err_msg}");
+        assert!(err_msg.contains("wfp-sync-invoked"), "err={err_msg}");
+        assert!(
+            engine.state.tcp_bypass.is_empty(),
+            "tcp_bypass cache must be cleared even when config.json write fails"
+        );
+        assert_eq!(
+            engine.state.config.read().unwrap().default_app_policy,
+            DefaultAppPolicy::Proxy {
+                mihomo_target: Some("HK-01".into()),
+                allow_quic: false,
+            }
+        );
+        assert!(engine.mihomo.rule_bindings_for_test().iter().any(|b| {
+            b.rule_id == antlane_common::DEFAULT_POLICY_RULE_ID && b.target == "HK-01"
+        }));
+
+        // Also test transitioning to DefaultAppPolicy::Block with populated tcp_bypass.
+        engine
+            .state
+            .tcp_bypass
+            .insert(bypass_key, std::time::Instant::now());
+        let res_block = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: Some(DEFAULT_PRESET_ID),
+                    name: "Default".into(),
+                    default_app_policy: DefaultAppPolicy::Block,
+                    active_profile_id: None,
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: false,
+                },
+                None,
+                Some(DEFAULT_PRESET_ID),
+                Some(res.revision),
+            )
+            .await
+            .unwrap();
+        assert!(res_block.persisted);
+        assert!(res_block.apply_error.is_some());
+        assert!(engine.state.tcp_bypass.is_empty());
+        assert_eq!(
+            engine.state.config.read().unwrap().default_app_policy,
+            DefaultAppPolicy::Block
+        );
+        assert!(engine.mihomo.rule_bindings_for_test().is_empty());
+
+        let _ = std::fs::remove_dir_all(&cfg_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn export_backup_acquires_rule_mutation_lock_for_consistent_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-export-atomic-lock-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let sub_yaml = "proxies:\n  - { name: P1, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [P1] }\nrules:\n  - MATCH,Proxy\n";
+        let prof = engine
+            .import_mihomo_local_yaml("Sub-1".into(), sub_yaml.into())
+            .await
+            .unwrap();
+        assert_eq!(engine.list_presets().presets[0].active_profile_id, Some(prof.id));
+
+        // Holding rule_mutation_lock blocks export_backup until mutation completes.
+        let guard = engine.rule_mutation_lock.lock().await;
+        let engine_clone = Arc::clone(&engine);
+        let mut export_task = tokio::spawn(async move {
+            engine_clone
+                .export_backup(true, Some("BackupPass123!".into()), None, true)
+                .await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), &mut export_task)
+                .await
+                .is_err(),
+            "export_backup must wait for rule_mutation_lock before snapshotting"
+        );
+        drop(guard);
+
+        let backup_json = export_task.await.unwrap().unwrap();
+        let prepared =
+            crate::backup::prepare_backup_import(&backup_json, Some("BackupPass123!"), 19081, &[], None)
+                .unwrap();
+        assert_eq!(
+            prepared.presets.presets[0].active_profile_id,
+            Some(prof.id)
+        );
+        assert!(prepared
+            .profiles
+            .unwrap()
+            .items
+            .iter()
+            .any(|p| p.id == prof.id));
+
+        // Concurrent delete_mihomo_profile + export_backup must never yield a torn snapshot.
+        let (exp_res, del_res) = tokio::join!(
+            engine.export_backup(true, Some("BackupPass123!".into()), None, true),
+            engine.delete_mihomo_profile(prof.id)
+        );
+        del_res.unwrap();
+        let concurrent_json = exp_res.unwrap();
+        crate::backup::prepare_backup_import(
+            &concurrent_json,
+            Some("BackupPass123!"),
+            19081,
+            &[],
+            None,
+        )
+        .expect("concurrent export_backup must always produce self-consistent presets and profiles");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_preset_fails_closed_when_automation_config_is_corrupted_and_allows_when_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-delete-preset-auto-err-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let extra_id = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "Extra".into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+
+        let auto_path = automation_config_path(&cfg_path);
+        std::fs::write(&auto_path, "{corrupted-json").unwrap();
+
+        let err = engine
+            .delete_preset(extra_id)
+            .await
+            .expect_err("delete_preset must fail closed when automation.json cannot be parsed");
+        assert!(
+            err.to_string().contains("Wi-Fi 自动化配置"),
+            "unexpected error: {err}"
+        );
+        assert!(engine.list_presets().presets.iter().any(|p| p.id == extra_id));
+
+        std::fs::remove_file(&auto_path).unwrap();
+        engine.delete_preset(extra_id).await.unwrap();
+        assert!(!engine.list_presets().presets.iter().any(|p| p.id == extra_id));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

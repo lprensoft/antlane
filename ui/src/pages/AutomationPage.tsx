@@ -99,6 +99,9 @@ export function AutomationPage({
     null,
   );
 
+  const configLoaded = snapshot !== null;
+  const writeDisabled =
+    serviceOffline || adminUnavailable || saving || !configLoaded;
   const config = snapshot?.config ?? DEFAULT_AUTOMATION_CONFIG;
   const runtime = snapshot?.runtime;
   const wlanState = runtime?.wlan_state ?? null;
@@ -167,7 +170,7 @@ export function AutomationPage({
   }, [wlanState, connectedSsids, t]);
 
   const persistConfig = async (nextConfig: AutomationConfig): Promise<boolean> => {
-    if (saving || serviceOffline || adminUnavailable) return false;
+    if (saving || serviceOffline || adminUnavailable || !snapshot) return false;
     onError(null);
     setSaving(true);
     try {
@@ -200,7 +203,7 @@ export function AutomationPage({
   };
 
   const openAddModal = () => {
-    if (serviceOffline || adminUnavailable || saving) return;
+    if (writeDisabled) return;
     setEditingRule(null);
     setSsidInput("");
     setTargetPresetId(presets[0]?.id ?? DEFAULT_PRESET_ID);
@@ -210,7 +213,7 @@ export function AutomationPage({
   };
 
   const openEditModal = (rule: WifiAutomationRule) => {
-    if (serviceOffline || adminUnavailable || saving) return;
+    if (writeDisabled) return;
     setEditingRule(rule);
     setSsidInput(rule.ssid);
     setTargetPresetId(rule.target_preset_id);
@@ -221,7 +224,7 @@ export function AutomationPage({
 
   const handleSubmitRuleModal = async (ev: FormEvent) => {
     ev.preventDefault();
-    if (saving || adminUnavailable) return;
+    if (writeDisabled || !snapshot) return;
     const trimmedSsid = ssidInput.trim();
     if (!trimmedSsid) {
       setModalError(t("automation.errSsidRequired"));
@@ -239,11 +242,13 @@ export function AutomationPage({
       target_preset_id: targetPresetId,
     };
     const nextRules = editingRule
-      ? config.wifi_rules.map((r) => (r.id === editingRule.id ? nextRule : r))
-      : [...config.wifi_rules, nextRule];
+      ? snapshot.config.wifi_rules.map((r) =>
+          r.id === editingRule.id ? nextRule : r,
+        )
+      : [...snapshot.config.wifi_rules, nextRule];
 
     const ok = await persistConfig({
-      ...config,
+      ...snapshot.config,
       wifi_rules: nextRules,
     });
     if (ok) {
@@ -252,21 +257,22 @@ export function AutomationPage({
   };
 
   const handleToggleRule = (rule: WifiAutomationRule, nextEnabled: boolean) => {
+    if (writeDisabled || !snapshot) return;
     void persistConfig({
-      ...config,
-      wifi_rules: config.wifi_rules.map((r) =>
+      ...snapshot.config,
+      wifi_rules: snapshot.config.wifi_rules.map((r) =>
         r.id === rule.id ? { ...r, enabled: nextEnabled } : r,
       ),
     });
   };
 
   const handleConfirmDelete = async () => {
-    if (!pendingDelete || saving || adminUnavailable) return;
+    if (!pendingDelete || writeDisabled || !snapshot) return;
     const targetId = pendingDelete.id;
     setPendingDelete(null);
     await persistConfig({
-      ...config,
-      wifi_rules: config.wifi_rules.filter((r) => r.id !== targetId),
+      ...snapshot.config,
+      wifi_rules: snapshot.config.wifi_rules.filter((r) => r.id !== targetId),
     });
   };
 
@@ -282,7 +288,7 @@ export function AutomationPage({
         actions={
           <Button
             variant="primary"
-            disabled={serviceOffline || adminUnavailable || saving}
+            disabled={writeDisabled}
             title={
               adminUnavailable && isElevated === false
                 ? t("automation.adminOnlyBannerTitle")
@@ -326,10 +332,12 @@ export function AutomationPage({
           control={
             <ToggleSwitch
               checked={config.enabled}
-              disabled={serviceOffline || adminUnavailable || saving}
-              onChange={(next) =>
-                void persistConfig({ ...config, enabled: next })
-              }
+              disabled={writeDisabled}
+              onChange={(next) => {
+                if (snapshot) {
+                  void persistConfig({ ...snapshot.config, enabled: next });
+                }
+              }}
               ariaLabel={t("automation.enableTitle")}
             />
           }
@@ -383,11 +391,13 @@ export function AutomationPage({
             <SegmentedControl<AutomationFallback>
               size="sm"
               value={config.fallback}
-              disabled={serviceOffline || adminUnavailable || saving}
+              disabled={writeDisabled}
               ariaLabel={t("automation.fallbackTitle")}
-              onChange={(next) =>
-                void persistConfig({ ...config, fallback: next })
-              }
+              onChange={(next) => {
+                if (snapshot) {
+                  void persistConfig({ ...snapshot.config, fallback: next });
+                }
+              }}
               options={[
                 { value: "keep_current", label: t("automation.fallbackKeep") },
                 {
@@ -457,7 +467,7 @@ export function AutomationPage({
             actions={
               <Button
                 variant="primary"
-                disabled={serviceOffline || adminUnavailable || saving}
+                disabled={writeDisabled}
                 onClick={openAddModal}
               >
                 <PlusIcon />
@@ -498,9 +508,7 @@ export function AutomationPage({
                             <ToggleSwitch
                               size="sm"
                               checked={rule.enabled}
-                              disabled={
-                                serviceOffline || adminUnavailable || saving
-                              }
+                              disabled={writeDisabled}
                               onChange={(next) => handleToggleRule(rule, next)}
                               ariaLabel={rule.ssid}
                             />
@@ -531,9 +539,7 @@ export function AutomationPage({
                               <Button
                                 size="sm"
                                 iconOnly
-                                disabled={
-                                  serviceOffline || adminUnavailable || saving
-                                }
+                                disabled={writeDisabled}
                                 title={t("presets.editBtn")}
                                 aria-label={t("presets.editBtn")}
                                 onClick={() => openEditModal(rule)}
@@ -544,9 +550,7 @@ export function AutomationPage({
                                 variant="danger"
                                 size="sm"
                                 iconOnly
-                                disabled={
-                                  serviceOffline || adminUnavailable || saving
-                                }
+                                disabled={writeDisabled}
                                 title={t("presets.deleteBtn")}
                                 aria-label={t("presets.deleteBtn")}
                                 onClick={() => setPendingDelete(rule)}
@@ -664,7 +668,7 @@ export function AutomationPage({
             <Button disabled={saving} onClick={() => setModalOpen(false)}>
               {t("common.cancel")}
             </Button>
-            <Button type="submit" variant="primary" disabled={saving}>
+            <Button type="submit" variant="primary" disabled={writeDisabled}>
               {saving ? t("automation.savingBtn") : t("automation.saveRuleBtn")}
             </Button>
           </div>
@@ -686,7 +690,7 @@ export function AutomationPage({
             </Button>
             <Button
               variant="danger"
-              disabled={saving}
+              disabled={writeDisabled}
               onClick={() => void handleConfirmDelete()}
             >
               {t("presets.deleteBtn")}

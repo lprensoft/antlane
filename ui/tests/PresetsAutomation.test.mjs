@@ -630,4 +630,43 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(html.includes("方案缺失"));
     assert.ok(html.includes("切回 Default"));
   });
+
+  it("AutomationPage disables all write controls when snapshot is null (not yet loaded)", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(mod.AutomationPage, {
+        snapshot: null,
+        presets: [makePreset()],
+        locale: "zh-CN",
+        serviceOffline: false,
+        adminUnavailable: false,
+        isElevated: true,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        t,
+        onRefreshAutomation: async () => {},
+        onSnapshotUpdated: () => {},
+        onRefreshStatus: async () => {},
+        onError: () => {},
+      }),
+    );
+
+    const allButtons = html.match(/<button[^>]*>[\s\S]*?<\/button>/g) ?? [];
+    const addButtons = allButtons.filter((b) => b.includes("添加规则"));
+    assert.equal(addButtons.length, 2);
+    for (const btn of addButtons) {
+      assert.ok(btn.includes("disabled"), `expected disabled Add Rule button: ${btn}`);
+    }
+    const enableToggle = html.match(/<button[^>]*role="switch"[^>]*>/);
+    assert.ok(enableToggle && enableToggle[0].includes("disabled"));
+
+    const fallbackButtons =
+      html.match(/<button[^>]*class="seg-btn[^"]*"[^>]*>/g) ?? [];
+    assert.equal(fallbackButtons.length, 2);
+    for (const btn of fallbackButtons) {
+      assert.ok(btn.includes("disabled"), `expected disabled fallback radio: ${btn}`);
+    }
+
+    const refreshBtn = allButtons.find((b) => b.includes("刷新"));
+    assert.ok(refreshBtn && !refreshBtn.includes("disabled"), `expected enabled refresh button: ${refreshBtn}`);
+  });
 });

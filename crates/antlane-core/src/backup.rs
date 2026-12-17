@@ -1600,13 +1600,12 @@ pub fn reconcile_imported_presets_with_local_registries(
         if let Some(pid) = preset.active_profile_id {
             if !valid_profile_ids.contains(&pid) {
                 missing_profiles_count += 1;
-                preset.active_profile_id = if is_active {
-                    local_profiles.active_profile_id.or_else(|| {
-                        local_profiles.profiles.first().map(|p| p.id)
-                    })
-                } else {
-                    None
-                };
+                if is_active {
+                    preset.active_profile_id = local_profiles
+                        .active_profile_id
+                        .filter(|id| valid_profile_ids.contains(id))
+                        .or_else(|| local_profiles.profiles.first().map(|p| p.id));
+                }
                 preset.group_selections.clear();
                 preset.group_selections_state = GroupSelectionsState::FreshBlank;
             }
@@ -1614,13 +1613,11 @@ pub fn reconcile_imported_presets_with_local_registries(
         if let Some(tid) = preset.active_routing_template_id {
             if !is_builtin_template_id(tid) && !valid_template_ids.contains(&tid) {
                 missing_templates_count += 1;
-                preset.active_routing_template_id = if is_active {
-                    local_templates.active_template_id.filter(|id| {
-                        is_builtin_template_id(*id) || valid_template_ids.contains(id)
-                    })
-                } else {
-                    None
-                };
+                if is_active {
+                    preset.active_routing_template_id = local_templates
+                        .active_template_id
+                        .filter(|id| is_builtin_template_id(*id) || valid_template_ids.contains(id));
+                }
                 preset.group_selections.clear();
                 preset.group_selections_state = GroupSelectionsState::FreshBlank;
             }
@@ -1631,7 +1628,7 @@ pub fn reconcile_imported_presets_with_local_registries(
         warnings.push(BackupWarning {
             code: "presets_missing_local_profiles".to_string(),
             message: format!(
-                "有 {missing_profiles_count} 个预设引用的订阅在本机不存在（脱敏备份不包含订阅内容），已自动清理或对齐到本机现有订阅。"
+                "有 {missing_profiles_count} 个预设引用的订阅在本机不存在（脱敏备份不包含订阅内容）；当前激活方案已对齐到本机现有订阅，未激活方案已保留缺失引用，需重新绑定订阅后才可切换。"
             ),
         });
     }
@@ -1639,7 +1636,7 @@ pub fn reconcile_imported_presets_with_local_registries(
         warnings.push(BackupWarning {
             code: "presets_missing_local_templates".to_string(),
             message: format!(
-                "有 {missing_templates_count} 个预设引用的自定义规则模板在本机不存在（脱敏备份不包含自定义模板），已自动清理或对齐到本机现有模板。"
+                "有 {missing_templates_count} 个预设引用的自定义规则模板在本机不存在（脱敏备份不包含自定义模板）；当前激活方案已对齐到本机现有模板，未激活方案已保留缺失引用，需重新绑定模板后才可切换。"
             ),
         });
     }
@@ -4207,6 +4204,15 @@ mod tests {
         assert_eq!(active_p.active_profile_id, Some(local_prof_id));
         assert_eq!(active_p.active_routing_template_id, None);
         assert_eq!(active_p.group_selections_state, GroupSelectionsState::FreshBlank);
+        let inactive_p = prepared
+            .presets
+            .presets
+            .iter()
+            .find(|p| p.id == DEFAULT_PRESET_ID)
+            .unwrap();
+        assert_eq!(inactive_p.active_profile_id, Some(remote_pid));
+        assert_eq!(inactive_p.active_routing_template_id, Some(remote_tpl));
+        assert_eq!(inactive_p.group_selections_state, GroupSelectionsState::FreshBlank);
         assert!(prepared
             .preview
             .warnings
