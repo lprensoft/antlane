@@ -7804,7 +7804,17 @@ impl AntlaneEngine {
         &self,
         preset_id: Uuid,
     ) -> Result<PresetSwitchResult> {
-        self.switch_preset_for_caller(preset_id, true, None).await
+        self.switch_preset_from_automation_expected(preset_id, None)
+            .await
+    }
+
+    pub async fn switch_preset_from_automation_expected(
+        &self,
+        preset_id: Uuid,
+        expected_revision: Option<u64>,
+    ) -> Result<PresetSwitchResult> {
+        self.switch_preset_for_caller(preset_id, true, expected_revision)
+            .await
     }
 
     pub async fn switch_preset_for_caller(

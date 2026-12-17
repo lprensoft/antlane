@@ -245,6 +245,50 @@ impl AutomationStateMachine {
         self.pending_manual_override_clear = false;
     }
 
+    /// Marks that the user manually switched the active preset and binds the override to the
+    /// live WLAN probe snapshot so an in-flight network transition is recorded as the baseline.
+    pub fn notify_manual_preset_switch_with_outcome(
+        &mut self,
+        active_preset_id: Uuid,
+        probe: &WlanProbeOutcome,
+    ) {
+        self.notify_manual_preset_switch(active_preset_id);
+        self.runtime_status.wlan_supported = probe.wlan_supported;
+        match &probe.state {
+            WlanProbeState::Connected { ssids } => {
+                let set = normalize_ssids(ssids);
+                let sorted: Vec<String> = set.iter().cloned().collect();
+                self.runtime_status.wlan_state = Some(WlanProbeState::Connected {
+                    ssids: sorted.clone(),
+                });
+                self.runtime_status.current_ssid = sorted.first().cloned();
+                self.runtime_status.current_ssids = sorted;
+                self.last_evaluated_ssids = Some(set);
+                if !self.last_error_from_switch {
+                    self.runtime_status.last_error = None;
+                }
+            }
+            WlanProbeState::Disconnected => {
+                self.runtime_status.wlan_state = Some(WlanProbeState::Disconnected);
+                self.runtime_status.current_ssids.clear();
+                self.runtime_status.current_ssid = None;
+                self.last_evaluated_ssids = Some(BTreeSet::new());
+                if !self.last_error_from_switch {
+                    self.runtime_status.last_error = None;
+                }
+            }
+            WlanProbeState::Unavailable { reason } => {
+                self.runtime_status.wlan_state = Some(WlanProbeState::Unavailable {
+                    reason: reason.clone(),
+                });
+                self.runtime_status.current_ssids.clear();
+                self.runtime_status.current_ssid = None;
+                self.runtime_status.last_error = Some(reason.clone());
+                self.last_error_from_switch = false;
+            }
+        }
+    }
+
     pub fn evaluate(
         &mut self,
         config: &AutomationConfig,
@@ -1323,5 +1367,43 @@ mod tests {
             }
         );
         assert!(!sm3.is_manual_override_active());
+    }
+
+    #[test]
+    fn manual_switch_with_outcome_updates_ssid_baseline_and_survives_same_ssid_refresh() {
+        let preset_office = Uuid::new_v4();
+        let preset_home = Uuid::new_v4();
+        let preset_c = Uuid::new_v4();
+        let cfg = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::KeepCurrent,
+            wifi_rules: vec![
+                make_rule("Office", preset_office),
+                make_rule("Home", preset_home),
+            ],
+        };
+        let office = WlanProbeState::Connected {
+            ssids: vec!["Office".into()],
+        };
+        let home_outcome = WlanProbeOutcome {
+            wlan_supported: true,
+            state: WlanProbeState::Connected {
+                ssids: vec!["Home".into()],
+            },
+        };
+
+        let mut sm = AutomationStateMachine::new();
+        let d1 = sm.evaluate(&cfg, DEFAULT_PRESET_ID, &office);
+        sm.record_switch_success(&d1, &cfg, 100);
+        assert_eq!(sm.runtime_summary(&cfg).current_ssids, vec!["Office"]);
+
+        sm.notify_manual_preset_switch_with_outcome(preset_c, &home_outcome);
+        assert!(sm.is_manual_override_active());
+        assert_eq!(sm.runtime_summary(&cfg).current_ssids, vec!["Home"]);
+        assert_eq!(
+            sm.refresh_evaluate_outcome(&cfg, preset_c, &home_outcome),
+            AutomationDecision::Noop
+        );
+        assert!(sm.is_manual_override_active());
     }
 }

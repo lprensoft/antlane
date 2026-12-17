@@ -412,6 +412,27 @@ impl TrayRuntimeState {
     }
 
     fn apply_presets_from_minimal(&mut self, status: &MinimalEngineStatus) {
+        if let (Some(cur), Some(next)) = (self.presets_revision, status.presets_revision) {
+            if next < cur {
+                return;
+            }
+        }
+        let preset_or_rev_changed = self.active_preset_id != status.active_preset_id
+            || (status.presets_revision.is_some()
+                && self.presets_revision != status.presets_revision);
+        let effective_mixed_port = status.mixed_port.unwrap_or(self.mixed_port);
+        self.engine_enabled = status.engine_enabled;
+        self.mihomo_enabled = status.mihomo_enabled;
+        self.mihomo_running = status.mihomo_running;
+        self.mihomo_mode = status.mihomo_mode;
+        self.mixed_port_enabled = status.mixed_port_enabled;
+        if effective_mixed_port > 0 {
+            self.mixed_port = effective_mixed_port;
+        }
+        if preset_or_rev_changed {
+            self.active_profile_name = None;
+            self.active_node_name = None;
+        }
         if let Some(rev) = status.presets_revision {
             self.presets_revision = Some(rev);
         } else if self.active_preset_id != status.active_preset_id {
@@ -1500,10 +1521,22 @@ pub async fn refresh_from_ipc(app: AppHandle) {
     match ipc_client::get_status_for_current_privilege().await {
         Ok(data) => {
             sync_from_engine_status(&app, &data);
+            let mut active_data = data;
             if let Ok(minimal) = ipc_client::get_minimal_status().await {
                 sync_presets_from_minimal(&app, &minimal);
+                let mismatched = minimal.active_preset_id != active_data.active_preset_id
+                    || (minimal.presets_revision.is_some()
+                        && minimal.presets_revision != Some(active_data.presets_revision));
+                if mismatched {
+                    if let Ok(fresh) = ipc_client::get_status_for_current_privilege().await {
+                        if fresh.presets_revision >= minimal.presets_revision.unwrap_or(0) {
+                            sync_from_engine_status(&app, &fresh);
+                            active_data = fresh;
+                        }
+                    }
+                }
             }
-            if data.mihomo.running {
+            if active_data.mihomo.running {
                 if let Ok(IpcResponse::MihomoProxies { data: snap }) =
                     ipc_client::request(IpcRequest::GetMihomoProxies).await
                 {
@@ -2742,5 +2775,58 @@ mod tests {
         assert_eq!(parse_mode_menu_item_id("mode:rule:not-a-uuid:1"), None);
         assert_eq!(parse_mode_menu_item_id(&format!("mode:rule:{preset_id}:not-a-num")), None);
         assert_eq!(parse_mode_menu_item_id(&format!("mode:rule:{preset_id}:1:extra")), None);
+    }
+
+    #[test]
+    fn apply_presets_from_minimal_syncs_mode_and_ignores_stale_revision() {
+        let preset_a = Uuid::new_v4();
+        let preset_b = Uuid::new_v4();
+        let mut state = TrayRuntimeState {
+            service_online: true,
+            engine_enabled: true,
+            mihomo_enabled: true,
+            mihomo_running: true,
+            mihomo_mode: MihomoMode::Rule,
+            active_profile_name: Some("ProfileA".into()),
+            active_node_name: Some("NodeA".into()),
+            active_preset_id: preset_a,
+            active_preset_name: "PresetA".into(),
+            presets_revision: Some(5),
+            ..Default::default()
+        };
+
+        // Newer minimal snapshot reflecting switch to PresetB in Direct mode updates mode + clears stale A node/profile.
+        let newer_minimal = MinimalEngineStatus {
+            service_running: true,
+            engine_enabled: true,
+            mihomo_enabled: true,
+            mihomo_running: true,
+            mihomo_mode: MihomoMode::Direct,
+            mixed_port_enabled: true,
+            mixed_port: Some(7897),
+            active_preset_id: preset_b,
+            active_preset_name: "PresetB".into(),
+            presets_revision: Some(6),
+            ..Default::default()
+        };
+        state.apply_presets_from_minimal(&newer_minimal);
+        assert_eq!(state.active_preset_id, preset_b);
+        assert_eq!(state.presets_revision, Some(6));
+        assert_eq!(state.mihomo_mode, MihomoMode::Direct);
+        assert_eq!(state.active_profile_name, None);
+        assert_eq!(state.active_node_name, None);
+
+        // Older minimal snapshot (revision < current) must be ignored.
+        let stale_minimal = MinimalEngineStatus {
+            mihomo_mode: MihomoMode::Global,
+            active_preset_id: preset_a,
+            active_preset_name: "PresetA".into(),
+            presets_revision: Some(4),
+            ..newer_minimal
+        };
+        state.apply_presets_from_minimal(&stale_minimal);
+        assert_eq!(state.active_preset_id, preset_b);
+        assert_eq!(state.presets_revision, Some(6));
+        assert_eq!(state.mihomo_mode, MihomoMode::Direct);
     }
 }

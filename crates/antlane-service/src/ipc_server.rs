@@ -191,33 +191,24 @@ impl RequestHandler for ServiceIpcHandler {
                     data: Box::new(self.automation.refresh_wifi_status().await),
                 },
                 IpcRequest::EmergencyUnlock => {
-                    let resp = self
-                        .engine
-                        .handle(IpcRequest::EmergencyUnlock, client_pid, client_elevated)
-                        .await;
-                    self.automation.sync_after_emergency_unlock().await;
-                    resp
+                    match self.automation.emergency_unlock().await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
                 }
                 IpcRequest::ImportBackup {
                     json_content,
                     passphrase,
-                } => {
-                    let resp = self
-                        .engine
-                        .handle(
-                            IpcRequest::ImportBackup {
-                                json_content,
-                                passphrase,
-                            },
-                            client_pid,
-                            client_elevated,
-                        )
-                        .await;
-                    if matches!(resp, IpcResponse::BackupImported { .. }) {
-                        self.automation.sync_after_backup_import().await;
-                    }
-                    resp
-                }
+                } => match self.automation.import_backup(json_content, passphrase).await {
+                    Ok(result) => IpcResponse::BackupImported {
+                        result: Box::new(result),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
                 other => self.engine.handle(other, client_pid, client_elevated).await,
             }
         })
