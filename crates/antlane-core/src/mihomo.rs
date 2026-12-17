@@ -23888,7 +23888,7 @@ impl MihomoManager {
         } else {
             Some(&writable_set)
         };
-        let verified_snap = match self
+        let mut verified_snap = match self
             .verify_and_retry_controller_selections(
                 port,
                 &secret,
@@ -23916,58 +23916,103 @@ impl MihomoManager {
             &mut pending_unverified,
             &mut warnings,
         );
-        for g in &verified_snap.groups {
-            if !is_user_selector_group(g) || g.all.is_empty() {
-                continue;
-            }
-            live_selections.selected.insert(g.name.clone(), g.now.clone());
-            live_selections
-                .members
-                .insert(g.name.clone(), g.all.iter().cloned().collect());
-        }
-        self.update_cached_proxies_snapshot_if_epoch(
-            self.proxies_cache_epoch.load(Ordering::Acquire),
-            filter_proxies_snapshot_for_ui(verified_snap, plan.target_mode),
-        );
-        *self.group_selections.write().unwrap() = live_selections.clone();
+        sync_live_selections_from_snapshot(&mut live_selections, &verified_snap);
 
-        // Ensure strict blocks & DNS alignment reflect restored selections
+        // Ensure strict blocks & DNS alignment reflect restored selections and converge after reload
         let target_cfg_now = self.config.read().unwrap().clone();
-        if let Some((next_dns, next_strict)) = self.evaluate_preset_switch_dns_and_strict(
-            &target_cfg_now,
-            plan.target_effective_yaml.as_deref(),
-            plan.has_target_profile,
-            &plan.target_rule_bindings,
-            &plan.target_ks_rules,
-            plan.target_non_ks_allow_quic_auto,
-            &plan.custom_proxies,
-            &plan.wsl_proxy,
-            plan.default_proxy_id,
-            &live_selections,
-        ) {
+        for attempt in 0..=2 {
             let cur_dns = self.last_dns_strategy.read().unwrap().clone();
             let cur_strict = *self.last_strict_yaml_signature.read().unwrap();
-            let strict_changed = !plan.target_ks_rules.is_empty()
-                && next_strict
-                    .as_ref()
-                    .is_some_and(|e| Some(e.strict_yaml_signature) != cur_strict);
-            if (target_cfg_now.dns.scope != DnsProxyScope::Off && next_dns != cur_dns)
-                || strict_changed
+            let eval_opt = self.evaluate_preset_switch_dns_and_strict(
+                &target_cfg_now,
+                plan.target_effective_yaml.as_deref(),
+                plan.has_target_profile,
+                &plan.target_rule_bindings,
+                &plan.target_ks_rules,
+                plan.target_non_ks_allow_quic_auto,
+                &plan.custom_proxies,
+                &plan.wsl_proxy,
+                plan.default_proxy_id,
+                &live_selections,
+            );
+            let need_policy_reload = match &eval_opt {
+                Some((next_dns, next_strict)) => {
+                    let dns_changed =
+                        target_cfg_now.dns.scope != DnsProxyScope::Off && *next_dns != cur_dns;
+                    let strict_changed = !plan.target_ks_rules.is_empty()
+                        && next_strict
+                            .as_ref()
+                            .is_some_and(|e| Some(e.strict_yaml_signature) != cur_strict);
+                    dns_changed || strict_changed
+                }
+                None => true,
+            };
+            if !need_policy_reload {
+                break;
+            }
+            if attempt == 2 {
+                let rb_res = self
+                    .rollback_preset_runtime_locked(life, rb, plan.block_ipv6_on_proxy)
+                    .await;
+                return Err(Self::wrap_preset_runtime_switch_err(
+                    anyhow!("完整重载后 DNS/严格保护策略未能收敛对齐"),
+                    rb_res,
+                ));
+            }
+            if let Err(e) = self
+                .reload_locked_with_live_override(plan.block_ipv6_on_proxy, Some(&live_selections))
+                .await
             {
-                if let Err(e) = self
-                    .reload_locked_with_live_override(
-                        plan.block_ipv6_on_proxy,
-                        Some(&live_selections),
-                    )
-                    .await
-                {
+                let rb_res = self
+                    .rollback_preset_runtime_locked(life, rb, plan.block_ipv6_on_proxy)
+                    .await;
+                return Err(Self::wrap_preset_runtime_switch_err(e, rb_res));
+            }
+            let (reload_port, reload_secret) = match self.active_controller() {
+                Ok(c) => c,
+                Err(e) => {
                     let rb_res = self
                         .rollback_preset_runtime_locked(life, rb, plan.block_ipv6_on_proxy)
                         .await;
                     return Err(Self::wrap_preset_runtime_switch_err(e, rb_res));
                 }
-            }
+            };
+            verified_snap = match self
+                .verify_and_retry_controller_selections(
+                    reload_port,
+                    &reload_secret,
+                    plan.target_mode,
+                    &authorized_verify_desired,
+                    writable_authorized,
+                    None,
+                )
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    let rb_res = self
+                        .rollback_preset_runtime_locked(life, rb, plan.block_ipv6_on_proxy)
+                        .await;
+                    return Err(Self::wrap_preset_runtime_switch_err(e, rb_res));
+                }
+            };
+            collect_readback_newly_appeared_selector_groups(
+                &verified_snap,
+                &seen_live_groups,
+                &plan.target_group_selections,
+                root_opt.as_ref(),
+                &mut persisted_selections,
+                &mut pending_unverified,
+                &mut warnings,
+            );
+            sync_live_selections_from_snapshot(&mut live_selections, &verified_snap);
         }
+
+        self.update_cached_proxies_snapshot_if_epoch(
+            self.proxies_cache_epoch.load(Ordering::Acquire),
+            filter_proxies_snapshot_for_ui(verified_snap, plan.target_mode),
+        );
+        *self.group_selections.write().unwrap() = live_selections;
 
         pending_unverified.sort();
         pending_unverified.dedup();
@@ -63138,6 +63183,417 @@ rules:
         );
         assert!(mgr.published_direct_blocked_rules.read().unwrap().is_empty());
         assert_eq!(mgr.pending_deferred_post_apply_for_test(), None);
+
+        drop(life);
+        mgr.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn online_full_reload_post_policy_reload_verifies_retries_and_rolls_back_on_global_reset() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_full_post_policy_verify_rb_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let yaml = r#"
+proxies:
+  - name: NodeA
+    type: ss
+    server: 198.51.100.1
+    port: 443
+  - name: NodeB
+    type: ss
+    server: 198.51.100.2
+    port: 443
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - NodeA
+      - NodeB
+rules:
+  - MATCH,Proxy
+"#;
+        let pid = Uuid::new_v4();
+        write_profile_yaml(&mgr.home_dir, pid, yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: pid,
+                name: "Sub".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(pid);
+        }
+
+        let proxy_now = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let global_now = Arc::new(std::sync::Mutex::new("DIRECT".to_string()));
+        let reload_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reject_global_node_b = Arc::new(AtomicBool::new(true));
+
+        let p_srv = Arc::clone(&proxy_now);
+        let g_srv = Arc::clone(&global_now);
+        let reload_srv = Arc::clone(&reload_calls);
+        let reject_srv = Arc::clone(&reject_global_node_b);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = Arc::clone(&p_srv);
+                let g = Arc::clone(&g_srv);
+                let reloads = Arc::clone(&reload_srv);
+                let reject_g = Arc::clone(&reject_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /configs") {
+                        let count = reloads.fetch_add(1, Ordering::SeqCst) + 1;
+                        if count == 2 {
+                            // Policy alignment reload resets GLOBAL back to DIRECT
+                            *g.lock().unwrap() = "DIRECT".to_string();
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("PUT /proxies/") {
+                        let path_part = first_line.split_whitespace().nth(1).unwrap_or("");
+                        let gname = path_part.trim_start_matches("/proxies/");
+                        if let Some(idx) = req.find("\r\n\r\n") {
+                            if let Ok(v) =
+                                serde_json::from_str::<serde_json::Value>(&req[idx + 4..])
+                            {
+                                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                    if gname == "Proxy" {
+                                        *p.lock().unwrap() = name.to_string();
+                                    } else if gname == "GLOBAL"
+                                        && !(reject_g.load(Ordering::SeqCst)
+                                            && reloads.load(Ordering::SeqCst) >= 2
+                                            && name == "NodeB")
+                                    {
+                                        *g.lock().unwrap() = name.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let cur_p = p.lock().unwrap().clone();
+                        let cur_g = g.lock().unwrap().clone();
+                        let body = format!(
+                            r#"{{"proxies":{{"Proxy":{{"name":"Proxy","type":"Selector","now":"{cur_p}","all":["NodeA","NodeB"]}},"GLOBAL":{{"name":"GLOBAL","type":"Selector","now":"{cur_g}","all":["DIRECT","NodeA","NodeB"]}}}}}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("GET /providers/proxies") {
+                        let body = r#"{"providers":{}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mock_bin = dir.join("mock_mihomo.exe");
+        fs::write(&mock_bin, b"dummy").unwrap();
+        mgr.attach_mock_runtime_for_test(&mock_bin, port, pid).await;
+        mgr.set_test_custom_binary_path(Some(mock_bin.to_string_lossy().to_string()));
+        mgr.set_skip_binary_validation_for_test(true);
+        {
+            let mut mcfg = mgr.config();
+            mcfg.mode = MihomoMode::Rule;
+            mcfg.dns.scope = DnsProxyScope::SystemTransparent;
+            mgr.set_test_config(mcfg);
+        }
+
+        let plan = PresetMihomoSwitchPlan {
+            target_profile_id: Some(pid),
+            target_profile_name: Some("Sub".to_string()),
+            target_template_id: None,
+            target_template_name: None,
+            target_mode: MihomoMode::Global,
+            target_group_selections: HashMap::from([
+                ("Proxy".to_string(), "NodeB".to_string()),
+                ("GLOBAL".to_string(), "NodeB".to_string()),
+            ]),
+            target_group_selections_state: GroupSelectionsState::Snapshot,
+            target_rule_bindings: Vec::new(),
+            target_ks_rules: Vec::new(),
+            target_non_ks_allow_quic_auto: false,
+            block_ipv6_on_proxy: false,
+            caller_elevated: true,
+            target_effective_yaml: Some(yaml.to_string()),
+            has_target_profile: true,
+            wsl_proxy: WslProxyConfig::default(),
+            default_proxy_id: None,
+            custom_proxies: Vec::new(),
+        };
+
+        let life = mgr.lock_lifecycle().await;
+
+        // Subcase A: unrecoverable GLOBAL -> DIRECT reset on policy reload triggers rollback & Err
+        let mut rb_fail = mgr.capture_preset_rollback_state();
+        let err_res = mgr
+            .switch_preset_runtime_locked(&life, &plan, &mut rb_fail)
+            .await;
+        assert!(
+            err_res.is_err(),
+            "post-policy-reload unrecoverable GLOBAL reset must fail and roll back"
+        );
+        assert!(reload_calls.load(Ordering::SeqCst) >= 3);
+        assert_eq!(mgr.config().mode, MihomoMode::Rule);
+        assert_eq!(*global_now.lock().unwrap(), "DIRECT");
+
+        // Subcase B: recoverable GLOBAL -> DIRECT reset on policy reload is retried & confirmed
+        *proxy_now.lock().unwrap() = "NodeA".to_string();
+        *global_now.lock().unwrap() = "DIRECT".to_string();
+        reload_calls.store(0, Ordering::SeqCst);
+        reject_global_node_b.store(false, Ordering::SeqCst);
+        let mut rb_ok = mgr.capture_preset_rollback_state();
+        let outcome = mgr
+            .switch_preset_runtime_locked(&life, &plan, &mut rb_ok)
+            .await
+            .unwrap();
+        assert!(!outcome.hot_switched);
+        assert_eq!(reload_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            outcome.resolved_selections.get("GLOBAL").map(String::as_str),
+            Some("NodeB")
+        );
+        assert_eq!(*global_now.lock().unwrap(), "NodeB");
+        assert!(outcome.pending_unverified_groups.is_empty());
+        assert_eq!(
+            *mgr.last_dns_strategy.read().unwrap(),
+            Some(DnsOutboundStrategy::RespectRules)
+        );
+
+        drop(life);
+        mgr.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn online_full_reload_post_policy_reload_reconverges_when_unverified_global_drifts_dns() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_full_post_policy_dns_reconverge_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let yaml = r#"
+proxies:
+  - name: NodeA
+    type: ss
+    server: 198.51.100.1
+    port: 443
+  - name: NodeB
+    type: ss
+    server: 198.51.100.2
+    port: 443
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - NodeA
+      - NodeB
+rules:
+  - MATCH,Proxy
+"#;
+        let pid = Uuid::new_v4();
+        write_profile_yaml(&mgr.home_dir, pid, yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: pid,
+                name: "Sub".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(pid);
+        }
+
+        let proxy_now = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let global_now = Arc::new(std::sync::Mutex::new("NodeB".to_string()));
+        let reload_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let omit_global_once = Arc::new(AtomicBool::new(true));
+
+        let p_srv = Arc::clone(&proxy_now);
+        let g_srv = Arc::clone(&global_now);
+        let reload_srv = Arc::clone(&reload_calls);
+        let omit_srv = Arc::clone(&omit_global_once);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = Arc::clone(&p_srv);
+                let g = Arc::clone(&g_srv);
+                let reloads = Arc::clone(&reload_srv);
+                let omit = Arc::clone(&omit_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /configs") {
+                        let count = reloads.fetch_add(1, Ordering::SeqCst) + 1;
+                        if count == 2 {
+                            // 2nd reload (DirectOnly) recovers GLOBAL to NodeB
+                            *g.lock().unwrap() = "NodeB".to_string();
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("PUT /proxies/") {
+                        let path_part = first_line.split_whitespace().nth(1).unwrap_or("");
+                        let gname = path_part.trim_start_matches("/proxies/");
+                        if let Some(idx) = req.find("\r\n\r\n") {
+                            if let Ok(v) =
+                                serde_json::from_str::<serde_json::Value>(&req[idx + 4..])
+                            {
+                                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                    if gname == "Proxy" {
+                                        *p.lock().unwrap() = name.to_string();
+                                    } else if gname == "GLOBAL" {
+                                        *g.lock().unwrap() = name.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let cur_p = p.lock().unwrap().clone();
+                        let reloads_done = reloads.load(Ordering::SeqCst);
+                        let body = if reloads_done >= 1 && omit.swap(false, Ordering::SeqCst) {
+                            // 1st GET after initial PUT /configs omits GLOBAL, and sets next readback to DIRECT
+                            *g.lock().unwrap() = "DIRECT".to_string();
+                            format!(
+                                r#"{{"proxies":{{"Proxy":{{"name":"Proxy","type":"Selector","now":"{cur_p}","all":["NodeA","NodeB"]}}}}}}"#
+                            )
+                        } else {
+                            let cur_g = g.lock().unwrap().clone();
+                            format!(
+                                r#"{{"proxies":{{"Proxy":{{"name":"Proxy","type":"Selector","now":"{cur_p}","all":["NodeA","NodeB"]}},"GLOBAL":{{"name":"GLOBAL","type":"Selector","now":"{cur_g}","all":["DIRECT","NodeA","NodeB"]}}}}}}"#
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("GET /providers/proxies") {
+                        let body = r#"{"providers":{}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mock_bin = dir.join("mock_mihomo.exe");
+        fs::write(&mock_bin, b"dummy").unwrap();
+        mgr.attach_mock_runtime_for_test(&mock_bin, port, pid).await;
+        mgr.set_test_custom_binary_path(Some(mock_bin.to_string_lossy().to_string()));
+        mgr.set_skip_binary_validation_for_test(true);
+        {
+            let mut mcfg = mgr.config();
+            mcfg.mode = MihomoMode::Rule;
+            mcfg.dns.scope = DnsProxyScope::SystemTransparent;
+            mgr.set_test_config(mcfg);
+        }
+
+        let plan = PresetMihomoSwitchPlan {
+            target_profile_id: Some(pid),
+            target_profile_name: Some("Sub".to_string()),
+            target_template_id: None,
+            target_template_name: None,
+            target_mode: MihomoMode::Global,
+            target_group_selections: HashMap::from([
+                ("Proxy".to_string(), "NodeB".to_string()),
+                ("GLOBAL".to_string(), "NodeB".to_string()),
+            ]),
+            target_group_selections_state: GroupSelectionsState::Snapshot,
+            target_rule_bindings: Vec::new(),
+            target_ks_rules: Vec::new(),
+            target_non_ks_allow_quic_auto: false,
+            block_ipv6_on_proxy: false,
+            caller_elevated: true,
+            target_effective_yaml: Some(yaml.to_string()),
+            has_target_profile: true,
+            wsl_proxy: WslProxyConfig::default(),
+            default_proxy_id: None,
+            custom_proxies: Vec::new(),
+        };
+
+        let life = mgr.lock_lifecycle().await;
+        let mut rb = mgr.capture_preset_rollback_state();
+        let outcome = mgr
+            .switch_preset_runtime_locked(&life, &plan, &mut rb)
+            .await
+            .unwrap();
+        assert!(!outcome.hot_switched);
+        assert_eq!(reload_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *mgr.last_dns_strategy.read().unwrap(),
+            Some(DnsOutboundStrategy::RespectRules)
+        );
+        assert_eq!(outcome.pending_unverified_groups, vec!["GLOBAL".to_string()]);
 
         drop(life);
         mgr.detach_mock_runtime_for_test().await;
