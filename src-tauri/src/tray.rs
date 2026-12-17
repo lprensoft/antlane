@@ -303,6 +303,7 @@ pub struct TrayRuntimeState {
     pub active_preset_id: Uuid,
     pub active_preset_name: String,
     pub presets_revision: Option<u64>,
+    pub service_started_at_ms: Option<u64>,
     pub presets: Vec<MinimalPresetItem>,
 }
 
@@ -323,13 +324,59 @@ impl Default for TrayRuntimeState {
             active_preset_id: DEFAULT_PRESET_ID,
             active_preset_name: "Default".to_string(),
             presets_revision: None,
+            service_started_at_ms: None,
             presets: Vec::new(),
         }
     }
 }
 
 impl TrayRuntimeState {
+    fn should_accept_snapshot(
+        &self,
+        incoming_started_at_ms: Option<u64>,
+        incoming_revision: Option<u64>,
+    ) -> bool {
+        if let (Some(cur_started), Some(next_started)) =
+            (self.service_started_at_ms, incoming_started_at_ms)
+        {
+            if next_started < cur_started {
+                return false;
+            }
+            if next_started > cur_started {
+                return true;
+            }
+        }
+        if let (Some(cur_rev), Some(next_rev)) = (self.presets_revision, incoming_revision) {
+            if next_rev < cur_rev {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn update_service_started_at(
+        &mut self,
+        incoming_started_at_ms: Option<u64>,
+        incoming_revision: Option<u64>,
+    ) {
+        if let Some(next_started) = incoming_started_at_ms {
+            if self
+                .service_started_at_ms
+                .is_some_and(|cur_started| next_started > cur_started)
+                && incoming_revision.is_none()
+            {
+                self.presets_revision = None;
+            }
+            self.service_started_at_ms = Some(next_started);
+        }
+    }
+
     fn apply_engine_status(&mut self, locale: AppLocale, status: &EngineStatus) {
+        let incoming_started = (status.started_at_ms > 0).then_some(status.started_at_ms);
+        if !self.should_accept_snapshot(incoming_started, Some(status.presets_revision)) {
+            return;
+        }
+        self.update_service_started_at(incoming_started, Some(status.presets_revision));
         let next_profile = status
             .mihomo
             .active_profile_name
@@ -385,6 +432,11 @@ impl TrayRuntimeState {
     }
 
     fn apply_minimal_status(&mut self, status: &MinimalEngineStatus) {
+        let incoming_started = (status.started_at_ms > 0).then_some(status.started_at_ms);
+        if !self.should_accept_snapshot(incoming_started, status.presets_revision) {
+            return;
+        }
+        self.update_service_started_at(incoming_started, status.presets_revision);
         let effective_mixed_port = status.mixed_port.unwrap_or(7897);
         self.is_elevated = service_bootstrap::is_current_process_elevated();
         self.service_online = status.service_running;
@@ -412,11 +464,11 @@ impl TrayRuntimeState {
     }
 
     fn apply_presets_from_minimal(&mut self, status: &MinimalEngineStatus) {
-        if let (Some(cur), Some(next)) = (self.presets_revision, status.presets_revision) {
-            if next < cur {
-                return;
-            }
+        let incoming_started = (status.started_at_ms > 0).then_some(status.started_at_ms);
+        if !self.should_accept_snapshot(incoming_started, status.presets_revision) {
+            return;
         }
+        self.update_service_started_at(incoming_started, status.presets_revision);
         let preset_or_rev_changed = self.active_preset_id != status.active_preset_id
             || (status.presets_revision.is_some()
                 && self.presets_revision != status.presets_revision);
@@ -444,10 +496,8 @@ impl TrayRuntimeState {
     }
 
     fn apply_preset_registry(&mut self, snapshot: &PresetRegistrySnapshot) {
-        if let Some(cur) = self.presets_revision {
-            if snapshot.revision < cur {
-                return;
-            }
+        if !self.should_accept_snapshot(None, Some(snapshot.revision)) {
+            return;
         }
         let preset_or_rev_changed = self.active_preset_id != snapshot.active_preset_id
             || self.presets_revision != Some(snapshot.revision);
@@ -497,6 +547,7 @@ impl TrayRuntimeState {
         self.active_preset_id = DEFAULT_PRESET_ID;
         self.active_preset_name = "Default".to_string();
         self.presets_revision = None;
+        self.service_started_at_ms = None;
         self.presets.clear();
     }
 }
@@ -2307,6 +2358,7 @@ mod tests {
             active_preset_id: DEFAULT_PRESET_ID,
             active_preset_name: "Default".to_string(),
             presets_revision: Some(1),
+            service_started_at_ms: None,
             presets: vec![],
         };
         assert_eq!(
@@ -2914,5 +2966,107 @@ mod tests {
         assert_eq!(state.active_preset_id, preset_b);
         assert_eq!(state.presets_revision, Some(6));
         assert_eq!(state.mihomo_mode, MihomoMode::Direct);
+    }
+
+    #[test]
+    fn all_tray_update_paths_reject_stale_revision_and_accept_service_restart() {
+        let preset_a = Uuid::new_v4();
+        let preset_b = Uuid::new_v4();
+        let mut state = TrayRuntimeState::default();
+
+        let make_engine = |started_at_ms: u64, rev: u64, preset_id: Uuid, name: &str, mode: MihomoMode| {
+            let mut st = EngineStatus {
+                service_running: true,
+                engine_enabled: true,
+                windivert_loaded: true,
+                windivert_error: None,
+                config_error: None,
+                wfp_active: false,
+                persistent_kill_switch_rules: 0,
+                wfp_error: None,
+                wfp_filters: vec![],
+                upstream_health: HashMap::new(),
+                active_tracked_pids: 0,
+                rules_count: None,
+                enabled_rules_count: None,
+                kill_switch_rules_count: None,
+                total_connections: None,
+                total_proxied: None,
+                total_blocked: None,
+                privileged_proxy_ids: vec![],
+                user_scoped: false,
+                detected_default_gateways: vec![],
+                config: Default::default(),
+                diagnostics: None,
+                started_at_ms,
+                mihomo: Default::default(),
+                wsl_status: Default::default(),
+                active_preset_id: preset_id,
+                active_preset_name: name.to_string(),
+                presets_revision: rev,
+                active_default_policy: Default::default(),
+                presets_count: 2,
+                automation: Default::default(),
+            };
+            st.mihomo.config.enabled = true;
+            st.mihomo.config.mode = mode;
+            st
+        };
+
+        let make_minimal = |started_at_ms: u64, rev: Option<u64>, preset_id: Uuid, name: &str, mode: MihomoMode| {
+            MinimalEngineStatus {
+                service_running: true,
+                engine_enabled: true,
+                mihomo_enabled: true,
+                mihomo_running: true,
+                mihomo_mode: mode,
+                mixed_port_enabled: true,
+                mixed_port: Some(7897),
+                started_at_ms,
+                active_preset_id: preset_id,
+                active_preset_name: name.to_string(),
+                presets_revision: rev,
+                ..Default::default()
+            }
+        };
+
+        // Initial service instance started at 1000, advanced to rev 3 on PresetB/Direct.
+        state.apply_engine_status(
+            AppLocale::En,
+            &make_engine(1000, 3, preset_b, "Direct B", MihomoMode::Direct),
+        );
+        assert_eq!(state.service_started_at_ms, Some(1000));
+        assert_eq!(state.presets_revision, Some(3));
+        assert_eq!(state.active_preset_id, preset_b);
+        assert_eq!(state.mihomo_mode, MihomoMode::Direct);
+
+        // Stale rev 2 updates from ALL partial/full entry points must be rejected.
+        state.apply_minimal_status(&make_minimal(1000, Some(2), preset_a, "Default", MihomoMode::Rule));
+        state.apply_presets_from_minimal(&make_minimal(1000, Some(2), preset_a, "Default", MihomoMode::Rule));
+        state.apply_engine_status(
+            AppLocale::En,
+            &make_engine(1000, 2, preset_a, "Default", MihomoMode::Rule),
+        );
+        assert_eq!(state.presets_revision, Some(3));
+        assert_eq!(state.active_preset_id, preset_b);
+        assert_eq!(state.mihomo_mode, MihomoMode::Direct);
+
+        // Restarted service instance (started_at_ms = 2000) with lower rev 1 must be accepted.
+        state.apply_minimal_status(&make_minimal(2000, Some(1), preset_a, "Restarted", MihomoMode::Rule));
+        assert_eq!(state.service_started_at_ms, Some(2000));
+        assert_eq!(state.presets_revision, Some(1));
+        assert_eq!(state.active_preset_id, preset_a);
+        assert_eq!(state.mihomo_mode, MihomoMode::Rule);
+
+        // Out-of-order response from old service instance (started_at_ms = 1000) with HIGHER rev 99 must be rejected.
+        state.apply_engine_status(
+            AppLocale::En,
+            &make_engine(1000, 99, preset_b, "OldInstance", MihomoMode::Global),
+        );
+        state.apply_presets_from_minimal(&make_minimal(1000, Some(99), preset_b, "OldInstance", MihomoMode::Global));
+        assert_eq!(state.service_started_at_ms, Some(2000));
+        assert_eq!(state.presets_revision, Some(1));
+        assert_eq!(state.active_preset_id, preset_a);
+        assert_eq!(state.mihomo_mode, MihomoMode::Rule);
     }
 }
