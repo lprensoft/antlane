@@ -469,7 +469,7 @@ pub fn build_backup_json(
 
 fn validate_and_normalize_backup_automation_config(
     auto: &mut AutomationConfig,
-    valid_preset_ids: Option<&HashSet<Uuid>>,
+    valid_preset_ids: &HashSet<Uuid>,
 ) -> Result<()> {
     if auto.wifi_rules.len() > crate::automation::MAX_WIFI_AUTOMATION_RULES {
         bail!(
@@ -496,14 +496,12 @@ fn validate_and_normalize_backup_automation_config(
                 crate::automation::MAX_SSID_CHARS
             );
         }
-        if let Some(valid_ids) = valid_preset_ids {
-            if !valid_ids.contains(&rule.target_preset_id) {
-                bail!(
-                    "Wi-Fi 自动化规则「{}」引用了不存在的预设（{}）",
-                    rule.ssid,
-                    rule.target_preset_id
-                );
-            }
+        if !valid_preset_ids.contains(&rule.target_preset_id) {
+            bail!(
+                "Wi-Fi 自动化规则「{}」引用了不存在的预设（{}）",
+                rule.ssid,
+                rule.target_preset_id
+            );
         }
     }
     Ok(())
@@ -665,10 +663,11 @@ pub fn build_backup_json_v3(
             }
         }
         if let Some(ref mut auto) = clean_automation {
-            let valid_preset_ids: Option<HashSet<Uuid>> = clean_presets
+            let valid_preset_ids: HashSet<Uuid> = clean_presets
                 .as_ref()
-                .map(|reg| reg.presets.iter().map(|p| p.id).collect());
-            validate_and_normalize_backup_automation_config(auto, valid_preset_ids.as_ref())?;
+                .map(|reg| reg.presets.iter().map(|p| p.id).collect())
+                .unwrap_or_else(|| HashSet::from([DEFAULT_PRESET_ID]));
+            validate_and_normalize_backup_automation_config(auto, &valid_preset_ids)?;
         }
     }
 
@@ -2511,7 +2510,7 @@ pub fn prepare_backup_import(
             });
         } else {
             let valid_preset_ids: HashSet<Uuid> = presets.presets.iter().map(|p| p.id).collect();
-            validate_and_normalize_backup_automation_config(&mut auto, Some(&valid_preset_ids))?;
+            validate_and_normalize_backup_automation_config(&mut auto, &valid_preset_ids)?;
         }
         auto
     } else {
@@ -4632,11 +4631,11 @@ mod tests {
         let json = build_backup_json_v3(
             &app,
             &mihomo,
-            Some(snap),
+            Some(snap.clone()),
             Some((RoutingTemplateRegistry::default(), HashMap::new())),
             Some(&presets),
             Some(&padded_auto),
-            Some(prefs),
+            Some(prefs.clone()),
             true,
             Some("SecretPass123!"),
         )
@@ -4644,5 +4643,50 @@ mod tests {
         let prepared =
             prepare_backup_import(&json, Some("SecretPass123!"), 19081, &[], None).unwrap();
         assert_eq!(prepared.automation.wifi_rules[0].ssid, "Office-5G");
+
+        // 7) Even when presets_snapshot is None, encrypted export validates target_preset_id against DEFAULT_PRESET_ID.
+        let non_default_auto = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::KeepCurrent,
+            wifi_rules: vec![antlane_common::WifiAutomationRule {
+                id: Uuid::new_v4(),
+                enabled: true,
+                ssid: "Office-5G".to_string(),
+                target_preset_id: Uuid::new_v4(),
+            }],
+        };
+        let err_no_presets = build_backup_json_v3(
+            &app,
+            &mihomo,
+            Some(snap.clone()),
+            Some((RoutingTemplateRegistry::default(), HashMap::new())),
+            None,
+            Some(&non_default_auto),
+            Some(prefs.clone()),
+            true,
+            Some("SecretPass123!"),
+        )
+        .expect_err("encrypted export with presets_snapshot=None must reject non-DEFAULT_PRESET_ID rule target");
+        assert!(err_no_presets.to_string().contains("Office-5G"));
+
+        let ok_no_presets_json = build_backup_json_v3(
+            &app,
+            &mihomo,
+            Some(snap),
+            Some((RoutingTemplateRegistry::default(), HashMap::new())),
+            None,
+            Some(&padded_auto),
+            Some(prefs),
+            true,
+            Some("SecretPass123!"),
+        )
+        .unwrap();
+        let prepared_no_presets =
+            prepare_backup_import(&ok_no_presets_json, Some("SecretPass123!"), 19081, &[], None)
+                .unwrap();
+        assert_eq!(
+            prepared_no_presets.automation.wifi_rules[0].target_preset_id,
+            DEFAULT_PRESET_ID
+        );
     }
 }
