@@ -816,6 +816,29 @@ export default function App() {
     status?.mihomo?.config.unified_delay,
   ]);
 
+  const automationRuntimeKey = status?.automation
+    ? JSON.stringify({
+        enabled: status.automation.enabled,
+        wlan_state: status.automation.wlan_state ?? null,
+        current_ssids: status.automation.current_ssids,
+        last_triggered_rule: status.automation.last_triggered_rule ?? null,
+        last_error: status.automation.last_error ?? null,
+      })
+    : "";
+  const prevAutomationRuntimeKeyRef = useRef<string>("");
+
+  useEffect(() => {
+    if (serviceOffline || !status || page !== "automation") {
+      prevAutomationRuntimeKeyRef.current = automationRuntimeKey;
+      return;
+    }
+    if (prevAutomationRuntimeKeyRef.current === automationRuntimeKey) {
+      return;
+    }
+    prevAutomationRuntimeKeyRef.current = automationRuntimeKey;
+    void refreshAutomationSnapshot();
+  }, [Boolean(status), serviceOffline, page, automationRuntimeKey]);
+
   useEffect(() => {
     if (serviceOffline || !status?.mihomo?.running) {
       mihomoRulesReqSeqRef.current += 1;
@@ -2640,7 +2663,8 @@ export default function App() {
                 mihomoPending={mihomoPending}
                 automationPending={automationPending}
                 automationSummary={
-                  automationSnapshot
+                  status?.automation ??
+                  (automationSnapshot
                     ? {
                         enabled: automationSnapshot.config.enabled,
                         wlan_state:
@@ -2649,7 +2673,7 @@ export default function App() {
                         last_error:
                           automationSnapshot.runtime.last_error ?? null,
                       }
-                    : (status?.automation ?? null)
+                    : null)
                 }
                 locale={locale}
                 exitIpInfo={exitIpInfo}

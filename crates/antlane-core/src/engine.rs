@@ -8487,6 +8487,18 @@ impl AntlaneEngine {
         let (app_config, presets_snapshot, automation_snapshot, mihomo_cfg, profiles_snapshot, templates_snapshot) = {
             let _rule_guard = self.rule_mutation_lock.lock().await;
             let mihomo_life = self.mihomo.lock_lifecycle().await;
+            if let Some(config_err) = self.config_error.read().unwrap().as_ref() {
+                return Err(anyhow!(
+                    "当前配置处于异常或恢复回退状态，为避免导出缺失规则的备份已中止导出：{config_err}"
+                ));
+            }
+            let switch_journal_path = pending_preset_switch_journal_path(&self.config_path);
+            if switch_journal_path.exists() {
+                return Err(anyhow!(
+                    "检测到未完成方案切换恢复日志 ({})，为避免导出不一致配置已中止导出；请先解决恢复状态或重新导入有效备份",
+                    switch_journal_path.display()
+                ));
+            }
             let app_config = self.state.config.read().unwrap().clone();
             let presets_snapshot = self.presets.read().unwrap().clone();
             let automation_snapshot = match load_automation_config_if_exists(&self.config_path) {
@@ -8943,6 +8955,14 @@ impl AntlaneEngine {
                     final_mihomo_cfg.active_routing_template_id;
                 active_preset.group_selections.clear();
                 active_preset.group_selections_state = GroupSelectionsState::FreshBlank;
+                active_preset.pending_unverified_groups.clear();
+                active_preset.pending_selection_caller_elevated = None;
+            } else if active_preset.group_selections_state
+                != GroupSelectionsState::LegacyMigratedPendingCapture
+            {
+                active_preset.pending_unverified_groups =
+                    vec![crate::presets::PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()];
+                active_preset.pending_selection_caller_elevated = Some(true);
             }
         }
 
@@ -9085,6 +9105,7 @@ impl AntlaneEngine {
             summary.enabled = prepared.automation.enabled;
         }
         let _ = remove_preset_switch_journal(&self.config_path);
+        self.mihomo.clear_pending_deferred_post_apply();
 
         // Publish restored mihomo runtime snapshot (including strict direct-block status) BEFORE WFP sync
         apply_mihomo_runtime_snapshot_to_state(
@@ -9174,6 +9195,9 @@ impl AntlaneEngine {
         } else {
             let _ = remove_pending_mihomo_snapshot(&mihomo_snapshot_path);
         }
+
+        drop(_rule_guard);
+        let _ = self.reconcile_pending_preset_selections_if_needed().await;
 
         info!(
             "Configuration backup restored: rules={}, custom_proxies={}, custom_rules={}, profiles_imported={}, preserved_existing={}",
@@ -23956,5 +23980,234 @@ rules:
         assert!(!prepared.automation.enabled);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn export_backup_refuses_when_config_error_or_switch_journal_present() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-export-corrupt-preset-guard-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        engine.set_mock_wfp_sync_error_for_test(None);
+        engine
+            .set_default_app_policy(DefaultAppPolicy::Block, None, None)
+            .await
+            .unwrap();
+        let valid_backup = engine
+            .export_backup(true, Some("BackupPass123!".into()), None, true)
+            .await
+            .unwrap();
+        drop(engine);
+
+        // Corrupt presets.json -> restart enters fallback state with config_error set.
+        std::fs::write(presets_path(&cfg_path), "{corrupted-presets-json").unwrap();
+        let corrupt_engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        corrupt_engine.set_mock_wfp_sync_error_for_test(None);
+        assert!(corrupt_engine.get_status().await.config_error.is_some());
+        assert_eq!(
+            corrupt_engine.get_status().await.active_default_policy,
+            DefaultAppPolicy::Direct
+        );
+
+        let encrypted_err = corrupt_engine
+            .export_backup(true, Some("BackupPass123!".into()), None, true)
+            .await
+            .expect_err("encrypted export must refuse when config_error is active");
+        assert!(
+            encrypted_err.to_string().contains("异常")
+                || encrypted_err.to_string().contains("回退"),
+            "err={encrypted_err}"
+        );
+        let sanitized_err = corrupt_engine
+            .export_backup(false, None, None, true)
+            .await
+            .expect_err("sanitized export must refuse when config_error is active");
+        assert!(
+            sanitized_err.to_string().contains("异常")
+                || sanitized_err.to_string().contains("回退"),
+            "err={sanitized_err}"
+        );
+
+        // Importing the previously exported valid backup recovers presets and clears config_error.
+        corrupt_engine
+            .import_backup(valid_backup, Some("BackupPass123!".into()))
+            .await
+            .unwrap();
+        let recovered_status = corrupt_engine.get_status().await;
+        assert!(recovered_status.config_error.is_none());
+        assert_eq!(recovered_status.active_default_policy, DefaultAppPolicy::Block);
+
+        // Pending preset switch journal also blocks export until resolved.
+        let j_path = pending_preset_switch_journal_path(&cfg_path);
+        std::fs::write(&j_path, "{}").unwrap();
+        let journal_err = corrupt_engine
+            .export_backup(true, Some("BackupPass123!".into()), None, true)
+            .await
+            .expect_err("export must refuse while pending_preset_switch.journal.json exists");
+        assert!(
+            journal_err.to_string().contains("恢复日志"),
+            "err={journal_err}"
+        );
+        std::fs::remove_file(&j_path).unwrap();
+        corrupt_engine
+            .export_backup(true, Some("BackupPass123!".into()), None, true)
+            .await
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn import_backup_schedules_selector_restore_and_persists_across_restart() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let src_dir = std::env::temp_dir().join(format!(
+            "antlane-import-selector-src-{}",
+            Uuid::new_v4()
+        ));
+        let dst_dir = std::env::temp_dir().join(format!(
+            "antlane-import-selector-dst-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let p1 = Uuid::new_v4();
+        let yaml = "proxies:\n  - name: NodeA\n    type: ss\n    server: 198.51.100.1\n    port: 443\n  - name: NodeB\n    type: ss\n    server: 198.51.100.2\n    port: 443\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - NodeA\n      - NodeB\nrules:\n  - MATCH,Proxy\n";
+        write_test_profile(&src_dir, p1, "SubSelector", yaml);
+
+        let src_cfg_path = src_dir.join("config.json");
+        let src_engine = AntlaneEngine::new_offline_for_test(src_cfg_path.clone());
+        src_engine.set_mock_wfp_sync_error_for_test(None);
+        {
+            let mut reg = src_engine.presets.write().unwrap();
+            let active = reg
+                .presets
+                .iter_mut()
+                .find(|p| p.id == DEFAULT_PRESET_ID)
+                .unwrap();
+            active.active_profile_id = Some(p1);
+            active.group_selections = HashMap::from([("Proxy".to_string(), "NodeB".to_string())]);
+            active.group_selections_state = GroupSelectionsState::Snapshot;
+            save_presets_registry(&presets_path(&src_cfg_path), &reg).unwrap();
+        }
+        let backup_json = src_engine
+            .export_backup(true, Some("BackupPass123!".into()), None, true)
+            .await
+            .unwrap();
+        drop(src_engine);
+
+        let dst_cfg_path = dst_dir.join("config.json");
+        let dst_engine = AntlaneEngine::new_offline_for_test(dst_cfg_path.clone());
+        dst_engine.set_mock_wfp_sync_error_for_test(None);
+        dst_engine
+            .import_backup(backup_json, Some("BackupPass123!".into()))
+            .await
+            .unwrap();
+
+        // When Mihomo is stopped during import, full selector restore work remains pending cleanly.
+        assert!(
+            dst_engine.has_pending_preset_selection_work(),
+            "import_backup must schedule pending selector restore on active preset"
+        );
+        {
+            let reg = dst_engine.presets.read().unwrap();
+            let active = reg
+                .presets
+                .iter()
+                .find(|p| p.id == reg.active_preset_id)
+                .unwrap();
+            assert_eq!(
+                active.pending_unverified_groups,
+                vec![crate::presets::PENDING_FULL_SELECTOR_RESTORE_MARKER.to_string()]
+            );
+            assert_eq!(active.pending_selection_caller_elevated, Some(true));
+        }
+        drop(dst_engine);
+
+        // Pending restore work must survive engine restart before Mihomo runtime is attached.
+        let restarted = AntlaneEngine::new_offline_for_test(dst_cfg_path.clone());
+        restarted.set_mock_wfp_sync_error_for_test(None);
+        assert!(
+            restarted.has_pending_preset_selection_work(),
+            "pending selector restore must persist across restart"
+        );
+
+        let proxy_now = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let srv_now = Arc::clone(&proxy_now);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let now = Arc::clone(&srv_now);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /proxies/") {
+                        if let Some(idx) = req.find("\r\n\r\n") {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&req[idx + 4..]) {
+                                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                    *now.lock().unwrap() = name.to_string();
+                                }
+                            }
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.starts_with("PUT /configs") {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let cur = now.lock().unwrap().clone();
+                        let body = format!(
+                            r#"{{"proxies":{{"Proxy":{{"name":"Proxy","type":"Selector","now":"{cur}","all":["NodeA","NodeB"]}}}}}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let imported_pid = {
+            let reg = restarted.presets.read().unwrap();
+            reg.presets
+                .iter()
+                .find(|p| p.id == reg.active_preset_id)
+                .unwrap()
+                .active_profile_id
+                .unwrap()
+        };
+        restarted
+            .mihomo
+            .attach_mock_runtime_for_test(&dst_cfg_path, port, imported_pid)
+            .await;
+        restarted.reconcile_pending_preset_selections_if_needed().await;
+
+        assert_eq!(*proxy_now.lock().unwrap(), "NodeB");
+        assert!(!restarted.has_pending_preset_selection_work());
+
+        restarted.mihomo.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
     }
 }

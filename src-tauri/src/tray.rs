@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 const TRAY_ID: &str = "antlane-tray";
 const PRESET_MENU_ID_PREFIX: &str = "preset:";
+const MODE_MENU_ID_PREFIX: &str = "mode:";
 const CF_UNICODETEXT: u32 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +302,7 @@ pub struct TrayRuntimeState {
     pub custom_proxy_names: HashMap<String, String>,
     pub active_preset_id: Uuid,
     pub active_preset_name: String,
+    pub presets_revision: Option<u64>,
     pub presets: Vec<MinimalPresetItem>,
 }
 
@@ -320,6 +322,7 @@ impl Default for TrayRuntimeState {
             custom_proxy_names: HashMap::new(),
             active_preset_id: DEFAULT_PRESET_ID,
             active_preset_name: "Default".to_string(),
+            presets_revision: None,
             presets: Vec::new(),
         }
     }
@@ -371,6 +374,7 @@ impl TrayRuntimeState {
             .collect();
         self.active_preset_id = status.active_preset_id;
         self.active_preset_name = status.active_preset_name.clone();
+        self.presets_revision = Some(status.presets_revision);
         if let Some(existing) = self
             .presets
             .iter_mut()
@@ -397,12 +401,18 @@ impl TrayRuntimeState {
         self.active_profile_name = None;
         self.active_node_name = None;
         self.custom_proxy_names.clear();
+        if self.active_preset_id != status.active_preset_id {
+            self.presets_revision = None;
+        }
         self.active_preset_id = status.active_preset_id;
         self.active_preset_name = status.active_preset_name.clone();
         self.presets = status.presets.clone();
     }
 
     fn apply_presets_from_minimal(&mut self, status: &MinimalEngineStatus) {
+        if self.active_preset_id != status.active_preset_id {
+            self.presets_revision = None;
+        }
         self.active_preset_id = status.active_preset_id;
         self.active_preset_name = status.active_preset_name.clone();
         self.presets = status.presets.clone();
@@ -410,6 +420,7 @@ impl TrayRuntimeState {
 
     fn apply_preset_registry(&mut self, snapshot: &PresetRegistrySnapshot) {
         self.active_preset_id = snapshot.active_preset_id;
+        self.presets_revision = Some(snapshot.revision);
         self.active_preset_name = snapshot
             .presets
             .iter()
@@ -428,6 +439,9 @@ impl TrayRuntimeState {
     }
 
     fn apply_preset_switch_committed(&mut self, active_preset_id: Uuid) {
+        if self.active_preset_id != active_preset_id {
+            self.presets_revision = None;
+        }
         self.active_preset_id = active_preset_id;
         if let Some(found) = self.presets.iter().find(|p| p.id == active_preset_id) {
             self.active_preset_name = found.name.clone();
@@ -442,6 +456,7 @@ impl TrayRuntimeState {
         self.active_node_name = None;
         self.active_preset_id = DEFAULT_PRESET_ID;
         self.active_preset_name = "Default".to_string();
+        self.presets_revision = None;
         self.presets.clear();
     }
 }
@@ -986,6 +1001,42 @@ fn parse_preset_menu_item_id(menu_id: &str) -> Option<Uuid> {
     Uuid::parse_str(raw).ok()
 }
 
+fn mode_menu_item_id(
+    mode: MihomoMode,
+    active_preset_id: Uuid,
+    presets_revision: Option<u64>,
+) -> String {
+    let mode_key = match mode {
+        MihomoMode::Rule => "rule",
+        MihomoMode::Global => "global",
+        MihomoMode::Direct => "direct",
+    };
+    match presets_revision {
+        Some(rev) => format!("{MODE_MENU_ID_PREFIX}{mode_key}:{active_preset_id}:{rev}"),
+        None => format!("{MODE_MENU_ID_PREFIX}{mode_key}:{active_preset_id}"),
+    }
+}
+
+fn parse_mode_menu_item_id(menu_id: &str) -> Option<(MihomoMode, Uuid, Option<u64>)> {
+    let rest = menu_id.strip_prefix(MODE_MENU_ID_PREFIX)?;
+    let mut parts = rest.split(':');
+    let mode = match parts.next()? {
+        "rule" => MihomoMode::Rule,
+        "global" => MihomoMode::Global,
+        "direct" => MihomoMode::Direct,
+        _ => return None,
+    };
+    let preset_id = Uuid::parse_str(parts.next()?).ok()?;
+    let revision = match parts.next() {
+        Some(raw_rev) => Some(raw_rev.parse::<u64>().ok()?),
+        None => None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((mode, preset_id, revision))
+}
+
 fn is_preset_item_enabled(is_elevated: bool, item: &MinimalPresetItem) -> bool {
     is_elevated || item.allow_standard_user_switch
 }
@@ -1052,7 +1103,11 @@ fn build_tray_menu(
 
     let mode_rule = CheckMenuItem::with_id(
         app,
-        "mode_rule",
+        mode_menu_item_id(
+            MihomoMode::Rule,
+            state.active_preset_id,
+            state.presets_revision,
+        ),
         locale.mode_rule_label(),
         state.mihomo_enabled,
         state.mihomo_mode == MihomoMode::Rule,
@@ -1060,7 +1115,11 @@ fn build_tray_menu(
     )?;
     let mode_global = CheckMenuItem::with_id(
         app,
-        "mode_global",
+        mode_menu_item_id(
+            MihomoMode::Global,
+            state.active_preset_id,
+            state.presets_revision,
+        ),
         locale.mode_global_label(),
         state.mihomo_enabled,
         state.mihomo_mode == MihomoMode::Global,
@@ -1068,7 +1127,11 @@ fn build_tray_menu(
     )?;
     let mode_direct = CheckMenuItem::with_id(
         app,
-        "mode_direct",
+        mode_menu_item_id(
+            MihomoMode::Direct,
+            state.active_preset_id,
+            state.presets_revision,
+        ),
         locale.mode_direct_label(),
         state.mihomo_enabled,
         state.mihomo_mode == MihomoMode::Direct,
@@ -1720,29 +1783,52 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     });
                 }
             }
-            id @ ("mode_rule" | "mode_global" | "mode_direct") => {
-                let mode = match id {
-                    "mode_global" => MihomoMode::Global,
-                    "mode_direct" => MihomoMode::Direct,
-                    _ => MihomoMode::Rule,
-                };
-                spawn_guarded_tray_action(app, "set_mihomo_mode", move |_handle| async move {
-                    match ipc_client::request(IpcRequest::SetMihomoMode {
-                        mode,
-                        expected_preset_id: None,
-                        expected_revision: None,
-                    })
-                    .await
-                    {
-                        Ok(IpcResponse::Ok) => {
-                            app_log::info(&format!("Built-in core mode set to {:?} from tray", mode));
-                            Ok(())
+            id if parse_mode_menu_item_id(id).is_some() => {
+                if let Some((mode, expected_preset_id, expected_revision)) =
+                    parse_mode_menu_item_id(id)
+                {
+                    spawn_guarded_tray_action(app, "set_mihomo_mode", move |handle| async move {
+                        let emit_error = |err_msg: &str| {
+                            let _ = handle.emit(
+                                "tray-action-error",
+                                TrayActionErrorPayload {
+                                    action: "set_mihomo_mode",
+                                    preset_id: Some(expected_preset_id),
+                                    message: err_msg.to_string(),
+                                },
+                            );
+                        };
+                        match ipc_client::request(IpcRequest::SetMihomoMode {
+                            mode,
+                            expected_preset_id: Some(expected_preset_id),
+                            expected_revision,
+                        })
+                        .await
+                        {
+                            Ok(IpcResponse::Ok) => {
+                                app_log::info(&format!(
+                                    "Built-in core mode set to {:?} from tray",
+                                    mode
+                                ));
+                                Ok(())
+                            }
+                            Ok(IpcResponse::Error { message }) => {
+                                emit_error(&message);
+                                Err(message)
+                            }
+                            Ok(_) => {
+                                let msg = "Unexpected IPC response".to_string();
+                                emit_error(&msg);
+                                Err(msg)
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                emit_error(&msg);
+                                Err(msg)
+                            }
                         }
-                        Ok(IpcResponse::Error { message }) => Err(message),
-                        Ok(_) => Err("Unexpected IPC response".into()),
-                        Err(e) => Err(e.to_string()),
-                    }
-                });
+                    });
+                }
             }
             "toggle_mixed" => {
                 spawn_guarded_tray_action(app, "toggle_mixed", |_handle| async {
@@ -2158,6 +2244,7 @@ mod tests {
             custom_proxy_names: HashMap::new(),
             active_preset_id: DEFAULT_PRESET_ID,
             active_preset_name: "Default".to_string(),
+            presets_revision: Some(1),
             presets: vec![],
         };
         assert_eq!(
@@ -2349,13 +2436,20 @@ mod tests {
         state.apply_engine_status(AppLocale::En, &engine_status);
         assert_eq!(state.active_preset_id, work_id);
         assert_eq!(state.active_preset_name, "Work Renamed");
+        assert_eq!(state.presets_revision, Some(2));
         assert_eq!(state.presets.len(), 2);
         assert_eq!(state.presets[1].name, "Work Renamed");
+
+        // Switching to a different preset clears stale presets_revision until refreshed.
+        state.apply_preset_switch_committed(DEFAULT_PRESET_ID);
+        assert_eq!(state.active_preset_id, DEFAULT_PRESET_ID);
+        assert_eq!(state.presets_revision, None);
 
         state.mark_offline();
         assert!(!state.service_online);
         assert_eq!(state.active_preset_id, DEFAULT_PRESET_ID);
         assert_eq!(state.active_preset_name, "Default");
+        assert_eq!(state.presets_revision, None);
         assert!(state.presets.is_empty());
     }
 
@@ -2589,5 +2683,34 @@ mod tests {
                 maximized: true,
             })
         );
+    }
+
+    #[test]
+    fn mode_menu_item_id_roundtrips_with_preset_and_revision() {
+        let preset_id = Uuid::new_v4();
+
+        let with_rev = mode_menu_item_id(MihomoMode::Direct, preset_id, Some(42));
+        assert_eq!(
+            parse_mode_menu_item_id(&with_rev),
+            Some((MihomoMode::Direct, preset_id, Some(42)))
+        );
+
+        let without_rev = mode_menu_item_id(MihomoMode::Global, preset_id, None);
+        assert_eq!(
+            parse_mode_menu_item_id(&without_rev),
+            Some((MihomoMode::Global, preset_id, None))
+        );
+
+        let rule_with_rev = mode_menu_item_id(MihomoMode::Rule, preset_id, Some(0));
+        assert_eq!(
+            parse_mode_menu_item_id(&rule_with_rev),
+            Some((MihomoMode::Rule, preset_id, Some(0)))
+        );
+
+        assert_eq!(parse_mode_menu_item_id("mode_rule"), None);
+        assert_eq!(parse_mode_menu_item_id("mode:invalid:00000000-0000-0000-0000-000000000000"), None);
+        assert_eq!(parse_mode_menu_item_id("mode:rule:not-a-uuid:1"), None);
+        assert_eq!(parse_mode_menu_item_id(&format!("mode:rule:{preset_id}:not-a-num")), None);
+        assert_eq!(parse_mode_menu_item_id(&format!("mode:rule:{preset_id}:1:extra")), None);
     }
 }

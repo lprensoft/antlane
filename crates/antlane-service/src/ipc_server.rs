@@ -154,18 +154,11 @@ impl RequestHandler for ServiceIpcHandler {
                 IpcRequest::SwitchPreset { preset_id } => {
                     let source = PresetSwitchSource::from_caller(client_elevated);
                     match self
-                        .engine
-                        .switch_preset_for_caller(preset_id, source.caller_elevated(), None)
+                        .automation
+                        .manual_switch_preset_for_caller(preset_id, source.caller_elevated())
                         .await
                     {
-                        Ok(result) => {
-                            if result.committed {
-                                self.automation
-                                    .notify_manual_preset_switch(result.active_preset_id)
-                                    .await;
-                            }
-                            IpcResponse::PresetSwitched { result }
-                        }
+                        Ok(result) => IpcResponse::PresetSwitched { result },
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
                         },
@@ -317,18 +310,11 @@ impl RequestHandler for ServiceUserIpcHandler {
             match req {
                 IpcRequest::SwitchPreset { preset_id } => {
                     match self
-                        .engine
-                        .switch_preset_for_caller(preset_id, source.caller_elevated(), None)
+                        .automation
+                        .manual_switch_preset_for_caller(preset_id, source.caller_elevated())
                         .await
                     {
-                        Ok(result) => {
-                            if result.committed {
-                                self.automation
-                                    .notify_manual_preset_switch(result.active_preset_id)
-                                    .await;
-                            }
-                            IpcResponse::PresetSwitched { result }
-                        }
+                        Ok(result) => IpcResponse::PresetSwitched { result },
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
                         },

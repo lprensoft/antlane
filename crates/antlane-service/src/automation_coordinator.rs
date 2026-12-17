@@ -196,12 +196,23 @@ impl AutomationCoordinator {
         state.sm.status_snapshot(&state.config)
     }
 
-    /// Records a committed manual preset switch from IPC so automation does not fight user intent
-    /// until the connected SSID set changes or the user updates the matching rule.
-    pub async fn notify_manual_preset_switch(&self, active_preset_id: Uuid) {
+    /// Executes a manual IPC preset switch serialized under the coordinator lock so concurrent
+    /// automation evaluations cannot interleave and overwrite the user's manual selection.
+    pub async fn manual_switch_preset_for_caller(
+        &self,
+        preset_id: Uuid,
+        caller_elevated: bool,
+    ) -> anyhow::Result<antlane_common::PresetSwitchResult> {
         let mut state = self.state.lock().await;
-        state.sm.notify_manual_preset_switch(active_preset_id);
-        self.sync_summary(&state);
+        let result = self
+            .engine
+            .switch_preset_for_caller(preset_id, caller_elevated, None)
+            .await?;
+        if result.committed {
+            state.sm.notify_manual_preset_switch(result.active_preset_id);
+            self.sync_summary(&state);
+        }
+        Ok(result)
     }
 
     /// Synchronizes coordinator state after an emergency unlock disabled `automation.json`.
@@ -374,6 +385,96 @@ mod tests {
         assert_eq!(snap3.runtime.last_switched_preset_id, Some(target_id));
         assert_eq!(engine.get_status().await.active_preset_id, target_id);
         assert_eq!(engine.get_automation_runtime_summary().last_error, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_manual_switch_and_automation_refresh_preserve_manual_preset() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-coord-manual-race-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(dir.join("config.json")));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let preset_b = engine
+            .save_preset(
+                ConfigPresetInput {
+                    name: "PresetB".into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+        let preset_c = engine
+            .save_preset(
+                ConfigPresetInput {
+                    name: "PresetC".into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+
+        let use_office = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let use_office_probe = Arc::clone(&use_office);
+        let coord = Arc::new(AutomationCoordinator::new_with_probe(
+            Arc::clone(&engine),
+            Arc::new(move || WlanProbeOutcome {
+                wlan_supported: true,
+                state: if use_office_probe.load(std::sync::atomic::Ordering::SeqCst) {
+                    WlanProbeState::Connected {
+                        ssids: vec!["Office-5G".into()],
+                    }
+                } else {
+                    WlanProbeState::Disconnected
+                },
+            }),
+        ));
+        coord
+            .save_config(AutomationConfig {
+                enabled: true,
+                fallback: AutomationFallback::KeepCurrent,
+                wifi_rules: vec![WifiAutomationRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    ssid: "Office-5G".into(),
+                    target_preset_id: preset_b,
+                }],
+            })
+            .await
+            .unwrap();
+        assert_eq!(engine.get_status().await.active_preset_id, preset_b);
+
+        for _ in 0..5 {
+            // Reset manual_override_active = false and return active preset to preset_b.
+            use_office.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = coord.evaluate_current_wlan().await;
+            use_office.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = coord.evaluate_current_wlan().await;
+            assert_eq!(engine.get_status().await.active_preset_id, preset_b);
+            assert!(!coord.state.lock().await.sm.is_manual_override_active());
+
+            let (manual_res, _refresh_res) = tokio::join!(
+                coord.manual_switch_preset_for_caller(preset_c, true),
+                coord.refresh_wifi_status()
+            );
+            assert!(manual_res.unwrap().committed);
+            assert_eq!(engine.get_status().await.active_preset_id, preset_c);
+            assert!(coord.state.lock().await.sm.is_manual_override_active());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
