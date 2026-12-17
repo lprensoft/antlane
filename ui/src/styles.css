@@ -3851,7 +3851,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   background: var(--card-bg);
   border: 1px solid var(--border);
   border-radius: 14px;
-  padding: 16px;
+  padding: 14px 16px;
   box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
@@ -3887,9 +3887,9 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 .dash-tile-icon {
-  width: 32px;
-  height: 32px;
-  border-radius: 9px;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
   display: grid;
   place-items: center;
   flex-shrink: 0;
@@ -4257,17 +4257,11 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   height: 100%;
 }
 
-.dash-tile-icon.is-sm {
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-}
-
 .dash-exit-card {
   background: var(--card-bg);
   border: 1px solid var(--border);
   border-radius: 14px;
-  padding: 13px 16px;
+  padding: 14px 16px;
   box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
@@ -6572,7 +6566,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   gap: 7px;
   height: var(--control-height-sm);
   padding: 0 11px;
-  border-radius: 999px;
+  border-radius: var(--control-radius-sm);
   font-size: 12px;
   font-weight: 500;
   border: 1px solid var(--border);

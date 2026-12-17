@@ -793,7 +793,7 @@ export function DashboardPage({
           <div className="dash-card-head">
             <div className="dash-card-title-wrap">
               <span className="dash-tile-icon is-blue">
-                <SlidersIcon width={16} height={16} />
+                <SlidersIcon width={15} height={15} />
               </span>
               <span className="dash-card-title">{t("dash.presetsCardTitle")}</span>
             </div>
@@ -824,7 +824,7 @@ export function DashboardPage({
           <div className="dash-card-head">
             <div className="dash-card-title-wrap">
               <span className="dash-tile-icon is-teal">
-                <WifiIcon width={16} height={16} />
+                <WifiIcon width={15} height={15} />
               </span>
               <span className="dash-card-title">{t("dash.automationCardTitle")}</span>
             </div>
@@ -868,7 +868,7 @@ export function DashboardPage({
           <div className="dash-card-head">
             <div className="dash-card-title-wrap">
               <span className="dash-tile-icon is-blue">
-                <GlobeIcon width={16} height={16} />
+                <GlobeIcon width={15} height={15} />
               </span>
               <span className="dash-card-title">{t("dash.generalTitle")}</span>
             </div>
@@ -1001,7 +1001,7 @@ export function DashboardPage({
           <div className="dash-card-head">
             <div className="dash-card-title-wrap">
               <span className="dash-tile-icon is-teal">
-                <ShieldIcon width={16} height={16} />
+                <ShieldIcon width={15} height={15} />
               </span>
               <span className="dash-card-title">{t("dash.coreTitle")}</span>
             </div>
@@ -1177,7 +1177,7 @@ export function DashboardPage({
           <div className="dash-card-head">
             <div className="dash-card-title-wrap">
               <span className="dash-tile-icon is-purple">
-                <ActivityIcon width={16} height={16} />
+                <ActivityIcon width={15} height={15} />
               </span>
               <span className="dash-card-title">{t("dash.liveTitle")}</span>
             </div>
@@ -1296,7 +1296,7 @@ export function DashboardPage({
           <div className="dash-exit-card">
             <div className="dash-exit-head">
               <div className="dash-card-title-wrap">
-                <span className="dash-tile-icon is-teal is-sm">
+                <span className="dash-tile-icon is-teal">
                   <GlobeIcon width={15} height={15} />
                 </span>
                 <span className="dash-card-title">{t("dash.exitIpTitle")}</span>
@@ -1584,7 +1584,7 @@ export function DashboardPage({
               }}
             >
               <div className="dash-metric-cell-top">
-                <span className="dash-tile-icon is-blue is-sm">
+                <span className="dash-tile-icon is-blue">
                   <ServerIcon width={15} height={15} />
                 </span>
                 <button
@@ -1619,7 +1619,7 @@ export function DashboardPage({
               }}
             >
               <div className="dash-metric-cell-top">
-                <span className="dash-tile-icon is-magenta is-sm">
+                <span className="dash-tile-icon is-magenta">
                   <RulesIcon width={15} height={15} />
                 </span>
                 <button
@@ -1654,7 +1654,7 @@ export function DashboardPage({
               }}
             >
               <div className="dash-metric-cell-top">
-                <span className="dash-tile-icon is-amber is-sm">
+                <span className="dash-tile-icon is-amber">
                   <LayersIcon width={15} height={15} />
                 </span>
                 <button
