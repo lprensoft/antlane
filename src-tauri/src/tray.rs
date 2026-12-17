@@ -401,7 +401,9 @@ impl TrayRuntimeState {
         self.active_profile_name = None;
         self.active_node_name = None;
         self.custom_proxy_names.clear();
-        if self.active_preset_id != status.active_preset_id {
+        if let Some(rev) = status.presets_revision {
+            self.presets_revision = Some(rev);
+        } else if self.active_preset_id != status.active_preset_id {
             self.presets_revision = None;
         }
         self.active_preset_id = status.active_preset_id;
@@ -410,7 +412,9 @@ impl TrayRuntimeState {
     }
 
     fn apply_presets_from_minimal(&mut self, status: &MinimalEngineStatus) {
-        if self.active_preset_id != status.active_preset_id {
+        if let Some(rev) = status.presets_revision {
+            self.presets_revision = Some(rev);
+        } else if self.active_preset_id != status.active_preset_id {
             self.presets_revision = None;
         }
         self.active_preset_id = status.active_preset_id;
@@ -1064,6 +1068,10 @@ struct TrayActionErrorPayload {
     message: String,
 }
 
+fn is_mode_switch_enabled(state: &TrayRuntimeState) -> bool {
+    state.mihomo_enabled && state.presets_revision.is_some()
+}
+
 fn build_tray_menu(
     app: &AppHandle,
     locale: AppLocale,
@@ -1101,6 +1109,7 @@ fn build_tray_menu(
         7897
     };
 
+    let mode_switch_enabled = is_mode_switch_enabled(state);
     let mode_rule = CheckMenuItem::with_id(
         app,
         mode_menu_item_id(
@@ -1109,7 +1118,7 @@ fn build_tray_menu(
             state.presets_revision,
         ),
         locale.mode_rule_label(),
-        state.mihomo_enabled,
+        mode_switch_enabled,
         state.mihomo_mode == MihomoMode::Rule,
         None::<&str>,
     )?;
@@ -1121,7 +1130,7 @@ fn build_tray_menu(
             state.presets_revision,
         ),
         locale.mode_global_label(),
-        state.mihomo_enabled,
+        mode_switch_enabled,
         state.mihomo_mode == MihomoMode::Global,
         None::<&str>,
     )?;
@@ -1133,7 +1142,7 @@ fn build_tray_menu(
             state.presets_revision,
         ),
         locale.mode_direct_label(),
-        state.mihomo_enabled,
+        mode_switch_enabled,
         state.mihomo_mode == MihomoMode::Direct,
         None::<&str>,
     )?;
@@ -1141,7 +1150,7 @@ fn build_tray_menu(
         app,
         "mode_menu",
         locale.mode_menu_label(),
-        state.mihomo_enabled,
+        mode_switch_enabled,
         &[&mode_rule, &mode_global, &mode_direct],
     )?;
 
@@ -1798,10 +1807,15 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                                 },
                             );
                         };
+                        let Some(rev) = expected_revision else {
+                            let msg = "Preset revision unavailable; tray state refreshed".to_string();
+                            emit_error(&msg);
+                            return Err(msg);
+                        };
                         match ipc_client::request(IpcRequest::SetMihomoMode {
                             mode,
                             expected_preset_id: Some(expected_preset_id),
-                            expected_revision,
+                            expected_revision: Some(rev),
                         })
                         .await
                         {
@@ -2394,13 +2408,25 @@ mod tests {
         state.apply_minimal_status(&minimal);
         assert_eq!(state.active_preset_id, DEFAULT_PRESET_ID);
         assert_eq!(state.active_preset_name, "Default");
+        assert_eq!(state.presets_revision, None);
+        assert!(!is_mode_switch_enabled(&state));
         assert_eq!(state.presets.len(), 2);
+
+        let minimal_with_rev = MinimalEngineStatus {
+            presets_revision: Some(3),
+            ..minimal.clone()
+        };
+        state.apply_minimal_status(&minimal_with_rev);
+        assert_eq!(state.presets_revision, Some(3));
+        assert!(is_mode_switch_enabled(&state));
 
         state.apply_preset_switch_committed(work_id);
         assert_eq!(state.active_preset_id, work_id);
         assert_eq!(state.active_preset_name, "Work");
+        assert_eq!(state.presets_revision, None);
+        assert!(!is_mode_switch_enabled(&state));
 
-        let engine_status = EngineStatus {
+        let mut engine_status = EngineStatus {
             service_running: true,
             engine_enabled: true,
             windivert_loaded: true,
@@ -2433,10 +2459,12 @@ mod tests {
             presets_count: 2,
             automation: Default::default(),
         };
+        engine_status.mihomo.config.enabled = true;
         state.apply_engine_status(AppLocale::En, &engine_status);
         assert_eq!(state.active_preset_id, work_id);
         assert_eq!(state.active_preset_name, "Work Renamed");
         assert_eq!(state.presets_revision, Some(2));
+        assert!(is_mode_switch_enabled(&state));
         assert_eq!(state.presets.len(), 2);
         assert_eq!(state.presets[1].name, "Work Renamed");
 
@@ -2444,12 +2472,14 @@ mod tests {
         state.apply_preset_switch_committed(DEFAULT_PRESET_ID);
         assert_eq!(state.active_preset_id, DEFAULT_PRESET_ID);
         assert_eq!(state.presets_revision, None);
+        assert!(!is_mode_switch_enabled(&state));
 
         state.mark_offline();
         assert!(!state.service_online);
         assert_eq!(state.active_preset_id, DEFAULT_PRESET_ID);
         assert_eq!(state.active_preset_name, "Default");
         assert_eq!(state.presets_revision, None);
+        assert!(!is_mode_switch_enabled(&state));
         assert!(state.presets.is_empty());
     }
 

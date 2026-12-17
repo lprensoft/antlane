@@ -772,6 +772,7 @@ export interface MinimalEngineStatus {
   active_preset_id?: string;
   active_preset_name?: string;
   presets?: MinimalPresetItem[];
+  presets_revision?: number | null;
 }
 
 export type BackendStartupPhase = "checking" | "starting" | "running" | "failed";

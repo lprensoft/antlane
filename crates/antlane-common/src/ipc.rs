@@ -1001,6 +1001,8 @@ pub struct MinimalEngineStatus {
     pub active_preset_name: String,
     #[serde(default)]
     pub presets: Vec<MinimalPresetItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presets_revision: Option<u64>,
 }
 
 impl Default for MinimalEngineStatus {
@@ -1020,6 +1022,7 @@ impl Default for MinimalEngineStatus {
             active_preset_id: default_preset_id(),
             active_preset_name: default_preset_name(),
             presets: Vec::new(),
+            presets_revision: None,
         }
     }
 }
@@ -2571,6 +2574,7 @@ mod tests {
         assert_eq!(minimal.active_preset_id, DEFAULT_PRESET_ID);
         assert_eq!(minimal.active_preset_name, "Default");
         assert!(minimal.presets.is_empty());
+        assert_eq!(minimal.presets_revision, None);
 
         let legacy_user: UserEngineStatus = serde_json::from_str(
             r#"{"service_running":true,"engine_enabled":true,"windivert_loaded":true,"wfp_active":false,"persistent_kill_switch_rules":0,"block_ipv6_on_proxy":true,"system_updater_enabled":false,"rules_count":0}"#,

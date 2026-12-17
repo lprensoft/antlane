@@ -2406,7 +2406,7 @@ impl AntlaneEngine {
     pub async fn get_minimal_status(&self) -> MinimalEngineStatus {
         let engine_enabled = self.state.config.read().unwrap().engine_enabled;
         let mihomo = self.mihomo.status().await;
-        let (active_preset_id, active_preset_name, presets) = {
+        let (active_preset_id, active_preset_name, presets, presets_revision) = {
             let reg = self.presets.read().unwrap();
             let active_name = reg
                 .presets
@@ -2423,7 +2423,7 @@ impl AntlaneEngine {
                     allow_standard_user_switch: p.allow_standard_user_switch,
                 })
                 .collect();
-            (reg.active_preset_id, active_name, items)
+            (reg.active_preset_id, active_name, items, reg.revision)
         };
 
         MinimalEngineStatus {
@@ -2441,6 +2441,7 @@ impl AntlaneEngine {
             active_preset_id,
             active_preset_name,
             presets,
+            presets_revision: Some(presets_revision),
         }
     }
 

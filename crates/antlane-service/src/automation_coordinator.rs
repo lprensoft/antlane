@@ -7,6 +7,7 @@ use antlane_core::automation::{
 use antlane_core::wifi_watcher::{probe_wlan_state, WlanProbeOutcome};
 use antlane_core::AntlaneEngine;
 use anyhow::Result;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
@@ -26,6 +27,8 @@ struct CoordinatorState {
     config: AutomationConfig,
     sm: AutomationStateMachine,
     last_probe: Option<WlanProbeOutcome>,
+    last_probe_seq: u64,
+    min_probe_seq: u64,
 }
 
 /// Coordinates the service-side `AutomationStateMachine`, live WLAN probing,
@@ -33,6 +36,7 @@ struct CoordinatorState {
 pub struct AutomationCoordinator {
     engine: Arc<AntlaneEngine>,
     probe_fn: WlanProbeFn,
+    next_event_seq: AtomicU64,
     state: Mutex<CoordinatorState>,
 }
 
@@ -48,12 +52,25 @@ impl AutomationCoordinator {
         Self {
             engine,
             probe_fn,
+            next_event_seq: AtomicU64::new(0),
             state: Mutex::new(CoordinatorState {
                 config,
                 sm,
                 last_probe: None,
+                last_probe_seq: 0,
+                min_probe_seq: 0,
             }),
         }
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.next_event_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    async fn probe_now_sequenced(&self) -> (u64, WlanProbeOutcome) {
+        let seq = self.next_seq();
+        let outcome = self.probe_now().await;
+        (seq, outcome)
     }
 
     async fn probe_now(&self) -> WlanProbeOutcome {
@@ -139,8 +156,13 @@ impl AutomationCoordinator {
     /// Probes the current WLAN state and runs edge-triggered automation evaluation.
     /// Used after startup recovery completes and after each debounced WLAN notification batch.
     pub async fn evaluate_current_wlan(&self) -> AutomationStatusSnapshot {
-        let outcome = self.probe_now().await;
+        let (probe_seq, outcome) = self.probe_now_sequenced().await;
         let mut state = self.state.lock().await;
+        if probe_seq < state.min_probe_seq {
+            return state.sm.status_snapshot(&state.config);
+        }
+        state.min_probe_seq = probe_seq;
+        state.last_probe_seq = probe_seq;
         state.last_probe = Some(outcome.clone());
         let active_preset_id = self.engine.list_presets().active_preset_id;
         let decision = {
@@ -154,8 +176,13 @@ impl AutomationCoordinator {
 
     /// Immediately probes the current WLAN state and forces re-evaluation (preserving manual override).
     pub async fn refresh_wifi_status(&self) -> AutomationStatusSnapshot {
-        let outcome = self.probe_now().await;
+        let (probe_seq, outcome) = self.probe_now_sequenced().await;
         let mut state = self.state.lock().await;
+        if probe_seq < state.min_probe_seq {
+            return state.sm.status_snapshot(&state.config);
+        }
+        state.min_probe_seq = probe_seq;
+        state.last_probe_seq = probe_seq;
         state.last_probe = Some(outcome.clone());
         let active_preset_id = self.engine.list_presets().active_preset_id;
         let decision = {
@@ -171,10 +198,28 @@ impl AutomationCoordinator {
     /// and immediately re-evaluates against the current WLAN state.
     pub async fn save_config(&self, config: AutomationConfig) -> Result<AutomationStatusSnapshot> {
         let normalized = normalize_and_validate_automation_config(config)?;
-        let outcome = self.probe_now().await;
+        let (mut probe_seq, mut outcome) = self.probe_now_sequenced().await;
         let mut state = self.state.lock().await;
         let saved = self.engine.save_automation_config(normalized).await?;
         let old_config = std::mem::replace(&mut state.config, saved);
+        if probe_seq < state.min_probe_seq {
+            if state.last_probe_seq >= state.min_probe_seq {
+                if let Some(newer) = state.last_probe.clone() {
+                    outcome = newer;
+                    probe_seq = state.last_probe_seq;
+                } else {
+                    let (fresh_seq, fresh_outcome) = self.probe_now_sequenced().await;
+                    probe_seq = fresh_seq;
+                    outcome = fresh_outcome;
+                }
+            } else {
+                let (fresh_seq, fresh_outcome) = self.probe_now_sequenced().await;
+                probe_seq = fresh_seq;
+                outcome = fresh_outcome;
+            }
+        }
+        state.min_probe_seq = state.min_probe_seq.max(probe_seq);
+        state.last_probe_seq = state.last_probe_seq.max(probe_seq);
         state.last_probe = Some(outcome.clone());
         let active_preset_id = self.engine.list_presets().active_preset_id;
         let decision = {
@@ -209,6 +254,8 @@ impl AutomationCoordinator {
             .switch_preset_for_caller(preset_id, caller_elevated, None)
             .await?;
         if result.committed {
+            let manual_seq = self.next_seq();
+            state.min_probe_seq = state.min_probe_seq.max(manual_seq);
             state.sm.notify_manual_preset_switch(result.active_preset_id);
             self.sync_summary(&state);
         }
@@ -217,8 +264,10 @@ impl AutomationCoordinator {
 
     /// Synchronizes coordinator state after an emergency unlock disabled `automation.json`.
     pub async fn sync_after_emergency_unlock(&self) {
-        let outcome = self.probe_now().await;
         let mut state = self.state.lock().await;
+        let (probe_seq, outcome) = self.probe_now_sequenced().await;
+        state.min_probe_seq = state.min_probe_seq.max(probe_seq);
+        state.last_probe_seq = probe_seq;
         if let Ok(cfg) = self.engine.load_automation_config() {
             state.config = cfg;
         } else {
@@ -235,20 +284,20 @@ impl AutomationCoordinator {
 
     /// Synchronizes coordinator state after a backup import replaced `automation.json`.
     pub async fn sync_after_backup_import(&self) {
-        let outcome = self.probe_now().await;
         let mut state = self.state.lock().await;
+        let (probe_seq, outcome) = self.probe_now_sequenced().await;
+        state.min_probe_seq = state.min_probe_seq.max(probe_seq);
         if let Ok(cfg) = self.engine.load_automation_config() {
-            let old_config = std::mem::replace(&mut state.config, cfg);
+            state.config = cfg;
+            // Reset the state machine so pre-backup match history, manual overrides, and
+            // deferred config re-evals cannot trigger spurious fallback on the restored config.
+            state.sm = AutomationStateMachine::new();
             state.last_probe = Some(outcome.clone());
+            state.last_probe_seq = probe_seq;
             let active_preset_id = self.engine.list_presets().active_preset_id;
             let decision = {
                 let s = &mut *state;
-                s.sm.on_config_updated_with_outcome(
-                    &old_config,
-                    &s.config,
-                    active_preset_id,
-                    &outcome,
-                )
+                s.sm.evaluate_outcome(&s.config, active_preset_id, &outcome)
             };
             self.apply_decision(&mut state, &decision).await;
             self.sync_summary(&state);
@@ -475,6 +524,281 @@ mod tests {
             assert_eq!(engine.get_status().await.active_preset_id, preset_c);
             assert!(coord.state.lock().await.sm.is_manual_override_active());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_after_backup_import_resets_stale_automation_match_history() {
+        let src_dir = std::env::temp_dir().join(format!(
+            "antlane-coord-backup-reset-src-{}",
+            Uuid::new_v4()
+        ));
+        let dst_dir = std::env::temp_dir().join(format!(
+            "antlane-coord-backup-reset-dst-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        // Source backup: active preset Protected (Block), automation matches only Home with SwitchToDefault.
+        let src_engine = Arc::new(AntlaneEngine::new_offline_for_test(src_dir.join("config.json")));
+        src_engine.set_mock_wfp_sync_error_for_test(None);
+        let protected_id = src_engine
+            .save_preset(
+                ConfigPresetInput {
+                    name: "Protected".into(),
+                    default_app_policy: antlane_common::DefaultAppPolicy::Block,
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+        assert!(
+            src_engine
+                .switch_preset_for_caller(protected_id, true, None)
+                .await
+                .unwrap()
+                .committed
+        );
+        src_engine
+            .save_automation_config(AutomationConfig {
+                enabled: true,
+                fallback: AutomationFallback::SwitchToDefault,
+                wifi_rules: vec![WifiAutomationRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    ssid: "Home".into(),
+                    target_preset_id: protected_id,
+                }],
+            })
+            .await
+            .unwrap();
+        let backup_json = src_engine
+            .export_backup(true, Some("BackupPass123!".into()), None, true)
+            .await
+            .unwrap();
+        drop(src_engine);
+
+        // Destination engine currently connected to Office matching an old rule.
+        let dst_engine = Arc::new(AntlaneEngine::new_offline_for_test(dst_dir.join("config.json")));
+        dst_engine.set_mock_wfp_sync_error_for_test(None);
+        let old_work_id = dst_engine
+            .save_preset(
+                ConfigPresetInput {
+                    name: "OldWork".into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+        let coord = AutomationCoordinator::new_with_probe(
+            Arc::clone(&dst_engine),
+            Arc::new(|| WlanProbeOutcome {
+                wlan_supported: true,
+                state: WlanProbeState::Connected {
+                    ssids: vec!["Office".into()],
+                },
+            }),
+        );
+        coord
+            .save_config(AutomationConfig {
+                enabled: true,
+                fallback: AutomationFallback::KeepCurrent,
+                wifi_rules: vec![WifiAutomationRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    ssid: "Office".into(),
+                    target_preset_id: old_work_id,
+                }],
+            })
+            .await
+            .unwrap();
+        assert_eq!(dst_engine.get_status().await.active_preset_id, old_work_id);
+
+        dst_engine
+            .import_backup(backup_json, Some("BackupPass123!".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            dst_engine.get_status().await.active_default_policy,
+            antlane_common::DefaultAppPolicy::Block
+        );
+
+        coord.sync_after_backup_import().await;
+        let final_status = dst_engine.get_status().await;
+        assert_ne!(final_status.active_preset_id, DEFAULT_PRESET_ID);
+        assert_eq!(final_status.active_preset_name, "Protected");
+        assert_eq!(
+            final_status.active_default_policy,
+            antlane_common::DefaultAppPolicy::Block
+        );
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[tokio::test]
+    async fn stale_out_of_order_wlan_probe_is_discarded_and_cannot_overwrite_manual_switch() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-coord-ooo-probe-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(dir.join("config.json")));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let preset_office = engine
+            .save_preset(
+                ConfigPresetInput {
+                    name: "Office".into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+        let preset_home = engine
+            .save_preset(
+                ConfigPresetInput {
+                    name: "Home".into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+        let preset_manual = engine
+            .save_preset(
+                ConfigPresetInput {
+                    name: "ManualC".into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .preset
+            .id;
+
+        let call_idx = Arc::new(AtomicUsize::new(0));
+        let (probe1_started_tx, probe1_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (probe1_release_tx, probe1_release_rx) = std::sync::mpsc::channel::<()>();
+        let p1_started = std::sync::Mutex::new(Some(probe1_started_tx));
+        let p1_release = std::sync::Mutex::new(Some(probe1_release_rx));
+        let call_idx_probe = Arc::clone(&call_idx);
+
+        let coord = Arc::new(AutomationCoordinator::new_with_probe(
+            Arc::clone(&engine),
+            Arc::new(move || {
+                let idx = call_idx_probe.fetch_add(1, Ordering::SeqCst);
+                match idx {
+                    0 => WlanProbeOutcome {
+                        wlan_supported: true,
+                        state: WlanProbeState::Disconnected,
+                    },
+                    1 => {
+                        if let Some(tx) = p1_started.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = p1_release.lock().unwrap().take() {
+                            let _ = rx.recv();
+                        }
+                        WlanProbeOutcome {
+                            wlan_supported: true,
+                            state: WlanProbeState::Connected {
+                                ssids: vec!["Office".into()],
+                            },
+                        }
+                    }
+                    2 => WlanProbeOutcome {
+                        wlan_supported: true,
+                        state: WlanProbeState::Connected {
+                            ssids: vec!["Home".into()],
+                        },
+                    },
+                    _ => WlanProbeOutcome {
+                        wlan_supported: true,
+                        state: WlanProbeState::Connected {
+                            ssids: vec!["Office".into()],
+                        },
+                    },
+                }
+            }),
+        ));
+
+        coord
+            .save_config(AutomationConfig {
+                enabled: true,
+                fallback: AutomationFallback::KeepCurrent,
+                wifi_rules: vec![
+                    WifiAutomationRule {
+                        id: Uuid::new_v4(),
+                        enabled: true,
+                        ssid: "Office".into(),
+                        target_preset_id: preset_office,
+                    },
+                    WifiAutomationRule {
+                        id: Uuid::new_v4(),
+                        enabled: true,
+                        ssid: "Home".into(),
+                        target_preset_id: preset_home,
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+
+        // Start Probe 1 (Office) and wait until it is blocked inside probe_fn after taking seq.
+        let coord_slow = Arc::clone(&coord);
+        let slow_task = tokio::spawn(async move { coord_slow.evaluate_current_wlan().await });
+        probe1_started_rx.await.unwrap();
+
+        // Newer Probe 2 (Home) completes and switches to Home, followed by manual switch to ManualC.
+        coord.evaluate_current_wlan().await;
+        assert_eq!(engine.get_status().await.active_preset_id, preset_home);
+        assert!(
+            coord
+                .manual_switch_preset_for_caller(preset_manual, true)
+                .await
+                .unwrap()
+                .committed
+        );
+        assert_eq!(engine.get_status().await.active_preset_id, preset_manual);
+        assert!(coord.is_manual_override_active().await);
+
+        // Release stale Probe 1 (Office): must be discarded without clearing manual override or switching.
+        probe1_release_tx.send(()).unwrap();
+        let _ = slow_task.await.unwrap();
+        assert_eq!(engine.get_status().await.active_preset_id, preset_manual);
+        assert!(coord.is_manual_override_active().await);
+
+        // A genuinely newer Probe 3 (Office) after manual switch is still honored on SSID edge.
+        coord.evaluate_current_wlan().await;
+        assert_eq!(engine.get_status().await.active_preset_id, preset_office);
+        assert!(!coord.is_manual_override_active().await);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

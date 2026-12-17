@@ -185,6 +185,7 @@ pub struct AutomationStateMachine {
     last_matched_rule_id: Option<Uuid>,
     manual_override_active: bool,
     pending_config_reeval_baseline: Option<AutomationConfig>,
+    pending_manual_override_clear: bool,
     runtime_status: AutomationRuntimeStatus,
     last_triggered_rule_label: Option<String>,
     last_error_from_switch: bool,
@@ -241,6 +242,7 @@ impl AutomationStateMachine {
     pub fn notify_manual_preset_switch(&mut self, _active_preset_id: Uuid) {
         self.manual_override_active = true;
         self.pending_config_reeval_baseline = None;
+        self.pending_manual_override_clear = false;
     }
 
     pub fn evaluate(
@@ -298,6 +300,7 @@ impl AutomationStateMachine {
     ) -> AutomationDecision {
         self.manual_override_active = false;
         self.pending_config_reeval_baseline = None;
+        self.pending_manual_override_clear = false;
         self.last_evaluated_ssids = None;
         let outcome = WlanProbeOutcome {
             wlan_supported: infer_wlan_supported(probe),
@@ -330,12 +333,35 @@ impl AutomationStateMachine {
         probe: &WlanProbeOutcome,
     ) -> AutomationDecision {
         if matches!(probe.state, WlanProbeState::Unavailable { .. }) {
+            if !new_config.enabled {
+                self.manual_override_active = false;
+                self.last_evaluated_ssids = None;
+                self.last_matched_rule_id = None;
+                self.runtime_status.last_matched_rule_id = None;
+                self.last_triggered_rule_label = None;
+                self.pending_config_reeval_baseline = None;
+                self.pending_manual_override_clear = false;
+                return self.evaluate_outcome_inner(new_config, active_preset_id, probe, true);
+            }
+            if !old_config.enabled {
+                self.pending_manual_override_clear = true;
+            }
             self.pending_config_reeval_baseline
                 .get_or_insert_with(|| old_config.clone());
             return self.evaluate_outcome_inner(new_config, active_preset_id, probe, true);
         }
-        self.pending_config_reeval_baseline = None;
-        if should_clear_manual_override_on_config_update(old_config, new_config, &probe.state) {
+        let force_clear_override = std::mem::take(&mut self.pending_manual_override_clear);
+        let effective_baseline = self
+            .pending_config_reeval_baseline
+            .take()
+            .unwrap_or_else(|| old_config.clone());
+        if force_clear_override
+            || should_clear_manual_override_on_config_update(
+                &effective_baseline,
+                new_config,
+                &probe.state,
+            )
+        {
             self.manual_override_active = false;
         }
         self.evaluate_outcome_inner(new_config, active_preset_id, probe, true)
@@ -406,7 +432,16 @@ impl AutomationStateMachine {
                 self.runtime_status.current_ssid = None;
                 self.runtime_status.last_error = Some(reason.clone());
                 self.last_error_from_switch = false;
-                // Preserve last_evaluated_ssids, last_matched_rule_id, and manual_override_active.
+                if !config.enabled {
+                    self.last_evaluated_ssids = None;
+                    self.last_matched_rule_id = None;
+                    self.manual_override_active = false;
+                    self.pending_config_reeval_baseline = None;
+                    self.pending_manual_override_clear = false;
+                    self.runtime_status.last_matched_rule_id = None;
+                    self.last_triggered_rule_label = None;
+                }
+                // Preserve last_evaluated_ssids, last_matched_rule_id, and manual_override_active while enabled.
                 return AutomationDecision::Noop;
             }
             WlanProbeState::Connected { ssids } => {
@@ -434,6 +469,7 @@ impl AutomationStateMachine {
             self.last_matched_rule_id = None;
             self.manual_override_active = false;
             self.pending_config_reeval_baseline = None;
+            self.pending_manual_override_clear = false;
             self.runtime_status.last_matched_rule_id = None;
             self.last_triggered_rule_label = None;
             return AutomationDecision::Noop;
@@ -444,6 +480,10 @@ impl AutomationStateMachine {
             self.manual_override_active = false;
         }
         let mut effective_force_re_eval = force_re_eval;
+        if std::mem::take(&mut self.pending_manual_override_clear) {
+            effective_force_re_eval = true;
+            self.manual_override_active = false;
+        }
         if let Some(baseline_config) = self.pending_config_reeval_baseline.take() {
             effective_force_re_eval = true;
             if should_clear_manual_override_on_config_update(&baseline_config, config, &probe.state) {
@@ -1179,5 +1219,109 @@ mod tests {
 
         let _ = sm2.on_config_updated(&cfg_keep, &cfg_fallback_default, other_preset, &cafe);
         assert!(!sm2.is_manual_override_active());
+    }
+
+    #[test]
+    fn unavailable_multiple_edits_and_disable_enable_preserve_reeval_baseline_on_recovery() {
+        let preset_a = Uuid::new_v4();
+        let preset_b = Uuid::new_v4();
+        let preset_c = Uuid::new_v4();
+        let office = WlanProbeState::Connected {
+            ssids: vec!["Office".into()],
+        };
+        let unavailable = WlanProbeState::Unavailable {
+            reason: "WLAN unavailable".into(),
+        };
+
+        let mut office_rule = make_rule("Office", preset_a);
+        let cfg_a = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::KeepCurrent,
+            wifi_rules: vec![office_rule.clone()],
+        };
+        office_rule.target_preset_id = preset_b;
+        let cfg_b = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::KeepCurrent,
+            wifi_rules: vec![office_rule.clone()],
+        };
+        let cfg_b_fallback = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::SwitchToDefault,
+            wifi_rules: vec![office_rule],
+        };
+
+        // 1) Manual override -> Unavailable -> target A->B -> recover via on_config_updated editing only fallback.
+        let mut sm1 = AutomationStateMachine::new();
+        let d1 = sm1.evaluate(&cfg_a, DEFAULT_PRESET_ID, &office);
+        sm1.record_switch_success(&d1, &cfg_a, 100);
+        sm1.notify_manual_preset_switch(preset_c);
+        assert!(sm1.is_manual_override_active());
+        assert_eq!(sm1.evaluate(&cfg_a, preset_c, &unavailable), AutomationDecision::Noop);
+        assert_eq!(
+            sm1.on_config_updated(&cfg_a, &cfg_b, preset_c, &unavailable),
+            AutomationDecision::Noop
+        );
+        assert_eq!(
+            sm1.on_config_updated(&cfg_b, &cfg_b_fallback, preset_c, &office),
+            AutomationDecision::SwitchPreset {
+                preset_id: preset_b,
+                matched_rule_id: Some(cfg_b_fallback.wifi_rules[0].id),
+            }
+        );
+        assert!(!sm1.is_manual_override_active());
+
+        // 2) Manual override -> Unavailable -> unrelated rule edit -> recover via on_config_updated editing only fallback preserves override.
+        let mut sm2 = AutomationStateMachine::new();
+        let d2 = sm2.evaluate(&cfg_a, DEFAULT_PRESET_ID, &office);
+        sm2.record_switch_success(&d2, &cfg_a, 100);
+        sm2.notify_manual_preset_switch(preset_c);
+        assert_eq!(sm2.evaluate(&cfg_a, preset_c, &unavailable), AutomationDecision::Noop);
+        let cfg_unrelated = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::KeepCurrent,
+            wifi_rules: vec![cfg_a.wifi_rules[0].clone(), make_rule("Home", preset_b)],
+        };
+        let cfg_unrelated_fallback = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::SwitchToDefault,
+            wifi_rules: cfg_unrelated.wifi_rules.clone(),
+        };
+        assert_eq!(
+            sm2.on_config_updated(&cfg_a, &cfg_unrelated, preset_c, &unavailable),
+            AutomationDecision::Noop
+        );
+        assert_eq!(
+            sm2.on_config_updated(&cfg_unrelated, &cfg_unrelated_fallback, preset_c, &office),
+            AutomationDecision::Noop
+        );
+        assert!(sm2.is_manual_override_active());
+
+        // 3) Manual override -> Unavailable -> disable then re-enable while Unavailable -> recovery clears override and switches.
+        let mut sm3 = AutomationStateMachine::new();
+        let d3 = sm3.evaluate(&cfg_a, DEFAULT_PRESET_ID, &office);
+        sm3.record_switch_success(&d3, &cfg_a, 100);
+        sm3.notify_manual_preset_switch(preset_c);
+        assert_eq!(sm3.evaluate(&cfg_a, preset_c, &unavailable), AutomationDecision::Noop);
+        let cfg_disabled = AutomationConfig {
+            enabled: false,
+            ..cfg_a.clone()
+        };
+        assert_eq!(
+            sm3.on_config_updated(&cfg_a, &cfg_disabled, preset_c, &unavailable),
+            AutomationDecision::Noop
+        );
+        assert_eq!(
+            sm3.on_config_updated(&cfg_disabled, &cfg_a, preset_c, &unavailable),
+            AutomationDecision::Noop
+        );
+        assert_eq!(
+            sm3.evaluate(&cfg_a, preset_c, &office),
+            AutomationDecision::SwitchPreset {
+                preset_id: preset_a,
+                matched_rule_id: Some(cfg_a.wifi_rules[0].id),
+            }
+        );
+        assert!(!sm3.is_manual_override_active());
     }
 }
