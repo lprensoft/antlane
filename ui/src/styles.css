@@ -588,6 +588,10 @@ textarea,
   margin-bottom: 20px;
 }
 
+.page-header:has(+ .subtab-row) {
+  margin-bottom: 14px;
+}
+
 .page-title {
   margin: 0;
   font-size: 21px;
