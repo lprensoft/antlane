@@ -467,6 +467,48 @@ pub fn build_backup_json(
     )
 }
 
+fn validate_and_normalize_backup_automation_config(
+    auto: &mut AutomationConfig,
+    valid_preset_ids: Option<&HashSet<Uuid>>,
+) -> Result<()> {
+    if auto.wifi_rules.len() > crate::automation::MAX_WIFI_AUTOMATION_RULES {
+        bail!(
+            "Wi-Fi 自动化规则数量超过上限（{}）",
+            crate::automation::MAX_WIFI_AUTOMATION_RULES
+        );
+    }
+    let mut seen_rule_ids = HashSet::with_capacity(auto.wifi_rules.len());
+    for rule in &mut auto.wifi_rules {
+        if !seen_rule_ids.insert(rule.id) {
+            bail!("Wi-Fi 自动化规则存在重复 ID：{}", rule.id);
+        }
+        if rule.ssid.chars().any(|c| c.is_control()) {
+            bail!("Wi-Fi 自动化规则 SSID 包含非法控制字符");
+        }
+        rule.ssid = rule.ssid.trim().to_string();
+        if rule.ssid.is_empty() {
+            bail!("Wi-Fi 自动化规则存在空 SSID（ID: {}）", rule.id);
+        }
+        if rule.ssid.chars().count() > crate::automation::MAX_SSID_CHARS {
+            bail!(
+                "Wi-Fi 自动化规则「{}」SSID 长度超过 {} 字符限制",
+                rule.ssid,
+                crate::automation::MAX_SSID_CHARS
+            );
+        }
+        if let Some(valid_ids) = valid_preset_ids {
+            if !valid_ids.contains(&rule.target_preset_id) {
+                bail!(
+                    "Wi-Fi 自动化规则「{}」引用了不存在的预设（{}）",
+                    rule.ssid,
+                    rule.target_preset_id
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Builds a v3 single-file JSON configuration backup including presets and Wi-Fi automation config.
 #[allow(clippy::too_many_arguments)]
 pub fn build_backup_json_v3(
@@ -577,7 +619,7 @@ pub fn build_backup_json_v3(
         strip_pending_selection_auth_in_registry(&mut clean);
         clean
     });
-    let clean_automation = automation_snapshot.map(|auto| {
+    let mut clean_automation = automation_snapshot.map(|auto| {
         if encrypted {
             auto.clone()
         } else {
@@ -621,19 +663,12 @@ pub fn build_backup_json_v3(
                     }
                 }
             }
-            if let Some(ref auto) = clean_automation {
-                let valid_preset_ids: HashSet<Uuid> =
-                    reg.presets.iter().map(|p| p.id).collect();
-                for rule in &auto.wifi_rules {
-                    if !valid_preset_ids.contains(&rule.target_preset_id) {
-                        bail!(
-                            "Wi-Fi 自动化规则「{}」引用的配置方案（{}）不存在，无法导出完整加密备份；请先修复或删除该自动化规则后再重试",
-                            rule.ssid,
-                            rule.target_preset_id
-                        );
-                    }
-                }
-            }
+        }
+        if let Some(ref mut auto) = clean_automation {
+            let valid_preset_ids: Option<HashSet<Uuid>> = clean_presets
+                .as_ref()
+                .map(|reg| reg.presets.iter().map(|p| p.id).collect());
+            validate_and_normalize_backup_automation_config(auto, valid_preset_ids.as_ref())?;
         }
     }
 
@@ -2476,26 +2511,7 @@ pub fn prepare_backup_import(
             });
         } else {
             let valid_preset_ids: HashSet<Uuid> = presets.presets.iter().map(|p| p.id).collect();
-            let mut seen_rule_ids = HashSet::new();
-            for rule in &mut auto.wifi_rules {
-                if !seen_rule_ids.insert(rule.id) {
-                    bail!("Wi-Fi 自动化规则存在重复 ID：{}", rule.id);
-                }
-                if rule.ssid.chars().any(|c| c.is_control()) {
-                    bail!("Wi-Fi 自动化规则 SSID 包含非法控制字符");
-                }
-                rule.ssid = rule.ssid.trim().to_string();
-                if rule.ssid.is_empty() {
-                    bail!("Wi-Fi 自动化规则存在空 SSID（ID: {}）", rule.id);
-                }
-                if !valid_preset_ids.contains(&rule.target_preset_id) {
-                    bail!(
-                        "Wi-Fi 自动化规则「{}」引用了不存在的预设（{}）",
-                        rule.ssid,
-                        rule.target_preset_id
-                    );
-                }
-            }
+            validate_and_normalize_backup_automation_config(&mut auto, Some(&valid_preset_ids))?;
         }
         auto
     } else {
@@ -4439,5 +4455,194 @@ mod tests {
         )
         .unwrap();
         prepare_backup_import(&ok_json, Some("SecretPass123!"), 19081, &[], None).unwrap();
+    }
+
+    #[test]
+    fn encrypted_v3_export_and_import_share_automation_validation_and_normalization() {
+        let (app, mihomo, snap, prefs) = sample_configs();
+        let valid_pid = snap.0.active_profile_id.unwrap();
+        let presets = PresetRegistry {
+            active_preset_id: DEFAULT_PRESET_ID,
+            revision: 1,
+            presets: vec![ConfigPreset {
+                id: DEFAULT_PRESET_ID,
+                name: "Default".to_string(),
+                default_app_policy: DefaultAppPolicy::Direct,
+                rules: Vec::new(),
+                active_profile_id: Some(valid_pid),
+                active_routing_template_id: None,
+                mihomo_mode: MihomoMode::Rule,
+                group_selections: HashMap::new(),
+                group_selections_state: GroupSelectionsState::FreshBlank,
+                allow_standard_user_switch: false,
+                pending_selection_caller_elevated: None,
+                pending_unverified_groups: Vec::new(),
+                created_at_ms: 10,
+                updated_at_ms: 10,
+            }],
+        };
+
+        // 1) Duplicate rule ID must be rejected on encrypted export.
+        let dup_id = Uuid::new_v4();
+        let dup_auto = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::KeepCurrent,
+            wifi_rules: vec![
+                antlane_common::WifiAutomationRule {
+                    id: dup_id,
+                    enabled: true,
+                    ssid: "Office-5G".to_string(),
+                    target_preset_id: DEFAULT_PRESET_ID,
+                },
+                antlane_common::WifiAutomationRule {
+                    id: dup_id,
+                    enabled: true,
+                    ssid: "Home-5G".to_string(),
+                    target_preset_id: DEFAULT_PRESET_ID,
+                },
+            ],
+        };
+        let err_dup = build_backup_json_v3(
+            &app,
+            &mihomo,
+            Some(snap.clone()),
+            Some((RoutingTemplateRegistry::default(), HashMap::new())),
+            Some(&presets),
+            Some(&dup_auto),
+            Some(prefs.clone()),
+            true,
+            Some("SecretPass123!"),
+        )
+        .expect_err("encrypted export must reject duplicate Wi-Fi rule IDs");
+        assert!(err_dup.to_string().contains("重复 ID"), "err={err_dup}");
+
+        // 2) Whitespace-only SSID must be rejected on encrypted export.
+        let blank_ssid_auto = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::KeepCurrent,
+            wifi_rules: vec![antlane_common::WifiAutomationRule {
+                id: Uuid::new_v4(),
+                enabled: true,
+                ssid: "   ".to_string(),
+                target_preset_id: DEFAULT_PRESET_ID,
+            }],
+        };
+        let err_blank = build_backup_json_v3(
+            &app,
+            &mihomo,
+            Some(snap.clone()),
+            Some((RoutingTemplateRegistry::default(), HashMap::new())),
+            Some(&presets),
+            Some(&blank_ssid_auto),
+            Some(prefs.clone()),
+            true,
+            Some("SecretPass123!"),
+        )
+        .expect_err("encrypted export must reject whitespace-only SSID");
+        assert!(err_blank.to_string().contains("空 SSID"), "err={err_blank}");
+
+        // 3) Control characters in SSID must be rejected on encrypted export.
+        let ctrl_ssid_auto = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::KeepCurrent,
+            wifi_rules: vec![antlane_common::WifiAutomationRule {
+                id: Uuid::new_v4(),
+                enabled: true,
+                ssid: "Office\n5G".to_string(),
+                target_preset_id: DEFAULT_PRESET_ID,
+            }],
+        };
+        let err_ctrl = build_backup_json_v3(
+            &app,
+            &mihomo,
+            Some(snap.clone()),
+            Some((RoutingTemplateRegistry::default(), HashMap::new())),
+            Some(&presets),
+            Some(&ctrl_ssid_auto),
+            Some(prefs.clone()),
+            true,
+            Some("SecretPass123!"),
+        )
+        .expect_err("encrypted export must reject SSID control characters");
+        assert!(err_ctrl.to_string().contains("控制字符"), "err={err_ctrl}");
+
+        // 4) Oversized SSID (> MAX_SSID_CHARS) must be rejected.
+        let long_ssid_auto = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::KeepCurrent,
+            wifi_rules: vec![antlane_common::WifiAutomationRule {
+                id: Uuid::new_v4(),
+                enabled: true,
+                ssid: "A".repeat(crate::automation::MAX_SSID_CHARS + 1),
+                target_preset_id: DEFAULT_PRESET_ID,
+            }],
+        };
+        let err_long = build_backup_json_v3(
+            &app,
+            &mihomo,
+            Some(snap.clone()),
+            Some((RoutingTemplateRegistry::default(), HashMap::new())),
+            Some(&presets),
+            Some(&long_ssid_auto),
+            Some(prefs.clone()),
+            true,
+            Some("SecretPass123!"),
+        )
+        .expect_err("encrypted export must reject oversized SSID");
+        assert!(err_long.to_string().contains("长度超过"), "err={err_long}");
+
+        // 5) Excessive Wi-Fi rules (> MAX_WIFI_AUTOMATION_RULES) must be rejected.
+        let too_many_auto = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::KeepCurrent,
+            wifi_rules: (0..=crate::automation::MAX_WIFI_AUTOMATION_RULES)
+                .map(|idx| antlane_common::WifiAutomationRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    ssid: format!("SSID-{idx}"),
+                    target_preset_id: DEFAULT_PRESET_ID,
+                })
+                .collect(),
+        };
+        let err_many = build_backup_json_v3(
+            &app,
+            &mihomo,
+            Some(snap.clone()),
+            Some((RoutingTemplateRegistry::default(), HashMap::new())),
+            Some(&presets),
+            Some(&too_many_auto),
+            Some(prefs.clone()),
+            true,
+            Some("SecretPass123!"),
+        )
+        .expect_err("encrypted export must reject > MAX_WIFI_AUTOMATION_RULES");
+        assert!(err_many.to_string().contains("超过上限"), "err={err_many}");
+
+        // 6) Valid SSID with surrounding spaces is trimmed identically on export and roundtrips cleanly.
+        let padded_auto = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::SwitchToDefault,
+            wifi_rules: vec![antlane_common::WifiAutomationRule {
+                id: Uuid::new_v4(),
+                enabled: true,
+                ssid: "  Office-5G  ".to_string(),
+                target_preset_id: DEFAULT_PRESET_ID,
+            }],
+        };
+        let json = build_backup_json_v3(
+            &app,
+            &mihomo,
+            Some(snap),
+            Some((RoutingTemplateRegistry::default(), HashMap::new())),
+            Some(&presets),
+            Some(&padded_auto),
+            Some(prefs),
+            true,
+            Some("SecretPass123!"),
+        )
+        .unwrap();
+        let prepared =
+            prepare_backup_import(&json, Some("SecretPass123!"), 19081, &[], None).unwrap();
+        assert_eq!(prepared.automation.wifi_rules[0].ssid, "Office-5G");
     }
 }
