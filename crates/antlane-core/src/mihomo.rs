@@ -25257,7 +25257,11 @@ impl MihomoManager {
                     let prev_live_selections = self.group_selections.read().unwrap().clone();
                     let mut live_selections = prev_live_selections.clone();
                     sync_live_selections_from_snapshot(&mut live_selections, &outcome.snapshot);
-                    if live_selections != prev_live_selections {
+                    let policy_active = cfg.dns.scope != DnsProxyScope::Off
+                        || !self.kill_switch_rules.read().unwrap().is_empty();
+                    if live_selections != prev_live_selections
+                        || (policy_active && (!outcome.confirmed.is_empty() || full_restore))
+                    {
                         state.needs_policy_alignment = true;
                     }
                     *self.group_selections.write().unwrap() = live_selections;
@@ -65496,6 +65500,306 @@ rules:
             mgr.dns_alignment_pending.load(Ordering::Acquire),
             "incomplete provider enrichment during KS-only rollback must mark dns_alignment_pending"
         );
+
+        drop(life);
+        mgr.detach_mock_runtime_for_test().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deferred_restore_revalidates_expired_provider_node_types_when_snapshot_unchanged() {
+        use std::sync::atomic::{AtomicU8, AtomicUsize};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_deferred_prov_ttl_unchanged_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        let yaml = r#"
+proxies:
+  - name: FallbackDirect
+    type: ss
+    server: 198.51.100.1
+    port: 443
+proxy-providers:
+  sub1:
+    type: file
+    path: ./sub1.yaml
+proxy-groups:
+  - name: Proxy
+    type: select
+    use:
+      - sub1
+rules:
+  - MATCH,Proxy
+"#;
+        let pid = Uuid::new_v4();
+        write_profile_yaml(&mgr.home_dir, pid, yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: pid,
+                name: "ProvProfile".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            reg.active_profile_id = Some(pid);
+        }
+
+        // mode 0 => Direct, mode 1 => HTTP 500
+        let provider_type_mode = Arc::new(AtomicU8::new(0));
+        let provider_query_count = Arc::new(AtomicUsize::new(0));
+        let put_configs_count = Arc::new(AtomicUsize::new(0));
+        let mode_srv = Arc::clone(&provider_type_mode);
+        let qcount_srv = Arc::clone(&provider_query_count);
+        let put_cfg_srv = Arc::clone(&put_configs_count);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode = Arc::clone(&mode_srv);
+                let qcount = Arc::clone(&qcount_srv);
+                let put_cfg = Arc::clone(&put_cfg_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    if method == "GET" && path == "/proxies" {
+                        let body = r#"{"proxies":{"GLOBAL":{"type":"Selector","now":"Proxy","all":["Proxy"]},"Proxy":{"type":"Selector","now":"ProvNode","all":["ProvNode"]}}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if method == "GET" && path == "/providers/proxies" {
+                        let body = r#"{"providers":{"sub1":{"proxies":[{"name":"ProvNode","dialer-proxy":""}]}}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if method == "GET" && path == "/providers/proxies/sub1/ProvNode" {
+                        qcount.fetch_add(1, Ordering::SeqCst);
+                        if mode.load(Ordering::SeqCst) == 0 {
+                            let body = r#"{"name":"ProvNode","provider-name":"sub1","type":"Direct"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        } else {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail")
+                                .await;
+                        }
+                    } else if method == "PUT" || method == "DELETE" {
+                        if method == "PUT" && path.starts_with("/configs") {
+                            put_cfg.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mock_bin = dir.join("mock_mihomo.exe");
+        fs::write(&mock_bin, b"dummy").unwrap();
+        mgr.attach_mock_runtime_for_test(&mock_bin, port, pid).await;
+        mgr.set_test_custom_binary_path(Some(mock_bin.to_string_lossy().to_string()));
+        mgr.set_skip_binary_validation_for_test(true);
+
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some("Proxy".into()),
+            allow_quic: false,
+        }];
+        *mgr.kill_switch_rules.write().unwrap() = ks_rules;
+
+        let base_cfg = {
+            let mut mcfg = mgr.config();
+            mcfg.mode = MihomoMode::Rule;
+            mcfg.dns.scope = DnsProxyScope::Off;
+            mcfg.active_profile_id = Some(pid);
+            mgr.set_test_config(mcfg.clone());
+            mcfg
+        };
+        mgr.mark_current_profile_applied_for_test();
+
+        let stale_live = LiveProxySelections::from_selected(HashMap::from([
+            ("GLOBAL".to_string(), "Proxy".to_string()),
+            ("Proxy".to_string(), "ProvNode".to_string()),
+        ]))
+        .with_provider_node_types(HashMap::from([(
+            "sub1".to_string(),
+            HashMap::from([("ProvNode".to_string(), Some("Socks5".to_string()))]),
+        )]));
+        let stale_sig = mgr
+            .evaluate_strict_state_for_live(&base_cfg, &stale_live)
+            .unwrap()
+            .strict_yaml_signature;
+
+        let make_preset = || ConfigPreset {
+            id: Uuid::new_v4(),
+            name: "DeferredUnchangedSnapProvTTL".into(),
+            default_app_policy: antlane_common::DefaultAppPolicy::Direct,
+            rules: Vec::new(),
+            active_profile_id: Some(pid),
+            active_routing_template_id: None,
+            mihomo_mode: MihomoMode::Rule,
+            group_selections: HashMap::from([
+                ("GLOBAL".to_string(), "Proxy".to_string()),
+                ("Proxy".to_string(), "ProvNode".to_string()),
+            ]),
+            group_selections_state: GroupSelectionsState::Snapshot,
+            allow_standard_user_switch: true,
+            pending_selection_caller_elevated: Some(true),
+            pending_unverified_groups: vec!["Proxy".to_string()],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        let reset_state = |cache_age_secs: Option<u64>| {
+            *mgr.group_selections.write().unwrap() = stale_live.clone();
+            {
+                let mut cache = mgr.provider_node_type_cache.write().unwrap();
+                cache.clear();
+                if let Some(age) = cache_age_secs {
+                    if let Some(ts) = Instant::now().checked_sub(Duration::from_secs(age)) {
+                        cache.insert(
+                            (Some(pid), "sub1".to_string(), "ProvNode".to_string()),
+                            (Some("Socks5".to_string()), ts),
+                        );
+                    }
+                }
+            }
+            *mgr.last_strict_yaml_signature.write().unwrap() = Some(stale_sig);
+            *mgr.published_direct_blocked_rules.write().unwrap() = Vec::new();
+            mgr.clear_pending_deferred_post_apply();
+            mgr.set_dns_alignment_pending_for_test(false);
+            provider_query_count.store(0, Ordering::SeqCst);
+            put_configs_count.store(0, Ordering::SeqCst);
+        };
+
+        let life = mgr.lock_lifecycle().await;
+
+        // Subcase A: snapshot unchanged (Proxy already ProvNode), cache hard-expired (>90s), server reports Direct -> must re-query and block 1 rule
+        provider_type_mode.store(0, Ordering::SeqCst);
+        reset_state(Some(120));
+        let mut preset_a = make_preset();
+        let out_a = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset_a,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!out_a.post_apply_failed);
+        assert!(
+            provider_query_count.load(Ordering::SeqCst) > 0,
+            "unchanged /proxies snapshot must still revalidate expired provider node types"
+        );
+        assert!(preset_a.pending_unverified_groups.is_empty());
+        assert_eq!(mgr.pending_deferred_post_apply_for_test(), None);
+        assert_eq!(mgr.runtime_direct_blocked_rules().len(), 1);
+        assert_eq!(
+            mgr.group_selections
+                .read()
+                .unwrap()
+                .provider_node_types
+                .get("sub1")
+                .and_then(|m| m.get("ProvNode"))
+                .cloned(),
+            Some(Some("Direct".to_string()))
+        );
+        assert!(!mgr.dns_alignment_pending.load(Ordering::Acquire));
+
+        // Subcase B: snapshot unchanged, cache hard-expired (>90s), server HTTP 500 -> fail closed (1 blocked rule) + dns_alignment_pending = true
+        provider_type_mode.store(1, Ordering::SeqCst);
+        reset_state(Some(120));
+        let mut preset_b = make_preset();
+        let out_b = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset_b,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!out_b.post_apply_failed);
+        assert!(provider_query_count.load(Ordering::SeqCst) > 0);
+        assert!(preset_b.pending_unverified_groups.is_empty());
+        assert_eq!(mgr.runtime_direct_blocked_rules().len(), 1);
+        assert!(
+            mgr.group_selections
+                .read()
+                .unwrap()
+                .provider_node_types
+                .get("sub1")
+                .and_then(|m| m.get("ProvNode"))
+                .is_none()
+        );
+        assert!(mgr.dns_alignment_pending.load(Ordering::Acquire));
+
+        // Subcase C: snapshot unchanged, cache fresh (<25s) -> avoids re-querying controller and avoids reload
+        provider_type_mode.store(0, Ordering::SeqCst);
+        reset_state(Some(0));
+        let mut preset_c = make_preset();
+        let out_c = mgr
+            .verify_and_apply_pending_selections_locked(
+                &life,
+                &mut preset_c,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!out_c.post_apply_failed);
+        assert_eq!(provider_query_count.load(Ordering::SeqCst), 0);
+        assert_eq!(put_configs_count.load(Ordering::SeqCst), 0);
+        assert!(preset_c.pending_unverified_groups.is_empty());
+        assert!(mgr.runtime_direct_blocked_rules().is_empty());
+        assert!(!mgr.dns_alignment_pending.load(Ordering::Acquire));
 
         drop(life);
         mgr.detach_mock_runtime_for_test().await;
