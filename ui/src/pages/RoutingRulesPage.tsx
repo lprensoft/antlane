@@ -93,6 +93,7 @@ interface RoutingRulesPageProps {
   onTemplatesChanged: () => Promise<void>;
   onGoProfiles: () => void;
   onError: (msg: string | null) => void;
+  onScrollContainerChange?: (el: HTMLElement | null) => void;
 }
 
 interface IndexedRuleRow {
@@ -289,9 +290,18 @@ export function RoutingRulesPage({
   onTemplatesChanged,
   onGoProfiles,
   onError,
+  onScrollContainerChange,
 }: RoutingRulesPageProps) {
   const copiedTimerRef = useRef<number | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const setViewportEl = useCallback(
+    (el: HTMLDivElement | null) => {
+      viewportRef.current = el;
+      onScrollContainerChange?.(el);
+    },
+    [onScrollContainerChange],
+  );
+  const filterResetReadyRef = useRef(false);
   const customRulesTokenRef = useRef<PresetConcurrencyToken | undefined>(undefined);
 
   // Active rules viewer state
@@ -653,6 +663,10 @@ export function RoutingRulesPage({
 
   // Reset scroll to top when filter criteria change
   useEffect(() => {
+    if (!filterResetReadyRef.current) {
+      filterResetReadyRef.current = true;
+      return;
+    }
     if (viewportRef.current) {
       viewportRef.current.scrollTop = 0;
     }
@@ -1238,7 +1252,7 @@ export function RoutingRulesPage({
                 </div>
                 <div
                   className="routing-viewport"
-                  ref={viewportRef}
+                  ref={setViewportEl}
                   onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
                 >
                   {filteredRows.length === 0 ? (

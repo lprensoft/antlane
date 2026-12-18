@@ -10,6 +10,7 @@ mod single_instance;
 mod tray;
 mod ui_prefs;
 mod updater;
+mod view_state;
 
 use antlane_common::{
     custom_proxy_mihomo_name, AiServiceProbeResult, AppConfig, AppRule, AutomationConfig,
@@ -28,6 +29,7 @@ use serde::Serialize;
 use service_bootstrap::{
     BackendStartupStatus, ElevatedServiceAction, ServiceBootstrapState, WindowsServiceState,
 };
+use view_state::RelaunchViewState;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -150,19 +152,44 @@ async fn get_minimal_status(app: tauri::AppHandle) -> Result<MinimalEngineStatus
     }
 }
 
-#[tauri::command]
-async fn relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
-    let locale = app.state::<tray::AppLifecycleState>().locale();
-    tokio::task::spawn_blocking(move || service_bootstrap::relaunch_gui_as_admin(&app, locale))
-        .await
-        .map_err(map_err)?
+fn resolve_relaunch_view_state(
+    app: &tauri::AppHandle,
+    view_state: Option<RelaunchViewState>,
+) -> Option<RelaunchViewState> {
+    view_state
+        .and_then(RelaunchViewState::sanitize)
+        .or_else(|| {
+            if app.get_webview_window("main").is_some() {
+                app.state::<tray::AppLifecycleState>().active_view_state()
+            } else {
+                None
+            }
+        })
 }
 
 #[tauri::command]
-async fn relaunch_as_standard_user(app: tauri::AppHandle) -> Result<(), String> {
+async fn relaunch_as_admin(
+    app: tauri::AppHandle,
+    view_state: Option<RelaunchViewState>,
+) -> Result<(), String> {
     let locale = app.state::<tray::AppLifecycleState>().locale();
+    let resolved_view = resolve_relaunch_view_state(&app, view_state);
     tokio::task::spawn_blocking(move || {
-        service_bootstrap::relaunch_gui_as_standard_user(&app, locale)
+        service_bootstrap::relaunch_gui_as_admin(&app, locale, resolved_view)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+async fn relaunch_as_standard_user(
+    app: tauri::AppHandle,
+    view_state: Option<RelaunchViewState>,
+) -> Result<(), String> {
+    let locale = app.state::<tray::AppLifecycleState>().locale();
+    let resolved_view = resolve_relaunch_view_state(&app, view_state);
+    tokio::task::spawn_blocking(move || {
+        service_bootstrap::relaunch_gui_as_standard_user(&app, locale, resolved_view)
     })
     .await
     .map_err(map_err)?
@@ -2013,7 +2040,13 @@ fn set_window_theme(app: tauri::AppHandle, mode: String) -> Result<String, Strin
 }
 
 #[tauri::command]
-fn take_pending_navigation(app: tauri::AppHandle) -> Option<String> {
+fn set_active_view_state(app: tauri::AppHandle, view_state: RelaunchViewState) {
+    app.state::<tray::AppLifecycleState>()
+        .set_active_view_state(view_state);
+}
+
+#[tauri::command]
+fn take_pending_navigation(app: tauri::AppHandle) -> Option<RelaunchViewState> {
     app.state::<tray::AppLifecycleState>()
         .claim_nav_listener_and_take_pending()
 }
@@ -2382,6 +2415,11 @@ pub fn run() {
     sanitize_webview_env();
 
     let takeover = std::env::args().any(|a| a == "--takeover-instance");
+    let initial_view_state = if takeover {
+        view_state::parse_restore_view_from_args(std::env::args())
+    } else {
+        None
+    };
     let Some(instance_guard) = (if takeover {
         single_instance::SingleInstanceGuard::try_acquire_with_takeover(
             std::time::Duration::from_secs(5),
@@ -2404,10 +2442,16 @@ pub fn run() {
         .manage(ServiceBootstrapState::new())
         .manage(updater::UpdaterState::new())
         .manage(ProfilesRefreshState::new())
-        .setup(|app| {
+        .setup(move |app| {
             let prefs = ui_prefs::load_prefs(app.handle());
             app.state::<tray::AppLifecycleState>()
                 .init_from_prefs(&prefs);
+            if !autostart::is_launched_with_autostart() {
+                if let Some(view) = initial_view_state {
+                    app.state::<tray::AppLifecycleState>()
+                        .set_pending_view_state(view);
+                }
+            }
             tray::setup_tray(app)?;
             if !autostart::is_launched_with_autostart() {
                 if let Err(err) = tray::create_main_window_now(app.handle()) {
@@ -2543,6 +2587,7 @@ pub fn run() {
             uninstall_service_elevated,
             set_window_theme,
             set_app_locale,
+            set_active_view_state,
             take_pending_navigation,
             mark_window_ready,
             get_app_version,

@@ -1,5 +1,6 @@
 use crate::ipc_client;
 use crate::tray::AppLocale;
+use crate::view_state::RelaunchViewState;
 use antlane_common::BackupUiPrefs;
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
@@ -1521,7 +1522,11 @@ pub(crate) fn is_current_process_elevated() -> bool {
 
 static RELAUNCH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn relaunch_gui_as_admin(app: &AppHandle, locale: AppLocale) -> Result<(), String> {
+pub(crate) fn relaunch_gui_as_admin(
+    app: &AppHandle,
+    locale: AppLocale,
+    view_state: Option<RelaunchViewState>,
+) -> Result<(), String> {
     if is_current_process_elevated() {
         return Ok(());
     }
@@ -1551,7 +1556,11 @@ pub(crate) fn relaunch_gui_as_admin(app: &AppHandle, locale: AppLocale) -> Resul
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let params: Vec<u16> = "--takeover-instance\0".encode_utf16().collect();
+    let params_str = format_takeover_params(view_state.as_ref());
+    let params: Vec<u16> = params_str
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let dir: Vec<u16> = workdir
         .as_os_str()
         .to_string_lossy()
@@ -1600,9 +1609,17 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn format_takeover_command_line(exe_path: &Path) -> String {
+fn format_takeover_params(view: Option<&RelaunchViewState>) -> String {
+    match view.and_then(|v| v.to_cli_arg()) {
+        Some(arg) => format!("--takeover-instance {arg}"),
+        None => "--takeover-instance".to_string(),
+    }
+}
+
+fn format_takeover_command_line(exe_path: &Path, view: Option<&RelaunchViewState>) -> String {
     let clean = strip_verbatim_prefix(exe_path);
-    format!(r#""{}" --takeover-instance"#, clean.to_string_lossy())
+    let params = format_takeover_params(view);
+    format!(r#""{}" {}"#, clean.to_string_lossy(), params)
 }
 
 fn to_wide_null(os: &std::ffi::OsStr) -> Vec<u16> {
@@ -1612,6 +1629,7 @@ fn to_wide_null(os: &std::ffi::OsStr) -> Vec<u16> {
 pub(crate) fn relaunch_gui_as_standard_user(
     app: &AppHandle,
     locale: AppLocale,
+    view_state: Option<RelaunchViewState>,
 ) -> Result<(), String> {
     if !is_current_process_elevated() {
         return Ok(());
@@ -1801,7 +1819,10 @@ pub(crate) fn relaunch_gui_as_standard_user(
                                     })
                                 } else {
                                     let exe_w = to_wide_null(clean_exe.as_os_str());
-                                    let cmd_str = format_takeover_command_line(&clean_exe);
+                                    let cmd_str = format_takeover_command_line(
+                                        &clean_exe,
+                                        view_state.as_ref(),
+                                    );
                                     let mut cmd_w: Vec<u16> =
                                         cmd_str.encode_utf16().chain(std::iter::once(0)).collect();
                                     let dir_w = to_wide_null(workdir.as_os_str());
@@ -2357,16 +2378,45 @@ mod tests {
     #[test]
     fn takeover_command_line_strips_verbatim_prefix_and_quotes_spaces() {
         assert_eq!(
-            format_takeover_command_line(Path::new(r"\\?\C:\Program Files\Antlane\antlane.exe")),
+            format_takeover_command_line(
+                Path::new(r"\\?\C:\Program Files\Antlane\antlane.exe"),
+                None
+            ),
             r#""C:\Program Files\Antlane\antlane.exe" --takeover-instance"#
         );
         assert_eq!(
-            format_takeover_command_line(Path::new(r"C:\Antlane\antlane.exe")),
+            format_takeover_command_line(Path::new(r"C:\Antlane\antlane.exe"), None),
             r#""C:\Antlane\antlane.exe" --takeover-instance"#
         );
         assert_eq!(
-            format_takeover_command_line(Path::new(r"\\?\UNC\server\share\antlane.exe")),
+            format_takeover_command_line(Path::new(r"\\?\UNC\server\share\antlane.exe"), None),
             r#""\\server\share\antlane.exe" --takeover-instance"#
+        );
+
+        let settings_view = RelaunchViewState {
+            page: "settings".to_string(),
+            proxy_sub_tab: None,
+            routing_sub_tab: None,
+            logs_sub_tab: None,
+            traffic_tab: None,
+            traffic_range: None,
+            scroll_top: Some(420),
+        };
+        assert_eq!(
+            format_takeover_command_line(
+                Path::new(r"C:\Antlane\antlane.exe"),
+                Some(&settings_view)
+            ),
+            r#""C:\Antlane\antlane.exe" --takeover-instance --restore-view=page=settings,scroll=420"#
+        );
+
+        let default_dash = RelaunchViewState::page_only("dashboard").unwrap();
+        assert_eq!(
+            format_takeover_command_line(
+                Path::new(r"C:\Antlane\antlane.exe"),
+                Some(&default_dash)
+            ),
+            r#""C:\Antlane\antlane.exe" --takeover-instance"#
         );
     }
 
