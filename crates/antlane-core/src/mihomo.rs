@@ -785,7 +785,19 @@ fn to_extended_win_wide(path: &Path) -> std::io::Result<Vec<u16>> {
     Ok(extended)
 }
 
-pub(crate) fn replace_file_atomic_win(src: &Path, dest: &Path) -> std::io::Result<()> {
+const WINDOWS_ERROR_ACCESS_DENIED: i32 = 5;
+const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
+const WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS: &[u64] = &[15, 30, 60, 100, 150, 200, 250];
+const WINDOWS_TRANSIENT_SPAWN_RETRY_DELAYS_MS: &[u64] = &[15, 30, 60, 100, 150];
+
+fn is_transient_win_replace_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(WINDOWS_ERROR_SHARING_VIOLATION) | Some(WINDOWS_ERROR_ACCESS_DENIED)
+    )
+}
+
+fn replace_file_atomic_win_once(src: &Path, dest: &Path) -> std::io::Result<()> {
     let src_w = to_extended_win_wide(src)?;
     let dest_w = to_extended_win_wide(dest)?;
     let ok = unsafe { MoveFileExW(src_w.as_ptr(), dest_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
@@ -793,6 +805,48 @@ pub(crate) fn replace_file_atomic_win(src: &Path, dest: &Path) -> std::io::Resul
         Err(std::io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+pub(crate) fn replace_file_atomic_win(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        match replace_file_atomic_win_once(src, dest) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if is_transient_win_replace_error(&e)
+                    && attempt < WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS.len() =>
+            {
+                std::thread::sleep(Duration::from_millis(
+                    WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS[attempt],
+                ));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub(crate) async fn replace_file_atomic_win_async(
+    src: &Path,
+    dest: &Path,
+) -> std::io::Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        match replace_file_atomic_win_once(src, dest) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if is_transient_win_replace_error(&e)
+                    && attempt < WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS.len() =>
+            {
+                tokio::time::sleep(Duration::from_millis(
+                    WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS[attempt],
+                ))
+                .await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -1242,9 +1296,26 @@ pub async fn verify_mihomo_binary_version(binary_path: &Path) -> Result<String> 
         .kill_on_drop(true)
         .creation_flags(CREATE_NO_WINDOW);
 
-    let child = cmd
-        .spawn()
-        .with_context(|| format!("无法启动内核版本校验 {}: ", binary_path.display()))?;
+    let mut spawn_attempt = 0usize;
+    let child = loop {
+        match cmd.spawn() {
+            Ok(child) => break child,
+            Err(e)
+                if e.raw_os_error() == Some(WINDOWS_ERROR_SHARING_VIOLATION)
+                    && spawn_attempt < WINDOWS_TRANSIENT_SPAWN_RETRY_DELAYS_MS.len() =>
+            {
+                tokio::time::sleep(Duration::from_millis(
+                    WINDOWS_TRANSIENT_SPAWN_RETRY_DELAYS_MS[spawn_attempt],
+                ))
+                .await;
+                spawn_attempt += 1;
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("无法启动内核版本校验 {}: ", binary_path.display()));
+            }
+        }
+    };
     assign_child_to_job(&job, &child)?;
 
     let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
@@ -11754,7 +11825,7 @@ impl MihomoManager {
                     }
                 }
 
-                if let Err(e) = replace_file_atomic_win(&tmp_path, &target_path) {
+                if let Err(e) = replace_file_atomic_win_async(&tmp_path, &target_path).await {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(anyhow!(
                         "替换内置内核副本 {} 失败: {e}",
@@ -11833,7 +11904,7 @@ impl MihomoManager {
                 }
             }
 
-            if let Err(e) = replace_file_atomic_win(&tmp_path, &target_path) {
+            if let Err(e) = replace_file_atomic_win_async(&tmp_path, &target_path).await {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(anyhow!(
                     "替换内置内核副本 {} 失败: {e}",
@@ -11945,7 +12016,7 @@ impl MihomoManager {
                         }
                     }
 
-                    if let Err(e) = replace_file_atomic_win(&tmp_path, &target_path) {
+                    if let Err(e) = replace_file_atomic_win_async(&tmp_path, &target_path).await {
                         let _ = fs::remove_file(&tmp_path);
                         return Err(anyhow!(
                             "重命名托管内置内核副本失败 ({} -> {}): {e}",
@@ -14783,7 +14854,9 @@ impl MihomoManager {
                             self.stop_locked().await;
                         }
 
-                        if let Err(e) = fs::rename(&candidate_bin, &staged_path) {
+                        if let Err(e) =
+                            replace_file_atomic_win_async(&candidate_bin, &staged_path).await
+                        {
                             let _ = fs::remove_file(&candidate_bin);
                             return Err(anyhow!("安装自定义 mihomo 内核失败: {e}"));
                         }
@@ -19057,21 +19130,24 @@ impl MihomoManager {
             self.stop_locked().await;
         }
 
-        let install_res: Result<()> = (|| {
+        let install_res: Result<()> = async {
             if fs::symlink_metadata(&backups.managed_exe).is_ok() {
                 ensure_regular_non_reparse_file(&backups.managed_exe)?;
             }
-            replace_file_atomic_win(staged_exe, &backups.managed_exe).with_context(|| {
-                format!(
-                    "替换托管内核文件失败 ({} -> {})",
-                    staged_exe.display(),
-                    backups.managed_exe.display()
-                )
-            })?;
+            replace_file_atomic_win_async(staged_exe, &backups.managed_exe)
+                .await
+                .with_context(|| {
+                    format!(
+                        "替换托管内核文件失败 ({} -> {})",
+                        staged_exe.display(),
+                        backups.managed_exe.display()
+                    )
+                })?;
             harden_program_data_path(&backups.managed_exe);
             crate::mihomo_updater::save_managed_core_manifest(&self.home_dir, &manifest)?;
             Ok(())
-        })();
+        }
+        .await;
 
         crate::mihomo_updater::invalidate_managed_core_verification_cache(&self.home_dir);
         self.invalidate_bundled_alias_sync_cache();
@@ -47910,6 +47986,106 @@ rules:
         assert_eq!(fs::read(ext_path(&dest)).unwrap(), b"LONG_PATH_V2");
 
         let _ = fs::remove_dir_all(ext_path(&root));
+    }
+
+    #[test]
+    fn replace_file_atomic_win_retries_transient_sharing_violation_until_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_replace_retry_sync_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("candidate.exe.tmp");
+        let dest = dir.join("custom-mihomo.exe");
+        fs::write(&src, b"MIHOMO_CANDIDATE_V1").unwrap();
+
+        // Acquire exclusive handle before spawning releaser so first attempt deterministically hits os error 32.
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&src)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(lock_file);
+        });
+
+        replace_file_atomic_win(&src, &dest)
+            .expect("replace_file_atomic_win should retry transient sharing violation");
+        releaser.join().unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"MIHOMO_CANDIDATE_V1");
+
+        let missing = dir.join("missing.exe.tmp");
+        let started = Instant::now();
+        let missing_err = replace_file_atomic_win(&missing, &dest)
+            .expect_err("missing source must fail immediately without retry backoff");
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "non-transient error should not sleep through retry budget"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn replace_file_atomic_win_async_retries_transient_sharing_violation_and_surfaces_persistent_lock()
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_replace_retry_async_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("candidate.exe.tmp");
+        let dest = dir.join("custom-mihomo.exe");
+        fs::write(&src, b"MIHOMO_ASYNC_V1").unwrap();
+
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&src)
+            .unwrap();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(lock_file);
+        });
+
+        replace_file_atomic_win_async(&src, &dest)
+            .await
+            .expect("replace_file_atomic_win_async should retry transient sharing violation");
+        releaser.await.unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"MIHOMO_ASYNC_V1");
+
+        // Persistent lock must still surface ERROR_SHARING_VIOLATION (32) after bounded retries.
+        let src_locked = dir.join("candidate-locked.exe.tmp");
+        fs::write(&src_locked, b"MIHOMO_ASYNC_LOCKED").unwrap();
+        let persistent_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&src_locked)
+            .unwrap();
+        let err = replace_file_atomic_win_async(&src_locked, &dest)
+            .await
+            .expect_err("persistent share_mode(0) lock should still fail after retries");
+        assert_eq!(err.raw_os_error(), Some(WINDOWS_ERROR_SHARING_VIOLATION));
+        drop(persistent_lock);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
