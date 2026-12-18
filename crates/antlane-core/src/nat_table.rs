@@ -33,18 +33,25 @@ impl FlowLifecycleState {
         ))
     }
 
-    /// Atomically increments the attachment generation, sets `relay_attached = true`,
-    /// clears `closing = false`, and returns the new generation token.
-    pub fn attach(&self) -> u64 {
+    /// Atomically increments the attachment generation and sets `relay_attached = true` ONLY if
+    /// the lifecycle has not entered `closing` or `forward_disabled`.
+    ///
+    /// Once a flow enters `closing` or `forward_disabled`, no stale relay task may reactivate
+    /// this lifecycle; any new proxied connection allocates a fresh `NatFlowEntry` with its own
+    /// `FlowLifecycleState`.
+    pub fn try_attach(&self) -> Option<u64> {
         let mut cur = self.0.load(Ordering::Acquire);
         loop {
+            if (cur & (LIFECYCLE_CLOSING_BIT | LIFECYCLE_FORWARD_DISABLED_BIT)) != 0 {
+                return None;
+            }
             let next_gen = (cur >> LIFECYCLE_GEN_SHIFT).wrapping_add(1);
             let next = (next_gen << LIFECYCLE_GEN_SHIFT) | LIFECYCLE_RELAY_ATTACHED_BIT;
             match self
                 .0
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => return next_gen,
+                Ok(_) => return Some(next_gen),
                 Err(actual) => cur = actual,
             }
         }
@@ -1466,7 +1473,7 @@ mod tests {
         };
 
         let active = make_test_nat_entry(1, 443);
-        let gen1 = active.lifecycle.attach();
+        let gen1 = active.lifecycle.try_attach().unwrap();
         assert!(nat.try_insert_flow(key, active.clone()));
 
         // Active flow on :443 must NOT be overwritten by a colliding SYN to :8443.
@@ -1476,7 +1483,7 @@ mod tests {
 
         // Reconnecting SYN to the SAME :443 is permitted.
         let same_port = make_test_nat_entry(3, 443);
-        let gen3 = same_port.lifecycle.attach();
+        let gen3 = same_port.lifecycle.try_attach().unwrap();
         assert!(nat.try_insert_flow(key, same_port.clone()));
         assert_eq!(nat.get(&key).map(|e| e.flow_id), Some(3));
         let _ = gen1;
@@ -1524,7 +1531,7 @@ mod tests {
 
         // Active (non-closing) flow must never be forward-disabled or evicted.
         let active = make_test_nat_entry(10, orig_dst_port);
-        let gen = active.lifecycle.attach();
+        let gen = active.lifecycle.try_attach().unwrap();
         nat.insert(key, active.clone());
         assert!(!nat.disable_closing_forward_for_dst_port(&key, orig_dst_port));
         assert!(!active.is_forward_disabled());
@@ -1594,7 +1601,7 @@ mod tests {
             orig_dst_ip,
         };
         let flow2 = make_test_nat_entry(20, 443);
-        let gen2 = flow2.lifecycle.attach();
+        let gen2 = flow2.lifecycle.try_attach().unwrap();
         nat.insert(key2, flow2.clone());
         assert!(flow2.lifecycle.mark_closing_if_gen(gen2));
         assert!(nat.disable_closing_forward_for_dst_port(&key2, 443));
@@ -1611,14 +1618,14 @@ mod tests {
         assert!(!state.is_forward_disabled());
         assert_eq!(state.generation(), 0);
 
-        let g1 = state.attach();
+        let g1 = state.try_attach().unwrap();
         assert_eq!(g1, 1);
         assert!(state.is_relay_attached());
         assert!(!state.is_closing());
         assert!(!state.is_forward_disabled());
         assert!(!state.disable_forward_if_closing());
 
-        let g2 = state.attach();
+        let g2 = state.try_attach().unwrap();
         assert_eq!(g2, 2);
         assert!(state.is_relay_attached());
         assert!(!state.is_closing());
@@ -1633,25 +1640,22 @@ mod tests {
         assert!(state.is_relay_attached());
 
         // Current generation g2 marks closing, can forward-disable while preserving gen/attach,
-        // still transitions cleanly through detached, and clears forward_disabled on re-attach.
+        // permanently rejects further try_attach calls, and transitions cleanly through detached.
         assert!(state.mark_closing_if_gen(g2));
         assert!(state.is_closing());
         assert!(state.is_relay_attached());
+        assert!(state.try_attach().is_none());
         assert!(state.disable_forward_if_closing());
         assert!(state.is_forward_disabled());
+        assert!(state.try_attach().is_none());
         assert_eq!(state.generation(), g2);
         assert!(state.is_relay_attached());
         assert!(state.finish_close_if_gen(g2));
         assert!(!state.is_relay_attached());
         assert!(state.is_closing());
         assert!(state.is_forward_disabled());
+        assert!(state.try_attach().is_none());
         assert!(!state.finish_close_if_gen(g2));
-
-        let g3 = state.attach();
-        assert_eq!(g3, 3);
-        assert!(state.is_relay_attached());
-        assert!(!state.is_closing());
-        assert!(!state.is_forward_disabled());
     }
 
     #[test]

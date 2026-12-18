@@ -7875,9 +7875,9 @@ struct NatFlowCleanupGuard {
 }
 
 impl NatFlowCleanupGuard {
-    fn attach(nat_table: Arc<NatTable>, key: NatKey, flow: &NatFlowEntry) -> Self {
-        let my_gen = flow.lifecycle.attach();
-        Self {
+    fn try_attach(nat_table: Arc<NatTable>, key: NatKey, flow: &NatFlowEntry) -> Option<Self> {
+        let my_gen = flow.lifecycle.try_attach()?;
+        Some(Self {
             nat_table,
             key,
             flow_id: flow.flow_id,
@@ -7885,7 +7885,7 @@ impl NatFlowCleanupGuard {
             my_gen,
             drop_delay: NAT_CLEANUP_DROP_DELAY,
             armed: true,
-        }
+        })
     }
 
     fn finish_with_delay(mut self, delay: Duration) {
@@ -8047,15 +8047,15 @@ struct WslFlowCleanupGuard {
 }
 
 impl WslFlowCleanupGuard {
-    fn attach(state: Arc<SharedInterceptorState>, flow: &WslNatFlowEntry) -> Self {
-        let my_gen = flow.lifecycle.attach();
-        Self {
+    fn try_attach(state: Arc<SharedInterceptorState>, flow: &WslNatFlowEntry) -> Option<Self> {
+        let my_gen = flow.lifecycle.try_attach()?;
+        Some(Self {
             state,
             flow: flow.clone(),
             my_gen,
             drop_delay: NAT_CLEANUP_DROP_DELAY,
             armed: true,
-        }
+        })
     }
 
     fn finish_with_delay(mut self, delay: Duration) {
@@ -8179,7 +8179,12 @@ async fn handle_relayed_wsl_tcp(
     state: Arc<SharedInterceptorState>,
 ) -> Result<()> {
     let _ = client_stream.set_nodelay(true);
-    let flow_guard = WslFlowCleanupGuard::attach(Arc::clone(&state), &flow);
+    let flow_guard = WslFlowCleanupGuard::try_attach(Arc::clone(&state), &flow).ok_or_else(|| {
+        anyhow!(
+            "WSL NAT flow {} already closing or forward-disabled",
+            flow.flow_id
+        )
+    })?;
     let orig_dst_ip = flow.orig_dst_ip;
     let expected_port = *state.wsl.mihomo_port.read().unwrap();
     let expected_route = *state.wsl.mihomo_route.read().unwrap();
@@ -8450,13 +8455,13 @@ async fn handle_relayed_tcp(
         .nat_table
         .get(&key)
         .ok_or_else(|| anyhow!("No NAT flow found for {:?}", key))?;
-    if flow.is_forward_disabled() {
-        return Err(anyhow!(
-            "NAT flow {:?} forward-disabled during closing grace window",
-            key
-        ));
-    }
-    let flow_guard = NatFlowCleanupGuard::attach(Arc::clone(&state.nat_table), key, &flow);
+    let flow_guard = NatFlowCleanupGuard::try_attach(Arc::clone(&state.nat_table), key, &flow)
+        .ok_or_else(|| {
+            anyhow!(
+                "NAT flow {:?} already closing or forward-disabled",
+                key
+            )
+        })?;
 
     if let Some(dns_port) = flow.direct_dns_port {
         let mut first_buf = vec![0u8; 4096];
@@ -15348,7 +15353,7 @@ mod tests {
         nat.insert(key, flow1.clone());
 
         {
-            let _guard = NatFlowCleanupGuard::attach(Arc::clone(&nat), key, &flow1);
+            let _guard = NatFlowCleanupGuard::try_attach(Arc::clone(&nat), key, &flow1).unwrap();
             assert!(flow1.is_relay_attached());
             assert!(!flow1.is_closing());
         }
@@ -15369,14 +15374,19 @@ mod tests {
         assert!(!flow1.is_relay_attached());
 
         // If a newer flow_id replaces the key before delayed cleanup fires, the newer entry survives.
-        let flow2 = NatFlowEntry {
-            flow_id: 102,
+        let flow1b = NatFlowEntry {
+            flow_id: 101,
             lifecycle: Arc::new(FlowLifecycleState::new()),
             ..flow1.clone()
         };
-        nat.insert(key, flow1.clone());
+        let flow2 = NatFlowEntry {
+            flow_id: 102,
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+            ..flow1
+        };
+        nat.insert(key, flow1b.clone());
         {
-            let _guard = NatFlowCleanupGuard::attach(Arc::clone(&nat), key, &flow1);
+            let _guard = NatFlowCleanupGuard::try_attach(Arc::clone(&nat), key, &flow1b).unwrap();
         }
         nat.insert(key, flow2.clone());
 
@@ -15387,16 +15397,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn cleanup_guards_reattach_same_flow_id_survives_old_delayed_timer() {
+    async fn cleanup_guards_reject_stale_attach_when_closing_or_forward_disabled() {
         let nat = Arc::new(NatTable::new());
+        let client_ip = Ipv4Addr::new(192, 168, 1, 50);
+        let orig_dst_ip = Ipv4Addr::new(104, 18, 1, 2);
+        let client_port = 55101u16;
+        let orig_dst_port = 443u16;
+        let relay_port = 19081u16;
         let key = NatKey {
-            client_ip: Ipv4Addr::new(192, 168, 1, 50),
-            client_port: 55101,
-            orig_dst_ip: Ipv4Addr::new(104, 18, 1, 2),
+            client_ip,
+            client_port,
+            orig_dst_ip,
         };
         let flow = NatFlowEntry {
             flow_id: 201,
-            orig_dst_port: 443,
+            orig_dst_port,
             if_idx: 1,
             sub_if_idx: 0,
             proxy_id: Uuid::new_v4(),
@@ -15419,32 +15434,79 @@ mod tests {
         };
         nat.insert(key, flow.clone());
 
-        // Guard 1 drops and schedules delayed cleanup for my_gen = 1.
+        // Guard 1 drops and enters the closing grace window.
         {
-            let _g1 = NatFlowCleanupGuard::attach(Arc::clone(&nat), key, &flow);
+            let _g1 = NatFlowCleanupGuard::try_attach(Arc::clone(&nat), key, &flow).unwrap();
         }
         tokio::task::yield_now().await;
         assert!(flow.is_closing());
 
-        // Guard 2 re-attaches to the SAME flow_id (my_gen = 2) before Guard 1's 3s timer fires.
-        let g2 = NatFlowCleanupGuard::attach(Arc::clone(&nat), key, &flow);
-        assert!(!flow.is_closing());
-        assert!(flow.is_relay_attached());
+        // Simulate concurrent direct reconnect SYN disabling forward NAT before stale relay attaches.
+        assert!(disable_closing_nat_forward_on_outbound_syn(
+            &nat,
+            client_ip,
+            client_port,
+            orig_dst_ip,
+            orig_dst_port,
+            true,
+        ));
+        assert!(flow.is_forward_disabled());
 
-        // Advance past Guard 1's 3s timer: Guard 1 MUST NOT remove or detach the flow.
-        tokio::time::advance(Duration::from_secs(4)).await;
-        tokio::task::yield_now().await;
-        assert!(nat.get(&key).is_some());
-        assert!(flow.is_relay_attached());
-        assert!(!flow.is_closing());
+        // Stale relay attempt to attach MUST fail atomically without clearing forward_disabled/closing.
+        assert!(NatFlowCleanupGuard::try_attach(Arc::clone(&nat), key, &flow).is_none());
+        assert!(flow.is_forward_disabled());
+        assert!(flow.is_closing());
 
-        drop(g2);
+        // Subsequent direct-reconnect client ACK MUST remain Untouched (never ReflectedToRelay).
+        let mut ack = vec![0u8; 40];
+        ack[0] = 0x45;
+        ack[2..4].copy_from_slice(&40u16.to_be_bytes());
+        ack[8] = 64;
+        ack[9] = 6;
+        ack[12..16].copy_from_slice(&client_ip.octets());
+        ack[16..20].copy_from_slice(&orig_dst_ip.octets());
+        ack[20..22].copy_from_slice(&client_port.to_be_bytes());
+        ack[22..24].copy_from_slice(&orig_dst_port.to_be_bytes());
+        ack[32] = 0x50;
+        ack[33] = 0x10; // ACK
+        ack[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        assert!(recalc_ipv4_checksums_in_place(&mut ack));
+        assert_eq!(
+            rewrite_ipv4_tcp_packet(&mut ack, true, relay_port, &nat),
+            PacketRewriteOutcome::Untouched
+        );
+
+        // Even before forward_disabled is set, a merely closing flow rejects stale attach as well.
+        let closing_only_key = NatKey {
+            client_ip,
+            client_port: 55109,
+            orig_dst_ip,
+        };
+        let closing_only_flow = NatFlowEntry {
+            flow_id: 202,
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+            ..flow.clone()
+        };
+        nat.insert(closing_only_key, closing_only_flow.clone());
+        {
+            let _g_closing =
+                NatFlowCleanupGuard::try_attach(Arc::clone(&nat), closing_only_key, &closing_only_flow)
+                    .unwrap();
+        }
         tokio::task::yield_now().await;
+        assert!(closing_only_flow.is_closing());
+        assert!(
+            NatFlowCleanupGuard::try_attach(Arc::clone(&nat), closing_only_key, &closing_only_flow)
+                .is_none()
+        );
+        assert!(closing_only_flow.is_closing());
+
         tokio::time::advance(Duration::from_secs(4)).await;
         tokio::task::yield_now().await;
         assert!(nat.get(&key).is_none());
+        assert!(nat.get(&closing_only_key).is_none());
 
-        // Verify WslFlowCleanupGuard delayed cleanup & same-flow_id re-attach generation fencing.
+        // Verify WslFlowCleanupGuard also rejects stale attach once closing.
         let state = make_forward_test_state();
         let wsl_key = WslForwardNatKey {
             wsl_ip: Ipv4Addr::new(172, 20, 118, 42),
@@ -15466,20 +15528,14 @@ mod tests {
             )
             .unwrap();
         {
-            let _wg1 = WslFlowCleanupGuard::attach(Arc::clone(&state), &wsl_flow);
+            let _wg1 = WslFlowCleanupGuard::try_attach(Arc::clone(&state), &wsl_flow).unwrap();
         }
         tokio::task::yield_now().await;
         assert!(wsl_flow.is_closing());
 
-        let wg2 = WslFlowCleanupGuard::attach(Arc::clone(&state), &wsl_flow);
-        assert!(!wsl_flow.is_closing());
-        tokio::time::advance(Duration::from_secs(4)).await;
-        tokio::task::yield_now().await;
-        assert!(state.wsl.nat_table.get_forward(&wsl_key).is_some());
-        assert!(wsl_flow.is_relay_attached());
+        assert!(WslFlowCleanupGuard::try_attach(Arc::clone(&state), &wsl_flow).is_none());
+        assert!(wsl_flow.is_closing());
 
-        drop(wg2);
-        tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(4)).await;
         tokio::task::yield_now().await;
         assert!(state.wsl.nat_table.get_forward(&wsl_key).is_none());
@@ -15520,8 +15576,8 @@ mod tests {
         nat.insert(key, flow.clone());
 
         // Stale Drop path
-        let ga = NatFlowCleanupGuard::attach(Arc::clone(&nat), key, &flow);
-        let gb = NatFlowCleanupGuard::attach(Arc::clone(&nat), key, &flow);
+        let ga = NatFlowCleanupGuard::try_attach(Arc::clone(&nat), key, &flow).unwrap();
+        let gb = NatFlowCleanupGuard::try_attach(Arc::clone(&nat), key, &flow).unwrap();
         drop(ga);
         assert!(!flow.is_closing());
         assert!(flow.is_relay_attached());
@@ -15535,7 +15591,7 @@ mod tests {
         assert!(!nat.try_insert_flow(key, colliding.clone()));
 
         // Stale finish_with_delay path
-        let gc = NatFlowCleanupGuard::attach(Arc::clone(&nat), key, &flow);
+        let gc = NatFlowCleanupGuard::try_attach(Arc::clone(&nat), key, &flow).unwrap();
         gb.finish_with_delay(Duration::from_secs(3));
         assert!(!flow.is_closing());
         assert!(flow.is_relay_attached());
@@ -15577,13 +15633,13 @@ mod tests {
             )
             .unwrap();
 
-        let wga = WslFlowCleanupGuard::attach(Arc::clone(&state), &wsl_flow);
-        let wgb = WslFlowCleanupGuard::attach(Arc::clone(&state), &wsl_flow);
+        let wga = WslFlowCleanupGuard::try_attach(Arc::clone(&state), &wsl_flow).unwrap();
+        let wgb = WslFlowCleanupGuard::try_attach(Arc::clone(&state), &wsl_flow).unwrap();
         drop(wga);
         assert!(!wsl_flow.is_closing());
         assert!(wsl_flow.is_relay_attached());
 
-        let wgc = WslFlowCleanupGuard::attach(Arc::clone(&state), &wsl_flow);
+        let wgc = WslFlowCleanupGuard::try_attach(Arc::clone(&state), &wsl_flow).unwrap();
         wgb.finish_with_delay(Duration::from_secs(3));
         assert!(!wsl_flow.is_closing());
         assert!(wsl_flow.is_relay_attached());
@@ -15658,7 +15714,7 @@ mod tests {
         };
         assert!(nat.try_insert_flow(key, flow.clone()));
         {
-            let _guard = NatFlowCleanupGuard::attach(Arc::clone(&nat), key, &flow);
+            let _guard = NatFlowCleanupGuard::try_attach(Arc::clone(&nat), key, &flow).unwrap();
         }
         tokio::task::yield_now().await;
         assert!(flow.is_closing());
