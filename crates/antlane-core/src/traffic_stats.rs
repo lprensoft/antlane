@@ -18,7 +18,7 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::warn;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -32,6 +32,7 @@ const MAX_PROXIES_PER_HOUR: usize = 512;
 const MAX_APPS_PER_RULE_HOUR: usize = 512;
 
 const VIRTUAL_OUTBOUNDS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
+const MIXED_LIVE_SNAPSHOT_STALE_AFTER: Duration = Duration::from_secs(5);
 
 pub fn traffic_stats_path(config_path: &Path) -> PathBuf {
     config_path
@@ -206,6 +207,16 @@ struct MixedConnTracker {
     counted: bool,
 }
 
+#[derive(Debug, Default)]
+struct MixedLiveSnapshotState {
+    /// Count of ALL currently open Mixed Port / WSL Mixed Port connections from the latest
+    /// successful Mihomo `/connections` poll (including `DIRECT`, independent of proxy-only
+    /// `active_mixed_conns` byte accounting).
+    count: usize,
+    last_success_at: Option<Instant>,
+    failing_since: Option<Instant>,
+}
+
 pub struct FlowTrafficGuard {
     collector: Arc<TrafficStatsCollector>,
     proto: FlowProto,
@@ -247,6 +258,7 @@ pub struct TrafficStatsCollector {
     active_flows: DashMap<(FlowProto, u16), Arc<ActiveRelayFlow>>,
     live_flows: DashMap<u64, Arc<str>>,
     active_mixed_conns: Mutex<HashMap<String, MixedConnTracker>>,
+    mixed_live_state: Mutex<MixedLiveSnapshotState>,
     active_udp_conns: Mutex<HashMap<String, MixedConnTracker>>,
     routing_context: RwLock<RoutingContext>,
     next_flow_id: AtomicU64,
@@ -263,6 +275,7 @@ impl TrafficStatsCollector {
             active_flows: DashMap::new(),
             live_flows: DashMap::new(),
             active_mixed_conns: Mutex::new(HashMap::new()),
+            mixed_live_state: Mutex::new(MixedLiveSnapshotState::default()),
             active_udp_conns: Mutex::new(HashMap::new()),
             routing_context: RwLock::new(RoutingContext::default()),
             next_flow_id: AtomicU64::new(1),
@@ -323,6 +336,7 @@ impl TrafficStatsCollector {
             active_flows: DashMap::new(),
             live_flows: DashMap::new(),
             active_mixed_conns: Mutex::new(HashMap::new()),
+            mixed_live_state: Mutex::new(MixedLiveSnapshotState::default()),
             active_udp_conns: Mutex::new(HashMap::new()),
             routing_context: RwLock::new(RoutingContext::default()),
             next_flow_id: AtomicU64::new(1),
@@ -424,12 +438,19 @@ impl TrafficStatsCollector {
 
     pub fn has_active_mixed_conns(&self) -> bool {
         !self.active_mixed_conns.lock().unwrap().is_empty()
+            || self.mixed_live_state.lock().unwrap().count > 0
     }
 
     /// Returns `(active_connections, active_apps)`:
-    /// - `active_connections`: live transparent-proxy flows (TCP/UDP, Windows + WSL) + live mixed-port connections.
-    /// - `active_apps`: distinct non-empty `app_key`s among live transparent-proxy flows (excludes mixed-port).
-    pub fn live_counts(&self) -> (usize, usize) {
+    /// - `active_connections`: `Some(transparent_relay_flows + live_mixed_conns)`, or `None` when
+    ///   the mixed-port snapshot is stale/unavailable due to Mihomo `/connections` polling failure.
+    /// - `active_apps`: distinct non-empty `app_key`s among live transparent-proxy flows (always
+    ///   tracked locally in-process; excludes mixed-port).
+    pub fn live_counts(&self) -> (Option<usize>, usize) {
+        self.live_counts_at(Instant::now())
+    }
+
+    pub(crate) fn live_counts_at(&self, now: Instant) -> (Option<usize>, usize) {
         let mut active_relay_conns = 0usize;
         let mut apps: HashSet<Arc<str>> = HashSet::new();
         for entry in self.live_flows.iter() {
@@ -439,13 +460,51 @@ impl TrafficStatsCollector {
                 apps.insert(Arc::clone(app_key));
             }
         }
-        let active_mixed = self.active_mixed_conns.lock().unwrap().len();
-        (active_relay_conns + active_mixed, apps.len())
+        let mixed_count = {
+            let state = self.mixed_live_state.lock().unwrap();
+            let stale = if state.count > 0 {
+                state
+                    .last_success_at
+                    .map(|ts| now.saturating_duration_since(ts) >= MIXED_LIVE_SNAPSHOT_STALE_AFTER)
+                    .unwrap_or(true)
+            } else if let Some(failing_since) = state.failing_since {
+                now.saturating_duration_since(failing_since) >= MIXED_LIVE_SNAPSHOT_STALE_AFTER
+            } else {
+                false
+            };
+            if stale {
+                None
+            } else {
+                Some(state.count)
+            }
+        };
+        (mixed_count.map(|m| active_relay_conns + m), apps.len())
+    }
+
+    pub fn record_mihomo_poll_failure(&self, mixed_listener_active: bool) {
+        self.record_mihomo_poll_failure_at(mixed_listener_active, Instant::now());
+    }
+
+    pub(crate) fn record_mihomo_poll_failure_at(&self, mixed_listener_active: bool, now: Instant) {
+        let mut state = self.mixed_live_state.lock().unwrap();
+        if mixed_listener_active || state.count > 0 {
+            state.failing_since.get_or_insert(now);
+        } else {
+            state.failing_since = None;
+        }
+    }
+
+    pub fn clear_mixed_poll_failure_if_idle(&self) {
+        let mut state = self.mixed_live_state.lock().unwrap();
+        if state.count == 0 {
+            state.failing_since = None;
+        }
     }
 
     pub fn clear_mihomo_tracked_conns(&self) {
         self.active_mixed_conns.lock().unwrap().clear();
         self.active_udp_conns.lock().unwrap().clear();
+        *self.mixed_live_state.lock().unwrap() = MixedLiveSnapshotState::default();
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -465,6 +524,16 @@ impl TrafficStatsCollector {
         snapshot: &MihomoConnectionsSnapshot,
         custom_proxies: &[ProxyServerConfig],
         hour_epoch: i64,
+    ) {
+        self.reconcile_at_hour_with_now(snapshot, custom_proxies, hour_epoch, Instant::now());
+    }
+
+    fn reconcile_at_hour_with_now(
+        &self,
+        snapshot: &MihomoConnectionsSnapshot,
+        custom_proxies: &[ProxyServerConfig],
+        hour_epoch: i64,
+        now: Instant,
     ) {
         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
         let proxies_snap = self.routing_context.read().unwrap().proxies_snap.clone();
@@ -660,6 +729,12 @@ impl TrafficStatsCollector {
         {
             let mut mixed_guard = self.active_mixed_conns.lock().unwrap();
             mixed_guard.retain(|id, _| seen_mixed_ids.contains(id));
+        }
+        {
+            let mut live_mixed = self.mixed_live_state.lock().unwrap();
+            live_mixed.count = seen_mixed_ids.len();
+            live_mixed.last_success_at = Some(now);
+            live_mixed.failing_since = None;
         }
         {
             let mut udp_guard = self.active_udp_conns.lock().unwrap();
@@ -2779,7 +2854,7 @@ mod tests {
     #[test]
     fn live_counts_deduplicate_apps_include_portless_flows_and_exclude_mixed_from_apps() {
         let collector = TrafficStatsCollector::new_in_memory();
-        assert_eq!(collector.live_counts(), (0, 0));
+        assert_eq!(collector.live_counts(), (Some(0), 0));
 
         // Multiple concurrent TCP + UDP flows from the same app count as 2 connections, 1 app.
         let chrome_tcp = collector.register_flow(
@@ -2804,7 +2879,7 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(collector.live_counts(), (2, 1));
+        assert_eq!(collector.live_counts(), (Some(2), 1));
 
         // Portless flow (e.g. WSL UDP) counts in both connections and distinct apps.
         let wsl_udp = collector.register_flow(
@@ -2818,7 +2893,7 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(collector.live_counts(), (3, 2));
+        assert_eq!(collector.live_counts(), (Some(3), 2));
 
         // Empty app_key increments connections without inflating apps.
         let anon_tcp = collector.register_flow(
@@ -2832,7 +2907,7 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(collector.live_counts(), (4, 2));
+        assert_eq!(collector.live_counts(), (Some(4), 2));
 
         // Mixed-port connections increment active_connections but NOT active_apps (Option A).
         let snap = MihomoConnectionsSnapshot {
@@ -2847,19 +2922,193 @@ mod tests {
             )],
         };
         collector.reconcile_at_hour(&snap, &[], current_utc_hour_epoch());
-        assert_eq!(collector.live_counts(), (5, 2));
+        assert_eq!(collector.live_counts(), (Some(5), 2));
 
         // Clearing tracked mihomo connections drops the mixed-port connection immediately.
         collector.clear_mihomo_tracked_conns();
-        assert_eq!(collector.live_counts(), (4, 2));
+        assert_eq!(collector.live_counts(), (Some(4), 2));
 
         drop(anon_tcp);
-        assert_eq!(collector.live_counts(), (3, 2));
+        assert_eq!(collector.live_counts(), (Some(3), 2));
         drop(wsl_udp);
-        assert_eq!(collector.live_counts(), (2, 1));
+        assert_eq!(collector.live_counts(), (Some(2), 1));
         drop(chrome_udp);
-        assert_eq!(collector.live_counts(), (1, 1));
+        assert_eq!(collector.live_counts(), (Some(1), 1));
         drop(chrome_tcp);
-        assert_eq!(collector.live_counts(), (0, 0));
+        assert_eq!(collector.live_counts(), (Some(0), 0));
+    }
+
+    #[test]
+    fn live_counts_include_direct_mixed_port_connections_without_polluting_proxy_traffic_stats() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let direct_only = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "m-direct",
+                "tcp",
+                61010,
+                MIXED_PORT_LISTENER_NAME,
+                vec!["DIRECT"],
+                512,
+                1024,
+            )],
+        };
+        collector.reconcile_at_hour(&direct_only, &[], hour);
+        assert_eq!(collector.live_counts(), (Some(1), 0));
+        assert!(collector.has_active_mixed_conns());
+
+        let direct_and_proxy = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn(
+                    "m-direct",
+                    "tcp",
+                    61010,
+                    MIXED_PORT_LISTENER_NAME,
+                    vec!["DIRECT"],
+                    512,
+                    1024,
+                ),
+                make_conn(
+                    "m-proxy",
+                    "tcp",
+                    61011,
+                    MIXED_PORT_LISTENER_NAME,
+                    vec!["US-01", "Proxy"],
+                    100,
+                    200,
+                ),
+            ],
+        };
+        collector.reconcile_at_hour(&direct_and_proxy, &[], hour);
+        assert_eq!(collector.live_counts(), (Some(2), 0));
+
+        // Historical traffic stats only record the proxied connection, not DIRECT.
+        let windows = [TrafficBucketWindow {
+            start_hour_epoch: hour,
+            end_hour_epoch: hour + 1,
+        }];
+        let stats = collector.query(&windows, &AppConfig::default()).unwrap();
+        assert_eq!(stats.total_upload_bytes, 100);
+        assert_eq!(stats.total_download_bytes, 200);
+        assert_eq!(stats.total_connections, 1);
+
+        // Once mixed connections close, live_counts and has_active_mixed_conns drop to 0/false.
+        collector.reconcile_at_hour(&MihomoConnectionsSnapshot::default(), &[], hour);
+        assert_eq!(collector.live_counts(), (Some(0), 0));
+        assert!(!collector.has_active_mixed_conns());
+    }
+
+    #[test]
+    fn stale_mihomo_poll_marks_active_connections_unavailable_without_double_counting_traffic() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let t0 = Instant::now();
+
+        let local_flow = collector.register_flow(
+            FlowProto::Tcp,
+            Some(51001),
+            "r1".to_string(),
+            "App".to_string(),
+            r"c:\app.exe".to_string(),
+            "app.exe".to_string(),
+            r"C:\app.exe".to_string(),
+            None,
+            false,
+        );
+
+        let snap1 = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "m1",
+                "tcp",
+                61001,
+                MIXED_PORT_LISTENER_NAME,
+                vec!["US-01", "Proxy"],
+                100,
+                200,
+            )],
+        };
+        collector.reconcile_at_hour_with_now(&snap1, &[], hour, t0);
+        assert_eq!(collector.live_counts_at(t0), (Some(2), 1));
+
+        // Transient poll failure (< 5s) does not flicker the count.
+        let t2 = t0 + Duration::from_secs(2);
+        collector.record_mihomo_poll_failure_at(true, t2);
+        assert_eq!(collector.live_counts_at(t2), (Some(2), 1));
+
+        // Once stale (>= 5s), active_connections becomes None while local active_apps stays accurate.
+        let t5 = t0 + Duration::from_secs(5);
+        assert_eq!(collector.live_counts_at(t5), (None, 1));
+
+        // Recovery updates live_counts AND applies only the delta (no double-counting of 100/200).
+        let t8 = t0 + Duration::from_secs(8);
+        let snap2 = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "m1",
+                "tcp",
+                61001,
+                MIXED_PORT_LISTENER_NAME,
+                vec!["US-01", "Proxy"],
+                150,
+                260,
+            )],
+        };
+        collector.reconcile_at_hour_with_now(&snap2, &[], hour, t8);
+        assert_eq!(collector.live_counts_at(t8), (Some(2), 1));
+
+        let windows = [TrafficBucketWindow {
+            start_hour_epoch: hour,
+            end_hour_epoch: hour + 1,
+        }];
+        let stats = collector.query(&windows, &AppConfig::default()).unwrap();
+        assert_eq!(stats.total_upload_bytes, 150);
+        assert_eq!(stats.total_download_bytes, 260);
+        assert_eq!(stats.total_connections, 1);
+
+        drop(local_flow);
+    }
+
+    #[test]
+    fn mixed_listener_failure_with_zero_count_and_inactive_listener_isolation() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let t0 = Instant::now();
+
+        let local_flow = collector.register_flow(
+            FlowProto::Tcp,
+            Some(51002),
+            "r1".to_string(),
+            "App".to_string(),
+            r"c:\app.exe".to_string(),
+            "app.exe".to_string(),
+            r"C:\app.exe".to_string(),
+            None,
+            false,
+        );
+
+        // Inactive mixed listener + 0 mixed count: poll failure does NOT degrade transparent live_counts.
+        collector.record_mihomo_poll_failure_at(false, t0);
+        assert_eq!(
+            collector.live_counts_at(t0 + Duration::from_secs(10)),
+            (Some(1), 1)
+        );
+
+        // Active mixed listener + 0 mixed count: failing >= 5s marks active_connections None.
+        collector.record_mihomo_poll_failure_at(true, t0);
+        assert_eq!(
+            collector.live_counts_at(t0 + Duration::from_secs(4)),
+            (Some(1), 1)
+        );
+        assert_eq!(
+            collector.live_counts_at(t0 + Duration::from_secs(5)),
+            (None, 1)
+        );
+
+        // Disabling mixed listener when mixed count is 0 recovers active_connections immediately.
+        collector.clear_mixed_poll_failure_if_idle();
+        assert_eq!(
+            collector.live_counts_at(t0 + Duration::from_secs(6)),
+            (Some(1), 1)
+        );
+
+        drop(local_flow);
     }
 }

@@ -1552,6 +1552,10 @@ impl AntlaneEngine {
 
                 if let Some((port, secret)) = controller {
                     let wsl_mixed_port_active = eng5.mihomo.runtime_wsl_mixed_port().is_some();
+                    let mixed_listener_active = mixed_port_enabled || wsl_mixed_port_active;
+                    if !mixed_listener_active {
+                        eng5.traffic_stats.clear_mixed_poll_failure_if_idle();
+                    }
                     if should_poll_mihomo_connections(
                         eng5.traffic_stats.has_active_flows(),
                         mixed_port_enabled,
@@ -1570,6 +1574,8 @@ impl AntlaneEngine {
                                 );
                             }
                             Err(e) => {
+                                eng5.traffic_stats
+                                    .record_mihomo_poll_failure(mixed_listener_active);
                                 let should_log = last_conn_err_log_tick
                                     .map(|prev| ticks.saturating_sub(prev) >= 60)
                                     .unwrap_or(true);
@@ -2189,7 +2195,7 @@ impl AntlaneEngine {
             wfp_filters,
             upstream_health: health,
             active_tracked_pids,
-            active_connections: Some(active_connections),
+            active_connections,
             active_apps: Some(active_apps),
             rules_count,
             enabled_rules_count,
@@ -2350,7 +2356,7 @@ impl AntlaneEngine {
             kill_switch_rules_count,
             active_tracked_pids: self.state.process_tree.tracked_count(),
             active_connections,
-            active_apps,
+            active_apps: Some(active_apps),
             total_connections: self.state.counters.total_connections.load(Ordering::Relaxed),
             total_proxied: self.state.counters.total_proxied.load(Ordering::Relaxed),
             total_blocked: self.state.counters.total_blocked.load(Ordering::Relaxed),
@@ -14482,8 +14488,8 @@ mod tests {
             user_status.active_tracked_pids,
             engine.state.process_tree.tracked_count()
         );
-        assert_eq!(user_status.active_connections, 0);
-        assert_eq!(user_status.active_apps, 0);
+        assert_eq!(user_status.active_connections, Some(0));
+        assert_eq!(user_status.active_apps, Some(0));
         assert_eq!(user_status.total_connections, 0);
         assert_eq!(user_status.total_proxied, 0);
         assert_eq!(user_status.total_blocked, 0);

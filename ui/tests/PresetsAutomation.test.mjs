@@ -564,6 +564,74 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(offlineHtml.includes('class="dash-live-num is-blue mono">-</div>'));
     assert.ok(offlineHtml.includes('class="dash-live-num is-purple mono">-</div>'));
 
+    // Stale Mihomo poll (active_connections: null) shows "-" for connections while keeping active_apps (2)
+    const staleMixedHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          user_scoped: true,
+          active_connections: null,
+          active_apps: 2,
+        }),
+        serviceOffline: false,
+        adminUnavailable: true,
+        isStartingService: false,
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onToggleAutomation: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(staleMixedHtml.includes('class="dash-live-num is-blue mono">-</div>'));
+    assert.ok(staleMixedHtml.includes('class="dash-live-num is-purple mono">2</div>'));
+
+    // Legacy service omitting active_connections/active_apps shows "-" for both even in standard-user mode
+    const legacyUserHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          user_scoped: true,
+          active_connections: null,
+          active_apps: null,
+        }),
+        serviceOffline: false,
+        adminUnavailable: true,
+        isStartingService: false,
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onToggleAutomation: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(legacyUserHtml.includes('class="dash-live-num is-blue mono">-</div>'));
+    assert.ok(legacyUserHtml.includes('class="dash-live-num is-purple mono">-</div>'));
+
     const pausedHtml = renderToStaticMarkup(
       React.createElement(mod.DashboardPage, {
         status: makeStatus({

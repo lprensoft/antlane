@@ -737,9 +737,9 @@ pub struct UserEngineStatus {
     #[serde(default)]
     pub active_tracked_pids: usize,
     #[serde(default)]
-    pub active_connections: usize,
+    pub active_connections: Option<usize>,
     #[serde(default)]
-    pub active_apps: usize,
+    pub active_apps: Option<usize>,
     #[serde(default)]
     pub total_connections: u64,
     #[serde(default)]
@@ -799,8 +799,8 @@ impl Default for UserEngineStatus {
             enabled_rules_count: 0,
             kill_switch_rules_count: 0,
             active_tracked_pids: 0,
-            active_connections: 0,
-            active_apps: 0,
+            active_connections: None,
+            active_apps: None,
             total_connections: 0,
             total_proxied: 0,
             total_blocked: 0,
@@ -876,8 +876,8 @@ impl EngineStatus {
             wfp_filters: Vec::new(),
             upstream_health: u.upstream_health,
             active_tracked_pids: u.active_tracked_pids,
-            active_connections: Some(u.active_connections),
-            active_apps: Some(u.active_apps),
+            active_connections: u.active_connections,
+            active_apps: u.active_apps,
             rules_count: Some(u.rules_count),
             enabled_rules_count: Some(u.enabled_rules_count),
             kill_switch_rules_count: Some(u.kill_switch_rules_count),
@@ -2142,8 +2142,8 @@ mod tests {
     #[test]
     fn user_status_maps_wsl_proxy_fields_without_credentials() {
         let mapped = EngineStatus::from_user_status(UserEngineStatus {
-            active_connections: 7,
-            active_apps: 3,
+            active_connections: Some(7),
+            active_apps: Some(3),
             wsl_proxy_enabled: true,
             wsl_proxy_mode: WslProxyMode::Transparent,
             wsl_proxy_port: 17898,
@@ -2175,10 +2175,21 @@ mod tests {
             r#"{"service_running":true,"engine_enabled":true,"windivert_loaded":true,"wfp_active":false,"persistent_kill_switch_rules":0,"block_ipv6_on_proxy":true,"system_updater_enabled":false,"rules_count":0}"#,
         )
         .unwrap();
-        assert_eq!(legacy_user.active_connections, 0);
-        assert_eq!(legacy_user.active_apps, 0);
+        assert_eq!(legacy_user.active_connections, None);
+        assert_eq!(legacy_user.active_apps, None);
         assert!(legacy_user.wsl_proxy_bypass_lan);
-        assert!(EngineStatus::from_user_status(legacy_user).config.wsl_proxy.bypass_lan);
+        let mapped_legacy = EngineStatus::from_user_status(legacy_user);
+        assert_eq!(mapped_legacy.active_connections, None);
+        assert_eq!(mapped_legacy.active_apps, None);
+        assert!(mapped_legacy.config.wsl_proxy.bypass_lan);
+
+        let partial = EngineStatus::from_user_status(UserEngineStatus {
+            active_connections: None,
+            active_apps: Some(2),
+            ..UserEngineStatus::default()
+        });
+        assert_eq!(partial.active_connections, None);
+        assert_eq!(partial.active_apps, Some(2));
     }
 
     #[test]
