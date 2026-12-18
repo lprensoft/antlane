@@ -543,6 +543,69 @@ impl TrafficStatsCollector {
             Vec::new();
 
         for conn in &snapshot.connections {
+            let is_wsl = conn
+                .metadata
+                .inbound_name
+                .starts_with(antlane_common::WSL_MIXED_LISTENER_PREFIX);
+            if conn.metadata.inbound_name == MIXED_PORT_LISTENER_NAME || is_wsl {
+                seen_mixed_ids.insert(conn.id.clone());
+                let Some(proxy_name) = classify_mihomo_chains(
+                    &conn.chains,
+                    proxies_snap.as_deref(),
+                    custom_proxies,
+                ) else {
+                    continue;
+                };
+                let mut mixed_guard = self.active_mixed_conns.lock().unwrap();
+                let entry = mixed_guard.entry(conn.id.clone()).or_default();
+                let delta_up = conn.upload.saturating_sub(entry.last_up);
+                let delta_down = conn.download.saturating_sub(entry.last_down);
+                if conn.upload > entry.last_up {
+                    entry.last_up = conn.upload;
+                }
+                if conn.download > entry.last_down {
+                    entry.last_down = conn.download;
+                }
+                let has_bytes = entry.last_up > 0 || entry.last_down > 0;
+                let delta_conn = if has_bytes && !entry.counted {
+                    entry.counted = true;
+                    1
+                } else {
+                    0
+                };
+                drop(mixed_guard);
+
+                if delta_up > 0 || delta_down > 0 || delta_conn > 0 {
+                    let (rule_key, rule_name, app_key, app_name) = if is_wsl {
+                        (
+                            TRAFFIC_WSL_PROXY_KEY.to_string(),
+                            TRAFFIC_WSL_PROXY_KEY.to_string(),
+                            TRAFFIC_WSL_PROXY_KEY.to_string(),
+                            "WSL 2".to_string(),
+                        )
+                    } else {
+                        (
+                            TRAFFIC_MIXED_PORT_KEY.to_string(),
+                            TRAFFIC_MIXED_PORT_KEY.to_string(),
+                            TRAFFIC_MIXED_PORT_KEY.to_string(),
+                            TRAFFIC_MIXED_PORT_KEY.to_string(),
+                        )
+                    };
+                    pending_deltas.push((
+                        rule_key,
+                        rule_name,
+                        app_key,
+                        app_name,
+                        String::new(),
+                        proxy_name,
+                        delta_up,
+                        delta_down,
+                        delta_conn,
+                    ));
+                }
+                continue;
+            }
+
             let proto = match conn.metadata.network.as_str() {
                 "tcp" => Some(FlowProto::Tcp),
                 "udp" => Some(FlowProto::Udp),
@@ -661,68 +724,6 @@ impl TrafficStatsCollector {
                     }
                 }
                 continue;
-            }
-
-            let is_wsl = conn
-                .metadata
-                .inbound_name
-                .starts_with(antlane_common::WSL_MIXED_LISTENER_PREFIX);
-            if conn.metadata.inbound_name == MIXED_PORT_LISTENER_NAME || is_wsl {
-                seen_mixed_ids.insert(conn.id.clone());
-                let Some(proxy_name) = classify_mihomo_chains(
-                    &conn.chains,
-                    proxies_snap.as_deref(),
-                    custom_proxies,
-                ) else {
-                    continue;
-                };
-                let mut mixed_guard = self.active_mixed_conns.lock().unwrap();
-                let entry = mixed_guard.entry(conn.id.clone()).or_default();
-                let delta_up = conn.upload.saturating_sub(entry.last_up);
-                let delta_down = conn.download.saturating_sub(entry.last_down);
-                if conn.upload > entry.last_up {
-                    entry.last_up = conn.upload;
-                }
-                if conn.download > entry.last_down {
-                    entry.last_down = conn.download;
-                }
-                let has_bytes = entry.last_up > 0 || entry.last_down > 0;
-                let delta_conn = if has_bytes && !entry.counted {
-                    entry.counted = true;
-                    1
-                } else {
-                    0
-                };
-                drop(mixed_guard);
-
-                if delta_up > 0 || delta_down > 0 || delta_conn > 0 {
-                    let (rule_key, rule_name, app_key, app_name) = if is_wsl {
-                        (
-                            TRAFFIC_WSL_PROXY_KEY.to_string(),
-                            TRAFFIC_WSL_PROXY_KEY.to_string(),
-                            TRAFFIC_WSL_PROXY_KEY.to_string(),
-                            "WSL 2".to_string(),
-                        )
-                    } else {
-                        (
-                            TRAFFIC_MIXED_PORT_KEY.to_string(),
-                            TRAFFIC_MIXED_PORT_KEY.to_string(),
-                            TRAFFIC_MIXED_PORT_KEY.to_string(),
-                            TRAFFIC_MIXED_PORT_KEY.to_string(),
-                        )
-                    };
-                    pending_deltas.push((
-                        rule_key,
-                        rule_name,
-                        app_key,
-                        app_name,
-                        String::new(),
-                        proxy_name,
-                        delta_up,
-                        delta_down,
-                        delta_conn,
-                    ));
-                }
             }
         }
 
@@ -3110,5 +3111,126 @@ mod tests {
         );
 
         drop(local_flow);
+    }
+
+    #[test]
+    fn mixed_and_wsl_mixed_connections_with_colliding_source_ports_do_not_hijack_transparent_flows() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let proxies_snap = MihomoProxiesSnapshot {
+            mode: MihomoMode::Rule,
+            groups: vec![MihomoProxyGroup {
+                name: "Proxy".to_string(),
+                group_type: "Selector".to_string(),
+                now: "US-01".to_string(),
+                all: vec!["US-01".to_string()],
+                udp: true,
+                hidden: false,
+                icon: None,
+            }],
+            nodes: HashMap::from([(
+                "US-01".to_string(),
+                MihomoProxyNode {
+                    name: "US-01".to_string(),
+                    proxy_type: "Shadowsocks".to_string(),
+                    udp: true,
+                    delay_ms: None,
+                    now: None,
+                },
+            )]),
+            bindable_nodes: vec![],
+        };
+        collector.update_routing_context(
+            MihomoMode::Rule,
+            Some(Arc::new(proxies_snap)),
+            Arc::new(Vec::new()),
+        );
+        let hour = current_utc_hour_epoch();
+
+        // Windows transparent TCP (51001) and UDP (51002) flows for app.exe
+        let win_tcp = collector.register_flow(
+            FlowProto::Tcp,
+            Some(51001),
+            "r-win".to_string(),
+            "AppRule".to_string(),
+            r"c:\app.exe".to_string(),
+            "app.exe".to_string(),
+            r"C:\app.exe".to_string(),
+            Some("Proxy".to_string()),
+            false,
+        );
+        let win_udp = collector.register_flow(
+            FlowProto::Udp,
+            Some(51002),
+            "r-win".to_string(),
+            "AppRule".to_string(),
+            r"c:\app.exe".to_string(),
+            "app.exe".to_string(),
+            r"C:\app.exe".to_string(),
+            Some("Proxy".to_string()),
+            false,
+        );
+        win_udp.add_up(40);
+        win_udp.add_down(80);
+
+        // Colliding source ports from WSL mixed-port connections (TCP DIRECT on 51001, UDP Proxy on 51002)
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn(
+                    "wsl-tcp-collide",
+                    "tcp",
+                    51001,
+                    "antlane-wsl-mixed-lo",
+                    vec!["DIRECT"],
+                    100,
+                    200,
+                ),
+                make_conn(
+                    "wsl-udp-collide",
+                    "udp",
+                    51002,
+                    "antlane-wsl-mixed-lo",
+                    vec!["US-01", "Proxy"],
+                    300,
+                    700,
+                ),
+            ],
+        };
+        collector.reconcile_at_hour(&snap, &[], hour);
+
+        // Both Windows transparent flows + both WSL mixed connections must be counted (4 total, 1 Windows app).
+        assert_eq!(collector.live_counts(), (Some(4), 1));
+
+        let windows = [TrafficBucketWindow {
+            start_hour_epoch: hour,
+            end_hour_epoch: hour + 1,
+        }];
+        let before_drop = collector.query(&windows, &AppConfig::default()).unwrap();
+        let wsl_app = before_drop
+            .apps
+            .iter()
+            .find(|a| a.app_key == TRAFFIC_WSL_PROXY_KEY)
+            .expect("WSL mixed UDP traffic must attribute to WSL 2");
+        assert_eq!(wsl_app.upload_bytes, 300);
+        assert_eq!(wsl_app.download_bytes, 700);
+        assert_eq!(wsl_app.connections, 1);
+        assert!(
+            !before_drop.apps.iter().any(|a| a.app_key == r"c:\app.exe"),
+            "WSL mixed UDP traffic must not be hijacked to Windows app.exe"
+        );
+
+        // Dropping the Windows transparent UDP flow still commits its own bytes because
+        // udp_seen_by_mihomo was NOT falsely set by the colliding WSL mixed connection.
+        drop(win_udp);
+        drop(win_tcp);
+        let after_drop = collector.query(&windows, &AppConfig::default()).unwrap();
+        let win_app = after_drop
+            .apps
+            .iter()
+            .find(|a| a.app_key == r"c:\app.exe")
+            .expect("Windows transparent UDP flow should commit its own fallback stats on drop");
+        assert_eq!(win_app.upload_bytes, 40);
+        assert_eq!(win_app.download_bytes, 80);
+        assert_eq!(win_app.connections, 1);
+        assert_eq!(collector.live_counts(), (Some(2), 0));
     }
 }
