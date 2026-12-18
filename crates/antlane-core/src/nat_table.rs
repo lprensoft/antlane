@@ -458,7 +458,10 @@ pub fn rewrite_ipv4_tcp_packet(
         client_port: src_port,
         orig_dst_ip: dst_ip,
     };
-    if nat.get(&key).is_some() {
+    if let Some(entry) = nat.get(&key) {
+        if entry.orig_dst_port != dst_port {
+            return PacketRewriteOutcome::Untouched;
+        }
         packet[12..16].copy_from_slice(&dst_ip.octets());
         packet[16..20].copy_from_slice(&src_ip.octets());
         packet[ihl + 2..ihl + 4].copy_from_slice(&relay_port.to_be_bytes());
@@ -1060,6 +1063,67 @@ mod tests {
         assert_eq!(
             rewrite_wsl_forward_ipv4_tcp_to_relay(&mut short, 19081, &table),
             WslForwardRewriteOutcome::Untouched
+        );
+    }
+
+    #[test]
+    fn outbound_client_reflection_requires_matching_orig_dst_port() {
+        let nat = NatTable::new();
+        let client_ip = Ipv4Addr::new(192, 168, 1, 50);
+        let orig_dst_ip = Ipv4Addr::new(104, 18, 1, 1);
+        let client_port = 54321u16;
+        let orig_dst_port = 443u16;
+        let relay_port = 19081u16;
+
+        nat.insert(
+            NatKey {
+                client_ip,
+                client_port,
+                orig_dst_ip,
+            },
+            NatFlowEntry {
+                flow_id: 77,
+                orig_dst_port,
+                if_idx: 7,
+                sub_if_idx: 0,
+                proxy_id: Uuid::new_v4(),
+                rule_id: Uuid::new_v4(),
+                rule_name: "TestRule".into(),
+                mihomo_target: None,
+                kill_switch: false,
+                ks_strict_epoch: 0,
+                upstream_fingerprint: None,
+                rule_match_mode: MatchMode::ProcessName,
+                rule_pattern: "curl.exe".into(),
+                pid: 1234,
+                process_name: "curl.exe".into(),
+                process_path: "c:\\windows\\system32\\curl.exe".into(),
+                root_process_name: None,
+                direct_dns_port: None,
+                is_fake_ip_fallback: false,
+                created_at: Instant::now(),
+                relay_attached: Arc::new(AtomicBool::new(false)),
+            },
+        );
+
+        let mut mismatch_pkt =
+            make_ipv4_tcp_syn(client_ip.octets(), orig_dst_ip.octets(), client_port, 8443);
+        let snapshot = mismatch_pkt.clone();
+        assert_eq!(
+            rewrite_ipv4_tcp_packet(&mut mismatch_pkt, true, relay_port, &nat),
+            PacketRewriteOutcome::Untouched
+        );
+        assert_eq!(mismatch_pkt, snapshot);
+
+        let mut match_pkt = make_ipv4_tcp_syn(
+            client_ip.octets(),
+            orig_dst_ip.octets(),
+            client_port,
+            orig_dst_port,
+        );
+        assert_eq!(
+            rewrite_ipv4_tcp_packet(&mut match_pkt, true, relay_port, &nat),
+            PacketRewriteOutcome::ReflectedToRelay
         );
     }
 }
