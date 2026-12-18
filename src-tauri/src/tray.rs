@@ -2469,6 +2469,7 @@ mod tests {
             service_online: true,
             engine_enabled: true,
             mihomo_enabled: false,
+            is_elevated: false,
             active_preset_id: id,
             active_preset_name: "Work".to_string(),
             ..Default::default()
@@ -2476,6 +2477,15 @@ mod tests {
         assert_eq!(
             format_tray_tooltip(AppLocale::En, None, &work_tooltip_state),
             "Antlane — Running (Work) · Standard"
+        );
+
+        let elevated_work_tooltip_state = TrayRuntimeState {
+            is_elevated: true,
+            ..work_tooltip_state
+        };
+        assert_eq!(
+            format_tray_tooltip(AppLocale::En, None, &elevated_work_tooltip_state),
+            "Antlane — Running (Work)"
         );
     }
 
