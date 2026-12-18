@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [0.10.0] - 2026-12-18
+
+### 中文说明
+
+#### 新增
+
+- **默认应用策略**：支持按配置方案为未命中任何显式应用规则的程序设置默认网络策略（直连、代理或阻止），并在流量统计中单独归类为默认策略流量。启用默认代理或默认阻止时，自动豁免系统根目录组件、安全防护服务、内核与自身进程、受保护系统进程以及回环、私有局域网与非公网地址（透明 DNS 查询仍严格遵循 DNS 代理策略）；默认代理在内置内核不可用时自动回退直连，默认阻止仅在运行时透明拦截层生效而不下发持久化系统防火墙锁规则，避免误阻断整机网络。
+- **多配置方案与多入口快捷切换**：新增配置方案管理页、仪表盘顶部方案卡片、系统托盘右键配置方案子菜单及命令行配置方案查看与切换子命令（`antlane preset list` 与 `antlane preset use`），支持创建、复制、编辑与切换最多 32 套独立方案（保留不可删除的默认方案并从旧版单配置自动无损迁移）。每套方案独立保存默认应用策略、应用规则、当前订阅、分流模板、核心模式及各策略组节点选择，支持同订阅下不同出口方案即时切换并清理存量连接；切换前校验订阅、模板与代理引用完整性，默认限制普通用户切换并支持管理员按方案显式授权。
+- **Wi-Fi 自动化切换方案**：新增自动化管理页与仪表盘快捷开关卡片，由后台服务基于原生无线网络事件持续监听已连接的无线网络名称（关闭系统托盘界面后仍继续生效），支持多网卡匹配、防抖处理、边沿触发、手动覆盖保护以及离开匹配网络后的回退策略（保持当前方案或切回默认方案）；检测到系统位置权限受限时提供明确指引。
+- **内置代理内核手动在线更新**：在设置页内置代理内核区域新增在线更新弹窗，支持管理员按稳定版与测试版通道检测、下载并安装托管内核更新，内置摘要校验、切换前配置预检、失败自动回滚以及一键恢复安装包内置版本，与用户自定义外部内核保持隔离，并自动同步内核自定义改名副本。
+
+#### 变更
+
+- **仪表盘实时状态改为活动连接与活动应用**：首页实时状态卡片的两个核心指标由累计代理连接数与整机追踪进程数调整为实时「活动连接」（当前活跃的透明代理连接与混合端口及子系统端口连接总数）与「活动应用」（按可执行文件去重统计的当前活跃透明代理应用数），零逐包热路径额外开销且兼容普通用户脱敏视图；当内置内核连接轮询持续不可用时自动显示为未知横杠而非停留过期数值。
+- **仪表盘顶部信息架构与全局术语统一**：首页顶部新增对称布局的配置方案与自动化快捷卡片，将原状态横幅精简为标题栏状态胶囊（仅在服务离线、引擎暂停或驱动异常时展示告警横幅），自动化入口采用闪电触发图标（无线网络状态行保留无线图标）；全局统一将旧称订阅配置调整为订阅管理与当前订阅，并统一子页签上方间距、状态胶囊圆角与卡片内边距。
+- **配置备份升级至第三版结构**：完整配置备份与还原现涵盖多配置方案、默认应用策略与无线网络自动化规则，导入前统一校验方案与规则引用并在还原后自动重新同步后台自动化状态，同时保持对旧版第一版与第二版备份文件的向后兼容。
+
+#### 修复
+
+- **混合端口与透明代理同源端口归属冲突**：修复内置内核连接对账阶段优先按源端口匹配透明代理流导致与透明代理源端口相同的混合端口或子系统混合端口连接被错误吞并的问题，现优先按入站监听器识别混合端口与子系统端口连接，避免活动连接数漏算或流量被错误归属至桌面应用。
+
+#### 安全
+
+- **内核托管更新崩溃恢复与路径隔离**：内置内核在线更新与重置内置版本采用三阶段事务日志与祖先路径符号链接校验，拒绝在未决恢复状态下继续实时重载或预检，并提供损坏托管内核的一键隔离恢复。
+- **配置方案切换事务一致性与权限边界加固**：为配置方案编辑、切换及关联配置修改统一引入并发版本令牌与提交事实恢复日志，切换时执行静态预检与动态代理集合二次权限鉴权、策略组回读收敛以及透明 DNS 与严格规则重新对齐；离线紧急解锁同步关闭自动化并全方案安全降级；加密配置备份导入全程与自动化协调器串行化并强制校验密文完整性。
+
+---
+
+### English
+
+#### Added
+
+- **Default App Policy**: Added per-preset fallback policies (**Direct**, **Proxy**, or **Block**) for applications that do not match any explicit App Rule, with dedicated default-policy attribution in **Traffic Statistics**. **Proxy** and **Block** automatically exempt Windows system-directory components, Windows Defender, kernel/self processes, protected processes, loopback, private LAN, and non-global addresses (while transparent DNS continues to follow DNS proxy policy). Default **Proxy** fails open to direct when the built-in core is unavailable, and default **Block** operates strictly in the runtime interceptor without installing persistent WFP rules.
+- **Configuration Presets & Quick Switching**: Added a **Presets** management page, top-row Dashboard preset card, system tray **Presets** submenu, and CLI commands (`antlane preset list` and `antlane preset use`) supporting up to 32 presets (with a built-in non-deletable `Default` preset and lossless migration from legacy single-config setups). Each preset stores its own default app policy, App Rules, active subscription, routing template, core mode, and proxy-group selections, enabling fast exit switching across presets under the same subscription with active connection resets, reference integrity checks before switching, and per-preset opt-in authorization for standard users.
+- **Wi-Fi Automation**: Added an **Automation** page and Dashboard quick-toggle card backed by native Windows WLAN event monitoring in the background service (continuing to run when the tray UI is closed). Supports SSID-to-preset rules, multi-adapter matching, debouncing, edge-triggered switches, manual-override preservation, fallback policies (**Keep Current** or **Switch to Default**), and guidance when Windows location permissions restrict SSID access.
+- **Built-in Proxy Core Online Updates**: Added a manual core update modal under **Settings → Built-in Proxy Core** allowing administrators to check, download, and install managed updates from Stable or Alpha channels with SHA-256 verification, pre-swap config validation, automatic rollback on failure, and one-click reset to the bundled binary while staying isolated from custom external binaries and syncing custom renamed copies.
+
+#### Changed
+
+- **Dashboard Live Active Connections & Active Apps**: Replaced the cumulative proxied counter and machine-wide tracked PID count on the Dashboard **Live Status** card with real-time **Active Connections** (live transparent-proxy flows plus live mixed-port and WSL mixed-port connections) and **Active Apps** (unique active transparent-proxy applications deduplicated by executable), with negligible overhead and full standard-user compatibility. When core connection polling becomes stale or unavailable, active connections degrade cleanly to `-` instead of showing outdated counts.
+- **Dashboard Top-Row Architecture & Unified Terminology**: Added symmetrical **Preset** and **Automation** quick cards at the top of the Dashboard, streamlined the normal-state status indicator into a header pill (showing the banner only when offline, paused, or degraded), switched Automation entry icons to a trigger bolt icon (retaining the Wi-Fi icon for network status), unified subscription terminology across navigation and cards, and harmonized sub-tab header spacing, pill radii, and card padding.
+- **Backup Schema v3**: Extended full configuration backup and restore to include presets, default app policies, and Wi-Fi automation rules with unified reference validation and post-restore automation resynchronization, while maintaining backward compatibility with schema v1 and v2 backups.
+
+#### Fixed
+
+- **Source-Port Collision Between Mixed-Port and Transparent Flows**: Fixed connection reconciliation matching transparent flows by `(protocol, source_port)` before checking mixed-port and WSL mixed-port inbound listeners, preventing colliding source ports from dropping active connection counts or misattributing WSL/mixed-port traffic to Windows desktop applications.
+
+#### Security
+
+- **Crash-Safe Core Update Transactions & Path Isolation**: Protected managed core updates and resets with three-stage recovery journals, NTFS symlink/reparse-point ancestor checks, live reload/preflight guards while recovery is pending, and quarantined force-reset recovery back to the bundled binary.
+- **Preset Transaction Integrity & Authorization Hardening**: Enforced concurrency revision tokens, commit-fact recovery journals, two-phase authorization checks covering static references and dynamic proxy providers, post-reload readback convergence with transparent DNS and strict-policy realignment, fail-closed automation disable during offline emergency unlock, and serialized encrypted backup import with strict integrity verification.
+
 ## [0.9.0] - 2026-12-15
 
 ### 中文说明
