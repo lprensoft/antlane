@@ -9,14 +9,16 @@ use uuid::Uuid;
 
 const LIFECYCLE_RELAY_ATTACHED_BIT: u64 = 1 << 0;
 const LIFECYCLE_CLOSING_BIT: u64 = 1 << 1;
-const LIFECYCLE_GEN_SHIFT: u32 = 2;
+const LIFECYCLE_FORWARD_DISABLED_BIT: u64 = 1 << 2;
+const LIFECYCLE_GEN_SHIFT: u32 = 3;
 
 /// Atomic bit-packed lifecycle state shared between a NAT table entry and its relay cleanup guard.
 ///
 /// Layout:
 /// - bit 0: `relay_attached`
 /// - bit 1: `closing` (within delayed cleanup grace window)
-/// - bits 2..63: monotonically increasing `attach_gen`
+/// - bit 2: `forward_disabled` (forward/stale reverse rewrite stopped while retaining `NatKey` reservation)
+/// - bits 3..63: monotonically increasing `attach_gen`
 #[derive(Debug, Default)]
 pub struct FlowLifecycleState(AtomicU64);
 
@@ -94,12 +96,38 @@ impl FlowLifecycleState {
         }
     }
 
+    /// Atomically disables forward (and stale reverse) NAT rewriting for a flow that is
+    /// already in its `closing` grace window, without removing the `NatKey` reservation.
+    pub fn disable_forward_if_closing(&self) -> bool {
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            if (cur & LIFECYCLE_CLOSING_BIT) == 0 {
+                return false;
+            }
+            let next = cur | LIFECYCLE_FORWARD_DISABLED_BIT;
+            if next == cur {
+                return true;
+            }
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     pub fn is_relay_attached(&self) -> bool {
         (self.0.load(Ordering::Acquire) & LIFECYCLE_RELAY_ATTACHED_BIT) != 0
     }
 
     pub fn is_closing(&self) -> bool {
         (self.0.load(Ordering::Acquire) & LIFECYCLE_CLOSING_BIT) != 0
+    }
+
+    pub fn is_forward_disabled(&self) -> bool {
+        (self.0.load(Ordering::Acquire) & LIFECYCLE_FORWARD_DISABLED_BIT) != 0
     }
 
     pub fn generation(&self) -> u64 {
@@ -166,6 +194,10 @@ impl NatFlowEntry {
 
     pub fn is_closing(&self) -> bool {
         self.lifecycle.is_closing()
+    }
+
+    pub fn is_forward_disabled(&self) -> bool {
+        self.lifecycle.is_forward_disabled()
     }
 }
 
@@ -242,28 +274,30 @@ impl NatTable {
         }
     }
 
-    /// Evicts a `closing` entry only when `orig_dst_port == dst_port`, so a new non-relayed
-    /// reconnection on the exact same 4-tuple cannot have its subsequent ACK hijacked while
-    /// preserving reverse-lookup exclusivity for any closing entry targeting another port.
-    pub fn remove_if_closing_for_dst_port(&self, key: &NatKey, dst_port: u16) -> bool {
-        let mut removed = self
-            .flows
-            .remove_if(key, |_, v| v.orig_dst_port == dst_port && v.is_closing())
-            .is_some();
+    /// Disables forward (and stale reverse) NAT rewriting on a `closing` entry whose
+    /// `orig_dst_port == dst_port` while keeping the `NatKey` reserved until the original
+    /// closing grace window completes.
+    pub fn disable_closing_forward_for_dst_port(&self, key: &NatKey, dst_port: u16) -> bool {
+        let mut disabled = false;
+        if let Some(entry) = self.flows.get(key) {
+            if entry.orig_dst_port == dst_port && entry.lifecycle.disable_forward_if_closing() {
+                disabled = true;
+            }
+        }
         if !key.client_ip.is_unspecified() {
             let fallback = NatKey {
                 client_ip: Ipv4Addr::UNSPECIFIED,
                 client_port: key.client_port,
                 orig_dst_ip: key.orig_dst_ip,
             };
-            removed |= self
-                .flows
-                .remove_if(&fallback, |_, v| {
-                    v.orig_dst_port == dst_port && v.is_closing()
-                })
-                .is_some();
+            if let Some(entry) = self.flows.get(&fallback) {
+                if entry.orig_dst_port == dst_port && entry.lifecycle.disable_forward_if_closing()
+                {
+                    disabled = true;
+                }
+            }
         }
-        removed
+        disabled
     }
 
     pub fn finish_close_and_remove_if_flow_id(
@@ -362,6 +396,10 @@ impl WslNatFlowEntry {
 
     pub fn is_closing(&self) -> bool {
         self.lifecycle.is_closing()
+    }
+
+    pub fn is_forward_disabled(&self) -> bool {
+        self.lifecycle.is_forward_disabled()
     }
 }
 
@@ -692,6 +730,9 @@ pub fn rewrite_ipv4_tcp_packet(
             orig_dst_ip: dst_ip,
         };
         if let Some(entry) = nat.get(&key) {
+            if entry.is_forward_disabled() {
+                return PacketRewriteOutcome::Untouched;
+            }
             // Swap IPv4 src <-> dst and restore original server port
             packet[12..16].copy_from_slice(&dst_ip.octets());
             packet[16..20].copy_from_slice(&src_ip.octets());
@@ -714,7 +755,10 @@ pub fn rewrite_ipv4_tcp_packet(
     if let Some(entry) = nat.get(&key) {
         let tcp_flags = packet[ihl + 13];
         let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
-        if entry.orig_dst_port != dst_port || (is_syn && entry.is_closing()) {
+        if entry.orig_dst_port != dst_port
+            || entry.is_forward_disabled()
+            || (is_syn && entry.is_closing())
+        {
             return PacketRewriteOutcome::Untouched;
         }
         packet[12..16].copy_from_slice(&dst_ip.octets());
@@ -1465,7 +1509,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_if_closing_for_dst_port_evicts_only_matching_closing_flow() {
+    fn disable_closing_forward_stops_ack_hijack_while_preserving_reverse_port_exclusivity() {
         let nat = NatTable::new();
         let client_ip = Ipv4Addr::new(192, 168, 1, 50);
         let orig_dst_ip = Ipv4Addr::new(104, 18, 1, 1);
@@ -1478,23 +1522,28 @@ mod tests {
             orig_dst_ip,
         };
 
-        // Active (non-closing) flow must never be evicted.
+        // Active (non-closing) flow must never be forward-disabled or evicted.
         let active = make_test_nat_entry(10, orig_dst_port);
         let gen = active.lifecycle.attach();
         nat.insert(key, active.clone());
-        assert!(!nat.remove_if_closing_for_dst_port(&key, orig_dst_port));
+        assert!(!nat.disable_closing_forward_for_dst_port(&key, orig_dst_port));
+        assert!(!active.is_forward_disabled());
         assert!(nat.get(&key).is_some());
 
-        // Closing flow for :443 must not be evicted by a SYN targeting :8443.
+        // Closing flow for :443 must ignore a SYN targeting :8443.
         assert!(active.lifecycle.mark_closing_if_gen(gen));
-        assert!(!nat.remove_if_closing_for_dst_port(&key, 8443));
+        assert!(!nat.disable_closing_forward_for_dst_port(&key, 8443));
+        assert!(!active.is_forward_disabled());
         assert!(nat.get(&key).is_some());
 
-        // Closing flow for :443 IS evicted when a SYN targets the exact :443 4-tuple, so a
-        // subsequent direct-reconnect ACK is untouched rather than hijacked to the relay.
-        assert!(nat.remove_if_closing_for_dst_port(&key, orig_dst_port));
-        assert!(nat.get(&key).is_none());
+        // Closing flow for :443 disables forward rewriting when a SYN targets :443, while
+        // retaining the NatKey reservation until the closing grace window expires.
+        assert!(nat.disable_closing_forward_for_dst_port(&key, orig_dst_port));
+        let reserved = nat.get(&key).expect("NatKey reservation must stay intact");
+        assert!(reserved.is_closing());
+        assert!(reserved.is_forward_disabled());
 
+        // Subsequent direct-reconnect client ACK is untouched rather than hijacked to relay.
         let mut direct_ack = make_ipv4_tcp_syn(
             client_ip.octets(),
             orig_dst_ip.octets(),
@@ -1506,6 +1555,52 @@ mod tests {
             rewrite_ipv4_tcp_packet(&mut direct_ack, true, relay_port, &nat),
             PacketRewriteOutcome::Untouched
         );
+
+        // Colliding proxied flow on :8443 MUST still be rejected during the closing window.
+        let colliding_8443 = make_test_nat_entry(11, 8443);
+        assert!(!nat.try_insert_flow(key, colliding_8443.clone()));
+        assert_eq!(
+            nat.get(&key).map(|e| (e.flow_id, e.orig_dst_port)),
+            Some((10, 443))
+        );
+
+        // Delayed FIN from old relay (src_port == relay_port) stays Untouched (dropped by
+        // handle_ipv4_tcp_packet) and is never rewritten with src_port == 8443.
+        let mut old_relay_fin = make_ipv4_tcp_syn(
+            client_ip.octets(),
+            orig_dst_ip.octets(),
+            relay_port,
+            client_port,
+        );
+        old_relay_fin[33] = 0x11; // FIN | ACK
+        assert_eq!(
+            rewrite_ipv4_tcp_packet(&mut old_relay_fin, true, relay_port, &nat),
+            PacketRewriteOutcome::Untouched
+        );
+        assert_ne!(u16::from_be_bytes([old_relay_fin[20], old_relay_fin[21]]), 8443);
+
+        // Once the original closing grace window finishes and removes flow 10, :8443 succeeds.
+        assert!(nat.finish_close_and_remove_if_flow_id(&key, 10, gen));
+        assert!(nat.try_insert_flow(key, colliding_8443));
+        assert_eq!(
+            nat.get(&key).map(|e| (e.flow_id, e.orig_dst_port)),
+            Some((11, 8443))
+        );
+
+        // Separate check: a proxied reconnect on the SAME :443 can still replace a disabled slot.
+        let key2 = NatKey {
+            client_ip,
+            client_port: 54322,
+            orig_dst_ip,
+        };
+        let flow2 = make_test_nat_entry(20, 443);
+        let gen2 = flow2.lifecycle.attach();
+        nat.insert(key2, flow2.clone());
+        assert!(flow2.lifecycle.mark_closing_if_gen(gen2));
+        assert!(nat.disable_closing_forward_for_dst_port(&key2, 443));
+        let same_port_new = make_test_nat_entry(21, 443);
+        assert!(nat.try_insert_flow(key2, same_port_new));
+        assert_eq!(nat.get(&key2).map(|e| e.flow_id), Some(21));
     }
 
     #[test]
@@ -1513,17 +1608,21 @@ mod tests {
         let state = FlowLifecycleState::new();
         assert!(!state.is_relay_attached());
         assert!(!state.is_closing());
+        assert!(!state.is_forward_disabled());
         assert_eq!(state.generation(), 0);
 
         let g1 = state.attach();
         assert_eq!(g1, 1);
         assert!(state.is_relay_attached());
         assert!(!state.is_closing());
+        assert!(!state.is_forward_disabled());
+        assert!(!state.disable_forward_if_closing());
 
         let g2 = state.attach();
         assert_eq!(g2, 2);
         assert!(state.is_relay_attached());
         assert!(!state.is_closing());
+        assert!(!state.is_forward_disabled());
 
         // Stale generation g1 cannot mark closing or finish close.
         assert!(!state.mark_closing_if_gen(g1));
@@ -1533,14 +1632,26 @@ mod tests {
         assert!(!state.is_closing());
         assert!(state.is_relay_attached());
 
-        // Current generation g2 transitions cleanly through closing -> detached, and cannot repeat.
+        // Current generation g2 marks closing, can forward-disable while preserving gen/attach,
+        // still transitions cleanly through detached, and clears forward_disabled on re-attach.
         assert!(state.mark_closing_if_gen(g2));
         assert!(state.is_closing());
+        assert!(state.is_relay_attached());
+        assert!(state.disable_forward_if_closing());
+        assert!(state.is_forward_disabled());
+        assert_eq!(state.generation(), g2);
         assert!(state.is_relay_attached());
         assert!(state.finish_close_if_gen(g2));
         assert!(!state.is_relay_attached());
         assert!(state.is_closing());
+        assert!(state.is_forward_disabled());
         assert!(!state.finish_close_if_gen(g2));
+
+        let g3 = state.attach();
+        assert_eq!(g3, 3);
+        assert!(state.is_relay_attached());
+        assert!(!state.is_closing());
+        assert!(!state.is_forward_disabled());
     }
 
     #[test]

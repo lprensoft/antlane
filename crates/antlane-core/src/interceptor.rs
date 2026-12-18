@@ -3878,7 +3878,7 @@ fn is_non_global_ipv6(ip: Ipv6Addr) -> bool {
         || (ip.segments()[0] & 0xfe00) == 0xfc00
 }
 
-fn evict_closing_nat_on_outbound_syn(
+fn disable_closing_nat_forward_on_outbound_syn(
     nat_table: &NatTable,
     src_ip: Ipv4Addr,
     src_port: u16,
@@ -3889,7 +3889,7 @@ fn evict_closing_nat_on_outbound_syn(
     if !is_syn {
         return false;
     }
-    nat_table.remove_if_closing_for_dst_port(
+    nat_table.disable_closing_forward_for_dst_port(
         &NatKey {
             client_ip: src_ip,
             client_port: src_port,
@@ -4052,9 +4052,10 @@ fn handle_ipv4_tcp_packet(
     let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
 
     // If an old proxied flow on this exact 4-tuple is in its delayed-cleanup closing window,
-    // evict it on the new SYN before any direct/bypass/block return path so subsequent ACKs
-    // for a non-relayed connection cannot be hijacked back into the local relay.
-    evict_closing_nat_on_outbound_syn(
+    // immediately disable forward (and stale reverse) NAT rewriting on the new SYN while
+    // retaining the `NatKey` reservation until the closing grace window expires, so direct/blocked
+    // ACKs cannot be hijacked AND colliding ports (e.g. :8443) cannot overwrite the closing slot.
+    disable_closing_nat_forward_on_outbound_syn(
         &state.nat_table,
         src_ip,
         src_port,
@@ -8449,6 +8450,12 @@ async fn handle_relayed_tcp(
         .nat_table
         .get(&key)
         .ok_or_else(|| anyhow!("No NAT flow found for {:?}", key))?;
+    if flow.is_forward_disabled() {
+        return Err(anyhow!(
+            "NAT flow {:?} forward-disabled during closing grace window",
+            key
+        ));
+    }
     let flow_guard = NatFlowCleanupGuard::attach(Arc::clone(&state.nat_table), key, &flow);
 
     if let Some(dns_port) = flow.direct_dns_port {
@@ -15612,12 +15619,12 @@ mod tests {
         assert!(state.wsl.nat_table.get_forward(&wsl_key).is_none());
     }
 
-    #[test]
-    fn direct_reconnect_syn_evicts_closing_nat_so_ack_is_untouched() {
-        let nat = NatTable::new();
+    #[tokio::test(start_paused = true)]
+    async fn direct_reconnect_disables_forward_without_dropping_closing_reverse_guard() {
+        let nat = Arc::new(NatTable::new());
         let client_ip = Ipv4Addr::new(192, 168, 1, 50);
         let orig_dst_ip = Ipv4Addr::new(104, 18, 1, 1);
-        let client_port = 55200u16;
+        let client_port = 54321u16;
         let orig_dst_port = 443u16;
         let relay_port = 19081u16;
         let key = NatKey {
@@ -15647,12 +15654,16 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             created_at: Instant::now(),
-            lifecycle: Arc::new(FlowLifecycleState::new_attached()),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
         };
-        assert!(flow.lifecycle.mark_closing_if_gen(flow.lifecycle.generation()));
-        nat.insert(key, flow);
+        assert!(nat.try_insert_flow(key, flow.clone()));
+        {
+            let _guard = NatFlowCleanupGuard::attach(Arc::clone(&nat), key, &flow);
+        }
+        tokio::task::yield_now().await;
+        assert!(flow.is_closing());
 
-        let build_tcp = |flags: u8| {
+        let build_tcp = |src_port: u16, dst_port: u16, flags: u8| {
             let mut pkt = vec![0u8; 40];
             pkt[0] = 0x45;
             pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
@@ -15660,8 +15671,8 @@ mod tests {
             pkt[9] = 6;
             pkt[12..16].copy_from_slice(&client_ip.octets());
             pkt[16..20].copy_from_slice(&orig_dst_ip.octets());
-            pkt[20..22].copy_from_slice(&client_port.to_be_bytes());
-            pkt[22..24].copy_from_slice(&orig_dst_port.to_be_bytes());
+            pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+            pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
             pkt[32] = 0x50;
             pkt[33] = flags;
             pkt[34..36].copy_from_slice(&65535u16.to_be_bytes());
@@ -15669,13 +15680,14 @@ mod tests {
             pkt
         };
 
-        // 1. New direct reconnect SYN sees Untouched from NAT rewrite and evicts the closing slot.
-        let mut syn = build_tcp(0x02);
+        // 1. Direct/blocked reconnect SYN on :443 sees Untouched and forward-disables the closing
+        // slot WITHOUT removing its NatKey reverse-port reservation.
+        let mut syn = build_tcp(client_port, orig_dst_port, 0x02);
         assert_eq!(
             rewrite_ipv4_tcp_packet(&mut syn, true, relay_port, &nat),
             PacketRewriteOutcome::Untouched
         );
-        assert!(evict_closing_nat_on_outbound_syn(
+        assert!(disable_closing_nat_forward_on_outbound_syn(
             &nat,
             client_ip,
             client_port,
@@ -15683,13 +15695,43 @@ mod tests {
             orig_dst_port,
             true,
         ));
-        assert!(nat.get(&key).is_none());
+        let reserved = nat.get(&key).expect("closing reservation must remain");
+        assert!(reserved.is_closing());
+        assert!(reserved.is_forward_disabled());
 
         // 2. Subsequent client ACK (after server SYN-ACK) stays Untouched rather than ReflectedToRelay.
-        let mut ack = build_tcp(0x10);
+        let mut ack = build_tcp(client_port, orig_dst_port, 0x10);
         assert_eq!(
             rewrite_ipv4_tcp_packet(&mut ack, true, relay_port, &nat),
             PacketRewriteOutcome::Untouched
         );
+
+        // 3. Colliding proxied flow reusing client_port=54321 -> :8443 is still rejected during
+        // the 3s closing grace window.
+        let colliding_8443 = NatFlowEntry {
+            flow_id: 602,
+            orig_dst_port: 8443,
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+            ..flow.clone()
+        };
+        assert!(!nat.try_insert_flow(key, colliding_8443.clone()));
+
+        // 4. Delayed FIN from old relay (src_port == relay_port) is NOT rewritten to src_port=8443
+        // (Untouched here causes handle_ipv4_tcp_packet to drop it as orphaned_relay_drops).
+        let mut old_relay_fin = build_tcp(relay_port, client_port, 0x11);
+        assert_eq!(
+            rewrite_ipv4_tcp_packet(&mut old_relay_fin, true, relay_port, &nat),
+            PacketRewriteOutcome::Untouched
+        );
+        assert_ne!(
+            u16::from_be_bytes([old_relay_fin[20], old_relay_fin[21]]),
+            8443
+        );
+
+        // 5. After the 3s guard timer expires, the reservation is released and :8443 succeeds.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert!(nat.get(&key).is_none());
+        assert!(nat.try_insert_flow(key, colliding_8443));
     }
 }
