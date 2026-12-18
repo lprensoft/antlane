@@ -1,5 +1,14 @@
 import type { RelaunchViewState } from "./relaunchViewState";
 
+export const INITIAL_RECENT_EVENTS_LIMIT = 400;
+export const INCREMENTAL_RECENT_EVENTS_LIMIT = 200;
+
+export function resolveRecentEventsFetchLimit(lastEventId: number): number {
+  return lastEventId > 0
+    ? INCREMENTAL_RECENT_EVENTS_LIMIT
+    : INITIAL_RECENT_EVENTS_LIMIT;
+}
+
 export type ScrollRestoreDoneReason =
   | "reached"
   | "settled"

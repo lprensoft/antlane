@@ -319,23 +319,36 @@ export function SystemLogsPage({
       inFlightRef.current = true;
       const epoch = requestEpochRef.current;
       const tab = activeSubTab;
+      const canMarkReady = isElevated !== null || serviceActuallyOffline;
       try {
         if (tab === "antlane") {
-          const [appRes, svcRes] = await Promise.all([
-            api.getAppLogs(1000).catch(() => [] as string[]),
-            serviceOffline
-              ? Promise.resolve(null)
-              : api.getServiceLogs(1500).catch(() => null),
+          const [appResult, svcResult] = await Promise.allSettled([
+            api.getAppLogs(1000),
+            serviceOffline ? Promise.resolve(null) : api.getServiceLogs(1500),
           ]);
           if (!mountedRef.current || epoch !== requestEpochRef.current) return;
-          setAppLines(appRes);
-          if (svcRes !== null) {
-            setServiceLines(svcRes);
+          if (appResult.status === "fulfilled") {
+            setAppLines(appResult.value);
+          }
+          if (svcResult.status === "fulfilled" && svcResult.value !== null) {
+            setServiceLines(svcResult.value);
+          }
+          const appOk = appResult.status === "fulfilled";
+          const svcOk =
+            serviceOffline ||
+            (svcResult.status === "fulfilled" && svcResult.value !== null);
+          if (appOk && svcOk && canMarkReady) {
+            onDataReadyChange?.(true);
           }
         } else if (!serviceOffline) {
           const mihomoRes = await api.getMihomoLogs(1500);
           if (!mountedRef.current || epoch !== requestEpochRef.current) return;
           setMihomoLines(mihomoRes);
+          if (canMarkReady) {
+            onDataReadyChange?.(true);
+          }
+        } else if (canMarkReady) {
+          onDataReadyChange?.(true);
         }
       } catch (err) {
         if (!mountedRef.current || epoch !== requestEpochRef.current) return;
@@ -344,13 +357,6 @@ export function SystemLogsPage({
         }
       } finally {
         inFlightRef.current = false;
-        if (
-          mountedRef.current &&
-          epoch === requestEpochRef.current &&
-          (isElevated !== null || serviceActuallyOffline)
-        ) {
-          onDataReadyChange?.(true);
-        }
       }
     },
     [activeSubTab, isElevated, onDataReadyChange, onError, serviceActuallyOffline, serviceOffline],

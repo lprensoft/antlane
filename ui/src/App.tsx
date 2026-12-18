@@ -51,6 +51,7 @@ import {
 import {
   createActiveViewSyncController,
   createScrollRestoreController,
+  resolveRecentEventsFetchLimit,
   type ActiveViewSyncController,
   type ScrollRestoreController,
 } from "./scrollRestore";
@@ -524,12 +525,9 @@ export default function App() {
       setRoutingTemplates(res.items);
       setActiveRoutingTemplateId(res.active_template_id ?? null);
       setSubscriptionRouting(res.subscription_routing ?? null);
+      setRoutingTemplatesSettled(true);
     } catch {
       // ignore if service offline
-    } finally {
-      if (seq === routingTemplatesReqSeqRef.current) {
-        setRoutingTemplatesSettled(true);
-      }
     }
   };
 
@@ -1382,8 +1380,10 @@ export default function App() {
       if (!active || inFlight) return;
       inFlight = true;
       try {
-        const items = await api.getRecentEvents(lastEventIdRef.current, 200);
-        if (active && items.length > 0) {
+        const limit = resolveRecentEventsFetchLimit(lastEventIdRef.current);
+        const items = await api.getRecentEvents(lastEventIdRef.current, limit);
+        if (!active) return;
+        if (items.length > 0) {
           setEvents((prev) => {
             if (prev.length === 0) return items.slice(-400);
             const lastPrevId = prev[prev.length - 1].id;
@@ -1399,13 +1399,11 @@ export default function App() {
           });
           lastEventIdRef.current = items[items.length - 1].id;
         }
+        setEventsSettled(true);
       } catch {
         // ignore transient errors
       } finally {
         inFlight = false;
-        if (active) {
-          setEventsSettled(true);
-        }
       }
     };
     void poll();

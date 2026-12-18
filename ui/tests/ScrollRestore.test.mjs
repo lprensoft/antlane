@@ -15,6 +15,9 @@ const esbuild = require("esbuild");
 let tmpDir;
 let createScrollRestoreController;
 let createActiveViewSyncController;
+let resolveRecentEventsFetchLimit;
+let INITIAL_RECENT_EVENTS_LIMIT;
+let INCREMENTAL_RECENT_EVENTS_LIMIT;
 let buildRelaunchViewState;
 
 before(async () => {
@@ -24,6 +27,9 @@ before(async () => {
     stdin: {
       contents: `
         export {
+          INITIAL_RECENT_EVENTS_LIMIT,
+          INCREMENTAL_RECENT_EVENTS_LIMIT,
+          resolveRecentEventsFetchLimit,
           createScrollRestoreController,
           createActiveViewSyncController,
         } from "./src/scrollRestore.ts";
@@ -41,6 +47,9 @@ before(async () => {
   const mod = require(outFile);
   createScrollRestoreController = mod.createScrollRestoreController;
   createActiveViewSyncController = mod.createActiveViewSyncController;
+  resolveRecentEventsFetchLimit = mod.resolveRecentEventsFetchLimit;
+  INITIAL_RECENT_EVENTS_LIMIT = mod.INITIAL_RECENT_EVENTS_LIMIT;
+  INCREMENTAL_RECENT_EVENTS_LIMIT = mod.INCREMENTAL_RECENT_EVENTS_LIMIT;
   buildRelaunchViewState = mod.buildRelaunchViewState;
 });
 
@@ -448,6 +457,110 @@ describe("createScrollRestoreController", () => {
     observers.triggerMutation();
     observers.triggerResize();
     assert.equal(innerViewport.scrollTop, 50);
+  });
+
+  it("keeps waiting when initial fetch fails and restores once retry succeeds at 1000ms", () => {
+    const clock = createFakeClock();
+    const observers = createObserverHarness();
+    const outerWorkspace = createMockScrollContainer({
+      clientHeight: 600,
+      scrollHeight: 600,
+    });
+    const doneReasons = [];
+
+    const controller = createScrollRestoreController({
+      targetScrollTop: 840,
+      settleAfterReadyMs: 500,
+      onDone: (r) => doneReasons.push(r),
+      setTimeoutFn: clock.setTimeoutFn,
+      clearTimeoutFn: clock.clearTimeoutFn,
+      requestAnimationFrameFn: clock.requestAnimationFrameFn,
+      cancelAnimationFrameFn: clock.cancelAnimationFrameFn,
+      createResizeObserver: observers.createResizeObserver,
+      createMutationObserver: observers.createMutationObserver,
+    });
+
+    // t=0: first poll fails -> dataReady stays false, container still null
+    controller.attach(null, [], [outerWorkspace]);
+    controller.setDataReady(false);
+
+    // Advance past 500ms settle window (600ms) -> controller must stay active
+    clock.advanceBy(600);
+    assert.equal(controller.isActive(), true);
+    assert.deepEqual(doneReasons, []);
+
+    // t=1000ms: retry succeeds with events and mounts .conn-log-list
+    clock.advanceBy(400);
+    const connLogList = createMockScrollContainer({
+      clientHeight: 500,
+      scrollHeight: 2800,
+    });
+    controller.attach(connLogList, [], [outerWorkspace]);
+    controller.setDataReady(true);
+
+    assert.equal(connLogList.scrollTop, 840);
+    assert.equal(controller.isActive(), false);
+    assert.deepEqual(doneReasons, ["reached"]);
+  });
+
+  it("settles cleanly when initial poll succeeds with an empty list", () => {
+    const clock = createFakeClock();
+    const observers = createObserverHarness();
+    const doneReasons = [];
+
+    const controller = createScrollRestoreController({
+      targetScrollTop: 840,
+      settleAfterReadyMs: 500,
+      onDone: (r) => doneReasons.push(r),
+      setTimeoutFn: clock.setTimeoutFn,
+      clearTimeoutFn: clock.clearTimeoutFn,
+      requestAnimationFrameFn: clock.requestAnimationFrameFn,
+      cancelAnimationFrameFn: clock.cancelAnimationFrameFn,
+      createResizeObserver: observers.createResizeObserver,
+      createMutationObserver: observers.createMutationObserver,
+    });
+
+    controller.attach(null);
+    controller.setDataReady(true);
+    clock.advanceBy(499);
+    assert.equal(controller.isActive(), true);
+
+    clock.advanceBy(1);
+    assert.equal(controller.isActive(), false);
+    assert.deepEqual(doneReasons, ["settled"]);
+  });
+
+  it("requests 400 events on initial poll and restores deep scroll across 400 records", () => {
+    assert.equal(INITIAL_RECENT_EVENTS_LIMIT, 400);
+    assert.equal(INCREMENTAL_RECENT_EVENTS_LIMIT, 200);
+    assert.equal(resolveRecentEventsFetchLimit(0), 400);
+    assert.equal(resolveRecentEventsFetchLimit(123), 200);
+
+    const clock = createFakeClock();
+    const observers = createObserverHarness();
+    const doneReasons = [];
+    const connLogList = createMockScrollContainer({
+      clientHeight: 500,
+      scrollHeight: 400 * 32, // 12800px for 400 retained records
+    });
+
+    const controller = createScrollRestoreController({
+      targetScrollTop: 9000,
+      onDone: (r) => doneReasons.push(r),
+      setTimeoutFn: clock.setTimeoutFn,
+      clearTimeoutFn: clock.clearTimeoutFn,
+      requestAnimationFrameFn: clock.requestAnimationFrameFn,
+      cancelAnimationFrameFn: clock.cancelAnimationFrameFn,
+      createResizeObserver: observers.createResizeObserver,
+      createMutationObserver: observers.createMutationObserver,
+    });
+
+    controller.attach(connLogList);
+    controller.setDataReady(true);
+
+    assert.equal(connLogList.scrollTop, 9000);
+    assert.equal(controller.isActive(), false);
+    assert.deepEqual(doneReasons, ["reached"]);
   });
 });
 

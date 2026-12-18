@@ -370,6 +370,7 @@ export function TrafficStatsPage({
             fetchErrorActiveRef.current = false;
             onError(null);
           }
+          onDataReadyChange?.(true);
         }
       } catch (e) {
         if (seq === reqSeqRef.current && !silent) {
@@ -379,7 +380,6 @@ export function TrafficStatsPage({
       } finally {
         if (seq === reqSeqRef.current) {
           inFlightRangeKeyRef.current = null;
-          onDataReadyChange?.(true);
         }
       }
     },
