@@ -4,7 +4,7 @@ use std::future::Future;
 use std::ptr;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info};
 use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, ERROR_SUCCESS, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
@@ -21,16 +21,18 @@ const DEFAULT_POWER_CHANNEL_CAPACITY: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemPowerEvent {
     Suspend,
-    Resume,
+    ResumeAutomatic,
+    ResumeSuspend,
+    ResumeCritical,
 }
 
 /// Maps a Win32 `PBT_*` power broadcast event type into [`SystemPowerEvent`].
 pub fn map_pbt_event_type(event_type: u32) -> Option<SystemPowerEvent> {
     match event_type {
         PBT_APMSUSPEND => Some(SystemPowerEvent::Suspend),
-        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL => {
-            Some(SystemPowerEvent::Resume)
-        }
+        PBT_APMRESUMEAUTOMATIC => Some(SystemPowerEvent::ResumeAutomatic),
+        PBT_APMRESUMESUSPEND => Some(SystemPowerEvent::ResumeSuspend),
+        PBT_APMRESUMECRITICAL => Some(SystemPowerEvent::ResumeCritical),
         _ => None,
     }
 }
@@ -140,29 +142,53 @@ impl PowerWatcher {
     }
 }
 
+/// Unregisters the power notification handle and releases associated resources.
+///
+/// When unregistration fails, Windows may still invoke the registered callback asynchronously,
+/// so the context allocation and module reference are intentionally retained to prevent UAF.
+unsafe fn cleanup_power_watcher_resources(
+    reg_handle: &mut *mut c_void,
+    unregister_fn: FnPowerUnregisterSuspendResumeNotification,
+    ctx_ptr: &mut *mut PowerNotificationContext,
+    module: &mut HMODULE,
+    free_module_fn: impl FnOnce(HMODULE),
+) {
+    if !reg_handle.is_null() {
+        let err = unsafe { unregister_fn(*reg_handle) };
+        *reg_handle = ptr::null_mut();
+        if err != ERROR_SUCCESS {
+            error!(
+                "PowerUnregisterSuspendResumeNotification failed (win32 error {}); retaining callback context and module reference",
+                err
+            );
+            return;
+        }
+    }
+    if !ctx_ptr.is_null() {
+        unsafe {
+            drop(Box::from_raw(*ctx_ptr));
+        }
+        *ctx_ptr = ptr::null_mut();
+    }
+    if !module.is_null() {
+        let handle = *module;
+        *module = ptr::null_mut();
+        free_module_fn(handle);
+    }
+}
+
 impl Drop for PowerWatcher {
     fn drop(&mut self) {
-        if !self.reg_handle.is_null() {
-            let err = unsafe { (self.unregister_fn)(self.reg_handle) };
-            if err != ERROR_SUCCESS {
-                warn!(
-                    "PowerUnregisterSuspendResumeNotification returned win32 error {}",
-                    err
-                );
-            }
-            self.reg_handle = ptr::null_mut();
-        }
-        if !self.ctx_ptr.is_null() {
-            unsafe {
-                drop(Box::from_raw(self.ctx_ptr));
-            }
-            self.ctx_ptr = ptr::null_mut();
-        }
-        if !self.module.is_null() {
-            unsafe {
-                FreeLibrary(self.module);
-            }
-            self.module = ptr::null_mut();
+        unsafe {
+            cleanup_power_watcher_resources(
+                &mut self.reg_handle,
+                self.unregister_fn,
+                &mut self.ctx_ptr,
+                &mut self.module,
+                |handle| {
+                    FreeLibrary(handle);
+                },
+            );
         }
     }
 }
@@ -196,6 +222,7 @@ pub async fn run_power_resume_worker_loop<F, Fut>(
 {
     let mut last_recovery_at: Option<tokio::time::Instant> = None;
     let mut pending_resume_deadline: Option<tokio::time::Instant> = None;
+    let mut recovered_this_cycle = false;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -223,11 +250,20 @@ pub async fn run_power_resume_worker_loop<F, Fut>(
                         info!("System power suspend detected");
                         last_recovery_at = None;
                         pending_resume_deadline = None;
+                        recovered_this_cycle = false;
                     }
-                    Some(SystemPowerEvent::Resume) => {
+                    Some(
+                        ev @ (SystemPowerEvent::ResumeAutomatic
+                        | SystemPowerEvent::ResumeSuspend
+                        | SystemPowerEvent::ResumeCritical),
+                    ) => {
+                        let is_user_resume_after_auto =
+                            matches!(ev, SystemPowerEvent::ResumeSuspend) && recovered_this_cycle;
                         let within_cooldown = last_recovery_at
                             .is_some_and(|t| t.elapsed() < cooldown);
-                        if within_cooldown && pending_resume_deadline.is_none() {
+                        if is_user_resume_after_auto {
+                            debug!("Ignoring delayed PBT_APMRESUMESUSPEND within already-recovered wake cycle");
+                        } else if within_cooldown && pending_resume_deadline.is_none() {
                             debug!("Ignoring duplicate system resume notification within cooldown");
                         } else if pending_resume_deadline.is_none() {
                             pending_resume_deadline = Some(tokio::time::Instant::now() + debounce);
@@ -241,11 +277,12 @@ pub async fn run_power_resume_worker_loop<F, Fut>(
                     break;
                 }
                 last_recovery_at = Some(tokio::time::Instant::now());
+                recovered_this_cycle = true;
                 on_resume().await;
 
                 // Drain notifications queued while `on_resume` was running.
-                // Duplicate `Resume` events without a new `Suspend` are absorbed; if a fresh
-                // `Suspend` occurred in the meantime, clear cooldown and re-arm on any trailing `Resume`.
+                // Duplicate resume events without a new `Suspend` are absorbed; if a fresh
+                // `Suspend` occurred in the meantime, clear cooldown/cycle and re-arm on trailing resume.
                 let mut channel_closed = false;
                 let mut saw_suspend_while_running = false;
                 loop {
@@ -254,9 +291,14 @@ pub async fn run_power_resume_worker_loop<F, Fut>(
                             info!("System power suspend detected during resume recovery");
                             last_recovery_at = None;
                             pending_resume_deadline = None;
+                            recovered_this_cycle = false;
                             saw_suspend_while_running = true;
                         }
-                        Ok(SystemPowerEvent::Resume) => {
+                        Ok(
+                            SystemPowerEvent::ResumeAutomatic
+                            | SystemPowerEvent::ResumeSuspend
+                            | SystemPowerEvent::ResumeCritical,
+                        ) => {
                             if saw_suspend_while_running && pending_resume_deadline.is_none() {
                                 pending_resume_deadline =
                                     Some(tokio::time::Instant::now() + debounce);
@@ -288,20 +330,76 @@ mod tests {
         assert_eq!(map_pbt_event_type(PBT_APMSUSPEND), Some(SystemPowerEvent::Suspend));
         assert_eq!(
             map_pbt_event_type(PBT_APMRESUMEAUTOMATIC),
-            Some(SystemPowerEvent::Resume)
+            Some(SystemPowerEvent::ResumeAutomatic)
         );
         assert_eq!(
             map_pbt_event_type(PBT_APMRESUMESUSPEND),
-            Some(SystemPowerEvent::Resume)
+            Some(SystemPowerEvent::ResumeSuspend)
         );
         assert_eq!(
             map_pbt_event_type(PBT_APMRESUMECRITICAL),
-            Some(SystemPowerEvent::Resume)
+            Some(SystemPowerEvent::ResumeCritical)
         );
         // Unrelated power broadcast codes (e.g. PBT_APMPOWERSTATUSCHANGE = 0x000A, PBT_POWERSETTINGCHANGE = 0x8013)
         assert_eq!(map_pbt_event_type(0x000A), None);
         assert_eq!(map_pbt_event_type(0x8013), None);
         assert_eq!(map_pbt_event_type(0), None);
+    }
+
+    #[test]
+    fn drop_cleanup_retains_context_and_module_when_unregister_fails() {
+        unsafe extern "system" fn unregister_fail(_handle: *mut c_void) -> u32 {
+            5 // ERROR_ACCESS_DENIED
+        }
+        unsafe extern "system" fn unregister_ok(_handle: *mut c_void) -> u32 {
+            ERROR_SUCCESS
+        }
+
+        let (tx, _rx) = mpsc::channel(4);
+        let mut reg_handle: *mut c_void = 0x1234usize as *mut c_void;
+        let mut ctx_ptr = Box::into_raw(Box::new(PowerNotificationContext { tx }));
+        let mut module: HMODULE = 0x5678usize as HMODULE;
+        let mut freed = false;
+
+        unsafe {
+            cleanup_power_watcher_resources(
+                &mut reg_handle,
+                unregister_fail,
+                &mut ctx_ptr,
+                &mut module,
+                |_| {
+                    freed = true;
+                },
+            );
+        }
+
+        assert!(reg_handle.is_null(), "registration handle should be cleared");
+        assert!(
+            !ctx_ptr.is_null(),
+            "context must be retained when unregister fails to prevent UAF"
+        );
+        assert!(
+            !module.is_null(),
+            "module handle must be retained when unregister fails to prevent UAF"
+        );
+        assert!(!freed, "FreeLibrary must not be called when unregister fails");
+
+        // Now verify normal cleanup frees both when unregister succeeds
+        reg_handle = 0x1234usize as *mut c_void;
+        unsafe {
+            cleanup_power_watcher_resources(
+                &mut reg_handle,
+                unregister_ok,
+                &mut ctx_ptr,
+                &mut module,
+                |_| {
+                    freed = true;
+                },
+            );
+        }
+        assert!(ctx_ptr.is_null());
+        assert!(module.is_null());
+        assert!(freed);
     }
 
     #[tokio::test]
@@ -324,10 +422,10 @@ mod tests {
             Duration::from_secs(5),
         ));
 
-        tx.send(SystemPowerEvent::Resume).await.unwrap();
-        tx.send(SystemPowerEvent::Resume).await.unwrap();
+        tx.send(SystemPowerEvent::ResumeAutomatic).await.unwrap();
+        tx.send(SystemPowerEvent::ResumeSuspend).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
-        tx.send(SystemPowerEvent::Resume).await.unwrap();
+        tx.send(SystemPowerEvent::ResumeCritical).await.unwrap();
 
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -356,19 +454,59 @@ mod tests {
             Duration::from_secs(5),
         ));
 
-        tx.send(SystemPowerEvent::Resume).await.unwrap();
+        tx.send(SystemPowerEvent::ResumeAutomatic).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Late Resume within 5s cooldown must be deduplicated
-        tx.send(SystemPowerEvent::Resume).await.unwrap();
+        tx.send(SystemPowerEvent::ResumeAutomatic).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Suspend clears cooldown so the next Resume triggers a new recovery
         tx.send(SystemPowerEvent::Suspend).await.unwrap();
-        tx.send(SystemPowerEvent::Resume).await.unwrap();
+        tx.send(SystemPowerEvent::ResumeAutomatic).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let _ = shutdown_tx.send(true);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_ignores_delayed_resume_suspend_after_cooldown_within_same_wake_cycle() {
+        let (tx, rx) = mpsc::channel(16);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        let handle = tokio::spawn(run_power_resume_worker_loop(
+            rx,
+            move || {
+                let c = Arc::clone(&calls_clone);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+            shutdown_rx,
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+        ));
+
+        tx.send(SystemPowerEvent::ResumeAutomatic).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Even after cooldown (40ms) elapses, a delayed PBT_APMRESUMESUSPEND without a new
+        // Suspend must not trigger a second recovery in the same wake cycle.
+        tx.send(SystemPowerEvent::ResumeSuspend).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Once a new Suspend occurs, ResumeSuspend in the next cycle triggers recovery again.
+        tx.send(SystemPowerEvent::Suspend).await.unwrap();
+        tx.send(SystemPowerEvent::ResumeSuspend).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         let _ = shutdown_tx.send(true);
@@ -395,7 +533,7 @@ mod tests {
             Duration::from_secs(5),
         ));
 
-        tx.send(SystemPowerEvent::Resume).await.unwrap();
+        tx.send(SystemPowerEvent::ResumeAutomatic).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         tx.send(SystemPowerEvent::Suspend).await.unwrap();
 

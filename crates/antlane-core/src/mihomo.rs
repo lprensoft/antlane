@@ -13079,38 +13079,50 @@ impl MihomoManager {
             );
         }
 
-        let runtime_yaml = self.runtime_yaml_path();
-        if runtime_yaml.is_file() && !self.applied_profile_drifted(&cfg) {
-            match hot_reload_controller_config(ctrl_port, &ctrl_secret, &runtime_yaml).await {
-                Ok(()) => {
-                    let _ = close_all_controller_connections(ctrl_port, &ctrl_secret).await;
-                    self.provider_node_type_cache.write().unwrap().clear();
-                    *self.last_error.write().unwrap() = None;
-                    info!(
-                        "Hot-reloaded built-in mihomo after system resume to reset DNS and connection pools"
-                    );
-                    return Ok(true);
-                }
-                Err(e) => {
-                    warn!(
-                        "Fast hot-reload of built-in mihomo after system resume failed ({}); falling back to full reload",
-                        e
-                    );
-                }
-            }
-        }
-
+        // Always regenerate and reload runtime config rather than re-reading `runtime.yaml` from disk,
+        // because fast controller PATCHes (mode, log_level) update in-memory config without rewriting
+        // `runtime.yaml`.
         match self.reload_locked(block_ipv6_on_proxy).await {
             Ok(()) => {
                 if let Some((p, s)) = self.runtime_controller() {
                     let _ = close_all_controller_connections(p, &s).await;
                 }
+                *self.last_error.write().unwrap() = None;
+                info!(
+                    "Reloaded built-in mihomo after system resume to sync runtime config and reset DNS and connection pools"
+                );
                 Ok(true)
             }
-            Err(e) => {
+            Err(reload_err) => {
+                let probe_target = {
+                    let mut rt_guard = self.runtime.lock().await;
+                    match rt_guard.as_mut() {
+                        Some(rt) => {
+                            if matches!(rt.child.try_wait(), Ok(None)) {
+                                Some((rt.controller_port, rt.controller_secret.clone()))
+                            } else {
+                                *rt_guard = None;
+                                self.clear_published_state();
+                                None
+                            }
+                        }
+                        None => None,
+                    }
+                };
+                let controller_alive = match probe_target {
+                    Some((port, secret)) => fetch_controller_version(port, &secret).await.is_ok(),
+                    None => false,
+                };
+                if controller_alive {
+                    warn!(
+                        "Full hot-reload of built-in mihomo after system resume failed ({}); keeping responsive sidecar running",
+                        reload_err
+                    );
+                    return Err(reload_err);
+                }
                 warn!(
-                    "Full hot-reload of built-in mihomo after system resume failed ({}); restarting sidecar",
-                    e
+                    "Full hot-reload of built-in mihomo after system resume failed ({}) and controller is unresponsive; restarting sidecar",
+                    reload_err
                 );
                 self.stop_locked().await;
                 self.start_locked(block_ipv6_on_proxy).await?;
@@ -65925,9 +65937,10 @@ rules:
         let dummy_bin = mihomo_dir.join("mihomo.exe");
         fs::write(&dummy_bin, b"dummy").unwrap();
         let runtime_yaml = mihomo_dir.join("runtime.yaml");
-        fs::write(&runtime_yaml, "mode: rule\n").unwrap();
+        fs::write(&runtime_yaml, "mode: rule\nlog-level: info\n").unwrap();
 
         let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        mgr.set_skip_binary_validation_for_test(true);
         let profile_id = Uuid::new_v4();
         {
             let mut profs = mgr.profiles.write().unwrap();
@@ -65979,7 +65992,129 @@ rules:
                 let path = parts.next().unwrap_or("");
                 ops_conn.lock().unwrap().push(format!("{method} {path}"));
 
-                let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let resp = if method == "GET" && path == "/proxies" {
+                    let body = r#"{"proxies":{}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        mgr.attach_mock_runtime_for_test(&dummy_bin, mock.port, profile_id)
+            .await;
+        mgr.mark_current_profile_applied_for_test();
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.custom_binary_path = Some(dummy_bin.to_string_lossy().into_owned());
+            cfg.mode = MihomoMode::Global;
+            cfg.log_level = MihomoLogLevel::Debug;
+        }
+        *mgr.last_error.write().unwrap() = Some("stale error".into());
+
+        let recovered = mgr.recover_after_system_resume(true).await.unwrap();
+        assert!(recovered);
+        assert!(mgr.last_error.read().unwrap().is_none());
+        let regenerated = fs::read_to_string(&runtime_yaml).unwrap();
+        assert!(
+            regenerated.contains("mode: global"),
+            "runtime.yaml must reflect live fast-patched mode, got:\n{regenerated}"
+        );
+        assert!(
+            regenerated.contains("log-level: debug"),
+            "runtime.yaml must reflect live fast-patched log-level, got:\n{regenerated}"
+        );
+        let recorded = ops.lock().unwrap().clone();
+        assert_eq!(recorded.first().map(String::as_str), Some("DELETE /connections"));
+        assert!(
+            recorded.iter().any(|op| op == "PUT /configs?force=true"),
+            "expected PUT /configs?force=true in {recorded:?}"
+        );
+        assert_eq!(recorded.last().map(String::as_str), Some("DELETE /connections"));
+
+        mgr.detach_mock_runtime_for_test().await;
+        drop(mock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recover_after_system_resume_keeps_working_sidecar_alive_when_reload_fails_on_config_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mihomo-resume-keepalive-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mihomo_dir = dir.join("mihomo");
+        fs::create_dir_all(&mihomo_dir).unwrap();
+        let dummy_bin = mihomo_dir.join("mihomo.exe");
+        fs::write(&dummy_bin, b"dummy").unwrap();
+
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        mgr.set_skip_binary_validation_for_test(true);
+        let profile_id = Uuid::new_v4();
+        {
+            let mut profs = mgr.profiles.write().unwrap();
+            profs.profiles.push(MihomoProfile {
+                id: profile_id,
+                name: "MissingProfileYaml".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 0,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            profs.active_profile_id = Some(profile_id);
+        }
+        // Deliberately omit profiles/<uuid>.yaml so config generation fails during reload_locked.
+
+        let ops = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ops_srv = Arc::clone(&ops);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let ops_conn = Arc::clone(&ops_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                ops_conn.lock().unwrap().push(format!("{method} {path}"));
+
+                let resp = if method == "GET" && path == "/version" {
+                    let body = r#"{"version":"mock-1.0"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
                 let _ = sock.write_all(resp.as_bytes()).await;
                 let _ = sock.shutdown().await;
             });
@@ -65991,19 +66126,20 @@ rules:
             let mut cfg = mgr.config.write().unwrap();
             cfg.custom_binary_path = Some(dummy_bin.to_string_lossy().into_owned());
         }
-        mgr.mark_current_profile_applied_for_test();
-        *mgr.last_error.write().unwrap() = Some("stale error".into());
 
-        let recovered = mgr.recover_after_system_resume(true).await.unwrap();
-        assert!(recovered);
-        assert!(mgr.last_error.read().unwrap().is_none());
-        assert_eq!(
-            *ops.lock().unwrap(),
-            vec![
-                "DELETE /connections".to_string(),
-                "PUT /configs?force=true".to_string(),
-                "DELETE /connections".to_string(),
-            ]
+        let res = mgr.recover_after_system_resume(true).await;
+        assert!(
+            res.is_err(),
+            "missing profile config must surface the reload error instead of killing the healthy sidecar"
+        );
+        assert!(
+            mgr.runtime.lock().await.is_some(),
+            "responsive sidecar runtime must remain alive when reload fails due to config generation error"
+        );
+        let recorded = ops.lock().unwrap().clone();
+        assert!(
+            recorded.iter().any(|op| op == "GET /version"),
+            "expected controller liveness probe GET /version in {recorded:?}"
         );
 
         mgr.detach_mock_runtime_for_test().await;

@@ -951,9 +951,9 @@ fn service_controls_accepted() -> ServiceControlAccept {
 fn map_service_power_event(param: &PowerEventParam) -> Option<SystemPowerEvent> {
     match param {
         PowerEventParam::Suspend => Some(SystemPowerEvent::Suspend),
-        PowerEventParam::ResumeAutomatic
-        | PowerEventParam::ResumeSuspend
-        | PowerEventParam::ResumeCritical => Some(SystemPowerEvent::Resume),
+        PowerEventParam::ResumeAutomatic => Some(SystemPowerEvent::ResumeAutomatic),
+        PowerEventParam::ResumeSuspend => Some(SystemPowerEvent::ResumeSuspend),
+        PowerEventParam::ResumeCritical => Some(SystemPowerEvent::ResumeCritical),
         _ => None,
     }
 }
@@ -3167,15 +3167,15 @@ mod tests {
         );
         assert_eq!(
             map_service_power_event(&PowerEventParam::ResumeAutomatic),
-            Some(SystemPowerEvent::Resume)
+            Some(SystemPowerEvent::ResumeAutomatic)
         );
         assert_eq!(
             map_service_power_event(&PowerEventParam::ResumeSuspend),
-            Some(SystemPowerEvent::Resume)
+            Some(SystemPowerEvent::ResumeSuspend)
         );
         assert_eq!(
             map_service_power_event(&PowerEventParam::ResumeCritical),
-            Some(SystemPowerEvent::Resume)
+            Some(SystemPowerEvent::ResumeCritical)
         );
         assert_eq!(
             map_service_power_event(&PowerEventParam::PowerStatusChange),
