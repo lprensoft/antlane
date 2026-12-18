@@ -40,7 +40,14 @@ import {
   type SettingsFocusRequest,
 } from "./pages/SettingsPage";
 import { SystemLogsPage, type SystemLogsTab } from "./pages/SystemLogsPage";
-import { TrafficStatsPage } from "./pages/TrafficStatsPage";
+import {
+  TrafficStatsPage,
+  type TrafficBreakdownTab,
+} from "./pages/TrafficStatsPage";
+import {
+  buildRelaunchViewState,
+  sanitizeRelaunchViewState,
+} from "./relaunchViewState";
 import { useTheme } from "./theme";
 import { getWinDivertErrorHintKey } from "./windivertHints";
 import {
@@ -66,6 +73,7 @@ import {
   type PresetRegistrySnapshot,
   type RoutingTemplate,
   type SubscriptionRoutingSummary,
+  type TrafficRange,
   type UpdateCheckResult,
   type UpdateProgressEvent,
   type UserMihomoConfigPatch,
@@ -161,6 +169,13 @@ export default function App() {
   const { locale, setLocale, t } = useI18n();
 
   const workspaceRef = useRef<HTMLElement | null>(null);
+  const workspaceInnerRef = useRef<HTMLDivElement | null>(null);
+  const pendingRestoreScrollRef = useRef<{
+    page: NavPage;
+    scrollTop: number;
+  } | null>(null);
+  const [navHydrated, setNavHydrated] = useState(false);
+  const [restoreScrollSeq, setRestoreScrollSeq] = useState(0);
   const wasOfflineRef = useRef(false);
   const statusReqSeqRef = useRef(0);
   const isElevatedRef = useRef<boolean | null>(null);
@@ -243,6 +258,8 @@ export default function App() {
   );
   const [mihomoProfilesSettled, setMihomoProfilesSettled] = useState(false);
   const [systemLogsTab, setSystemLogsTab] = useState<SystemLogsTab>("antlane");
+  const [trafficTab, setTrafficTab] = useState<TrafficBreakdownTab>("rules");
+  const [trafficRange, setTrafficRange] = useState<TrafficRange>("last_24h");
   const [trafficHistory, setTrafficHistory] = useState<TrafficPoint[]>(() =>
     Array.from({ length: 30 }, () => ({ up: 0, down: 0 })),
   );
@@ -1524,13 +1541,37 @@ export default function App() {
       api
         .takePendingNavigation()
         .then((target) => {
-          if (active && target && VALID_TRAY_NAV_PAGES.has(target as NavPage)) {
-            setPage(target as NavPage);
+          if (!active) return;
+          const restored = sanitizeRelaunchViewState(target);
+          if (!restored) return;
+          setPage(restored.page);
+          if (restored.proxy_sub_tab) {
+            setProxySubTab(restored.proxy_sub_tab);
+          }
+          if (restored.routing_sub_tab) {
+            setRoutingSubTab(restored.routing_sub_tab);
+          }
+          if (restored.logs_sub_tab) {
+            setSystemLogsTab(restored.logs_sub_tab);
+          }
+          if (restored.traffic_tab) {
+            setTrafficTab(restored.traffic_tab);
+          }
+          if (restored.traffic_range) {
+            setTrafficRange(restored.traffic_range);
+          }
+          if (restored.scroll_top && restored.scroll_top > 0) {
+            pendingRestoreScrollRef.current = {
+              page: restored.page,
+              scrollTop: restored.scroll_top,
+            };
+            setRestoreScrollSeq((prev) => prev + 1);
           }
         })
         .catch(() => {})
         .finally(() => {
           if (!active) return;
+          setNavHydrated(true);
           raf1 = window.requestAnimationFrame(() => {
             raf2 = window.requestAnimationFrame(() => {
               if (active) {
@@ -2211,12 +2252,53 @@ export default function App() {
     }
   };
 
+  const captureCurrentViewState = useCallback(
+    () =>
+      buildRelaunchViewState({
+        page,
+        proxySubTab,
+        routingSubTab,
+        logsSubTab: systemLogsTab,
+        trafficTab,
+        trafficRange,
+        scrollTop: workspaceRef.current?.scrollTop ?? 0,
+      }),
+    [page, proxySubTab, routingSubTab, systemLogsTab, trafficTab, trafficRange],
+  );
+
+  useEffect(() => {
+    if (!navHydrated) return;
+    void api.setActiveViewState(captureCurrentViewState()).catch(() => {});
+
+    const workspaceEl = workspaceRef.current;
+    if (!workspaceEl) return;
+
+    let timerId: number | null = null;
+    const onScroll = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        void api.setActiveViewState(captureCurrentViewState()).catch(() => {});
+      }, 250);
+    };
+
+    workspaceEl.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+      workspaceEl.removeEventListener("scroll", onScroll);
+    };
+  }, [navHydrated, captureCurrentViewState]);
+
   const handleRelaunchAsAdmin = async () => {
     if (relaunchingAdmin) return;
     setErrorMsg(null);
     setRelaunchingAdmin(true);
     try {
-      await api.relaunchAsAdmin();
+      await api.relaunchAsAdmin(captureCurrentViewState());
     } catch (err) {
       setErrorMsg(String(err));
       setRelaunchingAdmin(false);
@@ -2228,7 +2310,7 @@ export default function App() {
     setErrorMsg(null);
     setRelaunchingStandard(true);
     try {
-      await api.relaunchAsStandardUser();
+      await api.relaunchAsStandardUser(captureCurrentViewState());
     } catch (err) {
       setErrorMsg(String(err));
       setRelaunchingStandard(false);
@@ -2282,10 +2364,92 @@ export default function App() {
     (page === "routing" && routingSubTab === "active");
 
   useLayoutEffect(() => {
+    const pending = pendingRestoreScrollRef.current;
+    if (pending && pending.page === page) {
+      return;
+    }
+    if (pending && pending.page !== page) {
+      pendingRestoreScrollRef.current = null;
+    }
     if (workspaceRef.current) {
       workspaceRef.current.scrollTop = 0;
     }
   }, [page, isFillHeightPage]);
+
+  useEffect(() => {
+    const pending = pendingRestoreScrollRef.current;
+    const workspaceEl = workspaceRef.current;
+    if (!pending || pending.page !== page || !workspaceEl) {
+      return;
+    }
+
+    let cancelled = false;
+    let rafId = 0;
+    let observer: ResizeObserver | null = null;
+    let timeoutId = 0;
+
+    const disarm = () => {
+      if (cancelled) return;
+      cancelled = true;
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+      }
+      observer?.disconnect();
+      if (timeoutId) {
+        window.clearTimeout(timeoutId);
+      }
+      for (const evt of ["wheel", "pointerdown", "touchstart", "keydown"] as const) {
+        workspaceEl.removeEventListener(evt, disarm);
+      }
+      if (pendingRestoreScrollRef.current?.page === page) {
+        pendingRestoreScrollRef.current = null;
+      }
+    };
+
+    const applyScroll = () => {
+      if (cancelled || pendingRestoreScrollRef.current?.page !== page) {
+        return;
+      }
+      const target = pending.scrollTop;
+      workspaceEl.scrollTop = target;
+      if (Math.abs(workspaceEl.scrollTop - target) <= 2) {
+        disarm();
+      }
+    };
+
+    for (const evt of ["wheel", "pointerdown", "touchstart", "keydown"] as const) {
+      workspaceEl.addEventListener(evt, disarm, { passive: true });
+    }
+
+    applyScroll();
+    rafId = window.requestAnimationFrame(applyScroll);
+
+    if (!cancelled && typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(applyScroll);
+      observer.observe(workspaceEl);
+      if (workspaceInnerRef.current) {
+        observer.observe(workspaceInnerRef.current);
+      }
+    }
+
+    if (!cancelled) {
+      timeoutId = window.setTimeout(disarm, 1500);
+    }
+
+    return () => {
+      cancelled = true;
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+      }
+      observer?.disconnect();
+      if (timeoutId) {
+        window.clearTimeout(timeoutId);
+      }
+      for (const evt of ["wheel", "pointerdown", "touchstart", "keydown"] as const) {
+        workspaceEl.removeEventListener(evt, disarm);
+      }
+    };
+  }, [page, restoreScrollSeq]);
 
   return (
     <div className="app-layout">
@@ -2327,6 +2491,7 @@ export default function App() {
           className={`workspace-inner ${page === "dashboard" ? "is-dashboard" : ""} ${
             isFillHeightPage ? "is-fill-height" : ""
           }`}
+          ref={workspaceInnerRef}
         >
           {isElevated === false &&
             !serviceOffline &&
@@ -2887,6 +3052,10 @@ export default function App() {
               isElevated={isElevated}
               relaunchingAdmin={relaunchingAdmin}
               onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
+              range={trafficRange}
+              onRangeChange={setTrafficRange}
+              activeTab={trafficTab}
+              onTabChange={setTrafficTab}
               locale={locale}
               t={t}
               onError={setErrorMsg}

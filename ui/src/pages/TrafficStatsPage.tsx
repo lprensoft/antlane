@@ -41,7 +41,11 @@ import {
   type SelectOption,
 } from "../components/ui";
 
-type BreakdownTab = "rules" | "proxies" | "apps";
+import type { TrafficBreakdownTab } from "../relaunchViewState";
+
+export type { TrafficBreakdownTab };
+
+type BreakdownTab = TrafficBreakdownTab;
 type SortColumn = "upload" | "download" | "connections";
 type SortDir = "desc" | "asc";
 
@@ -58,6 +62,10 @@ interface TrafficStatsPageProps {
   isElevated: boolean | null;
   relaunchingAdmin: boolean;
   onRelaunchAsAdmin: () => void;
+  range: TrafficRange;
+  onRangeChange: (next: TrafficRange) => void;
+  activeTab: TrafficBreakdownTab;
+  onTabChange: (next: TrafficBreakdownTab) => void;
   locale: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onError: (msg: string | null) => void;
@@ -258,12 +266,14 @@ export function TrafficStatsPage({
   isElevated,
   relaunchingAdmin,
   onRelaunchAsAdmin,
+  range,
+  onRangeChange,
+  activeTab,
+  onTabChange,
   locale,
   t,
   onError,
 }: TrafficStatsPageProps) {
-  const [range, setRange] = useState<TrafficRange>("last_24h");
-  const [activeTab, setActiveTab] = useState<BreakdownTab>("rules");
   const [sortCol, setSortCol] = useState<SortColumn>("download");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
   const [snapshot, setSnapshot] = useState<TrafficStatsSnapshot | null>(null);
@@ -308,9 +318,9 @@ export function TrafficStatsPage({
 
   useEffect(() => {
     if (isElevated === false && activeTab === "apps") {
-      setActiveTab("rules");
+      onTabChange("rules");
     }
-  }, [activeTab, isElevated]);
+  }, [activeTab, isElevated, onTabChange]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -659,7 +669,7 @@ export function TrafficStatsPage({
           <CustomSelect<TrafficRange>
             value={range}
             options={rangeOptions}
-            onChange={setRange}
+            onChange={onRangeChange}
             ariaLabel={t("traffic.rangeAria")}
             size="sm"
           />
@@ -935,7 +945,7 @@ export function TrafficStatsPage({
             <SegmentedControl<BreakdownTab>
               size="sm"
               value={activeTab}
-              onChange={setActiveTab}
+              onChange={onTabChange}
               ariaLabel={t("traffic.tabsAria")}
               options={
                 isElevated === false
