@@ -13031,6 +13031,25 @@ impl MihomoManager {
     /// Resets Mihomo's pre-suspend connections, DNS resolver, and outbound HTTP/2 transports
     /// after system sleep/hibernate resume without discarding active proxy group selections.
     pub async fn recover_after_system_resume(&self, block_ipv6_on_proxy: bool) -> Result<bool> {
+        self.recover_after_system_resume_with_options(block_ipv6_on_proxy, true)
+            .await
+    }
+
+    /// Retries Mihomo runtime config reload after an earlier resume recovery failure without
+    /// tearing down rebuilt live connections before verifying config generation and reload succeed.
+    pub async fn retry_recover_after_system_resume(
+        &self,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<bool> {
+        self.recover_after_system_resume_with_options(block_ipv6_on_proxy, false)
+            .await
+    }
+
+    async fn recover_after_system_resume_with_options(
+        &self,
+        block_ipv6_on_proxy: bool,
+        close_connections_before_reload: bool,
+    ) -> Result<bool> {
         let _life = self.lifecycle_lock.lock().await;
         let cfg = self.config.read().unwrap().clone();
         if !cfg.enabled {
@@ -13072,11 +13091,13 @@ impl MihomoManager {
             *grace = Some(Instant::now() + Duration::from_secs(8));
         }
 
-        if let Err(e) = close_all_controller_connections(ctrl_port, &ctrl_secret).await {
-            tracing::debug!(
-                "Pre-reload mihomo connection close after resume failed: {}",
-                e
-            );
+        if close_connections_before_reload {
+            if let Err(e) = close_all_controller_connections(ctrl_port, &ctrl_secret).await {
+                tracing::debug!(
+                    "Pre-reload mihomo connection close after resume failed: {}",
+                    e
+                );
+            }
         }
 
         // Always regenerate and reload runtime config rather than re-reading `runtime.yaml` from disk,
@@ -66169,6 +66190,136 @@ rules:
         mgr.set_managed_core_tx_state(ManagedCoreTxState::RecoveryPending);
         assert!(!mgr.recover_after_system_resume(true).await.unwrap());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retry_recover_after_system_resume_does_not_close_connections_when_config_reload_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mihomo-retry-no-drop-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mihomo_dir = dir.join("mihomo");
+        fs::create_dir_all(&mihomo_dir).unwrap();
+        let dummy_bin = mihomo_dir.join("mihomo.exe");
+        fs::write(&dummy_bin, b"dummy").unwrap();
+
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        mgr.set_skip_binary_validation_for_test(true);
+        let profile_id = Uuid::new_v4();
+        {
+            let mut profs = mgr.profiles.write().unwrap();
+            profs.profiles.push(MihomoProfile {
+                id: profile_id,
+                name: "RetryProfile".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 0,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            profs.active_profile_id = Some(profile_id);
+        }
+
+        let ops = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ops_srv = Arc::clone(&ops);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let ops_conn = Arc::clone(&ops_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                ops_conn.lock().unwrap().push(format!("{method} {path}"));
+
+                let resp = if method == "GET" && path == "/version" {
+                    let body = r#"{"version":"mock-1.0"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if method == "GET" && path == "/proxies" {
+                    let body = r#"{"proxies":{}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        mgr.attach_mock_runtime_for_test(&dummy_bin, mock.port, profile_id)
+            .await;
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.custom_binary_path = Some(dummy_bin.to_string_lossy().into_owned());
+        }
+
+        // First recovery closes pre-suspend connections and probes liveness on missing profile.
+        assert!(mgr.recover_after_system_resume(true).await.is_err());
+        assert!(mgr.runtime.lock().await.is_some());
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec!["DELETE /connections".to_string(), "GET /version".to_string()]
+        );
+
+        // Retries must NOT close live connections while config generation keeps failing.
+        ops.lock().unwrap().clear();
+        assert!(mgr.retry_recover_after_system_resume(true).await.is_err());
+        assert!(mgr.retry_recover_after_system_resume(true).await.is_err());
+        assert!(mgr.runtime.lock().await.is_some());
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec!["GET /version".to_string(), "GET /version".to_string()]
+        );
+
+        // Once valid config is restored, retry reloads config first and resets connections after.
+        let profiles_sub = mihomo_dir.join("profiles");
+        fs::create_dir_all(&profiles_sub).unwrap();
+        fs::write(
+            profiles_sub.join(format!("{}.yaml", profile_id)),
+            "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        ops.lock().unwrap().clear();
+        assert!(mgr.retry_recover_after_system_resume(true).await.unwrap());
+        let recorded = ops.lock().unwrap().clone();
+        assert_ne!(
+            recorded.first().map(String::as_str),
+            Some("DELETE /connections")
+        );
+        assert!(recorded.iter().any(|op| op == "PUT /configs?force=true"));
+        assert_eq!(recorded.last().map(String::as_str), Some("DELETE /connections"));
+
+        mgr.detach_mock_runtime_for_test().await;
+        drop(mock);
         let _ = fs::remove_dir_all(&dir);
     }
 }
