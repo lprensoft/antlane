@@ -37,6 +37,8 @@ pub struct NatFlowEntry {
     pub is_fake_ip_fallback: bool,
     pub created_at: Instant,
     pub relay_attached: Arc<AtomicBool>,
+    pub closing: Arc<AtomicBool>,
+    pub attach_gen: Arc<AtomicU64>,
 }
 
 pub struct NatTable {
@@ -58,6 +60,29 @@ impl NatTable {
 
     pub fn insert(&self, key: NatKey, entry: NatFlowEntry) {
         self.flows.insert(key, entry);
+    }
+
+    /// Inserts a new NAT flow unless `key` is already occupied by a non-closing active
+    /// flow targeting a different original destination port.
+    pub fn try_insert_flow(&self, key: NatKey, entry: NatFlowEntry) -> bool {
+        match self.flows.entry(key) {
+            Entry::Vacant(v) => {
+                v.insert(entry);
+                true
+            }
+            Entry::Occupied(mut o) => {
+                let existing = o.get();
+                let active_port_conflict = existing.orig_dst_port != entry.orig_dst_port
+                    && !existing.closing.load(Ordering::Acquire)
+                    && (existing.relay_attached.load(Ordering::Acquire)
+                        || existing.created_at.elapsed() < Duration::from_secs(5));
+                if active_port_conflict {
+                    return false;
+                }
+                o.insert(entry);
+                true
+            }
+        }
     }
 
     pub fn get(&self, key: &NatKey) -> Option<NatFlowEntry> {
@@ -148,6 +173,8 @@ pub struct WslNatFlowEntry {
     pub is_fake_ip_fallback: bool,
     pub created_at: Instant,
     pub relay_attached: Arc<AtomicBool>,
+    pub closing: Arc<AtomicBool>,
+    pub attach_gen: Arc<AtomicU64>,
     pub forward_key: WslForwardNatKey,
 }
 
@@ -188,7 +215,8 @@ impl WslNatTable {
         flow_id: u64,
     ) -> Option<(WslNatFlowEntry, bool)> {
         if let Some(existing) = self.forward.get(&key) {
-            if existing.direct_dns_port == direct_dns_port
+            if !existing.closing.load(Ordering::Acquire)
+                && existing.direct_dns_port == direct_dns_port
                 && existing.created_at.elapsed() < Duration::from_secs(5)
             {
                 return Some((existing.clone(), true));
@@ -235,6 +263,8 @@ impl WslNatTable {
             is_fake_ip_fallback,
             created_at: Instant::now(),
             relay_attached: Arc::new(AtomicBool::new(false)),
+            closing: Arc::new(AtomicBool::new(false)),
+            attach_gen: Arc::new(AtomicU64::new(0)),
             forward_key: key,
         };
         // Reserve the reverse mapping before publishing the forward entry so concurrent
@@ -459,7 +489,9 @@ pub fn rewrite_ipv4_tcp_packet(
         orig_dst_ip: dst_ip,
     };
     if let Some(entry) = nat.get(&key) {
-        if entry.orig_dst_port != dst_port {
+        let tcp_flags = packet[ihl + 13];
+        let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
+        if entry.orig_dst_port != dst_port || (is_syn && entry.closing.load(Ordering::Acquire)) {
             return PacketRewriteOutcome::Untouched;
         }
         packet[12..16].copy_from_slice(&dst_ip.octets());
@@ -535,6 +567,8 @@ mod tests {
                 is_fake_ip_fallback: false,
                 created_at: Instant::now(),
                 relay_attached: Arc::new(AtomicBool::new(false)),
+                closing: Arc::new(AtomicBool::new(false)),
+                attach_gen: Arc::new(AtomicU64::new(0)),
             },
         );
 
@@ -635,6 +669,8 @@ mod tests {
                 is_fake_ip_fallback: false,
                 created_at: old_created_at,
                 relay_attached: Arc::clone(&attached_flag),
+                closing: Arc::new(AtomicBool::new(false)),
+                attach_gen: Arc::new(AtomicU64::new(0)),
             },
         );
         nat.insert(
@@ -661,6 +697,8 @@ mod tests {
                 is_fake_ip_fallback: false,
                 created_at: old_created_at,
                 relay_attached: Arc::new(AtomicBool::new(false)),
+                closing: Arc::new(AtomicBool::new(false)),
+                attach_gen: Arc::new(AtomicU64::new(0)),
             },
         );
 
@@ -912,6 +950,8 @@ mod tests {
                 is_fake_ip_fallback: false,
                 created_at: Instant::now(),
                 relay_attached: Arc::new(AtomicBool::new(false)),
+                closing: Arc::new(AtomicBool::new(false)),
+                attach_gen: Arc::new(AtomicU64::new(0)),
                 forward_key: WslForwardNatKey {
                     wsl_ip,
                     wsl_port: 51000,
@@ -1103,6 +1143,8 @@ mod tests {
                 is_fake_ip_fallback: false,
                 created_at: Instant::now(),
                 relay_attached: Arc::new(AtomicBool::new(false)),
+                closing: Arc::new(AtomicBool::new(false)),
+                attach_gen: Arc::new(AtomicU64::new(0)),
             },
         );
 
@@ -1125,5 +1167,157 @@ mod tests {
             rewrite_ipv4_tcp_packet(&mut match_pkt, true, relay_port, &nat),
             PacketRewriteOutcome::ReflectedToRelay
         );
+    }
+
+    fn make_test_nat_entry(flow_id: u64, orig_dst_port: u16) -> NatFlowEntry {
+        NatFlowEntry {
+            flow_id,
+            orig_dst_port,
+            if_idx: 7,
+            sub_if_idx: 0,
+            proxy_id: Uuid::new_v4(),
+            rule_id: Uuid::new_v4(),
+            rule_name: "TestRule".into(),
+            mihomo_target: None,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            upstream_fingerprint: None,
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: "curl.exe".into(),
+            pid: 1234,
+            process_name: "curl.exe".into(),
+            process_path: "c:\\windows\\system32\\curl.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            created_at: Instant::now(),
+            relay_attached: Arc::new(AtomicBool::new(false)),
+            closing: Arc::new(AtomicBool::new(false)),
+            attach_gen: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[test]
+    fn try_insert_flow_refuses_to_overwrite_active_different_dst_port_but_allows_closing_or_same_port()
+    {
+        let nat = NatTable::new();
+        let key = NatKey {
+            client_ip: Ipv4Addr::new(192, 168, 1, 50),
+            client_port: 54321,
+            orig_dst_ip: Ipv4Addr::new(1, 2, 3, 4),
+        };
+
+        let active = make_test_nat_entry(1, 443);
+        active.relay_attached.store(true, Ordering::Release);
+        assert!(nat.try_insert_flow(key, active.clone()));
+
+        // Active flow on :443 must NOT be overwritten by a colliding SYN to :8443.
+        let conflict = make_test_nat_entry(2, 8443);
+        assert!(!nat.try_insert_flow(key, conflict));
+        assert_eq!(nat.get(&key).map(|e| (e.flow_id, e.orig_dst_port)), Some((1, 443)));
+
+        // Reconnecting SYN to the SAME :443 is permitted.
+        let same_port = make_test_nat_entry(3, 443);
+        assert!(nat.try_insert_flow(key, same_port.clone()));
+        assert_eq!(nat.get(&key).map(|e| e.flow_id), Some(3));
+
+        // Once closing=true, even a different dst_port can replace the closing slot.
+        same_port.closing.store(true, Ordering::Release);
+        let replacement = make_test_nat_entry(4, 8443);
+        assert!(nat.try_insert_flow(key, replacement));
+        assert_eq!(nat.get(&key).map(|e| (e.flow_id, e.orig_dst_port)), Some((4, 8443)));
+    }
+
+    #[test]
+    fn rewrite_ipv4_tcp_packet_does_not_reuse_closing_entry_for_new_syn_but_reflects_teardown_ack()
+    {
+        let nat = NatTable::new();
+        let client_ip = Ipv4Addr::new(192, 168, 1, 50);
+        let orig_dst_ip = Ipv4Addr::new(104, 18, 1, 1);
+        let client_port = 54321u16;
+        let orig_dst_port = 443u16;
+        let relay_port = 19081u16;
+
+        let entry = make_test_nat_entry(10, orig_dst_port);
+        entry.closing.store(true, Ordering::Release);
+        nat.insert(
+            NatKey {
+                client_ip,
+                client_port,
+                orig_dst_ip,
+            },
+            entry,
+        );
+
+        let mut new_syn =
+            make_ipv4_tcp_syn(client_ip.octets(), orig_dst_ip.octets(), client_port, orig_dst_port);
+        assert_eq!(
+            rewrite_ipv4_tcp_packet(&mut new_syn, true, relay_port, &nat),
+            PacketRewriteOutcome::Untouched
+        );
+
+        // Non-SYN teardown packet (ACK/FIN) on the closing entry still reflects to relay.
+        let mut teardown_ack =
+            make_ipv4_tcp_syn(client_ip.octets(), orig_dst_ip.octets(), client_port, orig_dst_port);
+        teardown_ack[33] = 0x11; // FIN | ACK
+        assert_eq!(
+            rewrite_ipv4_tcp_packet(&mut teardown_ack, true, relay_port, &nat),
+            PacketRewriteOutcome::ReflectedToRelay
+        );
+    }
+
+    #[test]
+    fn wsl_allocate_or_reuse_syn_allocates_fresh_flow_when_existing_is_closing() {
+        let table = WslNatTable::new();
+        let wsl_ip = Ipv4Addr::new(172, 20, 118, 42);
+        let dst_ip = Ipv4Addr::new(104, 18, 1, 1);
+        let key = WslForwardNatKey {
+            wsl_ip,
+            wsl_port: 51000,
+            orig_dst_ip: dst_ip,
+            orig_dst_port: 443,
+        };
+
+        let (first, reused1) = table
+            .allocate_or_reuse_syn(
+                key,
+                None,
+                Ipv4Addr::new(172, 20, 112, 1),
+                17,
+                0,
+                false,
+                1,
+            )
+            .unwrap();
+        assert!(!reused1);
+
+        let (_, reused_same) = table
+            .allocate_or_reuse_syn(
+                key,
+                None,
+                Ipv4Addr::new(172, 20, 112, 1),
+                17,
+                0,
+                false,
+                2,
+            )
+            .unwrap();
+        assert!(reused_same);
+
+        first.closing.store(true, Ordering::Release);
+        let (second, reused2) = table
+            .allocate_or_reuse_syn(
+                key,
+                None,
+                Ipv4Addr::new(172, 20, 112, 1),
+                17,
+                0,
+                false,
+                3,
+            )
+            .unwrap();
+        assert!(!reused2);
+        assert_eq!(second.flow_id, 3);
+        assert_ne!(second.translated_src_port, first.translated_src_port);
     }
 }

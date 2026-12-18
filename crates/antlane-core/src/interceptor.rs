@@ -59,13 +59,12 @@ pub const DEFAULT_POLICY_RULE_NAME: &str = "默认策略";
 pub const SOCKET_LAYER_FILTER: &str = "!loopback and (tcp or udp)";
 pub const FLOW_LAYER_FILTER: &str = "outbound and !loopback and udp";
 pub const NETWORK_LAYER_FILTER: &str =
-    "!loopback and !impostor and ((ip and ((outbound and (tcp or udp)) or (!outbound and (tcp.DstPort == 19081 or tcp.DstPort == 53 or udp.DstPort == 53)))) or (ipv6 and outbound and (tcp or udp)))";
-pub const FORWARD_LAYER_FILTER: &str =
-    "!impostor and ((ip and (tcp or udp)) or (ipv6 and (tcp or udp)))";
+    "!loopback and ((ip and ((outbound and (tcp or udp)) or (!outbound and (tcp.DstPort == 19081 or tcp.DstPort == 53 or udp.DstPort == 53)))) or (ipv6 and outbound and (tcp or udp)))";
+pub const FORWARD_LAYER_FILTER: &str = "(ip and (tcp or udp)) or (ipv6 and (tcp or udp))";
 
 pub fn build_network_layer_filter(relay_port: u16) -> String {
     format!(
-        "!loopback and !impostor and ((ip and ((outbound and (tcp or udp)) or (!outbound and (tcp.DstPort == {relay_port} or tcp.DstPort == 53 or udp.DstPort == 53)))) or (ipv6 and outbound and (tcp or udp)))"
+        "!loopback and ((ip and ((outbound and (tcp or udp)) or (!outbound and (tcp.DstPort == {relay_port} or tcp.DstPort == 53 or udp.DstPort == 53)))) or (ipv6 and outbound and (tcp or udp)))"
     )
 }
 
@@ -1325,12 +1324,39 @@ impl SharedInterceptorState {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resolve_ipv4_tcp_pid_with<FV4, FV6>(
         &self,
         src_ip: Ipv4Addr,
         src_port: u16,
         dst_ip: Ipv4Addr,
         dst_port: u16,
+        lookup_v4: FV4,
+        lookup_dual_stack: FV6,
+    ) -> TcpPidResolution
+    where
+        FV4: FnOnce(Ipv4Addr, u16, Ipv4Addr, u16) -> TcpV4TableMatch,
+        FV6: FnOnce(Ipv4Addr, u16, Ipv4Addr, u16) -> DualStackTcpTableMatch,
+    {
+        self.resolve_ipv4_tcp_pid_with_syn(
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+            false,
+            lookup_v4,
+            lookup_dual_stack,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_ipv4_tcp_pid_with_syn<FV4, FV6>(
+        &self,
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        is_syn: bool,
         lookup_v4: FV4,
         lookup_dual_stack: FV6,
     ) -> TcpPidResolution
@@ -1463,10 +1489,12 @@ impl SharedInterceptorState {
                 | TcpV4TableMatch::NotFound => resolve_dual_stack(None, None, true, false, true),
             },
             CachedSocketMatch::NotFound => {
-                if let DualStackCachedSocketMatch::Exact(pid) =
-                    self.lookup_cached_dual_stack_v4_tcp_pid(src_ip, src_port, dst_ip, dst_port)
-                {
-                    return TcpPidResolution::Resolved(pid);
+                if !is_syn {
+                    if let DualStackCachedSocketMatch::Exact(pid) =
+                        self.lookup_cached_dual_stack_v4_tcp_pid(src_ip, src_port, dst_ip, dst_port)
+                    {
+                        return TcpPidResolution::Resolved(pid);
+                    }
                 }
                 match lookup_v4(src_ip, src_port, dst_ip, dst_port) {
                     TcpV4TableMatch::Exact(table_pid) => TcpPidResolution::Resolved(table_pid),
@@ -1492,12 +1520,14 @@ impl SharedInterceptorState {
         src_port: u16,
         dst_ip: Ipv4Addr,
         dst_port: u16,
+        is_syn: bool,
     ) -> TcpPidResolution {
-        self.resolve_ipv4_tcp_pid_with(
+        self.resolve_ipv4_tcp_pid_with_syn(
             src_ip,
             src_port,
             dst_ip,
             dst_port,
+            is_syn,
             |s_ip, s_port, d_ip, d_port| {
                 self.counters
                     .tcp_table_fallbacks
@@ -3025,6 +3055,7 @@ fn run_forward_loop(
     };
     let mut packet = vec![0u8; WINDIVERT_MTU_MAX];
     let mut addr = WinDivertAddress::default();
+    let mut last_impostor_drop_log: Option<Instant> = None;
     while running.load(Ordering::Relaxed) {
         let len = match forward_handle.recv(&mut packet, &mut addr) {
             Ok(n) => n,
@@ -3036,6 +3067,25 @@ fn run_forward_loop(
             }
         };
         let pkt = &mut packet[..len];
+        if should_drop_impostor_packet(pkt, &addr) {
+            state
+                .counters
+                .impostor_loop_drops
+                .fetch_add(1, Ordering::Relaxed);
+            let now = Instant::now();
+            let should_log = last_impostor_drop_log
+                .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
+                .unwrap_or(true);
+            if should_log {
+                last_impostor_drop_log = Some(now);
+                warn!(
+                    "Dropped looping WinDivert FORWARD impostor packet (len={}, outbound={})",
+                    pkt.len(),
+                    addr.outbound()
+                );
+            }
+            continue;
+        }
         let (engine_enabled, wsl_enabled, bypass_lan, proxy_dns, block_ipv6) = {
             let cfg = state.config.read().unwrap();
             (
@@ -3560,33 +3610,23 @@ fn run_network_loop(
             .network_packets_recv
             .fetch_add(1, Ordering::Relaxed);
         let pkt_slice = &mut packet[..len];
-        if addr.impostor() {
-            if should_drop_impostor_packet(pkt_slice, &addr) {
-                state
-                    .counters
-                    .impostor_loop_drops
-                    .fetch_add(1, Ordering::Relaxed);
-                let now = Instant::now();
-                let should_log = last_impostor_drop_log
-                    .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
-                    .unwrap_or(true);
-                if should_log {
-                    last_impostor_drop_log = Some(now);
-                    warn!(
-                        "Dropped looping WinDivert impostor packet (len={}, outbound={})",
-                        pkt_slice.len(),
-                        addr.outbound()
-                    );
-                }
-                continue;
+        if should_drop_impostor_packet(pkt_slice, &addr) {
+            state
+                .counters
+                .impostor_loop_drops
+                .fetch_add(1, Ordering::Relaxed);
+            let now = Instant::now();
+            let should_log = last_impostor_drop_log
+                .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
+                .unwrap_or(true);
+            if should_log {
+                last_impostor_drop_log = Some(now);
+                warn!(
+                    "Dropped looping WinDivert impostor packet (len={}, outbound={})",
+                    pkt_slice.len(),
+                    addr.outbound()
+                );
             }
-            send_network_packet(
-                &handle,
-                pkt_slice,
-                &addr,
-                &state.counters,
-                &mut last_send_err_log,
-            );
             continue;
         }
 
@@ -3824,6 +3864,42 @@ fn is_non_global_ipv6(ip: Ipv6Addr) -> bool {
         || (ip.segments()[0] & 0xfe00) == 0xfc00
 }
 
+#[allow(clippy::too_many_arguments)]
+fn insert_and_reflect_ipv4_tcp_syn(
+    pkt_slice: &mut [u8],
+    addr: &mut WinDivertAddress,
+    relay_port: u16,
+    api: &Arc<WinDivertApi>,
+    handle: &Arc<WinDivertHandle>,
+    state: &SharedInterceptorState,
+    key: NatKey,
+    entry: NatFlowEntry,
+) -> bool {
+    if !state.nat_table.try_insert_flow(key, entry) {
+        state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+        inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+        return true;
+    }
+    state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
+    match rewrite_ipv4_tcp_packet(pkt_slice, true, relay_port, &state.nat_table) {
+        PacketRewriteOutcome::ReflectedToRelay => {
+            addr.set_outbound(false);
+            addr.set_impostor(true);
+            addr.set_ip_checksum(true);
+            addr.set_tcp_checksum(true);
+            let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
+            if handle.send(pkt_slice, addr).is_err() {
+                state
+                    .counters
+                    .network_send_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 fn handle_ipv4_tcp_packet(
     pkt_slice: &mut [u8],
     addr: &mut WinDivertAddress,
@@ -3950,7 +4026,7 @@ fn handle_ipv4_tcp_packet(
         return false;
     }
 
-    let pid = match state.resolve_ipv4_tcp_pid(src_ip, src_port, dst_ip, dst_port) {
+    let pid = match state.resolve_ipv4_tcp_pid(src_ip, src_port, dst_ip, dst_port, is_syn) {
         TcpPidResolution::Resolved(pid) => pid,
         other => {
             let action = handle_unresolved_ipv4_tcp_resolution_action(
@@ -4142,7 +4218,14 @@ fn handle_ipv4_tcp_packet(
                 };
                 let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
                 let orig_net = *addr.network();
-                state.nat_table.insert(
+                state.counters.total_connections.fetch_add(1, Ordering::Relaxed);
+                return insert_and_reflect_ipv4_tcp_syn(
+                    pkt_slice,
+                    addr,
+                    relay_port,
+                    api,
+                    handle,
+                    state,
                     NatKey {
                         client_ip: src_ip,
                         client_port: src_port,
@@ -4170,27 +4253,10 @@ fn handle_ipv4_tcp_packet(
                         ks_strict_epoch: state.mihomo_ks_strict_epoch.load(Ordering::Acquire),
                         created_at: Instant::now(),
                         relay_attached: Arc::new(AtomicBool::new(false)),
+                        closing: Arc::new(AtomicBool::new(false)),
+                        attach_gen: Arc::new(AtomicU64::new(0)),
                     },
                 );
-                state.counters.total_connections.fetch_add(1, Ordering::Relaxed);
-                state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
-                return match rewrite_ipv4_tcp_packet(pkt_slice, true, relay_port, &state.nat_table) {
-                    PacketRewriteOutcome::ReflectedToRelay => {
-                        addr.set_outbound(false);
-                        addr.set_impostor(true);
-                        addr.set_ip_checksum(true);
-                        addr.set_tcp_checksum(true);
-                        let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
-                        if handle.send(pkt_slice, addr).is_err() {
-                            state
-                                .counters
-                                .network_send_errors
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        true
-                    }
-                    _ => false,
-                };
             }
         }
     }
@@ -4239,7 +4305,14 @@ fn handle_ipv4_tcp_packet(
                 };
                 let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
                 let orig_net = *addr.network();
-                state.nat_table.insert(
+                state.counters.total_connections.fetch_add(1, Ordering::Relaxed);
+                return insert_and_reflect_ipv4_tcp_syn(
+                    pkt_slice,
+                    addr,
+                    relay_port,
+                    api,
+                    handle,
+                    state,
                     NatKey {
                         client_ip: src_ip,
                         client_port: src_port,
@@ -4267,27 +4340,10 @@ fn handle_ipv4_tcp_packet(
                         ks_strict_epoch: 0,
                         created_at: Instant::now(),
                         relay_attached: Arc::new(AtomicBool::new(false)),
+                        closing: Arc::new(AtomicBool::new(false)),
+                        attach_gen: Arc::new(AtomicU64::new(0)),
                     },
                 );
-                state.counters.total_connections.fetch_add(1, Ordering::Relaxed);
-                state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
-                return match rewrite_ipv4_tcp_packet(pkt_slice, true, relay_port, &state.nat_table) {
-                    PacketRewriteOutcome::ReflectedToRelay => {
-                        addr.set_outbound(false);
-                        addr.set_impostor(true);
-                        addr.set_ip_checksum(true);
-                        addr.set_tcp_checksum(true);
-                        let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
-                        if handle.send(pkt_slice, addr).is_err() {
-                            state
-                                .counters
-                                .network_send_errors
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        true
-                    }
-                    _ => false,
-                };
             }
         }
     }
@@ -4392,7 +4448,13 @@ fn handle_ipv4_tcp_packet(
                     );
                 let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
                 let orig_net = *addr.network();
-                state.nat_table.insert(
+                return insert_and_reflect_ipv4_tcp_syn(
+                    pkt_slice,
+                    addr,
+                    relay_port,
+                    api,
+                    handle,
+                    state,
                     NatKey {
                         client_ip: src_ip,
                         client_port: src_port,
@@ -4420,31 +4482,10 @@ fn handle_ipv4_tcp_packet(
                         ks_strict_epoch: 0,
                         created_at: Instant::now(),
                         relay_attached: Arc::new(AtomicBool::new(false)),
+                        closing: Arc::new(AtomicBool::new(false)),
+                        attach_gen: Arc::new(AtomicU64::new(0)),
                     },
                 );
-                state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
-                return match rewrite_ipv4_tcp_packet(
-                    pkt_slice,
-                    true,
-                    relay_port,
-                    &state.nat_table,
-                ) {
-                    PacketRewriteOutcome::ReflectedToRelay => {
-                        addr.set_outbound(false);
-                        addr.set_impostor(true);
-                        addr.set_ip_checksum(true);
-                        addr.set_tcp_checksum(true);
-                        let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
-                        if handle.send(pkt_slice, addr).is_err() {
-                            state
-                                .counters
-                                .network_send_errors
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        true
-                    }
-                    _ => false,
-                };
             }
         }
     };
@@ -4706,7 +4747,13 @@ fn handle_ipv4_tcp_packet(
             let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
             let orig_net = *addr.network();
 
-            state.nat_table.insert(
+            insert_and_reflect_ipv4_tcp_syn(
+                pkt_slice,
+                addr,
+                relay_port,
+                api,
+                handle,
+                state,
                 NatKey {
                     client_ip: src_ip,
                     client_port: src_port,
@@ -4737,27 +4784,10 @@ fn handle_ipv4_tcp_packet(
                     ks_strict_epoch: state.mihomo_ks_strict_epoch.load(Ordering::Acquire),
                     created_at: Instant::now(),
                     relay_attached: Arc::new(AtomicBool::new(false)),
+                    closing: Arc::new(AtomicBool::new(false)),
+                    attach_gen: Arc::new(AtomicU64::new(0)),
                 },
-            );
-            state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
-
-            match rewrite_ipv4_tcp_packet(pkt_slice, true, relay_port, &state.nat_table) {
-                PacketRewriteOutcome::ReflectedToRelay => {
-                    addr.set_outbound(false);
-                    addr.set_impostor(true);
-                    addr.set_ip_checksum(true);
-                    addr.set_tcp_checksum(true);
-                    let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
-                    if handle.send(pkt_slice, addr).is_err() {
-                        state
-                            .counters
-                            .network_send_errors
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    true
-                }
-                _ => false,
-            }
+            )
         }
     }
 }
@@ -7799,18 +7829,26 @@ struct NatFlowCleanupGuard {
     key: NatKey,
     flow_id: u64,
     relay_attached: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
+    attach_gen: Arc<AtomicU64>,
+    my_gen: u64,
     drop_delay: Duration,
     armed: bool,
 }
 
 impl NatFlowCleanupGuard {
     fn attach(nat_table: Arc<NatTable>, key: NatKey, flow: &NatFlowEntry) -> Self {
+        let my_gen = flow.attach_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        flow.closing.store(false, Ordering::Release);
         flow.relay_attached.store(true, Ordering::Release);
         Self {
             nat_table,
             key,
             flow_id: flow.flow_id,
             relay_attached: Arc::clone(&flow.relay_attached),
+            closing: Arc::clone(&flow.closing),
+            attach_gen: Arc::clone(&flow.attach_gen),
+            my_gen,
             drop_delay: NAT_CLEANUP_DROP_DELAY,
             armed: true,
         }
@@ -7818,14 +7856,19 @@ impl NatFlowCleanupGuard {
 
     fn finish_with_delay(mut self, delay: Duration) {
         self.armed = false;
+        self.closing.store(true, Ordering::Release);
         let nat_ref = Arc::clone(&self.nat_table);
         let key = self.key;
         let flow_id = self.flow_id;
         let relay_attached = Arc::clone(&self.relay_attached);
+        let attach_gen = Arc::clone(&self.attach_gen);
+        let my_gen = self.my_gen;
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            relay_attached.store(false, Ordering::Release);
-            nat_ref.remove_if_flow_id(&key, flow_id);
+            if attach_gen.load(Ordering::Acquire) == my_gen {
+                relay_attached.store(false, Ordering::Release);
+                nat_ref.remove_if_flow_id(&key, flow_id);
+            }
         });
     }
 }
@@ -7834,18 +7877,23 @@ impl Drop for NatFlowCleanupGuard {
     fn drop(&mut self) {
         if self.armed {
             self.armed = false;
+            self.closing.store(true, Ordering::Release);
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 let nat_ref = Arc::clone(&self.nat_table);
                 let key = self.key;
                 let flow_id = self.flow_id;
                 let relay_attached = Arc::clone(&self.relay_attached);
+                let attach_gen = Arc::clone(&self.attach_gen);
+                let my_gen = self.my_gen;
                 let delay = self.drop_delay;
                 rt.spawn(async move {
                     tokio::time::sleep(delay).await;
-                    relay_attached.store(false, Ordering::Release);
-                    nat_ref.remove_if_flow_id(&key, flow_id);
+                    if attach_gen.load(Ordering::Acquire) == my_gen {
+                        relay_attached.store(false, Ordering::Release);
+                        nat_ref.remove_if_flow_id(&key, flow_id);
+                    }
                 });
-            } else {
+            } else if self.attach_gen.load(Ordering::Acquire) == self.my_gen {
                 self.relay_attached.store(false, Ordering::Release);
                 self.nat_table.remove_if_flow_id(&self.key, self.flow_id);
             }
@@ -7957,16 +8005,20 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingStream<
 struct WslFlowCleanupGuard {
     state: Arc<SharedInterceptorState>,
     flow: WslNatFlowEntry,
+    my_gen: u64,
     drop_delay: Duration,
     armed: bool,
 }
 
 impl WslFlowCleanupGuard {
     fn attach(state: Arc<SharedInterceptorState>, flow: &WslNatFlowEntry) -> Self {
+        let my_gen = flow.attach_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        flow.closing.store(false, Ordering::Release);
         flow.relay_attached.store(true, Ordering::Release);
         Self {
             state,
             flow: flow.clone(),
+            my_gen,
             drop_delay: NAT_CLEANUP_DROP_DELAY,
             armed: true,
         }
@@ -7974,12 +8026,16 @@ impl WslFlowCleanupGuard {
 
     fn finish_with_delay(mut self, delay: Duration) {
         self.armed = false;
+        self.flow.closing.store(true, Ordering::Release);
         let state = Arc::clone(&self.state);
         let flow = self.flow.clone();
+        let my_gen = self.my_gen;
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            flow.relay_attached.store(false, Ordering::Release);
-            state.wsl.nat_table.remove_if_flow_id(&flow);
+            if flow.attach_gen.load(Ordering::Acquire) == my_gen {
+                flow.relay_attached.store(false, Ordering::Release);
+                state.wsl.nat_table.remove_if_flow_id(&flow);
+            }
         });
     }
 }
@@ -7988,16 +8044,20 @@ impl Drop for WslFlowCleanupGuard {
     fn drop(&mut self) {
         if self.armed {
             self.armed = false;
+            self.flow.closing.store(true, Ordering::Release);
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 let state = Arc::clone(&self.state);
                 let flow = self.flow.clone();
+                let my_gen = self.my_gen;
                 let delay = self.drop_delay;
                 rt.spawn(async move {
                     tokio::time::sleep(delay).await;
-                    flow.relay_attached.store(false, Ordering::Release);
-                    state.wsl.nat_table.remove_if_flow_id(&flow);
+                    if flow.attach_gen.load(Ordering::Acquire) == my_gen {
+                        flow.relay_attached.store(false, Ordering::Release);
+                        state.wsl.nat_table.remove_if_flow_id(&flow);
+                    }
                 });
-            } else {
+            } else if self.flow.attach_gen.load(Ordering::Acquire) == self.my_gen {
                 self.flow.relay_attached.store(false, Ordering::Release);
                 self.state.wsl.nat_table.remove_if_flow_id(&self.flow);
             }
@@ -8970,6 +9030,14 @@ mod tests {
             .expect("FORWARD_LAYER_FILTER must compile cleanly");
     }
 
+    #[test]
+    fn filters_do_not_globally_exclude_third_party_impostor_traffic() {
+        assert!(!NETWORK_LAYER_FILTER.contains("impostor"));
+        assert!(!build_network_layer_filter(DEFAULT_RELAY_PORT).contains("impostor"));
+        assert!(!build_network_layer_filter(29081).contains("impostor"));
+        assert!(!FORWARD_LAYER_FILTER.contains("impostor"));
+    }
+
     fn wsl_test_flow(created_at: Instant, dns: Option<u16>) -> crate::nat_table::WslNatFlowEntry {
         crate::nat_table::WslNatFlowEntry {
             flow_id: 1,
@@ -8985,6 +9053,8 @@ mod tests {
             is_fake_ip_fallback: false,
             created_at,
             relay_attached: Arc::new(AtomicBool::new(false)),
+            closing: Arc::new(AtomicBool::new(false)),
+            attach_gen: Arc::new(AtomicU64::new(0)),
             forward_key: WslForwardNatKey {
                 wsl_ip: Ipv4Addr::new(172, 20, 118, 42),
                 wsl_port: 51000,
@@ -9847,6 +9917,8 @@ mod tests {
             ks_strict_epoch: 0,
             created_at: Instant::now(),
             relay_attached: Arc::new(AtomicBool::new(true)),
+            closing: Arc::new(AtomicBool::new(false)),
+            attach_gen: Arc::new(AtomicU64::new(0)),
         };
         let dst = Ipv4Addr::new(93, 184, 216, 34);
         assert!(is_tcp_flow_still_authorized(&state, &live_flow, dst));
@@ -10012,6 +10084,8 @@ mod tests {
             ks_strict_epoch: 0,
             created_at: Instant::now(),
             relay_attached: Arc::new(AtomicBool::new(true)),
+            closing: Arc::new(AtomicBool::new(false)),
+            attach_gen: Arc::new(AtomicU64::new(0)),
         };
 
         let dst = Ipv4Addr::new(93, 184, 216, 34);
@@ -10190,6 +10264,8 @@ mod tests {
             ks_strict_epoch: 0,
             created_at: Instant::now(),
             relay_attached: Arc::new(AtomicBool::new(true)),
+            closing: Arc::new(AtomicBool::new(false)),
+            attach_gen: Arc::new(AtomicU64::new(0)),
         };
         let dst = Ipv4Addr::new(93, 184, 216, 34);
         assert!(is_tcp_flow_still_authorized(&state, &flow, dst));
@@ -10956,6 +11032,8 @@ mod tests {
             ks_strict_epoch: 1,
             created_at: Instant::now(),
             relay_attached: Arc::new(AtomicBool::new(true)),
+            closing: Arc::new(AtomicBool::new(false)),
+            attach_gen: Arc::new(AtomicU64::new(0)),
         };
         let dst = Ipv4Addr::new(93, 184, 216, 34);
         assert!(is_tcp_flow_still_authorized(&state, &flow, dst));
@@ -12140,6 +12218,8 @@ mod tests {
             ks_strict_epoch: 1,
             created_at: Instant::now(),
             relay_attached: Arc::new(AtomicBool::new(true)),
+            closing: Arc::new(AtomicBool::new(false)),
+            attach_gen: Arc::new(AtomicU64::new(0)),
         };
         assert!(is_tcp_flow_still_authorized(&state, &flow, nas_ip));
         assert!(is_tcp_flow_still_authorized(&state, &flow, ts_ip));
@@ -12545,6 +12625,7 @@ mod tests {
                 client_addr.port(),
                 loop_ip,
                 server_addr.port(),
+                true,
             ),
             TcpPidResolution::Resolved(std::process::id())
         );
@@ -15032,6 +15113,8 @@ mod tests {
             ks_strict_epoch: 0,
             created_at: Instant::now(),
             relay_attached: Arc::new(AtomicBool::new(false)),
+            closing: Arc::new(AtomicBool::new(false)),
+            attach_gen: Arc::new(AtomicU64::new(0)),
         };
         assert!(is_tcp_flow_still_authorized(&state, &default_flow, public_v4));
         // LAN destination is not authorized on default proxy relay
@@ -15097,11 +15180,13 @@ mod tests {
 
         let v4_calls = std::sync::atomic::AtomicUsize::new(0);
         let ds_calls = std::sync::atomic::AtomicUsize::new(0);
-        let res = state.resolve_ipv4_tcp_pid_with(
+        // Non-SYN established packet fast-paths exact dual-stack cache without kernel table calls.
+        let res = state.resolve_ipv4_tcp_pid_with_syn(
             src_ip,
             61234,
             dst_ip,
             443,
+            false,
             |_, _, _, _| {
                 v4_calls.fetch_add(1, Ordering::Relaxed);
                 TcpV4TableMatch::NotFound
@@ -15113,6 +15198,26 @@ mod tests {
         );
         assert_eq!(res, TcpPidResolution::Resolved(4242));
         assert_eq!(v4_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(ds_calls.load(Ordering::Relaxed), 0);
+
+        // Fresh SYN must still consult live kernel IPv4 table so stale dual-stack cache cannot hijack a reused tuple.
+        let syn_res = state.resolve_ipv4_tcp_pid_with_syn(
+            src_ip,
+            61234,
+            dst_ip,
+            443,
+            true,
+            |_, _, _, _| {
+                v4_calls.fetch_add(1, Ordering::Relaxed);
+                TcpV4TableMatch::Exact(9999)
+            },
+            |_, _, _, _| {
+                ds_calls.fetch_add(1, Ordering::Relaxed);
+                DualStackTcpTableMatch::NotFound
+            },
+        );
+        assert_eq!(syn_res, TcpPidResolution::Resolved(9999));
+        assert_eq!(v4_calls.load(Ordering::Relaxed), 1);
         assert_eq!(ds_calls.load(Ordering::Relaxed), 0);
     }
 
@@ -15206,16 +15311,20 @@ mod tests {
             is_fake_ip_fallback: false,
             created_at: Instant::now(),
             relay_attached: Arc::new(AtomicBool::new(false)),
+            closing: Arc::new(AtomicBool::new(false)),
+            attach_gen: Arc::new(AtomicU64::new(0)),
         };
         nat.insert(key, flow1.clone());
 
         {
             let _guard = NatFlowCleanupGuard::attach(Arc::clone(&nat), key, &flow1);
             assert!(flow1.relay_attached.load(Ordering::Acquire));
+            assert!(!flow1.closing.load(Ordering::Acquire));
         }
 
-        // Still present immediately after armed Drop inside Tokio runtime
+        // Immediately marked closing after armed Drop, while NatKey remains during grace window.
         assert!(nat.get(&key).is_some());
+        assert!(flow1.closing.load(Ordering::Acquire));
         assert!(flow1.relay_attached.load(Ordering::Acquire));
 
         tokio::task::yield_now().await;
@@ -15232,6 +15341,8 @@ mod tests {
         let flow2 = NatFlowEntry {
             flow_id: 102,
             relay_attached: Arc::new(AtomicBool::new(false)),
+            closing: Arc::new(AtomicBool::new(false)),
+            attach_gen: Arc::new(AtomicU64::new(0)),
             ..flow1.clone()
         };
         nat.insert(key, flow1.clone());
@@ -15244,5 +15355,106 @@ mod tests {
         tokio::time::advance(Duration::from_secs(4)).await;
         tokio::task::yield_now().await;
         assert_eq!(nat.get(&key).map(|e| e.flow_id), Some(102));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_guards_reattach_same_flow_id_survives_old_delayed_timer() {
+        let nat = Arc::new(NatTable::new());
+        let key = NatKey {
+            client_ip: Ipv4Addr::new(192, 168, 1, 50),
+            client_port: 55101,
+            orig_dst_ip: Ipv4Addr::new(104, 18, 1, 2),
+        };
+        let flow = NatFlowEntry {
+            flow_id: 201,
+            orig_dst_port: 443,
+            if_idx: 1,
+            sub_if_idx: 0,
+            proxy_id: Uuid::new_v4(),
+            rule_id: Uuid::new_v4(),
+            rule_name: "Test".into(),
+            mihomo_target: None,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            upstream_fingerprint: None,
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: "curl.exe".into(),
+            pid: 1234,
+            process_name: "curl.exe".into(),
+            process_path: "c:\\windows\\system32\\curl.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            created_at: Instant::now(),
+            relay_attached: Arc::new(AtomicBool::new(false)),
+            closing: Arc::new(AtomicBool::new(false)),
+            attach_gen: Arc::new(AtomicU64::new(0)),
+        };
+        nat.insert(key, flow.clone());
+
+        // Guard 1 drops and schedules delayed cleanup for my_gen = 1.
+        {
+            let _g1 = NatFlowCleanupGuard::attach(Arc::clone(&nat), key, &flow);
+        }
+        tokio::task::yield_now().await;
+        assert!(flow.closing.load(Ordering::Acquire));
+
+        // Guard 2 re-attaches to the SAME flow_id (my_gen = 2) before Guard 1's 3s timer fires.
+        let g2 = NatFlowCleanupGuard::attach(Arc::clone(&nat), key, &flow);
+        assert!(!flow.closing.load(Ordering::Acquire));
+        assert!(flow.relay_attached.load(Ordering::Acquire));
+
+        // Advance past Guard 1's 3s timer: Guard 1 MUST NOT remove or detach the flow.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert!(nat.get(&key).is_some());
+        assert!(flow.relay_attached.load(Ordering::Acquire));
+        assert!(!flow.closing.load(Ordering::Acquire));
+
+        drop(g2);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert!(nat.get(&key).is_none());
+
+        // Verify WslFlowCleanupGuard delayed cleanup & same-flow_id re-attach generation fencing.
+        let state = make_forward_test_state();
+        let wsl_key = WslForwardNatKey {
+            wsl_ip: Ipv4Addr::new(172, 20, 118, 42),
+            wsl_port: 51000,
+            orig_dst_ip: Ipv4Addr::new(1, 1, 1, 1),
+            orig_dst_port: 443,
+        };
+        let (wsl_flow, _) = state
+            .wsl
+            .nat_table
+            .allocate_or_reuse_syn(
+                wsl_key,
+                None,
+                Ipv4Addr::new(172, 20, 112, 1),
+                17,
+                0,
+                false,
+                301,
+            )
+            .unwrap();
+        {
+            let _wg1 = WslFlowCleanupGuard::attach(Arc::clone(&state), &wsl_flow);
+        }
+        tokio::task::yield_now().await;
+        assert!(wsl_flow.closing.load(Ordering::Acquire));
+
+        let wg2 = WslFlowCleanupGuard::attach(Arc::clone(&state), &wsl_flow);
+        assert!(!wsl_flow.closing.load(Ordering::Acquire));
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert!(state.wsl.nat_table.get_forward(&wsl_key).is_some());
+        assert!(wsl_flow.relay_attached.load(Ordering::Acquire));
+
+        drop(wg2);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert!(state.wsl.nat_table.get_forward(&wsl_key).is_none());
     }
 }
