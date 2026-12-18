@@ -2,10 +2,130 @@ use crate::windivert_ffi::recalc_ipv4_checksums_in_place;
 use antlane_common::MatchMode;
 use dashmap::{mapref::entry::Entry, DashMap};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+const LIFECYCLE_RELAY_ATTACHED_BIT: u64 = 1 << 0;
+const LIFECYCLE_CLOSING_BIT: u64 = 1 << 1;
+const LIFECYCLE_GEN_SHIFT: u32 = 2;
+
+/// Atomic bit-packed lifecycle state shared between a NAT table entry and its relay cleanup guard.
+///
+/// Layout:
+/// - bit 0: `relay_attached`
+/// - bit 1: `closing` (within delayed cleanup grace window)
+/// - bits 2..63: monotonically increasing `attach_gen`
+#[derive(Debug, Default)]
+pub struct FlowLifecycleState(AtomicU64);
+
+impl FlowLifecycleState {
+    pub fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    pub fn new_attached() -> Self {
+        Self(AtomicU64::new(
+            (1u64 << LIFECYCLE_GEN_SHIFT) | LIFECYCLE_RELAY_ATTACHED_BIT,
+        ))
+    }
+
+    /// Atomically increments the attachment generation, sets `relay_attached = true`,
+    /// clears `closing = false`, and returns the new generation token.
+    pub fn attach(&self) -> u64 {
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            let next_gen = (cur >> LIFECYCLE_GEN_SHIFT).wrapping_add(1);
+            let next = (next_gen << LIFECYCLE_GEN_SHIFT) | LIFECYCLE_RELAY_ATTACHED_BIT;
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return next_gen,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomically transitions to `closing = true` only if the current generation still matches
+    /// `expected_gen` and a relay is attached. Keeps `relay_attached = true` during the grace
+    /// window so `prune_expired` does not evict the entry prematurely.
+    pub fn mark_closing_if_gen(&self, expected_gen: u64) -> bool {
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            if (cur >> LIFECYCLE_GEN_SHIFT) != expected_gen
+                || (cur & LIFECYCLE_RELAY_ATTACHED_BIT) == 0
+            {
+                return false;
+            }
+            let next = cur | LIFECYCLE_CLOSING_BIT;
+            if next == cur {
+                return true;
+            }
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomically detaches the relay (`relay_attached = false`) while leaving `closing = true`
+    /// only if the current generation still matches `expected_gen` and `relay_attached` is set.
+    pub fn finish_close_if_gen(&self, expected_gen: u64) -> bool {
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            if (cur >> LIFECYCLE_GEN_SHIFT) != expected_gen
+                || (cur & LIFECYCLE_RELAY_ATTACHED_BIT) == 0
+            {
+                return false;
+            }
+            let next = (cur & !LIFECYCLE_RELAY_ATTACHED_BIT) | LIFECYCLE_CLOSING_BIT;
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn is_relay_attached(&self) -> bool {
+        (self.0.load(Ordering::Acquire) & LIFECYCLE_RELAY_ATTACHED_BIT) != 0
+    }
+
+    pub fn is_closing(&self) -> bool {
+        (self.0.load(Ordering::Acquire) & LIFECYCLE_CLOSING_BIT) != 0
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.0.load(Ordering::Acquire) >> LIFECYCLE_GEN_SHIFT
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_relay_attached(&self, attached: bool) {
+        if attached {
+            self.0
+                .fetch_or(LIFECYCLE_RELAY_ATTACHED_BIT, Ordering::AcqRel);
+        } else {
+            self.0
+                .fetch_and(!LIFECYCLE_RELAY_ATTACHED_BIT, Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_closing(&self, closing: bool) {
+        if closing {
+            self.0.fetch_or(LIFECYCLE_CLOSING_BIT, Ordering::AcqRel);
+        } else {
+            self.0.fetch_and(!LIFECYCLE_CLOSING_BIT, Ordering::AcqRel);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NatKey {
@@ -36,9 +156,17 @@ pub struct NatFlowEntry {
     pub direct_dns_port: Option<u16>,
     pub is_fake_ip_fallback: bool,
     pub created_at: Instant,
-    pub relay_attached: Arc<AtomicBool>,
-    pub closing: Arc<AtomicBool>,
-    pub attach_gen: Arc<AtomicU64>,
+    pub lifecycle: Arc<FlowLifecycleState>,
+}
+
+impl NatFlowEntry {
+    pub fn is_relay_attached(&self) -> bool {
+        self.lifecycle.is_relay_attached()
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.lifecycle.is_closing()
+    }
 }
 
 pub struct NatTable {
@@ -62,8 +190,8 @@ impl NatTable {
         self.flows.insert(key, entry);
     }
 
-    /// Inserts a new NAT flow unless `key` is already occupied by a non-closing active
-    /// flow targeting a different original destination port.
+    /// Inserts a new NAT flow unless `key` is already occupied by a flow targeting a different
+    /// original destination port that is still active or within its closing grace window.
     pub fn try_insert_flow(&self, key: NatKey, entry: NatFlowEntry) -> bool {
         match self.flows.entry(key) {
             Entry::Vacant(v) => {
@@ -72,11 +200,11 @@ impl NatTable {
             }
             Entry::Occupied(mut o) => {
                 let existing = o.get();
-                let active_port_conflict = existing.orig_dst_port != entry.orig_dst_port
-                    && !existing.closing.load(Ordering::Acquire)
-                    && (existing.relay_attached.load(Ordering::Acquire)
+                let port_conflict = existing.orig_dst_port != entry.orig_dst_port
+                    && (existing.is_closing()
+                        || existing.is_relay_attached()
                         || existing.created_at.elapsed() < Duration::from_secs(5));
-                if active_port_conflict {
+                if port_conflict {
                     return false;
                 }
                 o.insert(entry);
@@ -114,6 +242,58 @@ impl NatTable {
         }
     }
 
+    /// Evicts a `closing` entry only when `orig_dst_port == dst_port`, so a new non-relayed
+    /// reconnection on the exact same 4-tuple cannot have its subsequent ACK hijacked while
+    /// preserving reverse-lookup exclusivity for any closing entry targeting another port.
+    pub fn remove_if_closing_for_dst_port(&self, key: &NatKey, dst_port: u16) -> bool {
+        let mut removed = self
+            .flows
+            .remove_if(key, |_, v| v.orig_dst_port == dst_port && v.is_closing())
+            .is_some();
+        if !key.client_ip.is_unspecified() {
+            let fallback = NatKey {
+                client_ip: Ipv4Addr::UNSPECIFIED,
+                client_port: key.client_port,
+                orig_dst_ip: key.orig_dst_ip,
+            };
+            removed |= self
+                .flows
+                .remove_if(&fallback, |_, v| {
+                    v.orig_dst_port == dst_port && v.is_closing()
+                })
+                .is_some();
+        }
+        removed
+    }
+
+    pub fn finish_close_and_remove_if_flow_id(
+        &self,
+        key: &NatKey,
+        flow_id: u64,
+        expected_gen: u64,
+    ) -> bool {
+        let mut closed = self
+            .flows
+            .remove_if(key, |_, v| {
+                v.flow_id == flow_id && v.lifecycle.finish_close_if_gen(expected_gen)
+            })
+            .is_some();
+        if !closed && !key.client_ip.is_unspecified() {
+            let fallback = NatKey {
+                client_ip: Ipv4Addr::UNSPECIFIED,
+                client_port: key.client_port,
+                orig_dst_ip: key.orig_dst_ip,
+            };
+            closed = self
+                .flows
+                .remove_if(&fallback, |_, v| {
+                    v.flow_id == flow_id && v.lifecycle.finish_close_if_gen(expected_gen)
+                })
+                .is_some();
+        }
+        closed
+    }
+
     pub fn remove(&self, key: &NatKey) {
         self.flows.remove(key);
         if !key.client_ip.is_unspecified() {
@@ -132,9 +312,8 @@ impl NatTable {
 
     pub fn prune_expired(&self, max_age: Duration) {
         let now = Instant::now();
-        self.flows.retain(|_, v| {
-            v.relay_attached.load(Ordering::Acquire) || now.duration_since(v.created_at) < max_age
-        });
+        self.flows
+            .retain(|_, v| v.is_relay_attached() || now.duration_since(v.created_at) < max_age);
     }
 }
 
@@ -172,10 +351,18 @@ pub struct WslNatFlowEntry {
     pub direct_dns_port: Option<u16>,
     pub is_fake_ip_fallback: bool,
     pub created_at: Instant,
-    pub relay_attached: Arc<AtomicBool>,
-    pub closing: Arc<AtomicBool>,
-    pub attach_gen: Arc<AtomicU64>,
+    pub lifecycle: Arc<FlowLifecycleState>,
     pub forward_key: WslForwardNatKey,
+}
+
+impl WslNatFlowEntry {
+    pub fn is_relay_attached(&self) -> bool {
+        self.lifecycle.is_relay_attached()
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.lifecycle.is_closing()
+    }
 }
 
 pub struct WslNatTable {
@@ -215,7 +402,7 @@ impl WslNatTable {
         flow_id: u64,
     ) -> Option<(WslNatFlowEntry, bool)> {
         if let Some(existing) = self.forward.get(&key) {
-            if !existing.closing.load(Ordering::Acquire)
+            if !existing.is_closing()
                 && existing.direct_dns_port == direct_dns_port
                 && existing.created_at.elapsed() < Duration::from_secs(5)
             {
@@ -262,9 +449,7 @@ impl WslNatTable {
             direct_dns_port,
             is_fake_ip_fallback,
             created_at: Instant::now(),
-            relay_attached: Arc::new(AtomicBool::new(false)),
-            closing: Arc::new(AtomicBool::new(false)),
-            attach_gen: Arc::new(AtomicU64::new(0)),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
             forward_key: key,
         };
         // Reserve the reverse mapping before publishing the forward entry so concurrent
@@ -303,6 +488,44 @@ impl WslNatTable {
         );
     }
 
+    pub fn remove_if_closing(&self, key: &WslForwardNatKey) -> bool {
+        if let Some((_, old)) = self.forward.remove_if(key, |_, v| v.is_closing()) {
+            self.reverse.remove_if(
+                &WslRelayNatKey {
+                    wsl_ip: old.wsl_ip,
+                    translated_src_port: old.translated_src_port,
+                },
+                |_, v| v.flow_id == old.flow_id,
+            );
+            return true;
+        }
+        false
+    }
+
+    pub fn finish_close_and_remove_if_flow_id(
+        &self,
+        flow: &WslNatFlowEntry,
+        expected_gen: u64,
+    ) -> bool {
+        let removed_forward = self
+            .forward
+            .remove_if(&flow.forward_key, |_, v| {
+                v.flow_id == flow.flow_id && v.lifecycle.finish_close_if_gen(expected_gen)
+            })
+            .is_some();
+        let closed = removed_forward || flow.lifecycle.finish_close_if_gen(expected_gen);
+        if closed {
+            self.reverse.remove_if(
+                &WslRelayNatKey {
+                    wsl_ip: flow.wsl_ip,
+                    translated_src_port: flow.translated_src_port,
+                },
+                |_, v| v.flow_id == flow.flow_id,
+            );
+        }
+        closed
+    }
+
     pub fn len(&self) -> usize {
         self.forward.len()
     }
@@ -319,7 +542,7 @@ impl WslNatTable {
     pub fn prune_expired(&self, max_age: Duration) {
         let now = Instant::now();
         let keep = |v: &WslNatFlowEntry| {
-            v.relay_attached.load(Ordering::Acquire) || now.duration_since(v.created_at) < max_age
+            v.is_relay_attached() || now.duration_since(v.created_at) < max_age
         };
         self.forward.retain(|_, v| keep(v));
         self.reverse.retain(|_, v| keep(v));
@@ -491,7 +714,7 @@ pub fn rewrite_ipv4_tcp_packet(
     if let Some(entry) = nat.get(&key) {
         let tcp_flags = packet[ihl + 13];
         let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
-        if entry.orig_dst_port != dst_port || (is_syn && entry.closing.load(Ordering::Acquire)) {
+        if entry.orig_dst_port != dst_port || (is_syn && entry.is_closing()) {
             return PacketRewriteOutcome::Untouched;
         }
         packet[12..16].copy_from_slice(&dst_ip.octets());
@@ -566,9 +789,7 @@ mod tests {
                 direct_dns_port: None,
                 is_fake_ip_fallback: false,
                 created_at: Instant::now(),
-                relay_attached: Arc::new(AtomicBool::new(false)),
-                closing: Arc::new(AtomicBool::new(false)),
-                attach_gen: Arc::new(AtomicU64::new(0)),
+                lifecycle: Arc::new(FlowLifecycleState::new()),
             },
         );
 
@@ -644,7 +865,7 @@ mod tests {
             orig_dst_ip: stale_dst_ip,
         };
 
-        let attached_flag = Arc::new(AtomicBool::new(true));
+        let attached_flag = Arc::new(FlowLifecycleState::new_attached());
         nat.insert(
             active_key,
             NatFlowEntry {
@@ -668,9 +889,7 @@ mod tests {
                 direct_dns_port: None,
                 is_fake_ip_fallback: false,
                 created_at: old_created_at,
-                relay_attached: Arc::clone(&attached_flag),
-                closing: Arc::new(AtomicBool::new(false)),
-                attach_gen: Arc::new(AtomicU64::new(0)),
+                lifecycle: Arc::clone(&attached_flag),
             },
         );
         nat.insert(
@@ -696,9 +915,7 @@ mod tests {
                 direct_dns_port: None,
                 is_fake_ip_fallback: false,
                 created_at: old_created_at,
-                relay_attached: Arc::new(AtomicBool::new(false)),
-                closing: Arc::new(AtomicBool::new(false)),
-                attach_gen: Arc::new(AtomicU64::new(0)),
+                lifecycle: Arc::new(FlowLifecycleState::new()),
             },
         );
 
@@ -713,7 +930,7 @@ mod tests {
             PacketRewriteOutcome::ReflectedToRelay
         );
 
-        attached_flag.store(false, Ordering::Release);
+        attached_flag.set_relay_attached(false);
         nat.prune_expired(Duration::from_secs(600));
         assert!(nat.get(&active_key).is_none());
     }
@@ -949,9 +1166,7 @@ mod tests {
                 direct_dns_port: None,
                 is_fake_ip_fallback: false,
                 created_at: Instant::now(),
-                relay_attached: Arc::new(AtomicBool::new(false)),
-                closing: Arc::new(AtomicBool::new(false)),
-                attach_gen: Arc::new(AtomicU64::new(0)),
+                lifecycle: Arc::new(FlowLifecycleState::new()),
                 forward_key: WslForwardNatKey {
                     wsl_ip,
                     wsl_port: 51000,
@@ -1065,7 +1280,7 @@ mod tests {
             })
             .is_none());
 
-        let attached_flag = Arc::new(AtomicBool::new(true));
+        let attached_flag = Arc::new(FlowLifecycleState::new_attached());
         let mut attached = make_wsl_flow(
             &table,
             wsl_ip,
@@ -1076,7 +1291,7 @@ mod tests {
             43,
         );
         attached.created_at = Instant::now() - Duration::from_secs(601);
-        attached.relay_attached = Arc::clone(&attached_flag);
+        attached.lifecycle = Arc::clone(&attached_flag);
         table.forward.insert(attached.forward_key, attached.clone());
         table.reverse.insert(
             WslRelayNatKey {
@@ -1088,7 +1303,7 @@ mod tests {
         table.prune_expired(Duration::from_secs(600));
         assert!(table.get_forward(&attached.forward_key).is_some());
 
-        attached_flag.store(false, Ordering::Release);
+        attached_flag.set_relay_attached(false);
         table.prune_expired(Duration::from_secs(600));
         assert!(table.get_forward(&attached.forward_key).is_none());
         assert!(table.reverse.is_empty());
@@ -1142,9 +1357,7 @@ mod tests {
                 direct_dns_port: None,
                 is_fake_ip_fallback: false,
                 created_at: Instant::now(),
-                relay_attached: Arc::new(AtomicBool::new(false)),
-                closing: Arc::new(AtomicBool::new(false)),
-                attach_gen: Arc::new(AtomicU64::new(0)),
+                lifecycle: Arc::new(FlowLifecycleState::new()),
             },
         );
 
@@ -1191,24 +1404,25 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             created_at: Instant::now(),
-            relay_attached: Arc::new(AtomicBool::new(false)),
-            closing: Arc::new(AtomicBool::new(false)),
-            attach_gen: Arc::new(AtomicU64::new(0)),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
         }
     }
 
     #[test]
-    fn try_insert_flow_refuses_to_overwrite_active_different_dst_port_but_allows_closing_or_same_port()
-    {
+    fn try_insert_flow_preserves_closing_different_dst_port_until_removed() {
         let nat = NatTable::new();
+        let client_ip = Ipv4Addr::new(192, 168, 1, 50);
+        let orig_dst_ip = Ipv4Addr::new(1, 2, 3, 4);
+        let client_port = 54321;
+        let relay_port = 19081;
         let key = NatKey {
-            client_ip: Ipv4Addr::new(192, 168, 1, 50),
-            client_port: 54321,
-            orig_dst_ip: Ipv4Addr::new(1, 2, 3, 4),
+            client_ip,
+            client_port,
+            orig_dst_ip,
         };
 
         let active = make_test_nat_entry(1, 443);
-        active.relay_attached.store(true, Ordering::Release);
+        let gen1 = active.lifecycle.attach();
         assert!(nat.try_insert_flow(key, active.clone()));
 
         // Active flow on :443 must NOT be overwritten by a colliding SYN to :8443.
@@ -1218,14 +1432,115 @@ mod tests {
 
         // Reconnecting SYN to the SAME :443 is permitted.
         let same_port = make_test_nat_entry(3, 443);
+        let gen3 = same_port.lifecycle.attach();
         assert!(nat.try_insert_flow(key, same_port.clone()));
         assert_eq!(nat.get(&key).map(|e| e.flow_id), Some(3));
+        let _ = gen1;
 
-        // Once closing=true, even a different dst_port can replace the closing slot.
-        same_port.closing.store(true, Ordering::Release);
-        let replacement = make_test_nat_entry(4, 8443);
+        // While closing=true during the 3s grace window, a different dst_port (:8443) MUST NOT
+        // overwrite the slot, so delayed FIN packets from the old relay keep src_port == 443.
+        assert!(same_port.lifecycle.mark_closing_if_gen(gen3));
+        let conflict_during_closing = make_test_nat_entry(4, 8443);
+        assert!(!nat.try_insert_flow(key, conflict_during_closing));
+        assert_eq!(nat.get(&key).map(|e| (e.flow_id, e.orig_dst_port)), Some((3, 443)));
+
+        let mut relay_fin = make_ipv4_tcp_syn(
+            client_ip.octets(),
+            orig_dst_ip.octets(),
+            relay_port,
+            client_port,
+        );
+        relay_fin[33] = 0x11; // FIN | ACK
+        assert!(matches!(
+            rewrite_ipv4_tcp_packet(&mut relay_fin, true, relay_port, &nat),
+            PacketRewriteOutcome::ReflectedToClient { .. }
+        ));
+        assert_eq!(u16::from_be_bytes([relay_fin[20], relay_fin[21]]), 443);
+
+        // Once the closing entry actually finishes closing and is removed, :8443 is allowed.
+        assert!(nat.finish_close_and_remove_if_flow_id(&key, 3, gen3));
+        let replacement = make_test_nat_entry(5, 8443);
         assert!(nat.try_insert_flow(key, replacement));
-        assert_eq!(nat.get(&key).map(|e| (e.flow_id, e.orig_dst_port)), Some((4, 8443)));
+        assert_eq!(nat.get(&key).map(|e| (e.flow_id, e.orig_dst_port)), Some((5, 8443)));
+    }
+
+    #[test]
+    fn remove_if_closing_for_dst_port_evicts_only_matching_closing_flow() {
+        let nat = NatTable::new();
+        let client_ip = Ipv4Addr::new(192, 168, 1, 50);
+        let orig_dst_ip = Ipv4Addr::new(104, 18, 1, 1);
+        let client_port = 54321u16;
+        let orig_dst_port = 443u16;
+        let relay_port = 19081u16;
+        let key = NatKey {
+            client_ip,
+            client_port,
+            orig_dst_ip,
+        };
+
+        // Active (non-closing) flow must never be evicted.
+        let active = make_test_nat_entry(10, orig_dst_port);
+        let gen = active.lifecycle.attach();
+        nat.insert(key, active.clone());
+        assert!(!nat.remove_if_closing_for_dst_port(&key, orig_dst_port));
+        assert!(nat.get(&key).is_some());
+
+        // Closing flow for :443 must not be evicted by a SYN targeting :8443.
+        assert!(active.lifecycle.mark_closing_if_gen(gen));
+        assert!(!nat.remove_if_closing_for_dst_port(&key, 8443));
+        assert!(nat.get(&key).is_some());
+
+        // Closing flow for :443 IS evicted when a SYN targets the exact :443 4-tuple, so a
+        // subsequent direct-reconnect ACK is untouched rather than hijacked to the relay.
+        assert!(nat.remove_if_closing_for_dst_port(&key, orig_dst_port));
+        assert!(nat.get(&key).is_none());
+
+        let mut direct_ack = make_ipv4_tcp_syn(
+            client_ip.octets(),
+            orig_dst_ip.octets(),
+            client_port,
+            orig_dst_port,
+        );
+        direct_ack[33] = 0x10; // ACK
+        assert_eq!(
+            rewrite_ipv4_tcp_packet(&mut direct_ack, true, relay_port, &nat),
+            PacketRewriteOutcome::Untouched
+        );
+    }
+
+    #[test]
+    fn flow_lifecycle_state_atomic_generation_fences_stale_closing_and_finish() {
+        let state = FlowLifecycleState::new();
+        assert!(!state.is_relay_attached());
+        assert!(!state.is_closing());
+        assert_eq!(state.generation(), 0);
+
+        let g1 = state.attach();
+        assert_eq!(g1, 1);
+        assert!(state.is_relay_attached());
+        assert!(!state.is_closing());
+
+        let g2 = state.attach();
+        assert_eq!(g2, 2);
+        assert!(state.is_relay_attached());
+        assert!(!state.is_closing());
+
+        // Stale generation g1 cannot mark closing or finish close.
+        assert!(!state.mark_closing_if_gen(g1));
+        assert!(!state.is_closing());
+        assert!(state.is_relay_attached());
+        assert!(!state.finish_close_if_gen(g1));
+        assert!(!state.is_closing());
+        assert!(state.is_relay_attached());
+
+        // Current generation g2 transitions cleanly through closing -> detached, and cannot repeat.
+        assert!(state.mark_closing_if_gen(g2));
+        assert!(state.is_closing());
+        assert!(state.is_relay_attached());
+        assert!(state.finish_close_if_gen(g2));
+        assert!(!state.is_relay_attached());
+        assert!(state.is_closing());
+        assert!(!state.finish_close_if_gen(g2));
     }
 
     #[test]
@@ -1239,7 +1554,7 @@ mod tests {
         let relay_port = 19081u16;
 
         let entry = make_test_nat_entry(10, orig_dst_port);
-        entry.closing.store(true, Ordering::Release);
+        entry.lifecycle.set_closing(true);
         nat.insert(
             NatKey {
                 client_ip,
@@ -1304,7 +1619,7 @@ mod tests {
             .unwrap();
         assert!(reused_same);
 
-        first.closing.store(true, Ordering::Release);
+        first.lifecycle.set_closing(true);
         let (second, reused2) = table
             .allocate_or_reuse_syn(
                 key,
