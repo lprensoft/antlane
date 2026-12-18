@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [1.0.1] - 2026-12-19
+
+### 中文说明
+
+#### 变更
+
+- **权限切换重启保留当前页面与视图状态**：从侧边栏、页面横幅、设置页或系统托盘在「普通用户」与「管理员」模式之间切换重启时，不再强制跳回仪表盘，自动恢复原主页面、页面子页签（代理节点、分流规则、系统日志与流量统计维度及时间范围）以及滚动位置（覆盖主工作区与系统日志、实时连接、生效分流规则的独立滚动容器）；新窗口在首屏恢复目标视图后再显示以避免仪表盘闪烁，滚动恢复会等待异步数据加载就绪并在用户主动操作时立即让位，同时将连接记录首屏拉取上限调整为 400 条以匹配保留历史并支持较深位置恢复。
+
+#### 修复
+
+- **WinDivert 伪造包回环与热路径 CPU 占用异常**：修复拦截器对伪造网络包处理可能触发回环的问题，通过报文生存时间与跳数校验精准丢弃异常包而不全局放过第三方伪造流量；优化热路径进程归属查询，引入双栈 SYN 精确缓存与 UDP 进程查询记忆化，避免频繁扫描系统内核连接表导致的 CPU 占用偏高。
+- **NAT 连接关闭窗口生命周期与快速重连冲突**：重构透明代理与子系统代理的 NAT 流生命周期状态管理，以原子位掩码与代际版本号严格隔离过期中继清理守卫，修复连接关闭宽限期内被过早回收、快速直连重连时反向端口保留冲突或 ACK 被旧流误劫持的问题。
+
+---
+
+### English
+
+#### Changed
+
+- **Preserve Active View Across Privilege Relaunches**: Switching between **Standard User** and **Administrator** mode from the sidebar, page banners, **Settings**, or the system tray now restores the previous page, active sub-tab (**Proxies**, **Routing Rules**, **System Logs**, and **Traffic Statistics** breakdown/time range), and scroll position (including independent scroll containers in **System Logs**, **Connections**, and active **Routing Rules**) instead of returning to the **Dashboard**. The relaunched window restores the target view before showing to avoid Dashboard flicker, waits for asynchronous page data readiness while yielding immediately to user input, and fetches 400 initial connection records to match the retained history depth for deep scroll restoration.
+
+#### Fixed
+
+- **WinDivert Impostor Packet Loops & Hot-Path CPU Usage**: Prevented packet re-injection loops by validating IPv4 TTL and IPv6 hop limit on impostor packets without globally excluding third-party traffic, and reduced hot-path CPU overhead by avoiding redundant kernel TCP/UDP table scans through exact dual-stack SYN attribution caching and UDP PID lookup memoization.
+- **NAT Closing-Window Lifecycle & Direct Reconnect Conflicts**: Hardened transparent-proxy and WSL NAT flow lifecycles with atomic generation-fenced cleanup guards, fixing premature teardown during the closing grace window, stale guard reactivation, reverse-port reservation collisions, and ACK hijacking during rapid direct reconnects.
+
 ## [1.0.0] - 2026-12-18
 
 ### 中文说明
