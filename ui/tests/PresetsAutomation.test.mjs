@@ -409,6 +409,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         isElevated: true,
         serviceOffline: false,
         isStartingService: false,
+        protectState: "ok",
         proxiesCount: 10,
         rulesCount: 5,
         routingRulesCount: 100,
@@ -441,9 +442,11 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     // Automation nav uses ZapIcon rather than WifiIcon
     assert.ok(autoBtnMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
     assert.ok(!autoBtnMatch[0].includes("M5 12.55a11 11 0 0 1 14.08 0"));
+    // Service status dot follows the shared protection state and pulses while live
+    assert.ok(html.includes("status-dot is-state is-live"));
   });
 
-  it("DashboardPage renders status pill in PageHeader, no banner when normal, and symmetrical top-row cards", () => {
+  it("DashboardPage renders state hero, lane map, metrics strip and divider-row cards", () => {
     const normalHtml = renderToStaticMarkup(
       React.createElement(mod.DashboardPage, {
         status: makeStatus({
@@ -458,6 +461,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: false,
         adminUnavailable: false,
         isStartingService: false,
+        protectState: "ok",
         profiles: [],
         proxiesSnapshot: null,
         trafficHistory: [],
@@ -479,23 +483,24 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       }),
     );
 
-    assert.ok(normalHtml.includes("dash-status-pill is-ok"));
+    const metricValue = (html, label, value) =>
+      html.includes(
+        `${label}</span><span class="dash-metric-value mono">${value}</span>`,
+      );
+
+    assert.ok(normalHtml.includes("dash-hero is-ok"));
     assert.ok(normalHtml.includes("代理已启用"));
-    assert.ok(!normalHtml.includes("dash-hero"));
+    assert.ok(!normalHtml.includes("dash-status-pill"));
     assert.ok(!normalHtml.includes('class="banner'));
+    assert.ok(normalHtml.includes("实时通道"));
+    assert.ok(normalHtml.includes("lane-map is-ok"));
     assert.ok(normalHtml.includes("Work"));
     assert.ok(normalHtml.includes("默认: 代理"));
-    assert.ok(normalHtml.includes("Office-5G"));
+    assert.ok(normalHtml.includes("Wi-Fi · Office-5G"));
     assert.ok(normalHtml.includes("当前订阅"));
-    assert.ok(normalHtml.includes("活动连接"));
-    assert.ok(normalHtml.includes("活动应用"));
     // Dashboard live counts must reflect active_connections (6) and active_apps (2), not total_proxied (80) or active_tracked_pids (3)
-    assert.ok(normalHtml.includes('class="dash-live-num is-blue mono">6</div>'));
-    assert.ok(normalHtml.includes('class="dash-live-num is-purple mono">2</div>'));
-    // Automation card uses ZapIcon
-    const autoCardMatch =
-      /dash-tile-icon is-teal[\s\S]*?自动化/.exec(normalHtml);
-    assert.ok(autoCardMatch && autoCardMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
+    assert.ok(metricValue(normalHtml, "活动连接", 6));
+    assert.ok(metricValue(normalHtml, "活动应用", 2));
 
     // Standard-user mode also renders active_connections / active_apps, while offline falls back to "-"
     const userScopedHtml = renderToStaticMarkup(
@@ -510,6 +515,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: false,
         adminUnavailable: true,
         isStartingService: false,
+        protectState: "ok",
         profiles: [],
         proxiesSnapshot: null,
         trafficHistory: [],
@@ -532,8 +538,8 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     );
     assert.ok(userScopedHtml.includes("Active Connections"));
     assert.ok(userScopedHtml.includes("Active Apps"));
-    assert.ok(userScopedHtml.includes('class="dash-live-num is-blue mono">4</div>'));
-    assert.ok(userScopedHtml.includes('class="dash-live-num is-purple mono">1</div>'));
+    assert.ok(metricValue(userScopedHtml, "Active Connections", 4));
+    assert.ok(metricValue(userScopedHtml, "Active Apps", 1));
 
     const offlineHtml = renderToStaticMarkup(
       React.createElement(mod.DashboardPage, {
@@ -541,6 +547,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: true,
         adminUnavailable: false,
         isStartingService: false,
+        protectState: "offline",
         profiles: [],
         proxiesSnapshot: null,
         trafficHistory: [],
@@ -561,8 +568,9 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         onNavigate: () => {},
       }),
     );
-    assert.ok(offlineHtml.includes('class="dash-live-num is-blue mono">-</div>'));
-    assert.ok(offlineHtml.includes('class="dash-live-num is-purple mono">-</div>'));
+    assert.ok(metricValue(offlineHtml, "活动连接", "-"));
+    assert.ok(metricValue(offlineHtml, "活动应用", "-"));
+    assert.ok(offlineHtml.includes("dash-hero is-offline"));
 
     // Stale Mihomo poll (active_connections: null) shows "-" for connections while keeping active_apps (2)
     const staleMixedHtml = renderToStaticMarkup(
@@ -575,6 +583,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: false,
         adminUnavailable: true,
         isStartingService: false,
+        protectState: "ok",
         profiles: [],
         proxiesSnapshot: null,
         trafficHistory: [],
@@ -595,8 +604,8 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         onNavigate: () => {},
       }),
     );
-    assert.ok(staleMixedHtml.includes('class="dash-live-num is-blue mono">-</div>'));
-    assert.ok(staleMixedHtml.includes('class="dash-live-num is-purple mono">2</div>'));
+    assert.ok(metricValue(staleMixedHtml, "活动连接", "-"));
+    assert.ok(metricValue(staleMixedHtml, "活动应用", 2));
 
     // Legacy service omitting active_connections/active_apps shows "-" for both even in standard-user mode
     const legacyUserHtml = renderToStaticMarkup(
@@ -609,6 +618,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: false,
         adminUnavailable: true,
         isStartingService: false,
+        protectState: "ok",
         profiles: [],
         proxiesSnapshot: null,
         trafficHistory: [],
@@ -629,8 +639,8 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         onNavigate: () => {},
       }),
     );
-    assert.ok(legacyUserHtml.includes('class="dash-live-num is-blue mono">-</div>'));
-    assert.ok(legacyUserHtml.includes('class="dash-live-num is-purple mono">-</div>'));
+    assert.ok(metricValue(legacyUserHtml, "活动连接", "-"));
+    assert.ok(metricValue(legacyUserHtml, "活动应用", "-"));
 
     const pausedHtml = renderToStaticMarkup(
       React.createElement(mod.DashboardPage, {
@@ -647,6 +657,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: false,
         adminUnavailable: false,
         isStartingService: false,
+        protectState: "paused",
         profiles: [],
         proxiesSnapshot: null,
         trafficHistory: [],
@@ -668,9 +679,11 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       }),
     );
 
-    assert.ok(pausedHtml.includes("dash-status-pill is-warn"));
-    assert.ok(pausedHtml.includes('class="banner'));
+    // Paused state is carried by the hero itself; no duplicate banner.
+    assert.ok(pausedHtml.includes("dash-hero is-paused"));
+    assert.ok(!pausedHtml.includes('class="banner'));
     assert.ok(pausedHtml.includes("代理已暂停"));
+    assert.ok(pausedHtml.includes("还没有启用的应用规则"));
   });
 
   it("PresetsPage renders missing-subscription blocker and enforces standard-user switch authorization", () => {

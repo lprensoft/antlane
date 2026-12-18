@@ -1,0 +1,241 @@
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { isProtectStateLive, type ProtectState } from "../protectState";
+import { LockIcon } from "./Icons";
+
+export type LaneKind = "proxy" | "direct" | "block";
+
+export interface LaneApp {
+  id: string;
+  name: string;
+  sub: string;
+  /** Where this app's traffic currently ends up. */
+  target: LaneKind;
+  killSwitch: boolean;
+  icon: ReactNode;
+}
+
+export interface LaneOutput {
+  kind: LaneKind;
+  title: string;
+  sub: string;
+  count?: string | null;
+  /** Whether any traffic is routed to this output at all. */
+  active: boolean;
+}
+
+interface LaneMapProps {
+  apps: LaneApp[];
+  overflowLabel?: string | null;
+  outputs: LaneOutput[];
+  state: ProtectState;
+  hubLabel: string;
+  hubSub: string;
+  /** Seconds per ant cycle on live lanes; lower is faster. */
+  speed: number;
+  killSwitchLabel: string;
+  emptyContent?: ReactNode;
+  onAppClick?: (id: string) => void;
+}
+
+const APP_ROW_H = 44;
+const APP_ROW_GAP = 10;
+const OUT_ROW_H = 54;
+const OUT_ROW_GAP = 12;
+const HUB_SIZE = 64;
+const MIN_HEIGHT = 168;
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function curve(x0: number, y0: number, x1: number, y1: number): string {
+  const dx = x1 - x0;
+  return `M ${x0} ${y0} C ${x0 + dx * 0.55} ${y0}, ${x1 - dx * 0.45} ${y1}, ${x1} ${y1}`;
+}
+
+/**
+ * Dashboard "lane map": every controlled app → Antlane hub → outcome
+ * (proxy / direct / block). Marching-ant dots flow along live lanes.
+ */
+export function LaneMap({
+  apps,
+  overflowLabel,
+  outputs,
+  state,
+  hubLabel,
+  hubSub,
+  speed,
+  killSwitchLabel,
+  emptyContent,
+  onAppClick,
+}: LaneMapProps) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [width, setWidth] = useState(0);
+  const [hoverId, setHoverId] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    setWidth(el.getBoundingClientRect().width);
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width;
+      if (typeof w === "number") setWidth(w);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const live = isProtectStateLive(state);
+  const locked = state === "locked";
+
+  const leftRows = apps.length + (overflowLabel ? 1 : 0) || 1;
+  const leftH = leftRows * APP_ROW_H + (leftRows - 1) * APP_ROW_GAP;
+  const rightH = outputs.length * OUT_ROW_H + (outputs.length - 1) * OUT_ROW_GAP;
+  const height = Math.max(leftH, rightH, MIN_HEIGHT);
+
+  const W = Math.max(width, 480);
+  const leftW = clamp(W * 0.3, 168, 230);
+  const rightW = clamp(W * 0.3, 180, 260);
+  const hubX = leftW + (W - leftW - rightW) / 2;
+  const hubY = height / 2;
+  const leftTop = (height - leftH) / 2;
+  const rightTop = (height - rightH) / 2;
+
+  const hovered = hoverId ? apps.find((a) => a.id === hoverId) ?? null : null;
+
+  const appLaneLive = (app: LaneApp) =>
+    live && !(locked && app.target === "proxy");
+  const outLaneLive = (out: LaneOutput) =>
+    live && out.active && !(locked && out.kind === "proxy");
+
+  return (
+    <div
+      ref={rootRef}
+      className={`lane-map is-${state} ${hovered ? "has-hover" : ""}`}
+      style={{ height }}
+    >
+      {width > 0 && (
+        <svg
+          className="lane-map-svg"
+          width={W}
+          height={height}
+          viewBox={`0 0 ${W} ${height}`}
+          aria-hidden="true"
+        >
+          {apps.map((app, i) => {
+            const y = leftTop + i * (APP_ROW_H + APP_ROW_GAP) + APP_ROW_H / 2;
+            const d = curve(leftW, y, hubX - HUB_SIZE / 2, hubY);
+            const isOn = hovered?.id === app.id;
+            return (
+              <g
+                key={app.id}
+                className={`lane is-${app.target} ${appLaneLive(app) ? "is-live" : ""} ${
+                  isOn ? "is-on" : ""
+                }`}
+              >
+                <path className="lane-base" d={d} />
+                <path
+                  className="lane-ants"
+                  d={d}
+                  style={{ animationDuration: `${(speed * (1 + (i % 3) * 0.15)).toFixed(2)}s` }}
+                />
+              </g>
+            );
+          })}
+          {outputs.map((out, i) => {
+            const y = rightTop + i * (OUT_ROW_H + OUT_ROW_GAP) + OUT_ROW_H / 2;
+            const d = curve(hubX + HUB_SIZE / 2, hubY, W - rightW, y);
+            const isOn = hovered?.target === out.kind;
+            return (
+              <g
+                key={out.kind}
+                className={`lane is-${out.kind} ${outLaneLive(out) ? "is-live" : ""} ${
+                  out.active ? "" : "is-idle"
+                } ${isOn ? "is-on" : ""}`}
+              >
+                <path className="lane-base" d={d} />
+                <path
+                  className="lane-ants"
+                  d={d}
+                  style={{
+                    animationDuration: `${(out.kind === "proxy" ? speed : speed * 1.4).toFixed(2)}s`,
+                  }}
+                />
+              </g>
+            );
+          })}
+        </svg>
+      )}
+
+      <div className="lane-col is-apps" style={{ width: leftW, top: leftTop, gap: APP_ROW_GAP }}>
+        {apps.length === 0 && emptyContent}
+        {apps.map((app) => (
+          <button
+            key={app.id}
+            type="button"
+            className={`lane-node is-${app.target} ${hovered?.id === app.id ? "is-on" : ""}`}
+            style={{ height: APP_ROW_H }}
+            onMouseEnter={() => setHoverId(app.id)}
+            onMouseLeave={() => setHoverId(null)}
+            onFocus={() => setHoverId(app.id)}
+            onBlur={() => setHoverId(null)}
+            onClick={() => onAppClick?.(app.id)}
+            title={`${app.name} · ${app.sub}`}
+          >
+            <span className="lane-node-icon">{app.icon}</span>
+            <span className="lane-node-text">
+              <span className="lane-node-name">{app.name}</span>
+              <span className="lane-node-sub">{app.sub}</span>
+            </span>
+            {app.killSwitch && (
+              <span className="lane-node-lock" title={killSwitchLabel}>
+                <LockIcon width={13} height={13} />
+              </span>
+            )}
+          </button>
+        ))}
+        {overflowLabel && (
+          <div className="lane-node-more" style={{ height: APP_ROW_H }}>
+            {overflowLabel}
+          </div>
+        )}
+      </div>
+
+      <div
+        className="lane-hub"
+        style={{ left: hubX - HUB_SIZE / 2, top: hubY - HUB_SIZE / 2, width: HUB_SIZE }}
+      >
+        <div className="lane-hub-core" style={{ width: HUB_SIZE, height: HUB_SIZE }}>
+          {locked ? (
+            <LockIcon width={26} height={26} className="lane-hub-lock" />
+          ) : (
+            <img src="/app-icon.png" alt="" className="lane-hub-logo" draggable={false} />
+          )}
+        </div>
+        <div className="lane-hub-label">{hubLabel}</div>
+        <div className="lane-hub-sub">{hubSub}</div>
+      </div>
+
+      <div className="lane-col is-outputs" style={{ width: rightW, top: rightTop, gap: OUT_ROW_GAP }}>
+        {outputs.map((out) => (
+          <div
+            key={out.kind}
+            className={`lane-out is-${out.kind} ${out.active ? "" : "is-idle"} ${
+              hovered?.target === out.kind ? "is-on" : ""
+            }`}
+            style={{ height: OUT_ROW_H }}
+            title={`${out.title} · ${out.sub}`}
+          >
+            <span className="lane-out-dot" />
+            <span className="lane-node-text">
+              <span className="lane-node-name">{out.title}</span>
+              <span className="lane-node-sub">{out.sub}</span>
+            </span>
+            {out.count && <span className="lane-out-count mono">{out.count}</span>}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

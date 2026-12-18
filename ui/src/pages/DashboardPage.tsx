@@ -1,11 +1,21 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import type { TranslationKey } from "../i18n";
 import type { SettingsFocusTarget } from "./SettingsPage";
 import { isWifiPermissionRequired } from "../presetConflict";
+import { isProtectStateLive, type ProtectState } from "../protectState";
+import { LaneMap, type LaneApp, type LaneKind, type LaneOutput } from "../components/LaneMap";
+import { RuleAppIcon } from "../components/RuleAppIcon";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
   parseCustomProxyMihomoName,
   type AiServiceProbeResult,
+  type AppRule,
   type AutomationRuntimeSummary,
   type DefaultAppPolicy,
   type EngineStatus,
@@ -20,31 +30,20 @@ import {
   type ProxyServerConfig,
 } from "../types";
 import {
-  ActivityIcon,
-  AlertCircleIcon,
   CheckIcon,
   CopyIcon,
+  CpuIcon,
   EyeIcon,
   EyeOffIcon,
-  GlobeIcon,
-  LayersIcon,
   PlayIcon,
   PlusIcon,
-  PowerIcon,
   RefreshIcon,
-  RulesIcon,
-  ServerIcon,
-  ShieldIcon,
-  SlidersIcon,
   StopIcon,
   XIcon,
-  ZapIcon,
 } from "../components/Icons";
 import {
   Badge,
-  Banner,
   Button,
-  PageHeader,
   SegmentedControl,
   ToggleSwitch,
 } from "../components/ui";
@@ -59,6 +58,7 @@ interface DashboardPageProps {
   serviceOffline: boolean;
   adminUnavailable: boolean;
   isStartingService: boolean;
+  protectState: ProtectState;
   profiles: MihomoProfile[];
   proxiesSnapshot: MihomoProxiesSnapshot | null;
   trafficHistory: TrafficPoint[];
@@ -484,6 +484,7 @@ function buildSmoothTrafficPaths(
 }
 
 const MASK_EXIT_IP_STORAGE_KEY = "antlane.mask_exit_ip";
+const MAX_LANE_APPS = 5;
 
 function readStoredMaskExitIp(): boolean {
   try {
@@ -498,6 +499,7 @@ export function DashboardPage({
   serviceOffline,
   adminUnavailable,
   isStartingService,
+  protectState,
   profiles,
   proxiesSnapshot,
   trafficHistory,
@@ -523,7 +525,6 @@ export function DashboardPage({
   const [maskExitIp, setMaskExitIp] = useState(readStoredMaskExitIp);
   const [copiedExitIp, setCopiedExitIp] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
-  const gradUid = useId().replace(/:/g, "");
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 30000);
@@ -602,19 +603,10 @@ export function DashboardPage({
       }, 1500);
     });
   };
-  const mihomoNodeCount = countRealMihomoNodes(proxiesSnapshot);
-  const totalProxiesMetric =
-    mihomoNodeCount > 0 ? mihomoNodeCount : externalProxyCount;
 
   const driverDegraded = Boolean(
     !serviceOffline && engineEnabled && status && !status.windivert_loaded,
   );
-  const isAbnormalState = serviceOffline || !engineEnabled || driverDegraded;
-  const heroTone = serviceOffline
-    ? "err"
-    : !engineEnabled || driverDegraded
-      ? "warn"
-      : "ok";
   const statusPillLabel = serviceOffline
     ? t("dash.statusOfflinePill")
     : driverDegraded
@@ -622,8 +614,6 @@ export function DashboardPage({
       : engineEnabled
         ? t("dash.statusActivePill")
         : t("dash.statusPausedPill");
-  const statusDotClass =
-    heroTone === "ok" ? "ok" : heroTone === "warn" ? "warn" : "err";
 
   const activePresetName = status?.active_preset_name?.trim() || "Default";
   const activeDefaultPolicy: DefaultAppPolicy =
@@ -691,12 +681,6 @@ export function DashboardPage({
         ? t("dash.heroActiveDesc", { rules: enabledRulesCount, mixed: mixedSuffix })
         : t("dash.heroPausedDesc");
 
-  const uptimeText = serviceOffline
-    ? t("dash.uptimeOffline")
-    : t("dash.uptimeRunning", {
-        time: formatUptime(status?.started_at_ms, nowMs, t),
-      });
-
   const upBps = mihomo?.running ? (mihomo.telemetry?.up_bytes_per_sec ?? 0) : 0;
   const downBps = mihomo?.running ? (mihomo.telemetry?.down_bytes_per_sec ?? 0) : 0;
 
@@ -714,260 +698,412 @@ export function DashboardPage({
       if (p.down > peak) peak = p.down;
     }
     const scaleMax = Math.max(1024, peak * 1.15);
-    const W = 300;
-    const H = 72;
+    const W = 160;
+    const H = 30;
     const up = buildSmoothTrafficPaths(
       points.map((p) => p.up),
       W,
       H,
-      6,
-      4,
+      3,
+      2,
       scaleMax,
     );
     const down = buildSmoothTrafficPaths(
       points.map((p) => p.down),
       W,
       H,
-      6,
-      4,
+      3,
+      2,
       scaleMax,
     );
     return { up, down };
   }, [trafficHistory]);
 
+  /* ---------------- Protection state & hero ---------------- */
+  const live = isProtectStateLive(protectState);
+  const coreDown = protectState === "locked";
+  const heroTitleText = coreDown
+    ? t("dash.heroCoreDownTitle")
+    : protectState === "ok" && enabledRulesCount > 0
+      ? t("dash.heroLaneTitle", { count: enabledRulesCount })
+      : heroTitle;
+  const heroDescText = coreDown ? t("dash.heroCoreDownDesc") : heroDesc;
+  const heroPillRaw = coreDown ? t("dash.statusCoreDownPill") : statusPillLabel;
+  // Avoid echoing the title in the eyebrow (e.g. paused: pill == title).
+  const heroPillText = heroPillRaw === heroTitleText ? t("dash.title") : heroPillRaw;
+  const hubSubText =
+    protectState === "ok"
+      ? t("dash.hubOk")
+      : protectState === "locked"
+        ? t("dash.hubLocked")
+        : protectState === "degraded"
+          ? t("dash.statusDriverDegradedPill")
+          : protectState === "paused"
+            ? t("dash.statusPausedPill")
+            : protectState === "starting"
+              ? t("sidebar.statusStarting")
+              : t("dash.statusOfflinePill");
+
+  /* ---------------- Lane map model ---------------- */
+  const laneModel = useMemo(() => {
+    const rules = status?.config.rules ?? [];
+    const proxies = status?.config.proxies ?? [];
+
+    const resolveTarget = (rule: AppRule): LaneKind => {
+      if (rule.action.type === "direct") return "direct";
+      if (rule.action.type === "block") return "block";
+      const builtin = rule.action.proxy_id === BUILTIN_MIHOMO_PROXY_ID;
+      if (builtin && mihomoMode === "direct") return "direct";
+      if (builtin && protectState === "locked" && rule.kill_switch) return "block";
+      return "proxy";
+    };
+
+    const describeRule = (rule: AppRule): string => {
+      let base: string;
+      if (rule.action.type === "proxy") {
+        const proxyId = rule.action.proxy_id;
+        base =
+          proxyId === BUILTIN_MIHOMO_PROXY_ID
+            ? rule.mihomo_target?.trim() || t("rules.mihomoTargetAutoShort")
+            : (proxies.find((p) => p.id === proxyId)?.name ?? proxyId);
+      } else {
+        base = rule.action.type === "direct" ? t("dash.laneDirect") : t("dash.laneBlock");
+      }
+      return rule.include_children ? `${base} · ${t("rules.withChildren")}` : base;
+    };
+
+    const all: LaneApp[] = rules
+      .filter((r) => r.enabled)
+      .map((rule) => ({
+        id: rule.id,
+        name: rule.name,
+        sub: describeRule(rule),
+        target: resolveTarget(rule),
+        killSwitch: rule.kill_switch,
+        icon: (
+          <RuleAppIcon
+            matchMode={rule.match_mode}
+            pattern={rule.pattern}
+            iconTone="info"
+          />
+        ),
+      }));
+
+    if (status?.config.wsl_proxy?.enabled) {
+      const wslPort = status.wsl_status?.active_port ?? null;
+      all.push({
+        id: "__wsl__",
+        name: t("dash.wslRowLabel"),
+        sub: wslPort ? `WSL 2 · :${wslPort}` : t("dash.wslChipPending"),
+        target: mihomoMode === "direct" ? "direct" : "proxy",
+        killSwitch: false,
+        icon: (
+          <span className="lane-node-glyph">
+            <CpuIcon width={15} height={15} />
+          </span>
+        ),
+      });
+    }
+
+    const visible = all.length > MAX_LANE_APPS ? all.slice(0, MAX_LANE_APPS - 1) : all;
+    const overflow = all.length - visible.length;
+    const targets = new Set(all.map((a) => a.target));
+    return { visible, overflow, targets };
+  }, [status, mihomoMode, protectState, t]);
+
+  const formatCount = (v: number | null | undefined) =>
+    typeof v === "number" && !serviceOffline ? v.toLocaleString("en-US") : null;
+
+  const exitSummary = exitIpInfo
+    ? [
+        maskExitIp ? maskIpAddress(exitIpInfo.ip) : exitIpInfo.ip,
+        formatExitLocation(exitIpInfo, locale, "").split(" · ")[0],
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : null;
+
+  const laneOutputs: LaneOutput[] = [
+    {
+      kind: "proxy",
+      title: activeNodeName
+        ? `${t("dash.laneProxy")} · ${activeNodeName}`
+        : t("dash.laneProxy"),
+      sub: exitSummary ?? activeProfileName ?? t("dash.noProfileShort"),
+      count: formatCount(status?.total_proxied),
+      active: laneModel.targets.has("proxy") || mihomoMode === "global",
+    },
+    {
+      kind: "direct",
+      title: t("dash.laneDirect"),
+      sub: t("dash.laneDirectSub"),
+      count: null,
+      active: laneModel.targets.has("direct") || mihomoMode === "direct",
+    },
+    {
+      kind: "block",
+      title: t("dash.laneBlock"),
+      sub: t("dash.laneBlockSub", { count: status?.persistent_kill_switch_rules ?? 0 }),
+      count: formatCount(status?.total_blocked),
+      active: laneModel.targets.has("block") || coreDown,
+    },
+  ];
+
+  const totalBps = upBps + downBps;
+  const laneSpeed =
+    totalBps > 1024 * 1024 ? 0.55 : totalBps > 100 * 1024 ? 0.8 : totalBps > 1024 ? 1.1 : 1.6;
+
+  const openNewRule = () =>
+    onNavigate("rules", adminUnavailable ? undefined : { openNewRule: true });
+
+  const memText = mihomo?.running ? formatMemMb(mihomo.telemetry?.memory_bytes ?? 0) : "-";
+  const uptimeValue = serviceOffline
+    ? t("dash.uptimeOffline")
+    : formatUptime(status?.started_at_ms, nowMs, t);
+
+  const activateOnKey = (fn: () => void) => (e: KeyboardEvent<HTMLElement>) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      fn();
+    }
+  };
+
   return (
     <>
-      <PageHeader
-        title={t("dash.title")}
-        actions={
-          <div className="dash-header-controls">
-            <span className={`dash-status-pill is-${heroTone}`}>
-              <span className={`status-dot ${statusDotClass}`} />
-              <span>{statusPillLabel}</span>
-            </span>
-            {serviceOffline ? (
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={isStartingService}
-                onClick={onStartDaemon}
-              >
-                {isStartingService ? t("banner.startingBtn") : t("dash.startBtn")}
-              </Button>
-            ) : (
-              <Button
-                variant={engineEnabled ? "warn" : "primary"}
-                size="sm"
-                disabled={adminUnavailable}
-                title={adminUnavailable ? t("dash.engineToggleAdminTip") : undefined}
-                onClick={onToggleEngine}
-              >
-                {engineEnabled ? <StopIcon /> : <PlayIcon />}
-                <span>{engineEnabled ? t("dash.stopBtn") : t("dash.startBtn")}</span>
-              </Button>
-            )}
+      {/* Hero: protection posture + primary controls */}
+      <section className={`dash-hero is-${protectState}`}>
+        <div className="dash-hero-copy">
+          <div className="dash-hero-eyebrow">
+            <span className={`status-dot is-state ${live ? "is-live" : ""}`} />
+            <span>{heroPillText}</span>
           </div>
-        }
-      />
+          <h1 className="dash-hero-title">{heroTitleText}</h1>
+          <p className="dash-hero-desc">{heroDescText}</p>
+        </div>
+        <div className="dash-hero-actions">
+          <SegmentedControl<MihomoMode>
+            size="sm"
+            tone="accent"
+            value={mihomoMode}
+            disabled={serviceOffline || !mihomoCfg || mihomoPending}
+            ariaLabel={t("settings.mihomoModeAria")}
+            onChange={onSetMihomoMode}
+            options={[
+              { value: "rule", label: t("mihomo.modeRuleShort") },
+              { value: "global", label: t("mihomo.modeGlobalShort") },
+              { value: "direct", label: t("mihomo.modeDirectShort") },
+            ]}
+          />
+          {serviceOffline ? (
+            <Button variant="primary" disabled={isStartingService} onClick={onStartDaemon}>
+              <PlayIcon />
+              <span>{isStartingService ? t("banner.startingBtn") : t("dash.startBtn")}</span>
+            </Button>
+          ) : (
+            <Button
+              variant={engineEnabled ? "warn" : "primary"}
+              disabled={adminUnavailable}
+              title={adminUnavailable ? t("dash.engineToggleAdminTip") : undefined}
+              onClick={onToggleEngine}
+            >
+              {engineEnabled ? <StopIcon /> : <PlayIcon />}
+              <span>{engineEnabled ? t("dash.stopBtn") : t("dash.startBtn")}</span>
+            </Button>
+          )}
+        </div>
+      </section>
 
-      {isAbnormalState && (
-        <Banner
-          tone={serviceOffline ? "danger" : "warn"}
-          compact
-          icon={serviceOffline ? <PowerIcon /> : <AlertCircleIcon />}
-          title={heroTitle}
-          description={heroDesc}
+      {/* Lane map: app → Antlane → outcome */}
+      <section className="dash-card dash-lane-card">
+        <div className="dash-card-head">
+          <div className="dash-card-title-wrap">
+            <span className="dash-card-title">{t("dash.laneTitle")}</span>
+            <span className="dash-card-hint">{t("dash.laneHint")}</span>
+          </div>
+          <div className="dash-lane-legend">
+            <span className="is-proxy">{t("dash.laneProxy")}</span>
+            <span className="is-direct">{t("dash.laneDirect")}</span>
+            <span className="is-block">{t("dash.laneBlock")}</span>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={openNewRule}
+              title={adminUnavailable ? t("automation.adminOnlyBannerTitle") : undefined}
+            >
+              <PlusIcon width={14} height={14} />
+              <span>{t("rules.newRule")}</span>
+            </Button>
+          </div>
+        </div>
+        <LaneMap
+          apps={laneModel.visible}
+          overflowLabel={
+            laneModel.overflow > 0 ? t("dash.laneMore", { count: laneModel.overflow }) : null
+          }
+          outputs={laneOutputs}
+          state={protectState}
+          hubLabel="Antlane"
+          hubSub={hubSubText}
+          speed={laneSpeed}
+          killSwitchLabel={t("dash.wfpLocksLabel")}
+          onAppClick={() => onNavigate("rules")}
+          emptyContent={
+            <button type="button" className="lane-node is-empty" onClick={openNewRule}>
+              <span className="lane-node-glyph">
+                <PlusIcon width={15} height={15} />
+              </span>
+              <span className="lane-node-text">
+                <span className="lane-node-name">{t("dash.laneEmpty")}</span>
+                <span className="lane-node-sub">{t("rules.newRule")}</span>
+              </span>
+            </button>
+          }
         />
-      )}
+      </section>
 
-      {/* Top Row (Presets + Automation) + Row 1 + Row 2 (2 Columns) */}
-      <section className="dash-bento-grid">
-        {/* Top Left: Active Config Preset */}
-        <div
-          className="dash-card dash-card-kv is-clickable"
-          role="button"
-          tabIndex={0}
-          onClick={() => onNavigate("presets")}
-          onKeyDown={(e) => {
-            if (e.target !== e.currentTarget) return;
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              onNavigate("presets");
-            }
-          }}
-        >
-          <div className="dash-card-head">
-            <div className="dash-card-title-wrap">
-              <span className="dash-tile-icon is-blue">
-                <SlidersIcon width={15} height={15} />
-              </span>
-              <span className="dash-card-title">{t("dash.presetsCardTitle")}</span>
-            </div>
-          </div>
-
-          <div className="dash-pill-row">
-            <span className="dash-profile-name" title={activePresetName}>
-              {activePresetName}
-            </span>
-            <Badge tone={defaultPolicyBadge.tone}>{defaultPolicyBadge.label}</Badge>
+      {/* Borderless live metrics strip */}
+      <section className="dash-metrics">
+        <div className="dash-metric">
+          <span className="dash-metric-label">{t("dash.liveConnections")}</span>
+          <span className="dash-metric-value mono">
+            {activeConnectionsCount !== null ? activeConnectionsCount : "-"}
+          </span>
+        </div>
+        <div className="dash-metric">
+          <span className="dash-metric-label">{t("dash.liveApps")}</span>
+          <span className="dash-metric-value mono">
+            {activeAppsCount !== null ? activeAppsCount : "-"}
+          </span>
+        </div>
+        <div className="dash-metric is-wide">
+          <span className="dash-metric-label">{t("dash.liveRate")}</span>
+          <div className="dash-rate">
+            <span className="dash-speed-up mono">{`↑ ${formatRate(upBps)}`}</span>
+            <span className="dash-speed-down mono">{`↓ ${formatRate(downBps)}`}</span>
+            <svg
+              className="dash-spark"
+              viewBox="0 0 160 30"
+              preserveAspectRatio="none"
+              aria-hidden="true"
+            >
+              {chartPaths.up.line && (
+                <path
+                  d={chartPaths.up.line}
+                  fill="none"
+                  stroke="var(--traffic-up)"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+              )}
+              {chartPaths.down.line && (
+                <path
+                  d={chartPaths.down.line}
+                  fill="none"
+                  stroke="var(--traffic-down)"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+              )}
+            </svg>
           </div>
         </div>
-
-        {/* Top Right: Wi-Fi Automation */}
-        <div
-          className="dash-card dash-card-kv is-clickable"
-          role="button"
-          tabIndex={0}
-          onClick={() => onNavigate("automation")}
-          onKeyDown={(e) => {
-            if (e.target !== e.currentTarget) return;
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              onNavigate("automation");
-            }
-          }}
-        >
-          <div className="dash-card-head">
-            <div className="dash-card-title-wrap">
-              <span className="dash-tile-icon is-teal">
-                <ZapIcon width={15} height={15} />
-              </span>
-              <span className="dash-card-title">{t("dash.automationCardTitle")}</span>
-            </div>
-            <div
-              onClick={(e) => e.stopPropagation()}
-              onKeyDown={(e) => e.stopPropagation()}
-            >
-              <ToggleSwitch
-                size="sm"
-                checked={automationEnabled}
-                disabled={
-                  serviceOffline ||
-                  adminUnavailable ||
-                  automationPending ||
-                  !onToggleAutomation
-                }
-                onChange={(next) => onToggleAutomation?.(next)}
-                ariaLabel={t("dash.automationToggleAria")}
-                title={
-                  adminUnavailable ? t("automation.adminOnlyBannerTitle") : undefined
-                }
-              />
-            </div>
-          </div>
-
-          <div className="dash-pill-row">
-            <span className="dash-pill-label">{t("dash.automationWifiLabel")}</span>
-            <span
-              className={`dash-profile-name ${automationWifiWarn ? "is-warn-text" : ""} ${
-                !automationEnabled ? "is-muted-text" : ""
-              }`}
-              title={automationWifiStatusText}
-            >
-              {automationWifiStatusText}
-            </span>
-          </div>
+        <div className="dash-metric">
+          <span className="dash-metric-label">{t("dash.coreMemLabel")}</span>
+          <span className="dash-metric-value mono">{memText}</span>
         </div>
+        <div className="dash-metric">
+          <span className="dash-metric-label">{t("dash.uptimeLabel")}</span>
+          <span className="dash-metric-value is-text">{uptimeValue}</span>
+        </div>
+      </section>
 
-        {/* Card 1: Routing & Mixed Port */}
-        <div className="dash-card dash-card-kv">
+      <section className="dash-grid">
+        {/* Routing & entry */}
+        <div className="dash-card">
           <div className="dash-card-head">
-            <div className="dash-card-title-wrap">
-              <span className="dash-tile-icon is-blue">
-                <GlobeIcon width={15} height={15} />
-              </span>
-              <span className="dash-card-title">{t("dash.generalTitle")}</span>
-            </div>
-            {status?.config.wsl_proxy?.enabled && (() => {
-              const wsl = status.wsl_status;
-              const wslCoreStopped = Boolean(
-                serviceOffline || (status.mihomo && !status.mihomo.running),
-              );
-              const wslActivePort = !wslCoreStopped ? (wsl?.active_port ?? null) : null;
-              const wslChipReady = Boolean(wslActivePort);
-              const listenIps =
-                wsl?.active_listen_ips && wsl.active_listen_ips.length > 0
-                  ? ` (${wsl.active_listen_ips.join(", ")})`
-                  : "";
-              const chipTitle = wslChipReady
-                ? `${t("dash.wslRowLabel")} · ${t("rules.wslStatePortOnly", { port: wslActivePort! })}${listenIps}`
-                : wslCoreStopped
-                  ? `${t("dash.wslRowLabel")} · ${t("rules.wslStateCoreStopped")}`
-                  : `${t("dash.wslRowLabel")} · ${t("rules.wslStateWaiting")}`;
-              return (
-                <button
-                  type="button"
-                  className={`dash-chip-toggle ${wslChipReady ? "is-on" : ""}`}
-                  aria-label={chipTitle}
-                  title={chipTitle}
-                  onClick={() => onNavigate("rules")}
-                >
-                  <span
-                    className={`status-dot ${
-                      serviceOffline ? "neutral" : wslChipReady ? "ok" : "warn"
-                    }`}
-                  />
-                  {wslChipReady ? (
-                    <span className="mono">{`WSL :${wslActivePort}`}</span>
-                  ) : (
-                    <span>
-                      {wslCoreStopped
-                        ? t("dash.wslChipStopped")
-                        : t("dash.wslChipPending")}
-                    </span>
-                  )}
-                </button>
-              );
-            })()}
+            <span className="dash-card-title">{t("dash.generalTitle")}</span>
+            {status?.config.wsl_proxy?.enabled &&
+              (() => {
+                const wsl = status.wsl_status;
+                const wslCoreStopped = Boolean(
+                  serviceOffline || (status.mihomo && !status.mihomo.running),
+                );
+                const wslActivePort = !wslCoreStopped ? (wsl?.active_port ?? null) : null;
+                const wslChipReady = Boolean(wslActivePort);
+                const listenIps =
+                  wsl?.active_listen_ips && wsl.active_listen_ips.length > 0
+                    ? ` (${wsl.active_listen_ips.join(", ")})`
+                    : "";
+                const chipTitle = wslChipReady
+                  ? `${t("dash.wslRowLabel")} · ${t("rules.wslStatePortOnly", { port: wslActivePort! })}${listenIps}`
+                  : wslCoreStopped
+                    ? `${t("dash.wslRowLabel")} · ${t("rules.wslStateCoreStopped")}`
+                    : `${t("dash.wslRowLabel")} · ${t("rules.wslStateWaiting")}`;
+                return (
+                  <button
+                    type="button"
+                    className={`dash-chip ${wslChipReady ? "is-on" : ""}`}
+                    aria-label={chipTitle}
+                    title={chipTitle}
+                    onClick={() => onNavigate("rules")}
+                  >
+                    <span
+                      className={`status-dot ${
+                        serviceOffline ? "neutral" : wslChipReady ? "ok" : "warn"
+                      }`}
+                    />
+                    {wslChipReady ? (
+                      <span className="mono">{`WSL :${wslActivePort}`}</span>
+                    ) : (
+                      <span>
+                        {wslCoreStopped ? t("dash.wslChipStopped") : t("dash.wslChipPending")}
+                      </span>
+                    )}
+                  </button>
+                );
+              })()}
           </div>
 
           <div className="dash-kv-list">
-            <div className="dash-pill-row">
-              <span className="dash-pill-label">{t("dash.coreModeLabel")}</span>
-              <SegmentedControl<MihomoMode>
-                size="xs"
-                tone="accent"
-                value={mihomoMode}
-                disabled={serviceOffline || !mihomoCfg || mihomoPending}
-                ariaLabel={t("settings.mihomoModeAria")}
-                onChange={onSetMihomoMode}
-                options={[
-                  { value: "rule", label: t("mihomo.modeRuleShort") },
-                  { value: "global", label: t("mihomo.modeGlobalShort") },
-                  { value: "direct", label: t("mihomo.modeDirectShort") },
-                ]}
-              />
+            <div
+              className="dash-kv-row is-clickable"
+              role="button"
+              tabIndex={0}
+              onClick={() => onNavigate("presets")}
+              onKeyDown={activateOnKey(() => onNavigate("presets"))}
+            >
+              <span className="dash-kv-key">{t("dash.presetsCardTitle")}</span>
+              <span className="dash-kv-val">
+                <span className="dash-kv-text" title={activePresetName}>
+                  {activePresetName}
+                </span>
+                <Badge tone={defaultPolicyBadge.tone}>{defaultPolicyBadge.label}</Badge>
+              </span>
             </div>
 
             <div
-              className="dash-pill-row is-clickable"
+              className="dash-kv-row is-clickable"
               role="button"
               tabIndex={0}
               title={activeProfileTitle}
               onClick={() => onNavigate("profiles")}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  onNavigate("profiles");
-                }
-              }}
+              onKeyDown={activateOnKey(() => onNavigate("profiles"))}
             >
-              <span className="dash-pill-label">
-                {t("dash.activeProfileLabel")}
-              </span>
-              <span className="dash-profile-summary">
+              <span className="dash-kv-key">{t("dash.activeProfileLabel")}</span>
+              <span className="dash-kv-val">
                 {activeProfileName ? (
                   <>
-                    <span className="dash-profile-name">
-                      {activeProfileName}
-                    </span>
+                    <span className="dash-kv-text">{activeProfileName}</span>
                     {activeNodeName && (
                       <>
-                        <span className="dash-profile-sep" aria-hidden="true">
+                        <span className="dash-kv-sep" aria-hidden="true">
                           ·
                         </span>
                         <span
-                          className={`dash-profile-node ${
+                          className={`dash-kv-text is-node ${
                             mihomoMode === "direct" ? "is-direct" : ""
                           }`}
                         >
@@ -977,45 +1113,78 @@ export function DashboardPage({
                     )}
                   </>
                 ) : (
-                  <span className="dash-profile-empty">
-                    {t("dash.noProfileShort")}
-                  </span>
+                  <span className="dash-kv-text is-muted">{t("dash.noProfileShort")}</span>
                 )}
               </span>
             </div>
 
-            <div className="dash-pill-row" title={mixedHintText}>
-              <span className="dash-pill-label">
+            <div
+              className="dash-kv-row is-clickable"
+              role="button"
+              tabIndex={0}
+              onClick={() => onNavigate("automation")}
+              onKeyDown={activateOnKey(() => onNavigate("automation"))}
+            >
+              <span className="dash-kv-key">{t("dash.automationCardTitle")}</span>
+              <span className="dash-kv-val">
+                <span
+                  className={`dash-kv-text ${automationWifiWarn ? "is-warn" : ""} ${
+                    !automationEnabled ? "is-muted" : ""
+                  }`}
+                  title={automationWifiStatusText}
+                >
+                  {automationEnabled
+                    ? `${t("dash.automationWifiLabel")} · ${automationWifiStatusText}`
+                    : automationWifiStatusText}
+                </span>
+                <span
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => e.stopPropagation()}
+                >
+                  <ToggleSwitch
+                    size="sm"
+                    checked={automationEnabled}
+                    disabled={
+                      serviceOffline ||
+                      adminUnavailable ||
+                      automationPending ||
+                      !onToggleAutomation
+                    }
+                    onChange={(next) => onToggleAutomation?.(next)}
+                    ariaLabel={t("dash.automationToggleAria")}
+                    title={
+                      adminUnavailable ? t("automation.adminOnlyBannerTitle") : undefined
+                    }
+                  />
+                </span>
+              </span>
+            </div>
+
+            <div className="dash-kv-row" title={mixedHintText}>
+              <span className="dash-kv-key">
                 {t("dash.mixedPortSwitchLabel", { port: mixedPort })}
               </span>
-              <ToggleSwitch
-                size="sm"
-                checked={mixedEnabled}
-                disabled={serviceOffline || !mihomoCfg || mihomoPending}
-                onChange={(next) =>
-                  onSaveMihomoPatch({ mixed_port_enabled: next })
-                }
-                ariaLabel={t("settings.mihomoMixedAria")}
-                title={mixedHintText}
-              />
+              <span className="dash-kv-val">
+                <ToggleSwitch
+                  size="sm"
+                  checked={mixedEnabled}
+                  disabled={serviceOffline || !mihomoCfg || mihomoPending}
+                  onChange={(next) => onSaveMihomoPatch({ mixed_port_enabled: next })}
+                  ariaLabel={t("settings.mihomoMixedAria")}
+                  title={mixedHintText}
+                />
+              </span>
             </div>
           </div>
         </div>
 
-        {/* Card 2: Built-in Core & Kernel Kill Switch */}
-        <div className="dash-card dash-card-kv">
+        {/* Core & kernel kill switch */}
+        <div className="dash-card">
           <div className="dash-card-head">
-            <div className="dash-card-title-wrap">
-              <span className="dash-tile-icon is-teal">
-                <ShieldIcon width={15} height={15} />
-              </span>
-              <span className="dash-card-title">{t("dash.coreTitle")}</span>
-            </div>
+            <span className="dash-card-title">{t("dash.coreTitle")}</span>
             <button
               type="button"
-              className={`dash-chip-toggle ${
-                !serviceOffline && mihomoHealthy ? "is-on" : ""
-              }`}
+              className={`dash-chip ${!serviceOffline && mihomoHealthy ? "is-on" : ""}`}
               title={
                 !serviceOffline && mihomo?.running && mihomoHealth && !mihomoHealth.healthy
                   ? mihomoHealth.last_error
@@ -1025,9 +1194,7 @@ export function DashboardPage({
                     ? `${t("settings.mihomoStatusRunning")} (${mihomo.version})`
                     : undefined
               }
-              onClick={() =>
-                onNavigate("settings", { settingsTarget: "mihomo-enable" })
-              }
+              onClick={() => onNavigate("settings", { settingsTarget: "mihomo-enable" })}
             >
               <span
                 className={`status-dot ${
@@ -1061,20 +1228,13 @@ export function DashboardPage({
               className="dash-kv-row is-clickable"
               role="button"
               tabIndex={0}
-              onClick={() =>
-                onNavigate("settings", { settingsTarget: "block-ipv6" })
-              }
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  onNavigate("settings", { settingsTarget: "block-ipv6" });
-                }
-              }}
+              onClick={() => onNavigate("settings", { settingsTarget: "block-ipv6" })}
+              onKeyDown={activateOnKey(() =>
+                onNavigate("settings", { settingsTarget: "block-ipv6" }),
+              )}
             >
               <span className="dash-kv-key">{t("dash.ipv6GuardLabel")}</span>
-              <Badge
-                tone={status?.config.block_ipv6_on_proxy ? "accent" : "neutral"}
-              >
+              <Badge tone={status?.config.block_ipv6_on_proxy ? "accent" : "neutral"}>
                 {status
                   ? status.config.block_ipv6_on_proxy
                     ? t("dash.ipv6GuardOn")
@@ -1086,15 +1246,10 @@ export function DashboardPage({
               className="dash-kv-row is-clickable"
               role="button"
               tabIndex={0}
-              onClick={() =>
-                onNavigate("settings", { settingsTarget: "dns-scope" })
-              }
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  onNavigate("settings", { settingsTarget: "dns-scope" });
-                }
-              }}
+              onClick={() => onNavigate("settings", { settingsTarget: "dns-scope" })}
+              onKeyDown={activateOnKey(() =>
+                onNavigate("settings", { settingsTarget: "dns-scope" }),
+              )}
             >
               <span className="dash-kv-key">{t("dash.dnsGuardLabel")}</span>
               {(() => {
@@ -1178,213 +1333,76 @@ export function DashboardPage({
           </div>
         </div>
 
-        {/* Row 2 Left: Live Stats, Traffic Chart & Telemetry */}
-        <div className="dash-card">
+        {/* Exit IP & AI probes */}
+        <div className="dash-card dash-exit-card">
           <div className="dash-card-head">
-            <div className="dash-card-title-wrap">
-              <span className="dash-tile-icon is-purple">
-                <ActivityIcon width={15} height={15} />
-              </span>
-              <span className="dash-card-title">{t("dash.liveTitle")}</span>
-            </div>
-            <span className={`dash-uptime-pill ${serviceOffline ? "is-off" : "is-on"}`}>
-              {uptimeText}
-            </span>
-          </div>
-
-          <div className="dash-live-subgrid">
-            <div className="dash-live-subtile">
-              <div className="dash-live-sublabel">{t("dash.liveConnections")}</div>
-              <div className="dash-live-num is-blue mono">
-                {activeConnectionsCount !== null ? activeConnectionsCount : "-"}
-              </div>
-            </div>
-            <div className="dash-live-subtile">
-              <div className="dash-live-sublabel">{t("dash.liveApps")}</div>
-              <div className="dash-live-num is-purple mono">
-                {activeAppsCount !== null ? activeAppsCount : "-"}
-              </div>
-            </div>
-          </div>
-
-          <div className="dash-traffic-chart" aria-hidden="true">
-            <svg
-              className="dash-traffic-svg"
-              viewBox="0 0 300 72"
-              preserveAspectRatio="none"
-            >
-              <defs>
-                <linearGradient id={`${gradUid}-up`} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="var(--traffic-up)" stopOpacity="0.24" />
-                  <stop offset="100%" stopColor="var(--traffic-up)" stopOpacity="0.02" />
-                </linearGradient>
-                <linearGradient id={`${gradUid}-down`} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="var(--traffic-down)" stopOpacity="0.26" />
-                  <stop offset="100%" stopColor="var(--traffic-down)" stopOpacity="0.02" />
-                </linearGradient>
-              </defs>
-              <line
-                x1="0"
-                y1="6"
-                x2="300"
-                y2="6"
-                stroke="var(--divider)"
-                strokeWidth="1"
-                vectorEffect="non-scaling-stroke"
-              />
-              <line
-                x1="0"
-                y1="37"
-                x2="300"
-                y2="37"
-                stroke="var(--divider)"
-                strokeWidth="1"
-                vectorEffect="non-scaling-stroke"
-              />
-              <line
-                x1="0"
-                y1="68"
-                x2="300"
-                y2="68"
-                stroke="var(--divider)"
-                strokeWidth="1"
-                vectorEffect="non-scaling-stroke"
-              />
-              {chartPaths.up.area && (
-                <path d={chartPaths.up.area} fill={`url(#${gradUid}-up)`} />
-              )}
-              {chartPaths.down.area && (
-                <path d={chartPaths.down.area} fill={`url(#${gradUid}-down)`} />
-              )}
-              {chartPaths.up.line && (
-                <path
-                  d={chartPaths.up.line}
-                  fill="none"
-                  stroke="var(--traffic-up)"
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  vectorEffect="non-scaling-stroke"
-                />
-              )}
-              {chartPaths.down.line && (
-                <path
-                  d={chartPaths.down.line}
-                  fill="none"
-                  stroke="var(--traffic-down)"
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  vectorEffect="non-scaling-stroke"
-                />
-              )}
-            </svg>
-          </div>
-
-          <div className="dash-telemetry-row mono">
-            <span>
-              <span className="dash-speed-up">{`↑ ${formatRate(upBps)}`}</span>
-              <span className="dash-speed-sep">·</span>
-              <span className="dash-speed-down">{`↓ ${formatRate(downBps)}`}</span>
-            </span>
-            <span className="dash-mem-val">
-              {`${t("dash.coreMemLabel")} ${
-                mihomo?.running ? formatMemMb(mihomo.telemetry?.memory_bytes ?? 0) : "-"
-              }`}
-            </span>
-          </div>
-        </div>
-
-        {/* Row 2 Right: Exit & AI Probe Card + Merged 3-Column Metric Strip */}
-        <div className="dash-metrics-stack">
-          <div className="dash-exit-card">
-            <div className="dash-exit-head">
-              <div className="dash-card-title-wrap">
-                <span className="dash-tile-icon is-teal">
-                  <GlobeIcon width={15} height={15} />
-                </span>
-                <span className="dash-card-title">{t("dash.exitIpTitle")}</span>
-              </div>
-              <div className="dash-exit-actions">
-                {exitIpInfo &&
-                  (() => {
-                    const isDirectMode =
-                      exitIpInfo.via_kind === "mihomo" &&
-                      exitIpInfo.mihomo_mode === "direct";
-                    const showBadge =
-                      exitIpInfo.via_kind !== "mihomo" || isDirectMode;
-                    if (!showBadge) {
-                      return null;
-                    }
-                    const badgeText = isDirectMode
-                      ? t("mihomo.modeDirectShort")
-                      : exitIpInfo.via_label;
-                    return (
-                      <span
-                        className={`dash-exit-via ${isDirectMode ? "is-warn" : ""}`}
-                        title={
-                          isDirectMode
-                            ? t("dash.exitIpViaDirectHint")
-                            : badgeText
-                        }
-                      >
-                        {badgeText}
-                      </span>
-                    );
-                  })()}
-                {exitIpInfo && (
-                  <button
-                    type="button"
-                    className="dash-icon-btn"
-                    aria-label={
-                      maskExitIp
-                        ? t("dash.exitIpUnmaskAria")
-                        : t("dash.exitIpMaskAria")
-                    }
-                    title={
-                      maskExitIp
-                        ? t("dash.exitIpUnmaskAria")
-                        : t("dash.exitIpMaskAria")
-                    }
-                    onClick={() =>
-                      setMaskExitIp((v) => {
-                        const next = !v;
-                        try {
-                          localStorage.setItem(
-                            MASK_EXIT_IP_STORAGE_KEY,
-                            String(next),
-                          );
-                        } catch {
-                          // ignore storage errors
-                        }
-                        return next;
-                      })
-                    }
-                  >
-                    {maskExitIp ? (
-                      <EyeOffIcon width={13} height={13} />
-                    ) : (
-                      <EyeIcon width={13} height={13} />
-                    )}
-                  </button>
-                )}
+            <span className="dash-card-title">{t("dash.exitIpTitle")}</span>
+            <div className="dash-exit-actions">
+              {exitIpInfo &&
+                (() => {
+                  const isDirectMode =
+                    exitIpInfo.via_kind === "mihomo" && exitIpInfo.mihomo_mode === "direct";
+                  const showBadge = exitIpInfo.via_kind !== "mihomo" || isDirectMode;
+                  if (!showBadge) {
+                    return null;
+                  }
+                  const badgeText = isDirectMode
+                    ? t("mihomo.modeDirectShort")
+                    : exitIpInfo.via_label;
+                  return (
+                    <span
+                      className={`dash-exit-via ${isDirectMode ? "is-warn" : ""}`}
+                      title={isDirectMode ? t("dash.exitIpViaDirectHint") : badgeText}
+                    >
+                      {badgeText}
+                    </span>
+                  );
+                })()}
+              {exitIpInfo && (
                 <button
                   type="button"
                   className="dash-icon-btn"
-                  disabled={!exitProbeAvailable || exitIpLoading || aiProbesLoading}
-                  aria-label={t("dash.exitIpRefreshAria")}
-                  title={t("dash.exitIpRefreshAria")}
-                  onClick={onRefreshExitIp}
+                  aria-label={
+                    maskExitIp ? t("dash.exitIpUnmaskAria") : t("dash.exitIpMaskAria")
+                  }
+                  title={maskExitIp ? t("dash.exitIpUnmaskAria") : t("dash.exitIpMaskAria")}
+                  onClick={() =>
+                    setMaskExitIp((v) => {
+                      const next = !v;
+                      try {
+                        localStorage.setItem(MASK_EXIT_IP_STORAGE_KEY, String(next));
+                      } catch {
+                        // ignore storage errors
+                      }
+                      return next;
+                    })
+                  }
                 >
-                  <RefreshIcon
-                    width={13}
-                    height={13}
-                    className={exitIpLoading || aiProbesLoading ? "dash-spin" : undefined}
-                  />
+                  {maskExitIp ? (
+                    <EyeOffIcon width={14} height={14} />
+                  ) : (
+                    <EyeIcon width={14} height={14} />
+                  )}
                 </button>
-              </div>
+              )}
+              <button
+                type="button"
+                className="dash-icon-btn"
+                disabled={!exitProbeAvailable || exitIpLoading || aiProbesLoading}
+                aria-label={t("dash.exitIpRefreshAria")}
+                title={t("dash.exitIpRefreshAria")}
+                onClick={onRefreshExitIp}
+              >
+                <RefreshIcon
+                  width={14}
+                  height={14}
+                  className={exitIpLoading || aiProbesLoading ? "dash-spin" : undefined}
+                />
+              </button>
             </div>
+          </div>
 
+          <div className="dash-exit-layout">
             {exitIpInfo ? (
               <div className="dash-exit-body">
                 <div className="dash-exit-main">
@@ -1413,32 +1431,26 @@ export function DashboardPage({
                       )}
                     </span>
                   </button>
-                  {typeof exitIpInfo.risk_score === "number" && (() => {
-                    const risk = getRiskBadgeMeta(
-                      exitIpInfo.risk_score,
-                      exitIpInfo.risk_provider,
-                      t,
-                    );
-                    return (
-                      <span
-                        className={`dash-exit-risk ${risk.toneClass}`}
-                        title={risk.title}
-                      >
-                        <span className="dash-exit-risk-dot" aria-hidden="true" />
-                        <span>{risk.label}</span>
-                      </span>
-                    );
-                  })()}
+                  {typeof exitIpInfo.risk_score === "number" &&
+                    (() => {
+                      const risk = getRiskBadgeMeta(
+                        exitIpInfo.risk_score,
+                        exitIpInfo.risk_provider,
+                        t,
+                      );
+                      return (
+                        <span className={`dash-exit-risk ${risk.toneClass}`} title={risk.title}>
+                          <span className="dash-exit-risk-dot" aria-hidden="true" />
+                          <span>{risk.label}</span>
+                        </span>
+                      );
+                    })()}
                 </div>
 
                 <div className="dash-exit-meta-row">
                   <span
                     className="dash-exit-loc"
-                    title={formatExitLocation(
-                      exitIpInfo,
-                      locale,
-                      t("dash.exitIpUnknownLoc"),
-                    )}
+                    title={formatExitLocation(exitIpInfo, locale, t("dash.exitIpUnknownLoc"))}
                   >
                     {countryCodeToFlag(exitIpInfo.country_code) ? (
                       <span className="dash-exit-flag">
@@ -1446,11 +1458,7 @@ export function DashboardPage({
                       </span>
                     ) : null}
                     <span className="dash-exit-loc-text">
-                      {formatExitLocation(
-                        exitIpInfo,
-                        locale,
-                        t("dash.exitIpUnknownLoc"),
-                      )}
+                      {formatExitLocation(exitIpInfo, locale, t("dash.exitIpUnknownLoc"))}
                     </span>
                   </span>
                   {(() => {
@@ -1465,9 +1473,7 @@ export function DashboardPage({
                     return (
                       <span className="dash-exit-tags">
                         {netTag && (
-                          <span className={`dash-exit-tag ${netTag.cls}`}>
-                            {netTag.label}
-                          </span>
+                          <span className={`dash-exit-tag ${netTag.cls}`}>{netTag.label}</span>
                         )}
                         {nativeTag && (
                           <span className={`dash-exit-tag ${nativeTag.cls}`}>
@@ -1496,24 +1502,15 @@ export function DashboardPage({
             ) : (
               <div className="dash-exit-empty">
                 {!exitProbeAvailable ? (
-                  <span className="dash-exit-placeholder">
-                    {exitUnavailableReason}
-                  </span>
+                  <span className="dash-exit-placeholder">{exitUnavailableReason}</span>
                 ) : exitIpLoading ? (
-                  <span className="dash-exit-placeholder">
-                    {t("dash.exitIpChecking")}
-                  </span>
+                  <span className="dash-exit-placeholder">{t("dash.exitIpChecking")}</span>
                 ) : exitIpError ? (
-                  <span
-                    className="dash-exit-placeholder is-err"
-                    title={exitIpError}
-                  >
+                  <span className="dash-exit-placeholder is-err" title={exitIpError}>
                     {exitIpError}
                   </span>
                 ) : (
-                  <span className="dash-exit-placeholder">
-                    {t("dash.exitIpIdle")}
-                  </span>
+                  <span className="dash-exit-placeholder">{t("dash.exitIpIdle")}</span>
                 )}
               </div>
             )}
@@ -1542,11 +1539,7 @@ export function DashboardPage({
                   t,
                 );
                 return (
-                  <div
-                    key={id}
-                    className={`dash-ai-pill ${pill.toneClass}`}
-                    title={pill.title}
-                  >
+                  <div key={id} className={`dash-ai-pill ${pill.toneClass}`} title={pill.title}>
                     <span className="dash-ai-name">{label}</span>
                     <span className="dash-ai-status mono">
                       {pill.icon === "check" && (
@@ -1570,113 +1563,6 @@ export function DashboardPage({
                   </div>
                 );
               })}
-            </div>
-          </div>
-
-          <div className="dash-metrics-strip">
-            <div
-              className="dash-metric-cell"
-              onClick={() => onNavigate("proxies")}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.target !== e.currentTarget) return;
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  onNavigate("proxies");
-                }
-              }}
-            >
-              <div className="dash-metric-cell-top">
-                <span className="dash-tile-icon is-blue">
-                  <ServerIcon width={15} height={15} />
-                </span>
-                <button
-                  type="button"
-                  className="dash-plus-btn"
-                  aria-label={t("dash.metricProxies")}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onNavigate("proxies");
-                  }}
-                >
-                  <PlusIcon width={13} height={13} />
-                </button>
-              </div>
-              <div className="dash-metric-cell-bottom">
-                <div className="dash-metric-value mono">{totalProxiesMetric}</div>
-                <div className="dash-metric-label">{t("dash.metricProxies")}</div>
-              </div>
-            </div>
-
-            <div
-              className="dash-metric-cell"
-              onClick={() => onNavigate("rules")}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.target !== e.currentTarget) return;
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  onNavigate("rules");
-                }
-              }}
-            >
-              <div className="dash-metric-cell-top">
-                <span className="dash-tile-icon is-magenta">
-                  <RulesIcon width={15} height={15} />
-                </span>
-                <button
-                  type="button"
-                  className="dash-plus-btn"
-                  aria-label={t("rules.newRule")}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onNavigate("rules", adminUnavailable ? undefined : { openNewRule: true });
-                  }}
-                >
-                  <PlusIcon width={13} height={13} />
-                </button>
-              </div>
-              <div className="dash-metric-cell-bottom">
-                <div className="dash-metric-value mono">{rulesCount}</div>
-                <div className="dash-metric-label">{t("dash.metricRules")}</div>
-              </div>
-            </div>
-
-            <div
-              className="dash-metric-cell"
-              onClick={() => onNavigate("profiles")}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.target !== e.currentTarget) return;
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  onNavigate("profiles");
-                }
-              }}
-            >
-              <div className="dash-metric-cell-top">
-                <span className="dash-tile-icon is-amber">
-                  <LayersIcon width={15} height={15} />
-                </span>
-                <button
-                  type="button"
-                  className="dash-plus-btn"
-                  aria-label={t("profiles.addRemoteBtn")}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onNavigate("profiles", { openAddSub: true });
-                  }}
-                >
-                  <PlusIcon width={13} height={13} />
-                </button>
-              </div>
-              <div className="dash-metric-cell-bottom">
-                <div className="dash-metric-value mono">{profiles.length}</div>
-                <div className="dash-metric-label">{t("dash.metricProfiles")}</div>
-              </div>
             </div>
           </div>
         </div>

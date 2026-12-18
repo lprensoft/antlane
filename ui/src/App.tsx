@@ -43,7 +43,9 @@ import { SystemLogsPage, type SystemLogsTab } from "./pages/SystemLogsPage";
 import { TrafficStatsPage } from "./pages/TrafficStatsPage";
 import { useTheme } from "./theme";
 import { getWinDivertErrorHintKey } from "./windivertHints";
+import { resolveProtectState } from "./protectState";
 import {
+  BUILTIN_MIHOMO_PROXY_ID,
   type AiServiceProbeResult,
   type AppRule,
   type AutomationStatusSnapshot,
@@ -2255,6 +2257,20 @@ export default function App() {
   const isWindowsServiceInstalled =
     windowsServiceState !== null && windowsServiceState !== "not_installed";
 
+  const protectState = resolveProtectState({
+    serviceOffline,
+    isStartingService,
+    engineEnabled: status
+      ? status.config.engine_enabled
+      : Boolean(minimalStatus?.engine_enabled),
+    driverLoaded: status
+      ? status.windivert_loaded
+      : (minimalStatus?.windivert_loaded ?? true),
+    coreEnabled: status?.mihomo?.enabled ?? minimalStatus?.mihomo_enabled ?? false,
+    coreRunning: status?.mihomo?.running ?? minimalStatus?.mihomo_running ?? false,
+    coreHealthy: status?.upstream_health?.[BUILTIN_MIHOMO_PROXY_ID]?.healthy,
+  });
+
   const rules = status?.config.rules ?? [];
   const proxies = status?.config.proxies ?? [];
 
@@ -2288,7 +2304,7 @@ export default function App() {
   }, [page, isFillHeightPage]);
 
   return (
-    <div className="app-layout">
+    <div className="app-layout" data-protect={protectState}>
       <Sidebar
         page={page}
         onSelectPage={setPage}
@@ -2298,6 +2314,7 @@ export default function App() {
         isElevated={isElevated}
         serviceOffline={serviceOffline}
         isStartingService={isStartingService}
+        protectState={protectState}
         proxiesCount={proxies.length}
         rulesCount={status?.rules_count ?? rules.length}
         routingRulesCount={mihomoRules ? mihomoRules.length : null}
@@ -2657,6 +2674,7 @@ export default function App() {
                 serviceOffline={serviceOffline}
                 adminUnavailable={adminUnavailable}
                 isStartingService={isStartingService}
+                protectState={protectState}
                 profiles={mihomoProfiles}
                 proxiesSnapshot={mihomoProxiesSnap}
                 trafficHistory={trafficHistory}

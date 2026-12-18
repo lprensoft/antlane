@@ -1,4 +1,5 @@
 import type { TranslationKey } from "../i18n";
+import { isProtectStateLive, type ProtectState } from "../protectState";
 import type {
   EngineStatus,
   MihomoProxiesSnapshot,
@@ -49,6 +50,7 @@ interface SidebarProps {
   isElevated?: boolean | null;
   serviceOffline: boolean;
   isStartingService: boolean;
+  protectState: ProtectState;
   proxiesCount: number;
   rulesCount: number;
   routingRulesCount: number | null;
@@ -73,6 +75,7 @@ export function Sidebar({
   isElevated,
   serviceOffline,
   isStartingService,
+  protectState,
   proxiesCount,
   rulesCount,
   routingRulesCount,
@@ -95,14 +98,6 @@ export function Sidebar({
   const effectiveEngineEnabled = isReadOnlyOnline
     ? Boolean(minimalStatus?.engine_enabled)
     : Boolean(status?.config.engine_enabled);
-
-  const statusDotClass = serviceOffline
-    ? isStartingService
-      ? "warn"
-      : "err"
-    : effectiveEngineEnabled
-      ? "ok"
-      : "warn";
 
   const statusSummaryText = serviceOffline
     ? isStartingService
@@ -148,7 +143,11 @@ export function Sidebar({
             {appVersion && <span className="brand-version">v{appVersion}</span>}
           </div>
           <div className="brand-subtitle">
-            <span className={`status-dot ${statusDotClass}`} />
+            <span
+              className={`status-dot is-state ${
+                isProtectStateLive(protectState) ? "is-live" : ""
+              }`}
+            />
             <span>{statusSummaryText}</span>
           </div>
         </div>
@@ -317,9 +316,9 @@ export function Sidebar({
           >
             <span className="sidebar-priv-badge" aria-hidden="true">
               {isElevated ? (
-                <ShieldIcon width={14} height={14} />
+                <ShieldIcon width={16} height={16} />
               ) : (
-                <LockIcon width={14} height={14} />
+                <LockIcon width={16} height={16} />
               )}
             </span>
             <span className="sidebar-priv-text">
