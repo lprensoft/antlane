@@ -24,3 +24,6 @@ uuid.workspace = true
 windows-sys.workspace = true
 zeroize = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

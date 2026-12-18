@@ -1021,7 +1021,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn debouncer_coalesces_burst_wlan_events_and_respects_quiet_window() {
         assert_eq!(WLAN_EVENT_DEBOUNCE, Duration::from_millis(1500));
 

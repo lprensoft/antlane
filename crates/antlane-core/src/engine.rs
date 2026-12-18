@@ -21937,7 +21937,15 @@ rules:
                             .await;
                     } else if first_line.starts_with("GET /proxies") {
                         let cur_p = p.lock().unwrap().clone();
-                        let all_json = if empty.load(Ordering::SeqCst) {
+                        // Once hot-switch has moved Proxy to NodeD and the forward read-back
+                        // verification completes, make subsequent GET /proxies calls (used by
+                        // rollback after presets.json save fails) return an empty Proxy.all.
+                        let is_empty = if cur_p == "NodeD" {
+                            empty.swap(true, Ordering::SeqCst)
+                        } else {
+                            empty.load(Ordering::SeqCst)
+                        };
+                        let all_json = if is_empty {
                             "[]"
                         } else {
                             r#"["NodeB","NodeD"]"#
@@ -21980,24 +21988,10 @@ rules:
         std::fs::remove_file(&p_path).unwrap();
         std::fs::create_dir_all(&p_path).unwrap();
 
-        // Spawn a watcher that flips return_empty_all as soon as hot-switch updates Proxy to NodeD
-        let p_watch = Arc::clone(&proxy_now);
-        let empty_watch = Arc::clone(&return_empty_all);
-        let watch_task = tokio::spawn(async move {
-            for _ in 0..200 {
-                if *p_watch.lock().unwrap() == "NodeD" {
-                    empty_watch.store(true, Ordering::SeqCst);
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        });
-
         let switch_err = engine
             .switch_preset(preset_b_id)
             .await
             .expect_err("switch_preset must fail when presets.json write fails");
-        let _ = watch_task.await;
         assert!(
             !switch_err.to_string().is_empty(),
             "unexpected switch_err: {switch_err}"
