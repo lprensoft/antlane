@@ -5707,6 +5707,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 .dash-kv-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -5718,8 +5719,17 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   transition: background-color 0.14s ease;
 }
 
-.dash-kv-row + .dash-kv-row {
-  box-shadow: inset 0 1px 0 var(--divider);
+/* Flat 1px divider aligned with the text edges; drawn as a pseudo element so
+ * the row's hover radius never bends it. */
+.dash-kv-row + .dash-kv-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 1px;
+  background: var(--divider);
+  transition: opacity 0.14s ease;
 }
 
 .dash-kv-row.is-clickable {
@@ -5730,9 +5740,9 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   background: var(--card-hover);
 }
 
-.dash-kv-row.is-clickable:hover,
-.dash-kv-row.is-clickable:hover + .dash-kv-row {
-  box-shadow: none;
+.dash-kv-row.is-clickable:hover::before,
+.dash-kv-row.is-clickable:hover + .dash-kv-row::before {
+  opacity: 0;
 }
 
 .dash-kv-row.is-clickable:focus-visible {
@@ -5804,7 +5814,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 .dash-metrics {
   display: grid;
   grid-template-columns:
-    minmax(0, 1fr) minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr)
+    minmax(0, 1fr) minmax(0, 1fr) minmax(0, 2.4fr) minmax(0, 1fr)
     minmax(0, 1.2fr);
   margin: 16px 0 18px;
 }
@@ -5832,51 +5842,98 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 .dash-metric-value {
+  display: flex;
+  align-items: baseline;
+  gap: 2px;
+  min-width: 0;
+  height: 24px;
+  line-height: 24px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.dash-metric-num {
+  font-family: var(--font-mono);
   font-size: 20px;
   font-weight: 600;
-  line-height: 1.2;
-  color: var(--text);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+}
+
+.dash-metric-unit {
+  margin-right: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.dash-metric-unit:last-child {
+  margin-right: 0;
+}
+
+.dash-metric-text {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.dash-metric-value.is-text {
-  font-size: 15px;
-  line-height: 24px;
-}
-
+/* Fixed-width rate slots so changing digits/units never resize the sparkline. */
 .dash-rate {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
   min-width: 0;
   height: 24px;
 }
 
-.dash-speed-up,
-.dash-speed-down {
-  font-size: 13px;
-  font-weight: 600;
+.dash-rate-item {
+  display: inline-flex;
+  align-items: baseline;
+  flex-shrink: 0;
   white-space: nowrap;
 }
 
-.dash-speed-up {
+.dash-rate-arrow {
+  margin-right: 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.dash-rate-num {
+  min-width: 5ch;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.dash-rate-unit {
+  width: 30px;
+  margin-left: 3px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.dash-rate-item.is-up {
   color: var(--traffic-up);
 }
 
-.dash-speed-down {
+.dash-rate-item.is-down {
   color: var(--traffic-down);
 }
 
 .dash-spark {
-  flex: 1;
-  min-width: 40px;
+  flex: 0 0 80px;
+  width: 80px;
   height: 26px;
+  margin-left: auto;
 }
 
-@media (max-width: 1000px) {
+@media (max-width: 1100px) {
   .dash-metrics {
     grid-template-columns: repeat(4, minmax(0, 1fr));
     row-gap: 12px;
@@ -5892,6 +5949,11 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   .dash-metric.is-wide + .dash-metric {
     padding-left: 18px;
     border-left: 1px solid var(--border);
+  }
+
+  .dash-spark {
+    flex: 1 1 auto;
+    max-width: 240px;
   }
 
   .dash-card-hint {
@@ -6289,6 +6351,117 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   .status-dot.is-live {
     animation: none !important;
   }
+}
+
+/* Lane hover card: rule details for the hovered app, anchored beside its node. */
+.lane-card {
+  --lane-c: var(--lane-proxy);
+  position: absolute;
+  z-index: 5;
+  padding: 11px 13px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--card-bg);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+  animation: laneCardIn 0.14s ease-out;
+}
+
+.lane-card.is-direct {
+  --lane-c: var(--lane-direct);
+}
+
+.lane-card.is-block {
+  --lane-c: var(--lane-block);
+}
+
+[data-theme="light"] .lane-card {
+  box-shadow: 0 10px 28px rgba(15, 23, 19, 0.12);
+}
+
+@keyframes laneCardIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.lane-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lane-card-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--lane-c);
+}
+
+.lane-card-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lane-card-path {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+  word-break: break-all;
+}
+
+.lane-card-rows {
+  margin: 9px 0 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--divider);
+}
+
+.lane-card-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0;
+  font-size: 12px;
+}
+
+.lane-card-row dt {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.lane-card-row dd {
+  margin: 0;
+  min-width: 0;
+  font-weight: 600;
+  color: var(--text);
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lane-card-row dd.is-lane {
+  color: var(--lane-c);
+}
+
+.lane-card-row dd.is-accent {
+  color: var(--accent);
+}
+
+.lane-card-row dd.is-muted {
+  color: var(--muted);
+  font-weight: 500;
 }
 
 /* Exit IP & AI probes */

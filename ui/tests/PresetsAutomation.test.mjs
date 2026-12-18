@@ -485,7 +485,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
 
     const metricValue = (html, label, value) =>
       html.includes(
-        `${label}</span><span class="dash-metric-value mono">${value}</span>`,
+        `${label}</span><span class="dash-metric-value"><span class="dash-metric-num">${value}</span></span>`,
       );
 
     assert.ok(normalHtml.includes("dash-hero is-ok"));
@@ -501,6 +501,8 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     // Dashboard live counts must reflect active_connections (6) and active_apps (2), not total_proxied (80) or active_tracked_pids (3)
     assert.ok(metricValue(normalHtml, "活动连接", 6));
     assert.ok(metricValue(normalHtml, "活动应用", 2));
+    // Core card carries the kill-switch coverage row so both cards stay balanced
+    assert.ok(normalHtml.includes("网络锁覆盖"));
 
     // Standard-user mode also renders active_connections / active_apps, while offline falls back to "-"
     const userScopedHtml = renderToStaticMarkup(

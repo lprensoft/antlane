@@ -13,12 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### 新增
 
-- **仪表盘实时通道图**：仪表盘新增「应用 → Antlane → 出口」三段式通道图，直观展示每条已启用应用规则当前流向代理、直连或拦截出口，并以流动光点表示活跃通道（流速随实时吞吐变化）；悬停应用可高亮其完整路径，已开启网络锁的应用带锁形标识。内置内核不可用时，已开启网络锁的应用通道会实时转向拦截出口。
+- **仪表盘实时通道图**：仪表盘新增「应用 → Antlane → 出口」三段式通道图，直观展示每条已启用应用规则当前流向代理、直连或拦截出口，并以流动光点表示活跃通道（流速随实时吞吐变化）；悬停应用可高亮其通道，并弹出详情卡片展示程序路径（或 MSIX 包名）、动作、代理目标、子进程范围与网络锁状态，已开启网络锁的应用带锁形标识。内置内核不可用时，已开启网络锁的应用通道会实时转向拦截出口。
 
 #### 变更
 
 - **界面视觉焕新**：侧边栏改为更轻量的导航样式（无底色计数、当前页左侧指示条、精简的权限模式入口），内容区采用左上圆角内嵌面板；全局主题新增随防护状态变化的氛围色（正常为绿色、网络锁接管或驱动异常为琥珀色、暂停为灰色、服务离线为红色），同步作用于侧边栏状态点、导航指示条与内容区顶部光晕。开关改为 Windows 11 风格（关闭时描边、开启时填充），分段选择器改为浮起式选中样式，停止类按钮默认中性显示、悬停时才呈现危险色。
-- **仪表盘布局重组**：顶部改为状态标题区，集中展示防护状态、代理模式切换与启停按钮，不再额外显示重复的状态告警横幅；实时指标改为无边框横向指标条（活动连接、活动应用、实时速率、内存、运行时间）；配置方案与自动化并入「路由与入口」卡片，卡片内部改用分隔线替代嵌套边框；移除底部代理、规则、订阅数量卡片（数量仍显示于侧边栏），新建规则入口移至通道图标题栏。
+- **仪表盘布局重组**：顶部改为状态标题区，集中展示防护状态、代理模式切换与启停按钮，不再额外显示重复的状态告警横幅；实时指标改为无边框横向指标条（活动连接、活动应用、实时速率、内存、运行时间），数值统一为大号等宽数字搭配小号单位，速率区采用固定宽度避免趋势图随数值变化拉伸；配置方案与自动化并入「路由与入口」卡片，「内核与防护」新增网络锁覆盖（已开启网络锁的应用数 / 已启用规则数），卡片内部改用分隔线替代嵌套边框；移除底部代理、规则、订阅数量卡片（数量仍显示于侧边栏），新建规则入口移至通道图标题栏。
 
 ---
 
@@ -26,12 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Added
 
-- **Dashboard Live Lanes**: The dashboard now shows an "app → Antlane → outcome" lane map that visualizes where each enabled app rule is currently routed (proxy, direct or block), with flowing dots on active lanes whose speed follows live throughput. Hovering an app highlights its full path, and apps with Kill Switch enabled carry a lock marker. When the built-in core is unavailable, lanes of Kill Switch apps switch to the block outcome in real time.
+- **Dashboard Live Lanes**: The dashboard now shows an "app → Antlane → outcome" lane map that visualizes where each enabled app rule is currently routed (proxy, direct or block), with flowing dots on active lanes whose speed follows live throughput. Hovering an app highlights its lane and shows a detail card with the program path (or MSIX package), action, proxy target, child-process scope and Kill Switch state, and apps with Kill Switch enabled carry a lock marker. When the built-in core is unavailable, lanes of Kill Switch apps switch to the block outcome in real time.
 
 #### Changed
 
 - **Visual Refresh**: The sidebar uses a lighter navigation style (plain counters, a left indicator for the current page and a simplified privilege entry), and the content area is an inset panel with a rounded top-left corner. A new ambient color follows the protection state (green when protected, amber when the Kill Switch takes over or the driver is unavailable, grey when paused, red when the service is offline) across the sidebar status dot, navigation indicator and the glow at the top of the content area. Toggles adopt the Windows 11 style (outlined when off, filled when on), segmented controls use a raised selection, and stop-style buttons stay neutral until hovered.
-- **Dashboard Layout**: The top of the dashboard is now a status hero that combines protection state, proxy mode and the start/stop button, replacing the duplicate status banner. Live metrics are shown as a borderless strip (active connections, active apps, throughput, memory and uptime). Presets and automation are merged into the "Routing & Mixed Port" card, and cards use dividers instead of nested borders. The bottom proxy, rule and subscription count tiles are removed (counts remain in the sidebar), and the new-rule shortcut moves to the lane map header.
+- **Dashboard Layout**: The top of the dashboard is now a status hero that combines protection state, proxy mode and the start/stop button, replacing the duplicate status banner. Live metrics are shown as a borderless strip (active connections, active apps, throughput, memory and uptime) with large monospaced numbers and small unit labels; the throughput slot has a fixed width so the sparkline no longer stretches as values change. Presets and automation are merged into the "Routing & Mixed Port" card, "Core & Protection" adds Kill Switch coverage (apps with Kill Switch enabled out of enabled rules), and cards use dividers instead of nested borders. The bottom proxy, rule and subscription count tiles are removed (counts remain in the sidebar), and the new-rule shortcut moves to the lane map header.
 
 ---
 

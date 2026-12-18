@@ -9,7 +9,13 @@ import type { TranslationKey } from "../i18n";
 import type { SettingsFocusTarget } from "./SettingsPage";
 import { isWifiPermissionRequired } from "../presetConflict";
 import { isProtectStateLive, type ProtectState } from "../protectState";
-import { LaneMap, type LaneApp, type LaneKind, type LaneOutput } from "../components/LaneMap";
+import {
+  LaneMap,
+  type LaneApp,
+  type LaneAppDetail,
+  type LaneKind,
+  type LaneOutput,
+} from "../components/LaneMap";
 import { RuleAppIcon } from "../components/RuleAppIcon";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
@@ -104,12 +110,55 @@ const BUILTIN_VIRTUAL_NAMES = new Set([
   "GLOBAL",
 ]);
 
-function formatRate(bytesPerSec: number): string {
-  if (bytesPerSec < 1024) return `${bytesPerSec} B/s`;
+function formatRateParts(bytesPerSec: number): { value: string; unit: string } {
+  if (bytesPerSec < 1024) return { value: bytesPerSec.toFixed(1), unit: "B/s" };
   const kb = bytesPerSec / 1024;
-  if (kb < 1024) return `${kb.toFixed(kb >= 100 ? 0 : 1)} KB/s`;
+  if (kb < 1024) return { value: kb.toFixed(1), unit: "KB/s" };
   const mb = kb / 1024;
-  return `${mb.toFixed(mb >= 100 ? 0 : 1)} MB/s`;
+  if (mb < 1024) return { value: mb.toFixed(1), unit: "MB/s" };
+  return { value: (mb / 1024).toFixed(1), unit: "GB/s" };
+}
+
+/**
+ * Renders a metric string with numeric runs in the large mono face and the
+ * remaining text (units such as "MB", "小时", "h") as smaller muted labels, so
+ * values stay typographically consistent across locales.
+ */
+function MetricValue({ text }: { text: string }) {
+  if (text === "-" || !/\d/.test(text)) {
+    return (
+      <span className="dash-metric-value">
+        <span className={text === "-" ? "dash-metric-num" : "dash-metric-text"}>{text}</span>
+      </span>
+    );
+  }
+  const parts = text.split(/(\d+(?:[.,]\d+)?)/).filter((p) => p.trim().length > 0);
+  return (
+    <span className="dash-metric-value">
+      {parts.map((part, idx) =>
+        /^\d/.test(part) ? (
+          <span key={idx} className="dash-metric-num">
+            {part}
+          </span>
+        ) : (
+          <span key={idx} className="dash-metric-unit">
+            {part.trim()}
+          </span>
+        ),
+      )}
+    </span>
+  );
+}
+
+function RateValue({ direction, bytesPerSec }: { direction: "up" | "down"; bytesPerSec: number }) {
+  const { value, unit } = formatRateParts(bytesPerSec);
+  return (
+    <span className={`dash-rate-item is-${direction}`}>
+      <span className="dash-rate-arrow">{direction === "up" ? "↑" : "↓"}</span>
+      <span className="dash-rate-num">{value}</span>
+      <span className="dash-rate-unit">{unit}</span>
+    </span>
+  );
 }
 
 function formatMemMb(bytes: number): string {
@@ -567,6 +616,9 @@ export function DashboardPage({
     (status?.config.rules.length
       ? status.config.rules.filter((r) => r.enabled).length
       : rulesCount);
+  const killSwitchAppsCount =
+    status?.kill_switch_rules_count ??
+    (status?.config.rules ?? []).filter((r) => r.enabled && r.kill_switch).length;
   const activeConnectionsCount =
     !serviceOffline && typeof status?.active_connections === "number"
       ? status.active_connections
@@ -758,45 +810,94 @@ export function DashboardPage({
       return "proxy";
     };
 
+    const actionLabel = (kind: LaneKind): string =>
+      kind === "proxy"
+        ? t("rules.actionProxyShort")
+        : kind === "direct"
+          ? t("rules.actionDirectShort")
+          : t("rules.actionBlockShort");
+
+    const proxyTargetOf = (rule: AppRule): string | null => {
+      if (rule.action.type !== "proxy") return null;
+      const proxyId = rule.action.proxy_id;
+      return proxyId === BUILTIN_MIHOMO_PROXY_ID
+        ? rule.mihomo_target?.trim() || t("rules.mihomoTargetAutoShort")
+        : (proxies.find((p) => p.id === proxyId)?.name ?? proxyId);
+    };
+
     const describeRule = (rule: AppRule): string => {
-      let base: string;
-      if (rule.action.type === "proxy") {
-        const proxyId = rule.action.proxy_id;
-        base =
-          proxyId === BUILTIN_MIHOMO_PROXY_ID
-            ? rule.mihomo_target?.trim() || t("rules.mihomoTargetAutoShort")
-            : (proxies.find((p) => p.id === proxyId)?.name ?? proxyId);
-      } else {
-        base = rule.action.type === "direct" ? t("dash.laneDirect") : t("dash.laneBlock");
-      }
+      const base =
+        proxyTargetOf(rule) ??
+        (rule.action.type === "direct" ? t("dash.laneDirect") : t("dash.laneBlock"));
       return rule.include_children ? `${base} · ${t("rules.withChildren")}` : base;
+    };
+
+    const ruleDetails = (rule: AppRule, target: LaneKind): LaneAppDetail[] => {
+      const configured: LaneKind =
+        rule.action.type === "proxy" ? "proxy" : rule.action.type;
+      const details: LaneAppDetail[] = [
+        {
+          label: t("rules.colAction"),
+          value:
+            target === configured
+              ? actionLabel(configured)
+              : `${actionLabel(configured)} → ${actionLabel(target)}`,
+          tone: "lane",
+        },
+      ];
+      const proxyTarget = proxyTargetOf(rule);
+      if (proxyTarget) {
+        details.push({ label: t("rules.colProxy"), value: proxyTarget });
+      }
+      details.push({
+        label: t("rules.colType"),
+        value: rule.include_children ? t("rules.withChildren") : t("rules.selfOnly"),
+      });
+      details.push({
+        label: t("rules.colKillSwitch"),
+        value: rule.kill_switch
+          ? t("rules.summaryStateEnabled")
+          : t("rules.summaryStateDisabled"),
+        tone: rule.kill_switch ? "accent" : "muted",
+      });
+      return details;
     };
 
     const all: LaneApp[] = rules
       .filter((r) => r.enabled)
-      .map((rule) => ({
-        id: rule.id,
-        name: rule.name,
-        sub: describeRule(rule),
-        target: resolveTarget(rule),
-        killSwitch: rule.kill_switch,
-        icon: (
-          <RuleAppIcon
-            matchMode={rule.match_mode}
-            pattern={rule.pattern}
-            iconTone="info"
-          />
-        ),
-      }));
+      .map((rule) => {
+        const target = resolveTarget(rule);
+        return {
+          id: rule.id,
+          name: rule.name,
+          sub: describeRule(rule),
+          target,
+          killSwitch: rule.kill_switch,
+          path: rule.pattern,
+          details: ruleDetails(rule, target),
+          icon: (
+            <RuleAppIcon
+              matchMode={rule.match_mode}
+              pattern={rule.pattern}
+              iconTone="info"
+            />
+          ),
+        };
+      });
 
     if (status?.config.wsl_proxy?.enabled) {
       const wslPort = status.wsl_status?.active_port ?? null;
+      const wslTarget: LaneKind = mihomoMode === "direct" ? "direct" : "proxy";
       all.push({
         id: "__wsl__",
         name: t("dash.wslRowLabel"),
         sub: wslPort ? `WSL 2 · :${wslPort}` : t("dash.wslChipPending"),
-        target: mihomoMode === "direct" ? "direct" : "proxy",
+        target: wslTarget,
         killSwitch: false,
+        details: [
+          { label: t("rules.colAction"), value: actionLabel(wslTarget), tone: "lane" },
+          { label: t("rules.colProxy"), value: t("rules.wslFollowRules") },
+        ],
         icon: (
           <span className="lane-node-glyph">
             <CpuIcon width={15} height={15} />
@@ -966,21 +1067,19 @@ export function DashboardPage({
       <section className="dash-metrics">
         <div className="dash-metric">
           <span className="dash-metric-label">{t("dash.liveConnections")}</span>
-          <span className="dash-metric-value mono">
-            {activeConnectionsCount !== null ? activeConnectionsCount : "-"}
-          </span>
+          <MetricValue
+            text={activeConnectionsCount !== null ? String(activeConnectionsCount) : "-"}
+          />
         </div>
         <div className="dash-metric">
           <span className="dash-metric-label">{t("dash.liveApps")}</span>
-          <span className="dash-metric-value mono">
-            {activeAppsCount !== null ? activeAppsCount : "-"}
-          </span>
+          <MetricValue text={activeAppsCount !== null ? String(activeAppsCount) : "-"} />
         </div>
         <div className="dash-metric is-wide">
           <span className="dash-metric-label">{t("dash.liveRate")}</span>
           <div className="dash-rate">
-            <span className="dash-speed-up mono">{`↑ ${formatRate(upBps)}`}</span>
-            <span className="dash-speed-down mono">{`↓ ${formatRate(downBps)}`}</span>
+            <RateValue direction="up" bytesPerSec={upBps} />
+            <RateValue direction="down" bytesPerSec={downBps} />
             <svg
               className="dash-spark"
               viewBox="0 0 160 30"
@@ -1012,11 +1111,11 @@ export function DashboardPage({
         </div>
         <div className="dash-metric">
           <span className="dash-metric-label">{t("dash.coreMemLabel")}</span>
-          <span className="dash-metric-value mono">{memText}</span>
+          <MetricValue text={memText} />
         </div>
         <div className="dash-metric">
           <span className="dash-metric-label">{t("dash.uptimeLabel")}</span>
-          <span className="dash-metric-value is-text">{uptimeValue}</span>
+          <MetricValue text={uptimeValue} />
         </div>
       </section>
 
@@ -1222,6 +1321,23 @@ export function DashboardPage({
               <span className="dash-kv-key">{t("dash.wfpLocksLabel")}</span>
               <Badge tone={status?.wfp_active ? "accent" : "neutral"} mono>
                 {status ? status.persistent_kill_switch_rules : "-"}
+              </Badge>
+            </div>
+            <div
+              className="dash-kv-row is-clickable"
+              role="button"
+              tabIndex={0}
+              onClick={() => onNavigate("rules")}
+              onKeyDown={activateOnKey(() => onNavigate("rules"))}
+            >
+              <span className="dash-kv-key">{t("dash.killSwitchCoverageLabel")}</span>
+              <Badge tone={killSwitchAppsCount > 0 ? "accent" : "neutral"}>
+                {status
+                  ? t("dash.killSwitchCoverageValue", {
+                      on: killSwitchAppsCount,
+                      total: enabledRulesCount,
+                    })
+                  : "-"}
               </Badge>
             </div>
             <div

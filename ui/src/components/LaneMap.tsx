@@ -4,6 +4,12 @@ import { LockIcon } from "./Icons";
 
 export type LaneKind = "proxy" | "direct" | "block";
 
+export interface LaneAppDetail {
+  label: string;
+  value: string;
+  tone?: "lane" | "accent" | "muted";
+}
+
 export interface LaneApp {
   id: string;
   name: string;
@@ -12,6 +18,9 @@ export interface LaneApp {
   target: LaneKind;
   killSwitch: boolean;
   icon: ReactNode;
+  /** Program path / package family shown in the hover card. */
+  path?: string | null;
+  details?: LaneAppDetail[];
 }
 
 export interface LaneOutput {
@@ -103,6 +112,7 @@ export function LaneMap({
   const rightTop = (height - rightH) / 2;
 
   const hovered = hoverId ? apps.find((a) => a.id === hoverId) ?? null : null;
+  const hoveredIndex = hovered ? apps.indexOf(hovered) : -1;
 
   const appLaneLive = (app: LaneApp) =>
     live && !(locked && app.target === "proxy");
@@ -181,7 +191,7 @@ export function LaneMap({
             onFocus={() => setHoverId(app.id)}
             onBlur={() => setHoverId(null)}
             onClick={() => onAppClick?.(app.id)}
-            title={`${app.name} · ${app.sub}`}
+            aria-label={`${app.name} · ${app.sub}`}
           >
             <span className="lane-node-icon">{app.icon}</span>
             <span className="lane-node-text">
@@ -201,6 +211,38 @@ export function LaneMap({
           </div>
         )}
       </div>
+
+      {hovered && (hovered.path || (hovered.details && hovered.details.length > 0)) && (
+        <div
+          className={`lane-card is-${hovered.target}`}
+          role="tooltip"
+          style={(() => {
+            // Anchor below the node (above for the lower half) inside the app
+            // column so the highlighted lane stays fully visible.
+            const nodeTop = leftTop + hoveredIndex * (APP_ROW_H + APP_ROW_GAP);
+            const below = hoveredIndex < Math.ceil(apps.length / 2);
+            return below
+              ? { left: 0, width: leftW, top: nodeTop + APP_ROW_H + 6 }
+              : { left: 0, width: leftW, bottom: height - nodeTop + 6 };
+          })()}
+        >
+          <div className="lane-card-head">
+            <span className="lane-card-dot" />
+            <span className="lane-card-name">{hovered.name}</span>
+          </div>
+          {hovered.path && <div className="lane-card-path mono">{hovered.path}</div>}
+          {hovered.details && hovered.details.length > 0 && (
+            <dl className="lane-card-rows">
+              {hovered.details.map((d) => (
+                <div key={d.label} className="lane-card-row">
+                  <dt>{d.label}</dt>
+                  <dd className={d.tone ? `is-${d.tone}` : undefined}>{d.value}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+        </div>
+      )}
 
       <div
         className="lane-hub"
