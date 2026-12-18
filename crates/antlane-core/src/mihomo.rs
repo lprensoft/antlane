@@ -13028,6 +13028,130 @@ impl MihomoManager {
         Ok(false)
     }
 
+    /// Resets Mihomo's pre-suspend connections, DNS resolver, and outbound HTTP/2 transports
+    /// after system sleep/hibernate resume without discarding active proxy group selections.
+    pub async fn recover_after_system_resume(&self, block_ipv6_on_proxy: bool) -> Result<bool> {
+        self.recover_after_system_resume_with_options(block_ipv6_on_proxy, true)
+            .await
+    }
+
+    /// Retries Mihomo runtime config reload after an earlier resume recovery failure without
+    /// tearing down rebuilt live connections before verifying config generation and reload succeed.
+    pub async fn retry_recover_after_system_resume(
+        &self,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<bool> {
+        self.recover_after_system_resume_with_options(block_ipv6_on_proxy, false)
+            .await
+    }
+
+    async fn recover_after_system_resume_with_options(
+        &self,
+        block_ipv6_on_proxy: bool,
+        close_connections_before_reload: bool,
+    ) -> Result<bool> {
+        let _life = self.lifecycle_lock.lock().await;
+        let cfg = self.config.read().unwrap().clone();
+        if !cfg.enabled {
+            return Ok(false);
+        }
+
+        let has_custom = cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_custom && self.is_core_recovery_pending() {
+            return Ok(false);
+        }
+
+        let live_ctrl = {
+            let mut rt_guard = self.runtime.lock().await;
+            match rt_guard.as_mut() {
+                Some(rt) => {
+                    if matches!(rt.child.try_wait(), Ok(None)) {
+                        Some((rt.controller_port, rt.controller_secret.clone()))
+                    } else {
+                        *rt_guard = None;
+                        self.clear_published_state();
+                        None
+                    }
+                }
+                None => None,
+            }
+        };
+
+        let Some((ctrl_port, ctrl_secret)) = live_ctrl else {
+            self.reload_locked(block_ipv6_on_proxy).await?;
+            return Ok(true);
+        };
+
+        {
+            let mut grace = self.reload_grace_until.lock().unwrap();
+            *grace = Some(Instant::now() + Duration::from_secs(8));
+        }
+
+        if close_connections_before_reload {
+            if let Err(e) = close_all_controller_connections(ctrl_port, &ctrl_secret).await {
+                tracing::debug!(
+                    "Pre-reload mihomo connection close after resume failed: {}",
+                    e
+                );
+            }
+        }
+
+        // Always regenerate and reload runtime config rather than re-reading `runtime.yaml` from disk,
+        // because fast controller PATCHes (mode, log_level) update in-memory config without rewriting
+        // `runtime.yaml`.
+        match self.reload_locked(block_ipv6_on_proxy).await {
+            Ok(()) => {
+                if let Some((p, s)) = self.runtime_controller() {
+                    let _ = close_all_controller_connections(p, &s).await;
+                }
+                *self.last_error.write().unwrap() = None;
+                info!(
+                    "Reloaded built-in mihomo after system resume to sync runtime config and reset DNS and connection pools"
+                );
+                Ok(true)
+            }
+            Err(reload_err) => {
+                let probe_target = {
+                    let mut rt_guard = self.runtime.lock().await;
+                    match rt_guard.as_mut() {
+                        Some(rt) => {
+                            if matches!(rt.child.try_wait(), Ok(None)) {
+                                Some((rt.controller_port, rt.controller_secret.clone()))
+                            } else {
+                                *rt_guard = None;
+                                self.clear_published_state();
+                                None
+                            }
+                        }
+                        None => None,
+                    }
+                };
+                let controller_alive = match probe_target {
+                    Some((port, secret)) => fetch_controller_version(port, &secret).await.is_ok(),
+                    None => false,
+                };
+                if controller_alive {
+                    warn!(
+                        "Full hot-reload of built-in mihomo after system resume failed ({}); keeping responsive sidecar running",
+                        reload_err
+                    );
+                    return Err(reload_err);
+                }
+                warn!(
+                    "Full hot-reload of built-in mihomo after system resume failed ({}) and controller is unresponsive; restarting sidecar",
+                    reload_err
+                );
+                self.stop_locked().await;
+                self.start_locked(block_ipv6_on_proxy).await?;
+                Ok(true)
+            }
+        }
+    }
+
     fn collect_startup_reserved_ports(&self, cfg: &MihomoConfig) -> HashSet<u16> {
         let mut reserved = self.custom_proxy_loopback_ports();
         if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
@@ -65818,6 +65942,384 @@ rules:
         drop(life);
         mgr.detach_mock_runtime_for_test().await;
         srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recover_after_system_resume_closes_connections_and_hot_reloads_runtime_yaml() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mihomo-resume-ok-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mihomo_dir = dir.join("mihomo");
+        fs::create_dir_all(&mihomo_dir).unwrap();
+        let dummy_bin = mihomo_dir.join("mihomo.exe");
+        fs::write(&dummy_bin, b"dummy").unwrap();
+        let runtime_yaml = mihomo_dir.join("runtime.yaml");
+        fs::write(&runtime_yaml, "mode: rule\nlog-level: info\n").unwrap();
+
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        mgr.set_skip_binary_validation_for_test(true);
+        let profile_id = Uuid::new_v4();
+        {
+            let mut profs = mgr.profiles.write().unwrap();
+            profs.profiles.push(MihomoProfile {
+                id: profile_id,
+                name: "TestProfile".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 0,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            profs.active_profile_id = Some(profile_id);
+        }
+        let profiles_sub = mihomo_dir.join("profiles");
+        fs::create_dir_all(&profiles_sub).unwrap();
+        fs::write(
+            profiles_sub.join(format!("{}.yaml", profile_id)),
+            "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+
+        let ops = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ops_srv = Arc::clone(&ops);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let ops_conn = Arc::clone(&ops_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                ops_conn.lock().unwrap().push(format!("{method} {path}"));
+
+                let resp = if method == "GET" && path == "/proxies" {
+                    let body = r#"{"proxies":{}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        mgr.attach_mock_runtime_for_test(&dummy_bin, mock.port, profile_id)
+            .await;
+        mgr.mark_current_profile_applied_for_test();
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.custom_binary_path = Some(dummy_bin.to_string_lossy().into_owned());
+            cfg.mode = MihomoMode::Global;
+            cfg.log_level = MihomoLogLevel::Debug;
+        }
+        *mgr.last_error.write().unwrap() = Some("stale error".into());
+
+        let recovered = mgr.recover_after_system_resume(true).await.unwrap();
+        assert!(recovered);
+        assert!(mgr.last_error.read().unwrap().is_none());
+        let regenerated = fs::read_to_string(&runtime_yaml).unwrap();
+        assert!(
+            regenerated.contains("mode: global"),
+            "runtime.yaml must reflect live fast-patched mode, got:\n{regenerated}"
+        );
+        assert!(
+            regenerated.contains("log-level: debug"),
+            "runtime.yaml must reflect live fast-patched log-level, got:\n{regenerated}"
+        );
+        let recorded = ops.lock().unwrap().clone();
+        assert_eq!(recorded.first().map(String::as_str), Some("DELETE /connections"));
+        assert!(
+            recorded.iter().any(|op| op == "PUT /configs?force=true"),
+            "expected PUT /configs?force=true in {recorded:?}"
+        );
+        assert_eq!(recorded.last().map(String::as_str), Some("DELETE /connections"));
+
+        mgr.detach_mock_runtime_for_test().await;
+        drop(mock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recover_after_system_resume_keeps_working_sidecar_alive_when_reload_fails_on_config_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mihomo-resume-keepalive-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mihomo_dir = dir.join("mihomo");
+        fs::create_dir_all(&mihomo_dir).unwrap();
+        let dummy_bin = mihomo_dir.join("mihomo.exe");
+        fs::write(&dummy_bin, b"dummy").unwrap();
+
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        mgr.set_skip_binary_validation_for_test(true);
+        let profile_id = Uuid::new_v4();
+        {
+            let mut profs = mgr.profiles.write().unwrap();
+            profs.profiles.push(MihomoProfile {
+                id: profile_id,
+                name: "MissingProfileYaml".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 0,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            profs.active_profile_id = Some(profile_id);
+        }
+        // Deliberately omit profiles/<uuid>.yaml so config generation fails during reload_locked.
+
+        let ops = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ops_srv = Arc::clone(&ops);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let ops_conn = Arc::clone(&ops_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                ops_conn.lock().unwrap().push(format!("{method} {path}"));
+
+                let resp = if method == "GET" && path == "/version" {
+                    let body = r#"{"version":"mock-1.0"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        mgr.attach_mock_runtime_for_test(&dummy_bin, mock.port, profile_id)
+            .await;
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.custom_binary_path = Some(dummy_bin.to_string_lossy().into_owned());
+        }
+
+        let res = mgr.recover_after_system_resume(true).await;
+        assert!(
+            res.is_err(),
+            "missing profile config must surface the reload error instead of killing the healthy sidecar"
+        );
+        assert!(
+            mgr.runtime.lock().await.is_some(),
+            "responsive sidecar runtime must remain alive when reload fails due to config generation error"
+        );
+        let recorded = ops.lock().unwrap().clone();
+        assert!(
+            recorded.iter().any(|op| op == "GET /version"),
+            "expected controller liveness probe GET /version in {recorded:?}"
+        );
+
+        mgr.detach_mock_runtime_for_test().await;
+        drop(mock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recover_after_system_resume_noop_when_disabled_or_core_recovery_pending() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mihomo-resume-noop-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+
+        // Disabled -> Ok(false)
+        assert!(!mgr.recover_after_system_resume(true).await.unwrap());
+
+        // Enabled without custom binary while core recovery is pending -> Ok(false)
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.enabled = true;
+            cfg.custom_binary_path = None;
+        }
+        mgr.set_managed_core_tx_state(ManagedCoreTxState::RecoveryPending);
+        assert!(!mgr.recover_after_system_resume(true).await.unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retry_recover_after_system_resume_does_not_close_connections_when_config_reload_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mihomo-retry-no-drop-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mihomo_dir = dir.join("mihomo");
+        fs::create_dir_all(&mihomo_dir).unwrap();
+        let dummy_bin = mihomo_dir.join("mihomo.exe");
+        fs::write(&dummy_bin, b"dummy").unwrap();
+
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        mgr.set_skip_binary_validation_for_test(true);
+        let profile_id = Uuid::new_v4();
+        {
+            let mut profs = mgr.profiles.write().unwrap();
+            profs.profiles.push(MihomoProfile {
+                id: profile_id,
+                name: "RetryProfile".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 0,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            profs.active_profile_id = Some(profile_id);
+        }
+
+        let ops = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ops_srv = Arc::clone(&ops);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let ops_conn = Arc::clone(&ops_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                ops_conn.lock().unwrap().push(format!("{method} {path}"));
+
+                let resp = if method == "GET" && path == "/version" {
+                    let body = r#"{"version":"mock-1.0"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if method == "GET" && path == "/proxies" {
+                    let body = r#"{"proxies":{}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        mgr.attach_mock_runtime_for_test(&dummy_bin, mock.port, profile_id)
+            .await;
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.custom_binary_path = Some(dummy_bin.to_string_lossy().into_owned());
+        }
+
+        // First recovery closes pre-suspend connections and probes liveness on missing profile.
+        assert!(mgr.recover_after_system_resume(true).await.is_err());
+        assert!(mgr.runtime.lock().await.is_some());
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec!["DELETE /connections".to_string(), "GET /version".to_string()]
+        );
+
+        // Retries must NOT close live connections while config generation keeps failing.
+        ops.lock().unwrap().clear();
+        assert!(mgr.retry_recover_after_system_resume(true).await.is_err());
+        assert!(mgr.retry_recover_after_system_resume(true).await.is_err());
+        assert!(mgr.runtime.lock().await.is_some());
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec!["GET /version".to_string(), "GET /version".to_string()]
+        );
+
+        // Once valid config is restored, retry reloads config first and resets connections after.
+        let profiles_sub = mihomo_dir.join("profiles");
+        fs::create_dir_all(&profiles_sub).unwrap();
+        fs::write(
+            profiles_sub.join(format!("{}.yaml", profile_id)),
+            "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        ops.lock().unwrap().clear();
+        assert!(mgr.retry_recover_after_system_resume(true).await.unwrap());
+        let recorded = ops.lock().unwrap().clone();
+        assert_ne!(
+            recorded.first().map(String::as_str),
+            Some("DELETE /connections")
+        );
+        assert!(recorded.iter().any(|op| op == "PUT /configs?force=true"));
+        assert_eq!(recorded.last().map(String::as_str), Some("DELETE /connections"));
+
+        mgr.detach_mock_runtime_for_test().await;
+        drop(mock);
         let _ = fs::remove_dir_all(&dir);
     }
 }
