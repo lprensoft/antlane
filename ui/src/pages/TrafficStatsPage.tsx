@@ -69,6 +69,7 @@ interface TrafficStatsPageProps {
   locale: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onError: (msg: string | null) => void;
+  onDataReadyChange?: (ready: boolean) => void;
 }
 
 const POLL_INTERVAL_MS = 3000;
@@ -273,6 +274,7 @@ export function TrafficStatsPage({
   locale,
   t,
   onError,
+  onDataReadyChange,
 }: TrafficStatsPageProps) {
   const [sortCol, setSortCol] = useState<SortColumn>("download");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
@@ -377,15 +379,20 @@ export function TrafficStatsPage({
       } finally {
         if (seq === reqSeqRef.current) {
           inFlightRangeKeyRef.current = null;
+          onDataReadyChange?.(true);
         }
       }
     },
-    [bucketWindows, onError, rangeKey, serviceOffline],
+    [bucketWindows, onDataReadyChange, onError, rangeKey, serviceOffline],
   );
 
   useEffect(() => {
     setHoveredIdx(null);
-    if (serviceOffline) return;
+    if (serviceOffline) {
+      onDataReadyChange?.(true);
+      return;
+    }
+    onDataReadyChange?.(false);
     fetchStats(false);
     const id = window.setInterval(() => {
       if (!document.hidden) {

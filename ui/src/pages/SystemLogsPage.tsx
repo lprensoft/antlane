@@ -59,6 +59,8 @@ interface SystemLogsPageProps {
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onOpenSettings: () => void;
   onError: (msg: string | null) => void;
+  onScrollContainerChange?: (el: HTMLElement | null) => void;
+  onDataReadyChange?: (ready: boolean) => void;
 }
 
 function stripAnsi(text: string): string {
@@ -273,6 +275,8 @@ export function SystemLogsPage({
   t,
   onOpenSettings,
   onError,
+  onScrollContainerChange,
+  onDataReadyChange,
 }: SystemLogsPageProps) {
   const [serviceLines, setServiceLines] = useState<string[]>([]);
   const [appLines, setAppLines] = useState<string[]>([]);
@@ -286,6 +290,14 @@ export function SystemLogsPage({
   const [refreshing, setRefreshing] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const setViewportEl = useCallback(
+    (el: HTMLDivElement | null) => {
+      viewportRef.current = el;
+      onScrollContainerChange?.(el);
+    },
+    [onScrollContainerChange],
+  );
+  const prevSubTabRef = useRef<SystemLogsTab>(activeSubTab);
   const copiedTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const requestEpochRef = useRef(0);
@@ -332,20 +344,31 @@ export function SystemLogsPage({
         }
       } finally {
         inFlightRef.current = false;
+        if (
+          mountedRef.current &&
+          epoch === requestEpochRef.current &&
+          (isElevated !== null || serviceActuallyOffline)
+        ) {
+          onDataReadyChange?.(true);
+        }
       }
     },
-    [activeSubTab, onError, serviceOffline],
+    [activeSubTab, isElevated, onDataReadyChange, onError, serviceActuallyOffline, serviceOffline],
   );
 
   useEffect(() => {
     requestEpochRef.current += 1;
-    setAtTop(true);
     setExportNotice(null);
-    if (viewportRef.current) {
-      viewportRef.current.scrollTop = 0;
+    onDataReadyChange?.(false);
+    if (prevSubTabRef.current !== activeSubTab) {
+      prevSubTabRef.current = activeSubTab;
+      setAtTop(true);
+      if (viewportRef.current) {
+        viewportRef.current.scrollTop = 0;
+      }
     }
     void fetchLogs(true);
-  }, [fetchLogs]);
+  }, [activeSubTab, fetchLogs, onDataReadyChange]);
 
   useEffect(() => {
     if (!liveUpdates) return;
@@ -740,7 +763,7 @@ export function SystemLogsPage({
       <div className="syslog-card">
         <div
           className="syslog-viewport"
-          ref={viewportRef}
+          ref={setViewportEl}
           onScroll={handleScrollViewport}
           role="log"
           aria-live="polite"
