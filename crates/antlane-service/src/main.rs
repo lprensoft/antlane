@@ -9,6 +9,10 @@ use antlane_common::{
     BackupUiPrefs, IpcRequest, IpcResponse, CONTROL_PIPE_NAME, STATUS_PIPE_NAME, USER_PIPE_NAME,
 };
 use antlane_core::automation::{wait_debounced_wlan_batch, WLAN_EVENT_DEBOUNCE};
+use antlane_core::power_watcher::{
+    run_power_resume_worker_loop, PowerWatcher, SystemPowerEvent, POWER_RESUME_COOLDOWN,
+    POWER_RESUME_DEBOUNCE,
+};
 use antlane_core::wfp::{WfpCleanupReport, WfpManager};
 use antlane_core::wifi_watcher::WifiWatcher;
 use antlane_core::AntlaneEngine;
@@ -29,8 +33,9 @@ use std::time::Duration;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use windows_service::service::{
-    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceDependency, ServiceErrorControl,
-    ServiceExitCode, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+    PowerEventParam, ServiceAccess, ServiceControl, ServiceControlAccept, ServiceDependency,
+    ServiceErrorControl, ServiceExitCode, ServiceInfo, ServiceStartType, ServiceState,
+    ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
@@ -939,6 +944,67 @@ fn spawn_automation_worker(
     })
 }
 
+fn service_controls_accepted() -> ServiceControlAccept {
+    ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN | ServiceControlAccept::POWER_EVENT
+}
+
+fn map_service_power_event(param: &PowerEventParam) -> Option<SystemPowerEvent> {
+    match param {
+        PowerEventParam::Suspend => Some(SystemPowerEvent::Suspend),
+        PowerEventParam::ResumeAutomatic
+        | PowerEventParam::ResumeSuspend
+        | PowerEventParam::ResumeCritical => Some(SystemPowerEvent::Resume),
+        _ => None,
+    }
+}
+
+fn spawn_power_resume_worker(
+    engine: std::sync::Arc<AntlaneEngine>,
+    power_tx: tokio::sync::mpsc::Sender<SystemPowerEvent>,
+    power_rx: tokio::sync::mpsc::Receiver<SystemPowerEvent>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let watcher = match PowerWatcher::start_into(power_tx) {
+            Ok(w) => {
+                info!("Registered Windows suspend/resume power notification watcher");
+                Some(w)
+            }
+            Err(e) => {
+                warn!(
+                    "Windows suspend/resume power watcher unavailable (relying on SCM power events if running as service): {}",
+                    e
+                );
+                None
+            }
+        };
+        run_power_resume_worker_loop(
+            power_rx,
+            || {
+                let eng = std::sync::Arc::clone(&engine);
+                async move {
+                    eng.handle_system_resume().await;
+                }
+            },
+            shutdown_rx,
+            POWER_RESUME_DEBOUNCE,
+            POWER_RESUME_COOLDOWN,
+        )
+        .await;
+        drop(watcher);
+    })
+}
+
+async fn stop_power_resume_worker(power_task: tokio::task::JoinHandle<()>) {
+    let abort_handle = power_task.abort_handle();
+    if tokio::time::timeout(Duration::from_millis(500), power_task)
+        .await
+        .is_err()
+    {
+        abort_handle.abort();
+    }
+}
+
 fn run_daemon_blocking() -> Result<()> {
     let _instance_guard = single_instance::ServiceInstanceGuard::try_acquire()?;
     let rt = tokio::runtime::Runtime::new()?;
@@ -966,6 +1032,9 @@ fn run_daemon_blocking() -> Result<()> {
             automation: automation.clone(),
         });
         let automation_task = spawn_automation_worker(automation, shutdown_rx.clone());
+        let (power_tx, power_rx) = tokio::sync::mpsc::channel::<SystemPowerEvent>(32);
+        let power_task =
+            spawn_power_resume_worker(engine.clone(), power_tx, power_rx, shutdown_rx.clone());
         let ipc_shutdown = shutdown_rx.clone();
         let ipc_err_tx = shutdown_tx.clone();
         let ipc_task = tokio::spawn(async move {
@@ -1023,6 +1092,7 @@ fn run_daemon_blocking() -> Result<()> {
         info!("Shutting down Antlane daemon...");
         let _ = shutdown_tx.send(true);
         automation_task.abort();
+        stop_power_resume_worker(power_task).await;
         engine.shutdown().await;
         ipc_task.abort();
         status_ipc_task.abort();
@@ -1040,11 +1110,19 @@ fn windows_service_main(_arguments: Vec<OsString>) {
 fn run_windows_service() -> Result<()> {
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let ipc_shutdown_tx = shutdown_tx.clone();
+    let (power_tx, power_rx) = tokio::sync::mpsc::channel::<SystemPowerEvent>(32);
+    let scm_power_tx = power_tx.clone();
 
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
         match control_event {
             ServiceControl::Stop | ServiceControl::Shutdown => {
                 let _ = shutdown_tx.send(true);
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::PowerEvent(param) => {
+                if let Some(ev) = map_service_power_event(&param) {
+                    let _ = scm_power_tx.try_send(ev);
+                }
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -1105,6 +1183,8 @@ fn run_windows_service() -> Result<()> {
             automation: automation.clone(),
         });
         let automation_task = spawn_automation_worker(automation, shutdown_rx.clone());
+        let power_task =
+            spawn_power_resume_worker(engine.clone(), power_tx, power_rx, shutdown_rx.clone());
         let ipc_shutdown = shutdown_rx.clone();
         let ipc_err_tx = ipc_shutdown_tx.clone();
         let ipc_task = tokio::spawn(async move {
@@ -1157,7 +1237,7 @@ fn run_windows_service() -> Result<()> {
         status_handle.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: ServiceState::Running,
-            controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+            controls_accepted: service_controls_accepted(),
             exit_code: ServiceExitCode::Win32(0),
             checkpoint: 0,
             wait_hint: Duration::from_secs(0),
@@ -1184,6 +1264,7 @@ fn run_windows_service() -> Result<()> {
         })?;
 
         automation_task.abort();
+        stop_power_resume_worker(power_task).await;
         engine.shutdown().await;
         ipc_task.abort();
         status_ipc_task.abort();
@@ -3068,5 +3149,37 @@ mod tests {
             .await
             .expect("shutdown must interrupt backoff sleep promptly")
             .unwrap();
+    }
+
+    #[test]
+    fn service_controls_accepted_includes_power_event() {
+        let accepted = service_controls_accepted();
+        assert!(accepted.contains(ServiceControlAccept::STOP));
+        assert!(accepted.contains(ServiceControlAccept::SHUTDOWN));
+        assert!(accepted.contains(ServiceControlAccept::POWER_EVENT));
+    }
+
+    #[test]
+    fn map_service_power_event_maps_suspend_and_resume_variants() {
+        assert_eq!(
+            map_service_power_event(&PowerEventParam::Suspend),
+            Some(SystemPowerEvent::Suspend)
+        );
+        assert_eq!(
+            map_service_power_event(&PowerEventParam::ResumeAutomatic),
+            Some(SystemPowerEvent::Resume)
+        );
+        assert_eq!(
+            map_service_power_event(&PowerEventParam::ResumeSuspend),
+            Some(SystemPowerEvent::Resume)
+        );
+        assert_eq!(
+            map_service_power_event(&PowerEventParam::ResumeCritical),
+            Some(SystemPowerEvent::Resume)
+        );
+        assert_eq!(
+            map_service_power_event(&PowerEventParam::PowerStatusChange),
+            None
+        );
     }
 }

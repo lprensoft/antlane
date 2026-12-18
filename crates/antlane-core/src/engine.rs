@@ -3,8 +3,9 @@ use crate::interceptor::{
     WinDivertInterceptor, WslState, DEFAULT_RELAY_PORT,
 };
 use crate::mihomo::{
-    capture_mihomo_pre_import_disk_snapshot, fetch_controller_connections, is_direct_like_outbound,
-    is_loopback_host_str, is_valid_rule_target_input, resolve_system_updater_fallback_proxy_id,
+    capture_mihomo_pre_import_disk_snapshot, close_all_controller_connections,
+    fetch_controller_connections, is_direct_like_outbound, is_loopback_host_str,
+    is_valid_rule_target_input, resolve_system_updater_fallback_proxy_id,
     restore_mihomo_pre_import_disk_snapshot, KillSwitchRulePolicy, MihomoBackupRestoreError,
     MihomoConnectionsSnapshot, MihomoManager, MihomoPreImportDiskSnapshot,
     PresetMihomoSwitchOutcome, PresetMihomoSwitchPlan, PresetRuntimeSwitchError,
@@ -84,6 +85,9 @@ pub use antlane_common::PASSWORD_MASK;
 
 const MAX_ACTIVE_RUN_SESSIONS: usize = 64;
 const MAX_RUN_SESSIONS_PER_USER: usize = 32;
+const RESUME_GATEWAY_WAIT_MAX: Duration = Duration::from_secs(8);
+const RESUME_GATEWAY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const RESUME_GATEWAY_SETTLE_DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSessionRegistration {
@@ -338,6 +342,8 @@ pub struct AntlaneEngine {
     github_bridges: AsyncMutex<HashMap<Uuid, CachedGitHubBridge>>,
     rule_mutation_lock: AsyncMutex<()>,
     wsl_runtime_lock: AsyncMutex<()>,
+    resume_recovery_lock: AsyncMutex<()>,
+    resume_pending_network_recovery: AtomicBool,
     shutting_down: AtomicBool,
     mihomo_policy_resync: Mutex<MihomoPolicyResyncState>,
     mihomo_core_update_progress: Arc<RwLock<MihomoCoreUpdateProgress>>,
@@ -1118,6 +1124,8 @@ impl AntlaneEngine {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            resume_recovery_lock: AsyncMutex::new(()),
+            resume_pending_network_recovery: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -1271,6 +1279,8 @@ impl AntlaneEngine {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            resume_recovery_lock: AsyncMutex::new(()),
+            resume_pending_network_recovery: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -1342,6 +1352,10 @@ impl AntlaneEngine {
                 // Leave baseline unset until the first successful WFP sync verification after startup.
                 None
             };
+            let mut last_non_empty_gateways: Option<Vec<std::net::Ipv4Addr>> = eng2
+                .state
+                .current_default_gateways_opt()
+                .filter(|g| !g.is_empty());
             loop {
                 ticker.tick().await;
                 eng2.check_all_proxies_and_sync_wfp().await;
@@ -1354,8 +1368,25 @@ impl AntlaneEngine {
                     Ok(Err(code)) => Err(format!("Win32 error {code}")),
                     Err(e) => Err(e.to_string()),
                 };
+                let non_empty_gws = poll_res.as_ref().ok().filter(|g| !g.is_empty()).cloned();
                 eng2.apply_default_gateway_poll_result(poll_res, || eng2.sync_wfp_state())
                     .await;
+                if let Some(gws) = non_empty_gws {
+                    let deferred_resume = eng2
+                        .resume_pending_network_recovery
+                        .swap(false, Ordering::AcqRel);
+                    let switched_network = last_non_empty_gateways
+                        .as_ref()
+                        .is_some_and(|prev| prev != &gws);
+                    last_non_empty_gateways = Some(gws);
+                    if deferred_resume || switched_network {
+                        info!(
+                            "Network online/gateway changed (deferred_resume={}, switched_network={}); refreshing mihomo DNS and connection pools",
+                            deferred_resume, switched_network
+                        );
+                        eng2.complete_deferred_network_recovery().await;
+                    }
+                }
                 pkg_check_ticks = pkg_check_ticks.wrapping_add(1);
                 if pkg_check_ticks % 6 == 0 {
                     let pkg_rules = collect_protected_package_family_rules(
@@ -1781,6 +1812,189 @@ impl AntlaneEngine {
             self.state.clear_caches();
             let _ = self.sync_wfp_state().await;
         }
+    }
+
+    fn should_skip_system_resume(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+            || self.emergency_unlock_in_progress.load(Ordering::Acquire)
+            || self.config_error.read().unwrap().is_some()
+    }
+
+    /// Recovers DNS, proxy connection pools, and stale NAT/relay caches after system sleep/hibernate resume.
+    pub async fn handle_system_resume(&self) {
+        self.handle_system_resume_with(
+            || async {
+                match tokio::task::spawn_blocking(crate::gateway::try_detect_default_ipv4_gateways)
+                    .await
+                {
+                    Ok(Ok(gws)) => Ok(gws),
+                    Ok(Err(code)) => Err(format!("Win32 error {code}")),
+                    Err(e) => Err(e.to_string()),
+                }
+            },
+            flush_windows_dns_cache,
+            |port, secret| async move { close_all_controller_connections(port, &secret).await },
+            |block_ipv6| self.mihomo.recover_after_system_resume(block_ipv6),
+            RESUME_GATEWAY_WAIT_MAX,
+            RESUME_GATEWAY_POLL_INTERVAL,
+            RESUME_GATEWAY_SETTLE_DELAY,
+        )
+        .await;
+    }
+
+    pub(crate) async fn complete_deferred_network_recovery(&self) {
+        if self.should_skip_system_resume() {
+            return;
+        }
+        let _guard = self.resume_recovery_lock.lock().await;
+        if self.should_skip_system_resume() {
+            return;
+        }
+        self.finish_system_resume_mihomo_reset(
+            &mut flush_windows_dns_cache,
+            &mut |block_ipv6| self.mihomo.recover_after_system_resume(block_ipv6),
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_system_resume_with<
+        FDetect,
+        FDetectFut,
+        FFlush,
+        FCloseConns,
+        FCloseConnsFut,
+        FRecover,
+        FRecoverFut,
+    >(
+        &self,
+        mut detect_gateways: FDetect,
+        mut flush_dns: FFlush,
+        mut close_conns: FCloseConns,
+        mut recover_mihomo: FRecover,
+        wait_max: Duration,
+        poll_interval: Duration,
+        settle_delay: Duration,
+    ) where
+        FDetect: FnMut() -> FDetectFut,
+        FDetectFut: std::future::Future<Output = std::result::Result<Vec<std::net::Ipv4Addr>, String>>,
+        FFlush: FnMut() -> Result<()>,
+        FCloseConns: FnMut(u16, String) -> FCloseConnsFut,
+        FCloseConnsFut: std::future::Future<Output = Result<()>>,
+        FRecover: FnMut(bool) -> FRecoverFut,
+        FRecoverFut: std::future::Future<Output = Result<bool>>,
+    {
+        if self.should_skip_system_resume() {
+            return;
+        }
+        let _guard = self.resume_recovery_lock.lock().await;
+        if self.should_skip_system_resume() {
+            return;
+        }
+
+        info!(
+            "Handling system resume: purging stale runtime state and refreshing DNS/proxy pools"
+        );
+
+        // Phase 1: Immediate purge of stale pre-suspend state without waiting for NIC/DHCP readiness.
+        self.state.clear_caches();
+        self.state.wsl.udp_relays.clear();
+        if let Err(e) = flush_dns() {
+            warn!("DNS cache flush on system resume failed: {}", e);
+        }
+        if let Some((port, secret)) = self.mihomo.runtime_controller() {
+            if let Err(e) = close_conns(port, secret).await {
+                tracing::debug!(
+                    "Initial mihomo connection close on system resume failed: {}",
+                    e
+                );
+            }
+        }
+
+        // Phase 2: Bounded wait for IPv4 default gateway readiness so Mihomo resets onto a live interface.
+        let wait_deadline = tokio::time::Instant::now() + wait_max;
+        let mut last_poll_res = detect_gateways().await;
+        while !matches!(last_poll_res, Ok(ref gws) if !gws.is_empty()) {
+            if self.should_skip_system_resume() {
+                return;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= wait_deadline {
+                break;
+            }
+            let step = poll_interval.min(wait_deadline.saturating_duration_since(now));
+            if !step.is_zero() {
+                tokio::time::sleep(step).await;
+            }
+            if self.should_skip_system_resume() {
+                return;
+            }
+            last_poll_res = detect_gateways().await;
+        }
+
+        if matches!(last_poll_res, Ok(ref gws) if !gws.is_empty()) {
+            if !settle_delay.is_zero() {
+                tokio::time::sleep(settle_delay).await;
+            }
+            if self.should_skip_system_resume() {
+                return;
+            }
+            let settled_res = detect_gateways().await;
+            if matches!(settled_res, Ok(ref gws) if !gws.is_empty()) {
+                last_poll_res = settled_res;
+            }
+            self.resume_pending_network_recovery
+                .store(false, Ordering::Release);
+        } else {
+            self.resume_pending_network_recovery
+                .store(true, Ordering::Release);
+            info!(
+                "No IPv4 default gateway ready within resume wait window; deferring follow-up recovery until network comes online"
+            );
+        }
+
+        self.apply_default_gateway_poll_result(last_poll_res, || self.sync_wfp_state())
+            .await;
+
+        if self.should_skip_system_resume() {
+            return;
+        }
+
+        // Phase 3: Reset Mihomo DNS/proxy connection pools and reconcile engine runtime state.
+        self.finish_system_resume_mihomo_reset(&mut flush_dns, &mut recover_mihomo)
+            .await;
+    }
+
+    async fn finish_system_resume_mihomo_reset<FFlush, FRecover, FRecoverFut>(
+        &self,
+        flush_dns: &mut FFlush,
+        recover_mihomo: &mut FRecover,
+    ) where
+        FFlush: FnMut() -> Result<()>,
+        FRecover: FnMut(bool) -> FRecoverFut,
+        FRecoverFut: std::future::Future<Output = Result<bool>>,
+    {
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        match recover_mihomo(block_ipv6).await {
+            Ok(true) => {
+                self.sync_mihomo_runtime_to_state().await;
+                let _ = self.reconcile_pending_preset_selections_inner().await;
+                self.refresh_wsl_after_mihomo_change().await;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                warn!("Mihomo recovery after system resume failed: {}", e);
+            }
+        }
+        self.state.clear_caches();
+        self.state.wsl.udp_relays.clear();
+        if let Err(e) = flush_dns() {
+            warn!(
+                "Post-recovery DNS cache flush on system resume failed: {}",
+                e
+            );
+        }
+        self.check_all_proxies_and_sync_wfp().await;
     }
 
     fn ensure_config_writable(&self) -> Result<()> {
@@ -11921,6 +12135,8 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            resume_recovery_lock: AsyncMutex::new(()),
+            resume_pending_network_recovery: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -13390,6 +13606,8 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            resume_recovery_lock: AsyncMutex::new(()),
+            resume_pending_network_recovery: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -13684,6 +13902,8 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            resume_recovery_lock: AsyncMutex::new(()),
+            resume_pending_network_recovery: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -13925,6 +14145,8 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            resume_recovery_lock: AsyncMutex::new(()),
+            resume_pending_network_recovery: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -14054,6 +14276,8 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            resume_recovery_lock: AsyncMutex::new(()),
+            resume_pending_network_recovery: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -14202,6 +14426,8 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            resume_recovery_lock: AsyncMutex::new(()),
+            resume_pending_network_recovery: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -14447,6 +14673,8 @@ mod tests {
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            resume_recovery_lock: AsyncMutex::new(()),
+            resume_pending_network_recovery: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -14703,6 +14931,8 @@ rules:
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            resume_recovery_lock: AsyncMutex::new(()),
+            resume_pending_network_recovery: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -14837,6 +15067,8 @@ rules:
             github_bridges: AsyncMutex::new(HashMap::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            resume_recovery_lock: AsyncMutex::new(()),
+            resume_pending_network_recovery: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -15074,6 +15306,8 @@ rules:
             seen_mixed_event_ids: Mutex::new(HashSet::new()),
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
+            resume_recovery_lock: AsyncMutex::new(()),
+            resume_pending_network_recovery: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -24318,6 +24552,182 @@ rules:
         done.store(true, Ordering::Relaxed);
         let count = poller.await.unwrap();
         assert!(count >= 20);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handle_system_resume_purges_caches_waits_for_gateway_and_recovers_mihomo() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-resume-ok-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let bypass_key = (
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 10)),
+            50000,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+            443,
+        );
+        engine
+            .state
+            .tcp_bypass
+            .insert(bypass_key, std::time::Instant::now());
+        engine.state.dns_inflight.insert(
+            1,
+            crate::interceptor::DnsInflightEntry {
+                orig_tx_id: 100,
+                expected_dns_port: 19053,
+                client_ip: std::net::Ipv4Addr::new(192, 168, 1, 10),
+                client_port: 50001,
+                orig_dns_ip: std::net::Ipv4Addr::new(8, 8, 8, 8),
+                orig_dns_port: 53,
+                if_idx: 1,
+                sub_if_idx: 0,
+                reply_outbound: false,
+                created_at: std::time::Instant::now(),
+            },
+        );
+        *engine.state.default_gateways.write().unwrap() = Some(Vec::new());
+
+        let gw = std::net::Ipv4Addr::new(192, 168, 50, 1);
+        let detect_calls = Arc::new(AtomicU32::new(0));
+        let flush_calls = Arc::new(AtomicU32::new(0));
+        let recover_calls = Arc::new(AtomicU32::new(0));
+
+        let dc = Arc::clone(&detect_calls);
+        let fc = Arc::clone(&flush_calls);
+        let rc = Arc::clone(&recover_calls);
+        engine
+            .handle_system_resume_with(
+                move || {
+                    let c = dc.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if c == 0 {
+                            Ok(Vec::new())
+                        } else {
+                            Ok(vec![gw])
+                        }
+                    }
+                },
+                move || {
+                    fc.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                |_port, _secret| async { Ok(()) },
+                move |_block_ipv6| {
+                    rc.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(true) }
+                },
+                Duration::from_millis(500),
+                Duration::from_millis(20),
+                Duration::from_millis(10),
+            )
+            .await;
+
+        assert!(detect_calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(flush_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(recover_calls.load(Ordering::SeqCst), 1);
+        assert!(engine.state.tcp_bypass.is_empty());
+        assert!(engine.state.dns_inflight.is_empty());
+        assert!(!engine
+            .resume_pending_network_recovery
+            .load(Ordering::Acquire));
+        assert_eq!(engine.state.current_default_gateways_opt(), Some(vec![gw]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handle_system_resume_marks_pending_recovery_when_gateway_stays_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-resume-defer-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let recover_calls = Arc::new(AtomicU32::new(0));
+        let rc = Arc::clone(&recover_calls);
+        engine
+            .handle_system_resume_with(
+                || async { Ok(Vec::new()) },
+                || Ok(()),
+                |_port, _secret| async { Ok(()) },
+                move |_block_ipv6| {
+                    rc.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(false) }
+                },
+                Duration::from_millis(60),
+                Duration::from_millis(20),
+                Duration::ZERO,
+            )
+            .await;
+
+        assert!(engine
+            .resume_pending_network_recovery
+            .load(Ordering::Acquire));
+        assert_eq!(recover_calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handle_system_resume_skips_when_shutting_down_or_config_error_or_emergency_unlock() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-resume-skip-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let calls = Arc::new(AtomicU32::new(0));
+        async fn run_once(eng: &AntlaneEngine, calls: &Arc<AtomicU32>) {
+            let c1 = Arc::clone(calls);
+            let c2 = Arc::clone(calls);
+            let c3 = Arc::clone(calls);
+            eng.handle_system_resume_with(
+                move || {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(Vec::new()) }
+                },
+                move || {
+                    c2.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                |_port, _secret| async { Ok(()) },
+                move |_block_ipv6| {
+                    c3.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(false) }
+                },
+                Duration::from_millis(20),
+                Duration::from_millis(10),
+                Duration::ZERO,
+            )
+            .await;
+        }
+
+        engine.shutting_down.store(true, Ordering::Release);
+        run_once(&engine, &calls).await;
+        engine.shutting_down.store(false, Ordering::Release);
+
+        engine
+            .emergency_unlock_in_progress
+            .store(true, Ordering::Release);
+        run_once(&engine, &calls).await;
+        engine
+            .emergency_unlock_in_progress
+            .store(false, Ordering::Release);
+
+        *engine.config_error.write().unwrap() = Some("config failed".into());
+        run_once(&engine, &calls).await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
