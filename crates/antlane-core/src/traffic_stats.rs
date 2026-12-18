@@ -245,6 +245,7 @@ pub struct TrafficStatsCollector {
     storage_path: Option<PathBuf>,
     buckets: Mutex<BTreeMap<i64, HourBucket>>,
     active_flows: DashMap<(FlowProto, u16), Arc<ActiveRelayFlow>>,
+    live_flows: DashMap<u64, Arc<str>>,
     active_mixed_conns: Mutex<HashMap<String, MixedConnTracker>>,
     active_udp_conns: Mutex<HashMap<String, MixedConnTracker>>,
     routing_context: RwLock<RoutingContext>,
@@ -260,6 +261,7 @@ impl TrafficStatsCollector {
             storage_path: None,
             buckets: Mutex::new(BTreeMap::new()),
             active_flows: DashMap::new(),
+            live_flows: DashMap::new(),
             active_mixed_conns: Mutex::new(HashMap::new()),
             active_udp_conns: Mutex::new(HashMap::new()),
             routing_context: RwLock::new(RoutingContext::default()),
@@ -319,6 +321,7 @@ impl TrafficStatsCollector {
             storage_path: Some(path),
             buckets: Mutex::new(map),
             active_flows: DashMap::new(),
+            live_flows: DashMap::new(),
             active_mixed_conns: Mutex::new(HashMap::new()),
             active_udp_conns: Mutex::new(HashMap::new()),
             routing_context: RwLock::new(RoutingContext::default()),
@@ -400,6 +403,8 @@ impl TrafficStatsCollector {
             outbound: RwLock::new(None),
             commit_lock: Mutex::new(()),
         });
+        self.live_flows
+            .insert(flow_id, Arc::from(flow.app_key.as_str()));
         if let Some(port) = local_port.filter(|&p| p > 0) {
             self.active_flows.insert((proto, port), Arc::clone(&flow));
         }
@@ -419,6 +424,28 @@ impl TrafficStatsCollector {
 
     pub fn has_active_mixed_conns(&self) -> bool {
         !self.active_mixed_conns.lock().unwrap().is_empty()
+    }
+
+    /// Returns `(active_connections, active_apps)`:
+    /// - `active_connections`: live transparent-proxy flows (TCP/UDP, Windows + WSL) + live mixed-port connections.
+    /// - `active_apps`: distinct non-empty `app_key`s among live transparent-proxy flows (excludes mixed-port).
+    pub fn live_counts(&self) -> (usize, usize) {
+        let mut active_relay_conns = 0usize;
+        let mut apps: HashSet<Arc<str>> = HashSet::new();
+        for entry in self.live_flows.iter() {
+            active_relay_conns += 1;
+            let app_key = entry.value();
+            if !app_key.is_empty() {
+                apps.insert(Arc::clone(app_key));
+            }
+        }
+        let active_mixed = self.active_mixed_conns.lock().unwrap().len();
+        (active_relay_conns + active_mixed, apps.len())
+    }
+
+    pub fn clear_mihomo_tracked_conns(&self) {
+        self.active_mixed_conns.lock().unwrap().clear();
+        self.active_udp_conns.lock().unwrap().clear();
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -685,6 +712,7 @@ impl TrafficStatsCollector {
         hour_epoch: i64,
     ) {
         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
+        self.live_flows.remove(&flow_id);
         if let Some(port) = local_port.filter(|&p| p > 0) {
             self.active_flows
                 .remove_if(&(proto, port), |_, existing| existing.flow_id == flow_id);
@@ -2746,5 +2774,92 @@ mod tests {
         assert!(!json.contains("default-app.exe"));
         assert!(!json.contains("explicit.exe"));
         assert!(!json.contains("alice"));
+    }
+
+    #[test]
+    fn live_counts_deduplicate_apps_include_portless_flows_and_exclude_mixed_from_apps() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        assert_eq!(collector.live_counts(), (0, 0));
+
+        // Multiple concurrent TCP + UDP flows from the same app count as 2 connections, 1 app.
+        let chrome_tcp = collector.register_flow(
+            FlowProto::Tcp,
+            Some(50001),
+            "r1".to_string(),
+            "Browser".to_string(),
+            r"c:\program files\google\chrome.exe".to_string(),
+            "chrome.exe".to_string(),
+            r"C:\Program Files\Google\Chrome.exe".to_string(),
+            None,
+            false,
+        );
+        let chrome_udp = collector.register_flow(
+            FlowProto::Udp,
+            Some(50002),
+            "r1".to_string(),
+            "Browser".to_string(),
+            r"c:\program files\google\chrome.exe".to_string(),
+            "chrome.exe".to_string(),
+            r"C:\Program Files\Google\Chrome.exe".to_string(),
+            None,
+            false,
+        );
+        assert_eq!(collector.live_counts(), (2, 1));
+
+        // Portless flow (e.g. WSL UDP) counts in both connections and distinct apps.
+        let wsl_udp = collector.register_flow(
+            FlowProto::Udp,
+            None,
+            TRAFFIC_WSL_PROXY_KEY.to_string(),
+            TRAFFIC_WSL_PROXY_KEY.to_string(),
+            TRAFFIC_WSL_PROXY_KEY.to_string(),
+            "WSL 2".to_string(),
+            String::new(),
+            None,
+            false,
+        );
+        assert_eq!(collector.live_counts(), (3, 2));
+
+        // Empty app_key increments connections without inflating apps.
+        let anon_tcp = collector.register_flow(
+            FlowProto::Tcp,
+            Some(50003),
+            "r2".to_string(),
+            "Anon".to_string(),
+            String::new(),
+            "unknown".to_string(),
+            String::new(),
+            None,
+            false,
+        );
+        assert_eq!(collector.live_counts(), (4, 2));
+
+        // Mixed-port connections increment active_connections but NOT active_apps (Option A).
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "m1",
+                "tcp",
+                61001,
+                MIXED_PORT_LISTENER_NAME,
+                vec!["US-01", "Proxy"],
+                64,
+                128,
+            )],
+        };
+        collector.reconcile_at_hour(&snap, &[], current_utc_hour_epoch());
+        assert_eq!(collector.live_counts(), (5, 2));
+
+        // Clearing tracked mihomo connections drops the mixed-port connection immediately.
+        collector.clear_mihomo_tracked_conns();
+        assert_eq!(collector.live_counts(), (4, 2));
+
+        drop(anon_tcp);
+        assert_eq!(collector.live_counts(), (3, 2));
+        drop(wsl_udp);
+        assert_eq!(collector.live_counts(), (2, 1));
+        drop(chrome_udp);
+        assert_eq!(collector.live_counts(), (1, 1));
+        drop(chrome_tcp);
+        assert_eq!(collector.live_counts(), (0, 0));
     }
 }

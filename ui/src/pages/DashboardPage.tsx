@@ -37,8 +37,8 @@ import {
   ShieldIcon,
   SlidersIcon,
   StopIcon,
-  WifiIcon,
   XIcon,
+  ZapIcon,
 } from "../components/Icons";
 import {
   Badge,
@@ -566,8 +566,14 @@ export function DashboardPage({
     (status?.config.rules.length
       ? status.config.rules.filter((r) => r.enabled).length
       : rulesCount);
-  const totalProxiedCount =
-    status?.diagnostics?.total_proxied ?? status?.total_proxied ?? null;
+  const activeConnectionsCount =
+    !serviceOffline && typeof status?.active_connections === "number"
+      ? status.active_connections
+      : null;
+  const activeAppsCount =
+    !serviceOffline && typeof status?.active_apps === "number"
+      ? status.active_apps
+      : null;
   const externalProxyCount = status?.config.proxies.length ?? 0;
   const hasDefaultCustomProxy = Boolean(
     !mihomoCfg?.enabled &&
@@ -824,7 +830,7 @@ export function DashboardPage({
           <div className="dash-card-head">
             <div className="dash-card-title-wrap">
               <span className="dash-tile-icon is-teal">
-                <WifiIcon width={15} height={15} />
+                <ZapIcon width={15} height={15} />
               </span>
               <span className="dash-card-title">{t("dash.automationCardTitle")}</span>
             </div>
@@ -1190,15 +1196,13 @@ export function DashboardPage({
             <div className="dash-live-subtile">
               <div className="dash-live-sublabel">{t("dash.liveConnections")}</div>
               <div className="dash-live-num is-blue mono">
-                {totalProxiedCount !== null ? totalProxiedCount : "-"}
+                {activeConnectionsCount !== null ? activeConnectionsCount : "-"}
               </div>
             </div>
             <div className="dash-live-subtile">
               <div className="dash-live-sublabel">{t("dash.liveApps")}</div>
               <div className="dash-live-num is-purple mono">
-                {!serviceOffline && status && (status.diagnostics || status.user_scoped)
-                  ? status.active_tracked_pids
-                  : "-"}
+                {activeAppsCount !== null ? activeAppsCount : "-"}
               </div>
             </div>
           </div>

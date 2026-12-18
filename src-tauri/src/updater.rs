@@ -2065,6 +2065,8 @@ mod tests {
             wfp_filters: vec![],
             upstream_health: HashMap::new(),
             active_tracked_pids: 0,
+            active_connections: None,
+            active_apps: None,
             rules_count: None,
             enabled_rules_count: None,
             kill_switch_rules_count: None,

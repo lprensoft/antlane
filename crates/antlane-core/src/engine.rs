@@ -1580,6 +1580,8 @@ impl AntlaneEngine {
                             }
                         }
                     }
+                } else {
+                    eng5.traffic_stats.clear_mihomo_tracked_conns();
                 }
 
                 if ticks % 30 == 0 && eng5.traffic_stats.is_dirty() {
@@ -2166,6 +2168,7 @@ impl AntlaneEngine {
         let total_proxied = self.state.counters.total_proxied.load(Ordering::Relaxed);
         let total_blocked = self.state.counters.total_blocked.load(Ordering::Relaxed);
         let active_tracked_pids = self.state.process_tree.tracked_count();
+        let (active_connections, active_apps) = self.traffic_stats.live_counts();
         let privileged_proxy_ids = self
             .collect_effective_privileged_proxy_ids(&redacted_cfg)
             .into_iter()
@@ -2186,6 +2189,8 @@ impl AntlaneEngine {
             wfp_filters,
             upstream_health: health,
             active_tracked_pids,
+            active_connections: Some(active_connections),
+            active_apps: Some(active_apps),
             rules_count,
             enabled_rules_count,
             kill_switch_rules_count,
@@ -2327,6 +2332,7 @@ impl AntlaneEngine {
         let config_error = self.config_error.read().unwrap().clone();
         let has_wfp_error = self.wfp_error.read().unwrap().is_some();
         let wsl_status = self.state.wsl.status.read().unwrap().clone();
+        let (active_connections, active_apps) = self.traffic_stats.live_counts();
 
         UserEngineStatus {
             service_running: true,
@@ -2343,6 +2349,8 @@ impl AntlaneEngine {
             enabled_rules_count,
             kill_switch_rules_count,
             active_tracked_pids: self.state.process_tree.tracked_count(),
+            active_connections,
+            active_apps,
             total_connections: self.state.counters.total_connections.load(Ordering::Relaxed),
             total_proxied: self.state.counters.total_proxied.load(Ordering::Relaxed),
             total_blocked: self.state.counters.total_blocked.load(Ordering::Relaxed),
@@ -14474,6 +14482,8 @@ mod tests {
             user_status.active_tracked_pids,
             engine.state.process_tree.tracked_count()
         );
+        assert_eq!(user_status.active_connections, 0);
+        assert_eq!(user_status.active_apps, 0);
         assert_eq!(user_status.total_connections, 0);
         assert_eq!(user_status.total_proxied, 0);
         assert_eq!(user_status.total_blocked, 0);
@@ -14492,6 +14502,8 @@ mod tests {
 
         // Mapping into EngineStatus preserves safe masked placeholders, aggregate counters & privileged bounds
         let mapped = EngineStatus::from_user_status(user_status);
+        assert_eq!(mapped.active_connections, Some(0));
+        assert_eq!(mapped.active_apps, Some(0));
         assert!(mapped.user_scoped);
         assert_eq!(mapped.rules_count, Some(1));
         assert_eq!(mapped.enabled_rules_count, Some(1));

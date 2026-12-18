@@ -98,6 +98,8 @@ function makeStatus(overrides = {}) {
     wfp_error: null,
     upstream_health: {},
     active_tracked_pids: 3,
+    active_connections: 6,
+    active_apps: 2,
     rules_count: 5,
     enabled_rules_count: 5,
     total_connections: 100,
@@ -436,6 +438,9 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(autoBtnMatch);
     assert.ok(!autoBtnMatch[0].includes("nav-count"));
     assert.ok(!autoBtnMatch[0].includes("nav-update-dot"));
+    // Automation nav uses ZapIcon rather than WifiIcon
+    assert.ok(autoBtnMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
+    assert.ok(!autoBtnMatch[0].includes("M5 12.55a11 11 0 0 1 14.08 0"));
   });
 
   it("DashboardPage renders status pill in PageHeader, no banner when normal, and symmetrical top-row cards", () => {
@@ -482,6 +487,82 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(normalHtml.includes("默认: 代理"));
     assert.ok(normalHtml.includes("Office-5G"));
     assert.ok(normalHtml.includes("当前订阅"));
+    assert.ok(normalHtml.includes("活动连接"));
+    assert.ok(normalHtml.includes("活动应用"));
+    // Dashboard live counts must reflect active_connections (6) and active_apps (2), not total_proxied (80) or active_tracked_pids (3)
+    assert.ok(normalHtml.includes('class="dash-live-num is-blue mono">6</div>'));
+    assert.ok(normalHtml.includes('class="dash-live-num is-purple mono">2</div>'));
+    // Automation card uses ZapIcon
+    const autoCardMatch =
+      /dash-tile-icon is-teal[\s\S]*?自动化/.exec(normalHtml);
+    assert.ok(autoCardMatch && autoCardMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
+
+    // Standard-user mode also renders active_connections / active_apps, while offline falls back to "-"
+    const userScopedHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          user_scoped: true,
+          active_connections: 4,
+          active_apps: 1,
+          active_tracked_pids: 180,
+          total_proxied: 999,
+        }),
+        serviceOffline: false,
+        adminUnavailable: true,
+        isStartingService: false,
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "en",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t: (k, p) => mod.translate("en", k, p),
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onToggleAutomation: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(userScopedHtml.includes("Active Connections"));
+    assert.ok(userScopedHtml.includes("Active Apps"));
+    assert.ok(userScopedHtml.includes('class="dash-live-num is-blue mono">4</div>'));
+    assert.ok(userScopedHtml.includes('class="dash-live-num is-purple mono">1</div>'));
+
+    const offlineHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({ active_connections: 4, active_apps: 1 }),
+        serviceOffline: true,
+        adminUnavailable: false,
+        isStartingService: false,
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onToggleAutomation: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(offlineHtml.includes('class="dash-live-num is-blue mono">-</div>'));
+    assert.ok(offlineHtml.includes('class="dash-live-num is-purple mono">-</div>'));
 
     const pausedHtml = renderToStaticMarkup(
       React.createElement(mod.DashboardPage, {
@@ -629,6 +710,13 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(html.includes("已连接"));
     assert.ok(html.includes("方案缺失"));
     assert.ok(html.includes("切回 Default"));
+    // Enable automation row uses ZapIcon while current network status row keeps WifiIcon
+    const enableRowMatch =
+      /<div class="setting-row">[\s\S]*?启用 Wi-Fi 自动切换/.exec(html);
+    assert.ok(enableRowMatch && enableRowMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
+    const networkRowMatch =
+      /<div class="setting-row">[\s\S]*?当前网络状态/.exec(html);
+    assert.ok(networkRowMatch && networkRowMatch[0].includes("M5 12.55a11 11 0 0 1 14.08 0"));
   });
 
   it("AutomationPage disables all write controls when snapshot is null (not yet loaded)", () => {

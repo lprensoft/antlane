@@ -736,6 +736,8 @@ export interface EngineStatus {
   wfp_filters?: WfpFilterRecord[];
   upstream_health: Record<string, ProxyHealthStatus>;
   active_tracked_pids: number;
+  active_connections?: number | null;
+  active_apps?: number | null;
   rules_count?: number | null;
   enabled_rules_count?: number | null;
   kill_switch_rules_count?: number | null;

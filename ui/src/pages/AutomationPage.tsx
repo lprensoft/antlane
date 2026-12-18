@@ -20,6 +20,7 @@ import {
   ShieldIcon,
   TrashIcon,
   WifiIcon,
+  ZapIcon,
 } from "../components/Icons";
 import {
   Badge,
@@ -325,7 +326,7 @@ export function AutomationPage({
 
       <SettingGroup title={t("automation.generalGroupTitle")}>
         <SettingRow
-          icon={<WifiIcon />}
+          icon={<ZapIcon />}
           iconTone={config.enabled ? "accent" : "neutral"}
           title={t("automation.enableTitle")}
           description={t("automation.enableDesc")}
@@ -461,7 +462,7 @@ export function AutomationPage({
         {config.wifi_rules.length === 0 ? (
           <EmptyState
             card
-            icon={<WifiIcon width={28} height={28} />}
+            icon={<ZapIcon width={28} height={28} />}
             title={t("automation.emptyTitle")}
             description={t("automation.emptyDesc")}
             actions={

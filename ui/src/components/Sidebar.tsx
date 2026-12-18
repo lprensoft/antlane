@@ -19,7 +19,7 @@ import {
   ShieldIcon,
   SlidersIcon,
   TerminalIcon,
-  WifiIcon,
+  ZapIcon,
 } from "./Icons";
 
 export type NavPage =
@@ -242,7 +242,7 @@ export function Sidebar({
               onClick={() => onSelectPage("automation")}
             >
               <span className="nav-item-icon">
-                <WifiIcon />
+                <ZapIcon />
               </span>
               <span className="nav-item-label">{t("sidebar.navAutomation")}</span>
             </button>

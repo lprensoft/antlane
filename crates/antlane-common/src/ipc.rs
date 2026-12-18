@@ -562,6 +562,10 @@ pub struct EngineStatus {
     pub upstream_health: HashMap<Uuid, ProxyHealthStatus>,
     pub active_tracked_pids: usize,
     #[serde(default)]
+    pub active_connections: Option<usize>,
+    #[serde(default)]
+    pub active_apps: Option<usize>,
+    #[serde(default)]
     pub rules_count: Option<usize>,
     #[serde(default)]
     pub enabled_rules_count: Option<usize>,
@@ -733,6 +737,10 @@ pub struct UserEngineStatus {
     #[serde(default)]
     pub active_tracked_pids: usize,
     #[serde(default)]
+    pub active_connections: usize,
+    #[serde(default)]
+    pub active_apps: usize,
+    #[serde(default)]
     pub total_connections: u64,
     #[serde(default)]
     pub total_proxied: u64,
@@ -791,6 +799,8 @@ impl Default for UserEngineStatus {
             enabled_rules_count: 0,
             kill_switch_rules_count: 0,
             active_tracked_pids: 0,
+            active_connections: 0,
+            active_apps: 0,
             total_connections: 0,
             total_proxied: 0,
             total_blocked: 0,
@@ -866,6 +876,8 @@ impl EngineStatus {
             wfp_filters: Vec::new(),
             upstream_health: u.upstream_health,
             active_tracked_pids: u.active_tracked_pids,
+            active_connections: Some(u.active_connections),
+            active_apps: Some(u.active_apps),
             rules_count: Some(u.rules_count),
             enabled_rules_count: Some(u.enabled_rules_count),
             kill_switch_rules_count: Some(u.kill_switch_rules_count),
@@ -2130,6 +2142,8 @@ mod tests {
     #[test]
     fn user_status_maps_wsl_proxy_fields_without_credentials() {
         let mapped = EngineStatus::from_user_status(UserEngineStatus {
+            active_connections: 7,
+            active_apps: 3,
             wsl_proxy_enabled: true,
             wsl_proxy_mode: WslProxyMode::Transparent,
             wsl_proxy_port: 17898,
@@ -2143,6 +2157,8 @@ mod tests {
             },
             ..UserEngineStatus::default()
         });
+        assert_eq!(mapped.active_connections, Some(7));
+        assert_eq!(mapped.active_apps, Some(3));
         assert!(mapped.config.wsl_proxy.enabled);
         assert_eq!(mapped.config.wsl_proxy.mode, WslProxyMode::Transparent);
         assert_eq!(mapped.config.wsl_proxy.port, 17898);
@@ -2159,6 +2175,8 @@ mod tests {
             r#"{"service_running":true,"engine_enabled":true,"windivert_loaded":true,"wfp_active":false,"persistent_kill_switch_rules":0,"block_ipv6_on_proxy":true,"system_updater_enabled":false,"rules_count":0}"#,
         )
         .unwrap();
+        assert_eq!(legacy_user.active_connections, 0);
+        assert_eq!(legacy_user.active_apps, 0);
         assert!(legacy_user.wsl_proxy_bypass_lan);
         assert!(EngineStatus::from_user_status(legacy_user).config.wsl_proxy.bypass_lan);
     }
