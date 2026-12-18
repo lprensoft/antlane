@@ -209,14 +209,17 @@ unsafe extern "system" fn power_suspend_resume_callback(
     ERROR_SUCCESS
 }
 
-/// Coalesces Windows suspend/resume bursts and invokes `on_resume` with debouncing and cooldown.
-pub async fn run_power_resume_worker_loop<F, Fut>(
+/// Coalesces Windows suspend/resume bursts and invokes `on_resume` with debouncing and cooldown,
+/// notifying `on_suspend` whenever a new suspend boundary begins.
+pub async fn run_power_resume_worker_loop_with_suspend<S, F, Fut>(
     mut power_rx: mpsc::Receiver<SystemPowerEvent>,
+    mut on_suspend: S,
     mut on_resume: F,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     debounce: Duration,
     cooldown: Duration,
 ) where
+    S: FnMut(),
     F: FnMut() -> Fut,
     Fut: Future<Output = ()>,
 {
@@ -248,6 +251,7 @@ pub async fn run_power_resume_worker_loop<F, Fut>(
                     None => break,
                     Some(SystemPowerEvent::Suspend) => {
                         info!("System power suspend detected");
+                        on_suspend();
                         last_recovery_at = None;
                         pending_resume_deadline = None;
                         recovered_this_cycle = false;
@@ -289,6 +293,7 @@ pub async fn run_power_resume_worker_loop<F, Fut>(
                     match power_rx.try_recv() {
                         Ok(SystemPowerEvent::Suspend) => {
                             info!("System power suspend detected during resume recovery");
+                            on_suspend();
                             last_recovery_at = None;
                             pending_resume_deadline = None;
                             recovered_this_cycle = false;
@@ -317,6 +322,28 @@ pub async fn run_power_resume_worker_loop<F, Fut>(
             }
         }
     }
+}
+
+/// Coalesces Windows suspend/resume bursts and invokes `on_resume` with debouncing and cooldown.
+pub async fn run_power_resume_worker_loop<F, Fut>(
+    power_rx: mpsc::Receiver<SystemPowerEvent>,
+    on_resume: F,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    debounce: Duration,
+    cooldown: Duration,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    run_power_resume_worker_loop_with_suspend(
+        power_rx,
+        || {},
+        on_resume,
+        shutdown_rx,
+        debounce,
+        cooldown,
+    )
+    .await;
 }
 
 #[cfg(test)]

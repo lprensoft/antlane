@@ -88,6 +88,108 @@ const MAX_RUN_SESSIONS_PER_USER: usize = 32;
 const RESUME_GATEWAY_WAIT_MAX: Duration = Duration::from_secs(8);
 const RESUME_GATEWAY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const RESUME_GATEWAY_SETTLE_DELAY: Duration = Duration::from_millis(400);
+const RESUME_RECENT_BG_DEDUP_WINDOW: Duration = Duration::from_secs(10);
+const RESUME_RETRY_BASE_BACKOFF: Duration = Duration::from_secs(5);
+const RESUME_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy)]
+struct ResumeRecoveryTiming {
+    wait_max: Duration,
+    poll_interval: Duration,
+    settle_delay: Duration,
+    recent_bg_dedup_window: Duration,
+    retry_base_backoff: Duration,
+    retry_max_backoff: Duration,
+}
+
+impl ResumeRecoveryTiming {
+    fn production() -> Self {
+        Self {
+            wait_max: RESUME_GATEWAY_WAIT_MAX,
+            poll_interval: RESUME_GATEWAY_POLL_INTERVAL,
+            settle_delay: RESUME_GATEWAY_SETTLE_DELAY,
+            recent_bg_dedup_window: RESUME_RECENT_BG_DEDUP_WINDOW,
+            retry_base_backoff: RESUME_RETRY_BASE_BACKOFF,
+            retry_max_backoff: RESUME_RETRY_MAX_BACKOFF,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ResumeRecoveryState {
+    pending_network_recovery: bool,
+    last_recovered_gateways: Option<Vec<std::net::Ipv4Addr>>,
+    recent_bg_recovery: Option<(Vec<std::net::Ipv4Addr>, std::time::Instant)>,
+    consecutive_failures: u32,
+    next_retry_at: Option<std::time::Instant>,
+    last_failed_gateways: Option<Vec<std::net::Ipv4Addr>>,
+}
+
+impl ResumeRecoveryState {
+    fn compute_retry_backoff(
+        consecutive_failures: u32,
+        base_backoff: Duration,
+        max_backoff: Duration,
+    ) -> Duration {
+        if base_backoff.is_zero() || max_backoff.is_zero() {
+            return Duration::ZERO;
+        }
+        let exp = consecutive_failures.saturating_sub(1).min(10);
+        let mult = 1u32.checked_shl(exp).unwrap_or(u32::MAX);
+        base_backoff.saturating_mul(mult).min(max_backoff)
+    }
+
+    fn is_in_backoff_for(&self, gws: &[std::net::Ipv4Addr], now: std::time::Instant) -> bool {
+        self.next_retry_at.is_some_and(|t| now < t)
+            && self.last_failed_gateways.as_deref() == Some(gws)
+    }
+
+    fn record_failure(
+        &mut self,
+        failed_gws: Option<Vec<std::net::Ipv4Addr>>,
+        now: std::time::Instant,
+        base_backoff: Duration,
+        max_backoff: Duration,
+    ) {
+        self.pending_network_recovery = true;
+        self.recent_bg_recovery = None;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let backoff =
+            Self::compute_retry_backoff(self.consecutive_failures, base_backoff, max_backoff);
+        self.next_retry_at = if backoff.is_zero() {
+            None
+        } else {
+            Some(now + backoff)
+        };
+        self.last_failed_gateways = failed_gws;
+    }
+
+    fn record_success(
+        &mut self,
+        recovered_gws: Option<Vec<std::net::Ipv4Addr>>,
+        from_background: bool,
+        now: std::time::Instant,
+    ) {
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+        self.last_failed_gateways = None;
+        match recovered_gws {
+            Some(gws) => {
+                self.pending_network_recovery = false;
+                self.last_recovered_gateways = Some(gws.clone());
+                self.recent_bg_recovery = if from_background {
+                    Some((gws, now))
+                } else {
+                    None
+                };
+            }
+            None => {
+                self.pending_network_recovery = true;
+                self.recent_bg_recovery = None;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSessionRegistration {
@@ -343,8 +445,7 @@ pub struct AntlaneEngine {
     rule_mutation_lock: AsyncMutex<()>,
     wsl_runtime_lock: AsyncMutex<()>,
     resume_recovery_lock: AsyncMutex<()>,
-    resume_pending_network_recovery: AtomicBool,
-    last_recovered_gateways: Mutex<Option<Vec<std::net::Ipv4Addr>>>,
+    resume_recovery_state: Mutex<ResumeRecoveryState>,
     shutting_down: AtomicBool,
     mihomo_policy_resync: Mutex<MihomoPolicyResyncState>,
     mihomo_core_update_progress: Arc<RwLock<MihomoCoreUpdateProgress>>,
@@ -1126,8 +1227,7 @@ impl AntlaneEngine {
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
             resume_recovery_lock: AsyncMutex::new(()),
-            resume_pending_network_recovery: AtomicBool::new(false),
-            last_recovered_gateways: Mutex::new(None),
+            resume_recovery_state: Mutex::new(ResumeRecoveryState::default()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -1139,7 +1239,7 @@ impl AntlaneEngine {
             bg_tasks: Mutex::new(Vec::new()),
         });
 
-        *engine.last_recovered_gateways.lock().unwrap() = engine
+        engine.resume_recovery_state.lock().unwrap().last_recovered_gateways = engine
             .state
             .current_default_gateways_opt()
             .filter(|g| !g.is_empty());
@@ -1286,8 +1386,7 @@ impl AntlaneEngine {
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
             resume_recovery_lock: AsyncMutex::new(()),
-            resume_pending_network_recovery: AtomicBool::new(false),
-            last_recovered_gateways: Mutex::new(None),
+            resume_recovery_state: Mutex::new(ResumeRecoveryState::default()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -1811,6 +1910,14 @@ impl AntlaneEngine {
             || self.config_error.read().unwrap().is_some()
     }
 
+    /// Clears cross-path dedup and retry backoff state when entering a new suspend cycle.
+    pub fn note_system_suspend(&self) {
+        let mut state = self.resume_recovery_state.lock().unwrap();
+        state.recent_bg_recovery = None;
+        state.next_retry_at = None;
+        state.last_failed_gateways = None;
+    }
+
     /// Recovers DNS, proxy connection pools, and stale NAT/relay caches after system sleep/hibernate resume.
     pub async fn handle_system_resume(&self) {
         self.handle_system_resume_with(
@@ -1826,52 +1933,129 @@ impl AntlaneEngine {
             flush_windows_dns_cache,
             |port, secret| async move { close_all_controller_connections(port, &secret).await },
             |block_ipv6| self.mihomo.recover_after_system_resume(block_ipv6),
-            RESUME_GATEWAY_WAIT_MAX,
-            RESUME_GATEWAY_POLL_INTERVAL,
-            RESUME_GATEWAY_SETTLE_DELAY,
+            ResumeRecoveryTiming::production(),
         )
         .await;
     }
 
     pub(crate) async fn complete_deferred_network_recovery_for_gateways(
         &self,
-        gws: &[std::net::Ipv4Addr],
+        snapshot_gws: &[std::net::Ipv4Addr],
     ) -> bool {
         self.complete_deferred_network_recovery_for_gateways_with(
-            gws,
+            snapshot_gws,
+            &mut || async {
+                match tokio::task::spawn_blocking(crate::gateway::try_detect_default_ipv4_gateways)
+                    .await
+                {
+                    Ok(Ok(gws)) => Ok(gws),
+                    Ok(Err(code)) => Err(format!("Win32 error {code}")),
+                    Err(e) => Err(e.to_string()),
+                }
+            },
             &mut flush_windows_dns_cache,
             &mut |block_ipv6| self.mihomo.recover_after_system_resume(block_ipv6),
+            RESUME_RETRY_BASE_BACKOFF,
+            RESUME_RETRY_MAX_BACKOFF,
         )
         .await
     }
 
-    async fn complete_deferred_network_recovery_for_gateways_with<FFlush, FRecover, FRecoverFut>(
+    async fn complete_deferred_network_recovery_for_gateways_with<
+        FDetect,
+        FDetectFut,
+        FFlush,
+        FRecover,
+        FRecoverFut,
+    >(
         &self,
-        gws: &[std::net::Ipv4Addr],
+        snapshot_gws: &[std::net::Ipv4Addr],
+        detect_gateways: &mut FDetect,
         flush_dns: &mut FFlush,
         recover_mihomo: &mut FRecover,
+        retry_base_backoff: Duration,
+        retry_max_backoff: Duration,
     ) -> bool
     where
+        FDetect: FnMut() -> FDetectFut,
+        FDetectFut: std::future::Future<Output = std::result::Result<Vec<std::net::Ipv4Addr>, String>>,
         FFlush: FnMut() -> Result<()>,
         FRecover: FnMut(bool) -> FRecoverFut,
         FRecoverFut: std::future::Future<Output = Result<bool>>,
     {
-        if gws.is_empty() || self.should_skip_system_resume() {
+        if snapshot_gws.is_empty() || self.should_skip_system_resume() {
             return false;
         }
         let _guard = self.resume_recovery_lock.lock().await;
         if self.should_skip_system_resume() {
             return false;
         }
-        let deferred_resume = self
-            .resume_pending_network_recovery
-            .swap(false, Ordering::AcqRel);
-        let switched_network = {
-            let guard = self.last_recovered_gateways.lock().unwrap();
-            guard.as_deref().is_some_and(|prev| prev != gws)
+
+        let needs_live_recheck = {
+            let now = std::time::Instant::now();
+            let state = self.resume_recovery_state.lock().unwrap();
+            let in_backoff = state.is_in_backoff_for(snapshot_gws, now);
+            let switched = state
+                .last_recovered_gateways
+                .as_deref()
+                .is_some_and(|prev| prev != snapshot_gws);
+            (state.pending_network_recovery && !in_backoff)
+                || (switched && !in_backoff)
+                || state.last_recovered_gateways.is_none()
         };
+        if !needs_live_recheck {
+            return false;
+        }
+
+        // Re-detect live gateways under the recovery lock so a pre-lock snapshot from the
+        // poller cannot overwrite a newer network state committed while waiting on the lock.
+        let live_gws = match detect_gateways().await {
+            Ok(gws) if !gws.is_empty() => gws,
+            Ok(_) => {
+                tracing::debug!(
+                    "Live gateway became empty while waiting for recovery lock; skipping deferred recovery"
+                );
+                return false;
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "Failed re-verifying live gateway under recovery lock ({}); skipping",
+                    e
+                );
+                return false;
+            }
+        };
+
+        if live_gws.as_slice() != snapshot_gws {
+            self.apply_default_gateway_poll_result(Ok(live_gws.clone()), || self.sync_wfp_state())
+                .await;
+        }
+
+        let (deferred_resume, switched_network, in_backoff) = {
+            let now = std::time::Instant::now();
+            let mut state = self.resume_recovery_state.lock().unwrap();
+            let in_backoff = state.is_in_backoff_for(&live_gws, now);
+            let deferred_resume = state.pending_network_recovery;
+            let switched_network = state
+                .last_recovered_gateways
+                .as_deref()
+                .is_some_and(|prev| prev != live_gws.as_slice());
+            if !in_backoff && !deferred_resume && !switched_network {
+                if state.last_recovered_gateways.is_none() {
+                    state.last_recovered_gateways = Some(live_gws.clone());
+                }
+            }
+            (deferred_resume, switched_network, in_backoff)
+        };
+
+        if in_backoff {
+            tracing::debug!(
+                "Skipping background resume retry for gateway {:?} during failure backoff",
+                live_gws
+            );
+            return false;
+        }
         if !deferred_resume && !switched_network {
-            *self.last_recovered_gateways.lock().unwrap() = Some(gws.to_vec());
             return false;
         }
 
@@ -1879,10 +2063,30 @@ impl AntlaneEngine {
             "Network online/gateway changed (deferred_resume={}, switched_network={}); refreshing mihomo DNS and connection pools",
             deferred_resume, switched_network
         );
-        self.finish_system_resume_mihomo_reset(flush_dns, recover_mihomo)
-            .await;
-        *self.last_recovered_gateways.lock().unwrap() = Some(gws.to_vec());
-        true
+        match self
+            .finish_system_resume_mihomo_reset(flush_dns, recover_mihomo)
+            .await
+        {
+            Ok(_) => {
+                self.resume_recovery_state
+                    .lock()
+                    .unwrap()
+                    .record_success(Some(live_gws), true, std::time::Instant::now());
+                true
+            }
+            Err(_) => {
+                self.resume_recovery_state
+                    .lock()
+                    .unwrap()
+                    .record_failure(
+                        Some(live_gws),
+                        std::time::Instant::now(),
+                        retry_base_backoff,
+                        retry_max_backoff,
+                    );
+                false
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1900,9 +2104,7 @@ impl AntlaneEngine {
         mut flush_dns: FFlush,
         mut close_conns: FCloseConns,
         mut recover_mihomo: FRecover,
-        wait_max: Duration,
-        poll_interval: Duration,
-        settle_delay: Duration,
+        timing: ResumeRecoveryTiming,
     ) where
         FDetect: FnMut() -> FDetectFut,
         FDetectFut: std::future::Future<Output = std::result::Result<Vec<std::net::Ipv4Addr>, String>>,
@@ -1918,6 +2120,38 @@ impl AntlaneEngine {
         let _guard = self.resume_recovery_lock.lock().await;
         if self.should_skip_system_resume() {
             return;
+        }
+
+        let recent_bg_candidate = {
+            let state = self.resume_recovery_state.lock().unwrap();
+            if state.pending_network_recovery || timing.recent_bg_dedup_window.is_zero() {
+                None
+            } else {
+                state
+                    .recent_bg_recovery
+                    .as_ref()
+                    .filter(|(_, at)| at.elapsed() < timing.recent_bg_dedup_window)
+                    .map(|(gws, _)| gws.clone())
+            }
+        };
+        if let Some(bg_gws) = recent_bg_candidate {
+            if let Ok(live_gws) = detect_gateways().await {
+                if !live_gws.is_empty() && live_gws == bg_gws {
+                    let mut state = self.resume_recovery_state.lock().unwrap();
+                    if state
+                        .recent_bg_recovery
+                        .as_ref()
+                        .is_some_and(|(gws, _)| gws == &live_gws)
+                    {
+                        state.recent_bg_recovery = None;
+                        info!(
+                            "Skipping duplicate system resume recovery; background gateway recovery already handled {:?}",
+                            live_gws
+                        );
+                        return;
+                    }
+                }
+            }
         }
 
         info!(
@@ -1940,7 +2174,7 @@ impl AntlaneEngine {
         }
 
         // Phase 2: Bounded wait for IPv4 default gateway readiness so Mihomo resets onto a live interface.
-        let wait_deadline = tokio::time::Instant::now() + wait_max;
+        let wait_deadline = tokio::time::Instant::now() + timing.wait_max;
         let mut last_poll_res;
         let mut confirmed_stable_gws: Option<Vec<std::net::Ipv4Addr>> = None;
 
@@ -1950,13 +2184,13 @@ impl AntlaneEngine {
             }
             last_poll_res = detect_gateways().await;
             if matches!(last_poll_res, Ok(ref gws) if !gws.is_empty()) {
-                if settle_delay.is_zero() {
+                if timing.settle_delay.is_zero() {
                     if let Ok(ref gws) = last_poll_res {
                         confirmed_stable_gws = Some(gws.clone());
                     }
                     break;
                 }
-                tokio::time::sleep(settle_delay).await;
+                tokio::time::sleep(timing.settle_delay).await;
                 if self.should_skip_system_resume() {
                     return;
                 }
@@ -1978,21 +2212,12 @@ impl AntlaneEngine {
             if now >= wait_deadline {
                 break;
             }
-            let step = poll_interval.min(wait_deadline.saturating_duration_since(now));
+            let step = timing
+                .poll_interval
+                .min(wait_deadline.saturating_duration_since(now));
             if !step.is_zero() {
                 tokio::time::sleep(step).await;
             }
-        }
-
-        if confirmed_stable_gws.is_some() {
-            self.resume_pending_network_recovery
-                .store(false, Ordering::Release);
-        } else {
-            self.resume_pending_network_recovery
-                .store(true, Ordering::Release);
-            info!(
-                "No stable IPv4 default gateway ready within resume wait window; deferring follow-up recovery until network comes online"
-            );
         }
 
         self.apply_default_gateway_poll_result(last_poll_res, || self.sync_wfp_state())
@@ -2003,10 +2228,33 @@ impl AntlaneEngine {
         }
 
         // Phase 3: Reset Mihomo DNS/proxy connection pools and reconcile engine runtime state.
-        self.finish_system_resume_mihomo_reset(&mut flush_dns, &mut recover_mihomo)
+        let reset_res = self
+            .finish_system_resume_mihomo_reset(&mut flush_dns, &mut recover_mihomo)
             .await;
-        if let Some(stable_gws) = confirmed_stable_gws {
-            *self.last_recovered_gateways.lock().unwrap() = Some(stable_gws);
+        let now = std::time::Instant::now();
+        match reset_res {
+            Ok(_) => {
+                if confirmed_stable_gws.is_none() {
+                    info!(
+                        "No stable IPv4 default gateway ready within resume wait window; deferring follow-up recovery until network comes online"
+                    );
+                }
+                self.resume_recovery_state
+                    .lock()
+                    .unwrap()
+                    .record_success(confirmed_stable_gws, false, now);
+            }
+            Err(_) => {
+                info!(
+                    "Mihomo recovery after system resume failed; keeping deferred recovery pending for backoff retry"
+                );
+                self.resume_recovery_state.lock().unwrap().record_failure(
+                    confirmed_stable_gws,
+                    now,
+                    timing.retry_base_backoff,
+                    timing.retry_max_backoff,
+                );
+            }
         }
     }
 
@@ -2014,13 +2262,15 @@ impl AntlaneEngine {
         &self,
         flush_dns: &mut FFlush,
         recover_mihomo: &mut FRecover,
-    ) where
+    ) -> Result<bool>
+    where
         FFlush: FnMut() -> Result<()>,
         FRecover: FnMut(bool) -> FRecoverFut,
         FRecoverFut: std::future::Future<Output = Result<bool>>,
     {
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
-        match recover_mihomo(block_ipv6).await {
+        let recover_res = recover_mihomo(block_ipv6).await;
+        match &recover_res {
             Ok(true) => {
                 self.sync_mihomo_runtime_to_state().await;
                 let _ = self.reconcile_pending_preset_selections_inner().await;
@@ -2040,6 +2290,7 @@ impl AntlaneEngine {
             );
         }
         self.check_all_proxies_and_sync_wfp().await;
+        recover_res
     }
 
     fn ensure_config_writable(&self) -> Result<()> {
@@ -12181,8 +12432,7 @@ mod tests {
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
             resume_recovery_lock: AsyncMutex::new(()),
-            resume_pending_network_recovery: AtomicBool::new(false),
-            last_recovered_gateways: Mutex::new(None),
+            resume_recovery_state: Mutex::new(ResumeRecoveryState::default()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -13653,8 +13903,7 @@ mod tests {
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
             resume_recovery_lock: AsyncMutex::new(()),
-            resume_pending_network_recovery: AtomicBool::new(false),
-            last_recovered_gateways: Mutex::new(None),
+            resume_recovery_state: Mutex::new(ResumeRecoveryState::default()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -13950,8 +14199,7 @@ mod tests {
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
             resume_recovery_lock: AsyncMutex::new(()),
-            resume_pending_network_recovery: AtomicBool::new(false),
-            last_recovered_gateways: Mutex::new(None),
+            resume_recovery_state: Mutex::new(ResumeRecoveryState::default()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -14194,8 +14442,7 @@ mod tests {
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
             resume_recovery_lock: AsyncMutex::new(()),
-            resume_pending_network_recovery: AtomicBool::new(false),
-            last_recovered_gateways: Mutex::new(None),
+            resume_recovery_state: Mutex::new(ResumeRecoveryState::default()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -14326,8 +14573,7 @@ mod tests {
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
             resume_recovery_lock: AsyncMutex::new(()),
-            resume_pending_network_recovery: AtomicBool::new(false),
-            last_recovered_gateways: Mutex::new(None),
+            resume_recovery_state: Mutex::new(ResumeRecoveryState::default()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -14477,8 +14723,7 @@ mod tests {
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
             resume_recovery_lock: AsyncMutex::new(()),
-            resume_pending_network_recovery: AtomicBool::new(false),
-            last_recovered_gateways: Mutex::new(None),
+            resume_recovery_state: Mutex::new(ResumeRecoveryState::default()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -14725,8 +14970,7 @@ mod tests {
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
             resume_recovery_lock: AsyncMutex::new(()),
-            resume_pending_network_recovery: AtomicBool::new(false),
-            last_recovered_gateways: Mutex::new(None),
+            resume_recovery_state: Mutex::new(ResumeRecoveryState::default()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -14984,8 +15228,7 @@ rules:
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
             resume_recovery_lock: AsyncMutex::new(()),
-            resume_pending_network_recovery: AtomicBool::new(false),
-            last_recovered_gateways: Mutex::new(None),
+            resume_recovery_state: Mutex::new(ResumeRecoveryState::default()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -15121,8 +15364,7 @@ rules:
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
             resume_recovery_lock: AsyncMutex::new(()),
-            resume_pending_network_recovery: AtomicBool::new(false),
-            last_recovered_gateways: Mutex::new(None),
+            resume_recovery_state: Mutex::new(ResumeRecoveryState::default()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -15361,8 +15603,7 @@ rules:
             rule_mutation_lock: AsyncMutex::new(()),
             wsl_runtime_lock: AsyncMutex::new(()),
             resume_recovery_lock: AsyncMutex::new(()),
-            resume_pending_network_recovery: AtomicBool::new(false),
-            last_recovered_gateways: Mutex::new(None),
+            resume_recovery_state: Mutex::new(ResumeRecoveryState::default()),
             shutting_down: AtomicBool::new(false),
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
@@ -24677,9 +24918,14 @@ rules:
                     rc.fetch_add(1, Ordering::SeqCst);
                     async { Ok(true) }
                 },
-                Duration::from_millis(500),
-                Duration::from_millis(20),
-                Duration::from_millis(10),
+                ResumeRecoveryTiming {
+                    wait_max: Duration::from_millis(500),
+                    poll_interval: Duration::from_millis(20),
+                    settle_delay: Duration::from_millis(10),
+                    recent_bg_dedup_window: Duration::from_secs(10),
+                    retry_base_backoff: Duration::from_secs(5),
+                    retry_max_backoff: Duration::from_secs(60),
+                },
             )
             .await;
 
@@ -24688,9 +24934,13 @@ rules:
         assert_eq!(recover_calls.load(Ordering::SeqCst), 1);
         assert!(engine.state.tcp_bypass.is_empty());
         assert!(engine.state.dns_inflight.is_empty());
-        assert!(!engine
-            .resume_pending_network_recovery
-            .load(Ordering::Acquire));
+        assert!(
+            !engine
+                .resume_recovery_state
+                .lock()
+                .unwrap()
+                .pending_network_recovery
+        );
         assert_eq!(engine.state.current_default_gateways_opt(), Some(vec![gw]));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -24717,15 +24967,24 @@ rules:
                     rc.fetch_add(1, Ordering::SeqCst);
                     async { Ok(false) }
                 },
-                Duration::from_millis(60),
-                Duration::from_millis(20),
-                Duration::ZERO,
+                ResumeRecoveryTiming {
+                    wait_max: Duration::from_millis(60),
+                    poll_interval: Duration::from_millis(20),
+                    settle_delay: Duration::ZERO,
+                    recent_bg_dedup_window: Duration::from_secs(10),
+                    retry_base_backoff: Duration::from_secs(5),
+                    retry_max_backoff: Duration::from_secs(60),
+                },
             )
             .await;
 
-        assert!(engine
-            .resume_pending_network_recovery
-            .load(Ordering::Acquire));
+        assert!(
+            engine
+                .resume_recovery_state
+                .lock()
+                .unwrap()
+                .pending_network_recovery
+        );
         assert_eq!(recover_calls.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -24760,9 +25019,14 @@ rules:
                     c3.fetch_add(1, Ordering::SeqCst);
                     async { Ok(false) }
                 },
-                Duration::from_millis(20),
-                Duration::from_millis(10),
-                Duration::ZERO,
+                ResumeRecoveryTiming {
+                    wait_max: Duration::from_millis(20),
+                    poll_interval: Duration::from_millis(10),
+                    settle_delay: Duration::ZERO,
+                    recent_bg_dedup_window: Duration::from_secs(10),
+                    retry_base_backoff: Duration::from_secs(5),
+                    retry_max_backoff: Duration::from_secs(60),
+                },
             )
             .await;
         }
@@ -24799,7 +25063,11 @@ rules:
 
         let gw_a = std::net::Ipv4Addr::new(192, 168, 1, 1);
         let gw_b = std::net::Ipv4Addr::new(10, 0, 0, 1);
-        *engine.last_recovered_gateways.lock().unwrap() = Some(vec![gw_a]);
+        engine
+            .resume_recovery_state
+            .lock()
+            .unwrap()
+            .last_recovered_gateways = Some(vec![gw_a]);
 
         let recover_calls = Arc::new(AtomicU32::new(0));
         let rc = Arc::clone(&recover_calls);
@@ -24812,15 +25080,24 @@ rules:
                     rc.fetch_add(1, Ordering::SeqCst);
                     async { Ok(true) }
                 },
-                Duration::from_millis(100),
-                Duration::from_millis(10),
-                Duration::from_millis(5),
+                ResumeRecoveryTiming {
+                    wait_max: Duration::from_millis(100),
+                    poll_interval: Duration::from_millis(10),
+                    settle_delay: Duration::from_millis(5),
+                    recent_bg_dedup_window: Duration::from_secs(10),
+                    retry_base_backoff: Duration::from_secs(5),
+                    retry_max_backoff: Duration::from_secs(60),
+                },
             )
             .await;
 
         assert_eq!(recover_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
-            *engine.last_recovered_gateways.lock().unwrap(),
+            engine
+                .resume_recovery_state
+                .lock()
+                .unwrap()
+                .last_recovered_gateways,
             Some(vec![gw_b])
         );
 
@@ -24828,11 +25105,14 @@ rules:
         let triggered_bg = engine
             .complete_deferred_network_recovery_for_gateways_with(
                 &[gw_b],
+                &mut || async move { Ok(vec![gw_b]) },
                 &mut || Ok(()),
                 &mut |_block_ipv6| {
                     rc2.fetch_add(1, Ordering::SeqCst);
                     async { Ok(true) }
                 },
+                Duration::from_secs(5),
+                Duration::from_secs(60),
             )
             .await;
 
@@ -24856,7 +25136,11 @@ rules:
         engine.set_mock_wfp_sync_error_for_test(None);
 
         let gw_a = std::net::Ipv4Addr::new(192, 168, 1, 1);
-        *engine.last_recovered_gateways.lock().unwrap() = Some(vec![gw_a]);
+        engine
+            .resume_recovery_state
+            .lock()
+            .unwrap()
+            .last_recovered_gateways = Some(vec![gw_a]);
 
         let detect_calls = Arc::new(AtomicU32::new(0));
         let dc = Arc::clone(&detect_calls);
@@ -24875,17 +25159,24 @@ rules:
                 || Ok(()),
                 |_port, _secret| async { Ok(()) },
                 |_block_ipv6| async { Ok(false) },
-                Duration::from_millis(60),
-                Duration::from_millis(20),
-                Duration::from_millis(15),
+                ResumeRecoveryTiming {
+                    wait_max: Duration::from_millis(60),
+                    poll_interval: Duration::from_millis(20),
+                    settle_delay: Duration::from_millis(15),
+                    recent_bg_dedup_window: Duration::from_secs(10),
+                    retry_base_backoff: Duration::from_secs(5),
+                    retry_max_backoff: Duration::from_secs(60),
+                },
             )
             .await;
 
         assert!(detect_calls.load(Ordering::SeqCst) >= 2);
         assert!(
             engine
-                .resume_pending_network_recovery
-                .load(Ordering::Acquire),
+                .resume_recovery_state
+                .lock()
+                .unwrap()
+                .pending_network_recovery,
             "transient gateway followed by empty settle check must preserve deferred recovery flag"
         );
         assert_eq!(engine.state.current_default_gateways_opt(), Some(vec![]));
@@ -24896,15 +25187,418 @@ rules:
         let completed = engine
             .complete_deferred_network_recovery_for_gateways_with(
                 &[gw_a],
+                &mut || async move { Ok(vec![gw_a]) },
                 &mut || Ok(()),
                 &mut |_block_ipv6| {
                     drc.fetch_add(1, Ordering::SeqCst);
                     async { Ok(true) }
                 },
+                Duration::from_secs(5),
+                Duration::from_secs(60),
             )
             .await;
         assert!(completed);
         assert_eq!(deferred_recover_calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn background_recovery_before_resume_deduplicates_without_blocking_same_gateway_wake() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-bg-first-dedup-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let gw_a = std::net::Ipv4Addr::new(192, 168, 1, 1);
+        let gw_b = std::net::Ipv4Addr::new(10, 0, 0, 1);
+        let gw_c = std::net::Ipv4Addr::new(172, 16, 0, 1);
+        engine
+            .resume_recovery_state
+            .lock()
+            .unwrap()
+            .last_recovered_gateways = Some(vec![gw_a]);
+
+        let recover_calls = Arc::new(AtomicU32::new(0));
+        let close_calls = Arc::new(AtomicU32::new(0));
+        let timing = ResumeRecoveryTiming {
+            wait_max: Duration::from_millis(60),
+            poll_interval: Duration::from_millis(10),
+            settle_delay: Duration::from_millis(5),
+            recent_bg_dedup_window: Duration::from_secs(10),
+            retry_base_backoff: Duration::from_secs(5),
+            retry_max_backoff: Duration::from_secs(60),
+        };
+
+        // 1. Background poller fires before debounced power-resume worker on network switch A -> B.
+        let rc_bg = Arc::clone(&recover_calls);
+        let ran_bg = engine
+            .complete_deferred_network_recovery_for_gateways_with(
+                &[gw_b],
+                &mut || async move { Ok(vec![gw_b]) },
+                &mut || Ok(()),
+                &mut |_block_ipv6| {
+                    rc_bg.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(true) }
+                },
+                timing.retry_base_backoff,
+                timing.retry_max_backoff,
+            )
+            .await;
+        assert!(ran_bg);
+        assert_eq!(recover_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Debounced handle_system_resume arrives right after on the same gateway B -> deduped.
+        let rc_res = Arc::clone(&recover_calls);
+        let cc_res = Arc::clone(&close_calls);
+        engine
+            .handle_system_resume_with(
+                move || async move { Ok(vec![gw_b]) },
+                || Ok(()),
+                move |_port, _secret| {
+                    cc_res.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(()) }
+                },
+                move |_block_ipv6| {
+                    rc_res.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(true) }
+                },
+                timing,
+            )
+            .await;
+        assert_eq!(
+            recover_calls.load(Ordering::SeqCst),
+            1,
+            "system resume right after background switch recovery on B must be deduplicated"
+        );
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Subsequent normal sleep/wake on the SAME gateway B must still recover.
+        let rc_same = Arc::clone(&recover_calls);
+        engine
+            .handle_system_resume_with(
+                move || async move { Ok(vec![gw_b]) },
+                || Ok(()),
+                |_port, _secret| async { Ok(()) },
+                move |_block_ipv6| {
+                    rc_same.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(true) }
+                },
+                timing,
+            )
+            .await;
+        assert_eq!(
+            recover_calls.load(Ordering::SeqCst),
+            2,
+            "normal sleep/wake on the same gateway B must not be suppressed"
+        );
+
+        // 4. Even if background poll happened just before suspend on C, note_system_suspend clears dedup.
+        let rc_bg2 = Arc::clone(&recover_calls);
+        assert!(
+            engine
+                .complete_deferred_network_recovery_for_gateways_with(
+                    &[gw_c],
+                    &mut || async move { Ok(vec![gw_c]) },
+                    &mut || Ok(()),
+                    &mut |_block_ipv6| {
+                        rc_bg2.fetch_add(1, Ordering::SeqCst);
+                        async { Ok(true) }
+                    },
+                    timing.retry_base_backoff,
+                    timing.retry_max_backoff,
+                )
+                .await
+        );
+        engine.note_system_suspend();
+        let rc_after_suspend = Arc::clone(&recover_calls);
+        engine
+            .handle_system_resume_with(
+                move || async move { Ok(vec![gw_c]) },
+                || Ok(()),
+                |_port, _secret| async { Ok(()) },
+                move |_block_ipv6| {
+                    rc_after_suspend.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(true) }
+                },
+                timing,
+            )
+            .await;
+        assert_eq!(recover_calls.load(Ordering::SeqCst), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stale_background_gateway_snapshot_while_waiting_for_resume_lock_is_discarded() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-stale-snapshot-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(dir.join("config.json")));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let gw_x = std::net::Ipv4Addr::new(172, 20, 0, 1);
+        let gw_a = std::net::Ipv4Addr::new(192, 168, 1, 1);
+        let gw_b = std::net::Ipv4Addr::new(10, 0, 0, 1);
+        engine
+            .resume_recovery_state
+            .lock()
+            .unwrap()
+            .last_recovered_gateways = Some(vec![gw_x]);
+
+        let recover_calls = Arc::new(AtomicU32::new(0));
+        let entered_lock = Arc::new(tokio::sync::Notify::new());
+        let release_resume = Arc::new(tokio::sync::Notify::new());
+        let live_gw = Arc::new(Mutex::new(gw_b));
+
+        let eng_resume = Arc::clone(&engine);
+        let rc_resume = Arc::clone(&recover_calls);
+        let entered_tx = Arc::clone(&entered_lock);
+        let release_rx = Arc::clone(&release_resume);
+        let live_gw_resume = Arc::clone(&live_gw);
+        let resume_handle = tokio::spawn(async move {
+            eng_resume
+                .handle_system_resume_with(
+                    move || {
+                        let entered = Arc::clone(&entered_tx);
+                        let release = Arc::clone(&release_rx);
+                        let lg = Arc::clone(&live_gw_resume);
+                        async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            Ok(vec![*lg.lock().unwrap()])
+                        }
+                    },
+                    || Ok(()),
+                    |_port, _secret| async { Ok(()) },
+                    move |_block_ipv6| {
+                        rc_resume.fetch_add(1, Ordering::SeqCst);
+                        async { Ok(true) }
+                    },
+                    ResumeRecoveryTiming {
+                        wait_max: Duration::from_millis(100),
+                        poll_interval: Duration::from_millis(10),
+                        settle_delay: Duration::ZERO,
+                        recent_bg_dedup_window: Duration::from_secs(10),
+                        retry_base_backoff: Duration::from_secs(5),
+                        retry_max_backoff: Duration::from_secs(60),
+                    },
+                )
+                .await;
+        });
+
+        // Wait until resume task holds `resume_recovery_lock`.
+        entered_lock.notified().await;
+
+        // Background task sampled stale `[gw_a]` prior to lock, then blocks waiting on lock.
+        let eng_bg = Arc::clone(&engine);
+        let rc_bg = Arc::clone(&recover_calls);
+        let live_gw_bg = Arc::clone(&live_gw);
+        let bg_handle = tokio::spawn(async move {
+            eng_bg
+                .complete_deferred_network_recovery_for_gateways_with(
+                    &[gw_a],
+                    &mut move || {
+                        let lg = Arc::clone(&live_gw_bg);
+                        async move { Ok(vec![*lg.lock().unwrap()]) }
+                    },
+                    &mut || Ok(()),
+                    &mut |_block_ipv6| {
+                        rc_bg.fetch_add(1, Ordering::SeqCst);
+                        async { Ok(true) }
+                    },
+                    Duration::from_secs(5),
+                    Duration::from_secs(60),
+                )
+                .await
+        });
+
+        tokio::task::yield_now().await;
+        release_resume.notify_one();
+
+        resume_handle.await.unwrap();
+        let bg_ran = bg_handle.await.unwrap();
+
+        assert!(!bg_ran, "stale snapshot A must be discarded after re-checking live gateway B");
+        assert_eq!(recover_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            engine
+                .resume_recovery_state
+                .lock()
+                .unwrap()
+                .last_recovered_gateways,
+            Some(vec![gw_b])
+        );
+        assert_eq!(engine.state.current_default_gateways_opt(), Some(vec![gw_b]));
+
+        // Subsequent poll on B must also do nothing -> still 1 recovery total, never 2 or 3.
+        let rc_next = Arc::clone(&recover_calls);
+        let next_ran = engine
+            .complete_deferred_network_recovery_for_gateways_with(
+                &[gw_b],
+                &mut || async move { Ok(vec![gw_b]) },
+                &mut || Ok(()),
+                &mut |_block_ipv6| {
+                    rc_next.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(true) }
+                },
+                Duration::from_secs(5),
+                Duration::from_secs(60),
+            )
+            .await;
+        assert!(!next_ran);
+        assert_eq!(recover_calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_recovery_failure_preserves_pending_state_applies_backoff_and_retries_on_same_gateway() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-failure-backoff-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let gw_a = std::net::Ipv4Addr::new(192, 168, 1, 1);
+        let gw_b = std::net::Ipv4Addr::new(10, 0, 0, 1);
+        engine
+            .resume_recovery_state
+            .lock()
+            .unwrap()
+            .last_recovered_gateways = Some(vec![gw_a]);
+
+        let recover_calls = Arc::new(AtomicU32::new(0));
+        let rc1 = Arc::clone(&recover_calls);
+        engine
+            .handle_system_resume_with(
+                move || async move { Ok(vec![gw_b]) },
+                || Ok(()),
+                |_port, _secret| async { Ok(()) },
+                move |_block_ipv6| {
+                    rc1.fetch_add(1, Ordering::SeqCst);
+                    async { Err(anyhow::anyhow!("transient mihomo reload failure")) }
+                },
+                ResumeRecoveryTiming {
+                    wait_max: Duration::from_millis(40),
+                    poll_interval: Duration::from_millis(10),
+                    settle_delay: Duration::ZERO,
+                    recent_bg_dedup_window: Duration::from_secs(10),
+                    retry_base_backoff: Duration::from_millis(30),
+                    retry_max_backoff: Duration::from_millis(120),
+                },
+            )
+            .await;
+
+        assert_eq!(recover_calls.load(Ordering::SeqCst), 1);
+        {
+            let state = engine.resume_recovery_state.lock().unwrap();
+            assert!(
+                state.pending_network_recovery,
+                "failed resume recovery must keep pending_network_recovery=true"
+            );
+            assert_eq!(
+                state.last_recovered_gateways,
+                Some(vec![gw_a]),
+                "failed resume recovery must not overwrite last_recovered_gateways"
+            );
+            assert_eq!(state.consecutive_failures, 1);
+        }
+
+        // Immediate background poll within 30ms backoff window must be skipped.
+        let rc2 = Arc::clone(&recover_calls);
+        let skipped = engine
+            .complete_deferred_network_recovery_for_gateways_with(
+                &[gw_b],
+                &mut || async move { Ok(vec![gw_b]) },
+                &mut || Ok(()),
+                &mut |_block_ipv6| {
+                    rc2.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(true) }
+                },
+                Duration::from_millis(30),
+                Duration::from_millis(120),
+            )
+            .await;
+        assert!(!skipped);
+        assert_eq!(recover_calls.load(Ordering::SeqCst), 1);
+
+        // Wait past first 30ms backoff; fail a second time -> exponential backoff increases to 60ms.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let rc3 = Arc::clone(&recover_calls);
+        let failed_again = engine
+            .complete_deferred_network_recovery_for_gateways_with(
+                &[gw_b],
+                &mut || async move { Ok(vec![gw_b]) },
+                &mut || Ok(()),
+                &mut |_block_ipv6| {
+                    rc3.fetch_add(1, Ordering::SeqCst);
+                    async { Err(anyhow::anyhow!("second transient failure")) }
+                },
+                Duration::from_millis(30),
+                Duration::from_millis(120),
+            )
+            .await;
+        assert!(!failed_again);
+        assert_eq!(recover_calls.load(Ordering::SeqCst), 2);
+        {
+            let state = engine.resume_recovery_state.lock().unwrap();
+            assert_eq!(state.consecutive_failures, 2);
+            assert!(state.pending_network_recovery);
+            assert_eq!(state.last_recovered_gateways, Some(vec![gw_a]));
+        }
+
+        // Within 60ms second backoff window, another poll is still skipped.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let rc4 = Arc::clone(&recover_calls);
+        assert!(
+            !engine
+                .complete_deferred_network_recovery_for_gateways_with(
+                    &[gw_b],
+                    &mut || async move { Ok(vec![gw_b]) },
+                    &mut || Ok(()),
+                    &mut |_block_ipv6| {
+                        rc4.fetch_add(1, Ordering::SeqCst);
+                        async { Ok(true) }
+                    },
+                    Duration::from_millis(30),
+                    Duration::from_millis(120),
+                )
+                .await
+        );
+        assert_eq!(recover_calls.load(Ordering::SeqCst), 2);
+
+        // Wait past remaining 60ms backoff; retry on the same gateway B succeeds and clears pending state.
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        let rc5 = Arc::clone(&recover_calls);
+        let recovered = engine
+            .complete_deferred_network_recovery_for_gateways_with(
+                &[gw_b],
+                &mut || async move { Ok(vec![gw_b]) },
+                &mut || Ok(()),
+                &mut |_block_ipv6| {
+                    rc5.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(true) }
+                },
+                Duration::from_millis(30),
+                Duration::from_millis(120),
+            )
+            .await;
+        assert!(recovered);
+        assert_eq!(recover_calls.load(Ordering::SeqCst), 3);
+        {
+            let state = engine.resume_recovery_state.lock().unwrap();
+            assert!(!state.pending_network_recovery);
+            assert_eq!(state.consecutive_failures, 0);
+            assert_eq!(state.last_recovered_gateways, Some(vec![gw_b]));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

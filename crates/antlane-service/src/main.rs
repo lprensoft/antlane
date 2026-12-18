@@ -10,8 +10,8 @@ use antlane_common::{
 };
 use antlane_core::automation::{wait_debounced_wlan_batch, WLAN_EVENT_DEBOUNCE};
 use antlane_core::power_watcher::{
-    run_power_resume_worker_loop, PowerWatcher, SystemPowerEvent, POWER_RESUME_COOLDOWN,
-    POWER_RESUME_DEBOUNCE,
+    run_power_resume_worker_loop_with_suspend, PowerWatcher, SystemPowerEvent,
+    POWER_RESUME_COOLDOWN, POWER_RESUME_DEBOUNCE,
 };
 use antlane_core::wfp::{WfpCleanupReport, WfpManager};
 use antlane_core::wifi_watcher::WifiWatcher;
@@ -978,8 +978,12 @@ fn spawn_power_resume_worker(
                 None
             }
         };
-        run_power_resume_worker_loop(
+        let on_suspend_engine = std::sync::Arc::clone(&engine);
+        run_power_resume_worker_loop_with_suspend(
             power_rx,
+            move || {
+                on_suspend_engine.note_system_suspend();
+            },
             || {
                 let eng = std::sync::Arc::clone(&engine);
                 async move {
