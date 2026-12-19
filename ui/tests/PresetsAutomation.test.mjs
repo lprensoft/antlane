@@ -231,6 +231,12 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "dash.defaultPolicyProxyBadge",
     "dash.defaultPolicyBlockBadge",
     "dash.laneNoActiveDescNoRules",
+    "rules.colOutbound",
+    "rules.headerSummary",
+    "rules.headerSummaryNoPid",
+    "rules.otherChannelsSection",
+    "conn.diagSummary",
+    "conn.userDiagSummary",
     "presets.title",
     "presets.newBtn",
     "presets.badgeMissingProfile",
@@ -683,6 +689,10 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(!pausedHtml.includes('class="banner'));
     assert.ok(pausedHtml.includes("代理已暂停"));
     assert.ok(pausedHtml.includes("还没有启用的应用规则"));
+    // Hero action button uses compact height (is-sm) to align with the adjacent SegmentedControl
+    const heroMatch = /<section class="dash-hero[\s\S]*?<\/section>/.exec(pausedHtml);
+    assert.ok(heroMatch);
+    assert.ok(heroMatch[0].includes("btn is-primary is-sm"));
 
     // Paused state suppresses stale status.live_apps so stopped engine never displays active lanes
     const pausedWithStaleLiveHtml = renderToStaticMarkup(

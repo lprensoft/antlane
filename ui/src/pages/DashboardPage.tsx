@@ -1189,12 +1189,13 @@ export function DashboardPage({
             ]}
           />
           {serviceOffline ? (
-            <Button variant="primary" disabled={isStartingService} onClick={onStartDaemon}>
+            <Button size="sm" variant="primary" disabled={isStartingService} onClick={onStartDaemon}>
               <PlayIcon />
               <span>{isStartingService ? t("banner.startingBtn") : t("dash.startBtn")}</span>
             </Button>
           ) : (
             <Button
+              size="sm"
               variant={engineEnabled ? "warn" : "primary"}
               disabled={adminUnavailable}
               title={adminUnavailable ? t("dash.engineToggleAdminTip") : undefined}

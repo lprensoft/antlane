@@ -19,7 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### 变更
 
 - **界面视觉焕新**：侧边栏改为更轻量的导航样式（无底色计数、当前页左侧指示条、精简的权限模式入口），内容区采用左上圆角内嵌面板；全局主题新增随防护状态变化的氛围色（正常为绿色、网络锁接管或驱动异常为琥珀色、暂停为灰色、服务离线为红色），同步作用于侧边栏状态点、导航指示条与内容区顶部光晕。开关及仪表盘状态/出口标签统一为克制的圆角矩形风格（与全局徽标及控件保持一致），分段选择器改为浮起式选中样式，停止类按钮默认中性显示、悬停时才呈现危险色。
-- **仪表盘布局重组**：顶部改为状态标题区，集中展示防护状态、代理模式切换与启停按钮，不再额外显示重复的状态告警横幅；实时指标改为无边框横向指标条（活动连接、活动应用、实时速率、内存、运行时间），数值统一为大号等宽数字搭配小号单位，速率区采用固定宽度避免趋势图随数值变化拉伸；配置方案并入「路由与入口」卡片，移除仪表盘上的低频自动化开关（自动化入口仍保留在侧边栏）与「内核与防护」中的网络锁覆盖行（两张卡片保持各 3 行对称），卡片内部改用分隔线替代嵌套边框；移除底部代理、规则、订阅数量卡片（数量仍显示于侧边栏），新建规则入口移至通道图标题栏。
+- **仪表盘布局重组**：顶部改为状态标题区，集中展示防护状态、代理模式切换与启停按钮（按钮高度与左侧模式切换器对齐），不再额外显示重复的状态告警横幅；实时指标改为无边框横向指标条（活动连接、活动应用、实时速率、内存、运行时间），数值统一为大号等宽数字搭配小号单位，速率区采用固定宽度避免趋势图随数值变化拉伸；配置方案并入「路由与入口」卡片，移除仪表盘上的低频自动化开关（自动化入口仍保留在侧边栏）与「内核与防护」中的网络锁覆盖行（两张卡片保持各 3 行对称），卡片内部改用分隔线替代嵌套边框；移除底部代理、规则、订阅数量卡片（数量仍显示于侧边栏），新建规则入口移至通道图标题栏。
+- **应用规则与连接日志页焕新**：应用规则页将规则计数移至页面副标题，移除多余竖向分隔线与斑马纹，启用规则左侧显示通道色条、停用规则弱化显示；匹配方式与出站合并为简洁两行排版，网络锁改用锁形图标按钮与启用开关区分，编辑/删除操作悬停显示且删除按钮默认中性；WSL 2 代理与直连旁路策略归并到统一的「其他通道」卡片。连接日志页将诊断信息收敛为单行弱化副标题，筛选项顺序与通道图图例保持一致（全部 / 代理 / 直连 / 拦截），录制开关改为无边框脉冲点指示，仅在左侧色条与动作列保留通道色，DNS 代理日志标为 DNS 并省略 `:53`，新到达日志支持柔和淡入高亮。
+
+#### 修复
+
+- **代理节点测速按钮中文字体回退异常**：移除节点延迟按钮在非数字文案（「测速」「超时」）上的等宽字体类，并优化 `--font-mono` 的中文无衬线回退顺序，避免在 Windows 上回退为宋体导致显示发虚或锯齿。
 
 ---
 
@@ -33,7 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Changed
 
 - **Visual Refresh**: The sidebar uses a lighter navigation style (plain counters, a left indicator for the current page and a simplified privilege entry), and the content area is an inset panel with a rounded top-left corner. A new ambient color follows the protection state (green when protected, amber when the Kill Switch takes over or the driver is unavailable, grey when paused, red when the service is offline) across the sidebar status dot, navigation indicator and the glow at the top of the content area. Toggles and dashboard status/exit tags are unified to rounded rectangles matching the app-wide badge and control geometry, segmented controls use a raised selection, and stop-style buttons stay neutral until hovered.
-- **Dashboard Layout**: The top of the dashboard is now a status hero that combines protection state, proxy mode and the start/stop button, replacing the duplicate status banner. Live metrics are shown as a borderless strip (active connections, active apps, throughput, memory and uptime) with large monospaced numbers and small unit labels; the throughput slot has a fixed width so the sparkline no longer stretches as values change. Presets are merged into the "Routing & Mixed Port" card, the low-frequency Automation toggle is removed from the Dashboard (Automation remains in the sidebar), the Kill Switch coverage row is removed from "Core & Protection" so both cards stay balanced at 3 rows, and cards use dividers instead of nested borders. The bottom proxy, rule and subscription count tiles are removed (counts remain in the sidebar), and the new-rule shortcut moves to the lane map header.
+- **Dashboard Layout**: The top of the dashboard is now a status hero that combines protection state, proxy mode and the start/stop button (matching the segmented control height), replacing the duplicate status banner. Live metrics are shown as a borderless strip (active connections, active apps, throughput, memory and uptime) with large monospaced numbers and small unit labels; the throughput slot has a fixed width so the sparkline no longer stretches as values change. Presets are merged into the "Routing & Mixed Port" card, the low-frequency Automation toggle is removed from the Dashboard (Automation remains in the sidebar), the Kill Switch coverage row is removed from "Core & Protection" so both cards stay balanced at 3 rows, and cards use dividers instead of nested borders. The bottom proxy, rule and subscription count tiles are removed (counts remain in the sidebar), and the new-rule shortcut moves to the lane map header.
+- **Rules & Connection Logs Refresh**: Application Rules moves counts into the page subtitle, removes header vertical separators and zebra striping, adds a left channel-color bar on enabled rows, merges action and proxy into a two-line Outbound column, distinguishes Kill Switch with a lock-icon button alongside the enable switch, reveals edit/delete actions on row hover with quiet-danger delete styling, and groups WSL 2 Proxy and Direct Bypass Policy into a single "Other Channels" card. Connection Logs collapses diagnostics into a single muted subtitle line, aligns filter order with the lane legend (All / Proxy / Direct / Block), uses a borderless pulsing recording indicator, restricts channel color to the left bar and action column, labels DNS proxy rows as DNS without `:53`, and briefly flashes newly arriving live rows.
+
+#### Fixed
+
+- **Proxy Node Delay Button CJK Font Fallback**: Drops the `mono` class from non-numeric labels ("Test" / "Timeout" in localized UIs) on proxy node latency buttons and adds sans-serif CJK fallbacks to `--font-mono`, preventing Windows from falling back to SimSun.
 
 ---
 
