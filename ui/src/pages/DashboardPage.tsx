@@ -1313,7 +1313,7 @@ export function DashboardPage({
             isStandardUserScope ? (
               <div className="lane-empty-card is-elevate">
                 <div className="lane-empty-card-head">
-                  <span className="lane-node-glyph is-warn">
+                  <span className="lane-node-glyph is-accent">
                     <ShieldIcon width={15} height={15} />
                   </span>
                   <span className="lane-empty-card-title">
@@ -1328,7 +1328,6 @@ export function DashboardPage({
                 </div>
                 {onRelaunchAsAdmin && (
                   <Button
-                    variant="primary"
                     size="sm"
                     disabled={relaunchingAdmin}
                     onClick={onRelaunchAsAdmin}

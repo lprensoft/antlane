@@ -759,6 +759,8 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   File "${STAGE_DIR}\WinDivert64.sys"
   File "${STAGE_DIR}\mihomo.exe"
   File "${STAGE_DIR}\geoip.metadb"
+  File "${STAGE_DIR}\geoip.dat"
+  File "${STAGE_DIR}\geosite.dat"
   File "${STAGE_DIR}\LICENSE"
   File "${STAGE_DIR}\README.md"
   File "${STAGE_DIR}\README.zh-TW.md"
@@ -788,6 +790,8 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
     !insertmacro ResetKnownFileAcl "$R8\WinDivert64.sys"
     !insertmacro ResetKnownFileAcl "$R8\mihomo.exe"
     !insertmacro ResetKnownFileAcl "$R8\geoip.metadb"
+    !insertmacro ResetKnownFileAcl "$R8\geoip.dat"
+    !insertmacro ResetKnownFileAcl "$R8\geosite.dat"
     !insertmacro ResetKnownFileAcl "$R8\uninstall.exe"
   ${EndIf}
 

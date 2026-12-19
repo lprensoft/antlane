@@ -1,7 +1,8 @@
 param(
     [string]$Tag,
     [switch]$SkipInstaller,
-    [switch]$RequireInstaller
+    [switch]$RequireInstaller,
+    [switch]$SkipGeoUpdate
 )
 
 $ErrorActionPreference = "Stop"
@@ -342,6 +343,14 @@ try {
     $setupPath = Join-Path $distDir "$bundleName-setup.exe"
     $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
 
+    if (-not $SkipGeoUpdate) {
+        $fetchMihomoScript = Join-Path $PSScriptRoot "fetch-mihomo.ps1"
+        if (Test-Path -LiteralPath $fetchMihomoScript) {
+            Write-Host "Checking and updating latest Geo rule databases..."
+            & $fetchMihomoScript -GeoOnly
+        }
+    }
+
     Clear-DistDirectory -DistDir $distDir
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
@@ -352,6 +361,8 @@ try {
         "runtime\windivert\x64\WinDivert64.sys",
         "runtime\mihomo\x64\mihomo.exe",
         "runtime\mihomo\x64\geoip.metadb",
+        "runtime\mihomo\x64\geoip.dat",
+        "runtime\mihomo\x64\geosite.dat",
         "LICENSE",
         "README.md",
         "README.zh-TW.md",
@@ -452,7 +463,9 @@ try {
         "runtime\windivert\x64\WinDivert.dll",
         "runtime\windivert\x64\WinDivert64.sys",
         "runtime\mihomo\x64\mihomo.exe",
-        "runtime\mihomo\x64\geoip.metadb"
+        "runtime\mihomo\x64\geoip.metadb",
+        "runtime\mihomo\x64\geoip.dat",
+        "runtime\mihomo\x64\geosite.dat"
     )) {
         $hashTargets.Add((Join-Path $RootDir $relBin))
     }

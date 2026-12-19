@@ -257,9 +257,8 @@ export function InfoIcon(props: IconProps) {
 export function DashboardIcon(props: IconProps) {
   return (
     <IconBase {...props}>
-      <circle cx="12" cy="12" r="9" />
-      <path d="M12 12l4-3" />
-      <path d="M8.5 16h7" />
+      <path d="m12 14 4-4" />
+      <path d="M3.34 19a10 10 0 1 1 17.32 0" />
     </IconBase>
   );
 }

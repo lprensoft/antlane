@@ -637,6 +637,8 @@ export function PresetsPage({
                 metaItems.push(t("presets.metaSelectionsPending"));
               }
 
+              const metaText = metaItems.join(" · ");
+
               return (
                 <div
                   key={preset.id}
@@ -679,8 +681,8 @@ export function PresetsPage({
                           </Badge>
                         )}
                       </div>
-                      <span className="preset-row-sub">
-                        {metaItems.join(" · ")}
+                      <span className="preset-row-sub" title={metaText}>
+                        {metaText}
                       </span>
                       {preset.reference_errors.length > 0 ? (
                         <div className="preset-row-error selectable">
@@ -837,7 +839,6 @@ export function PresetsPage({
                       {t("presets.createModeLabel")}
                     </label>
                     <SegmentedControl<CreateMethod>
-                      size="sm"
                       value={createMethod}
                       onChange={handleCreateMethodChange}
                       options={[
@@ -867,7 +868,6 @@ export function PresetsPage({
                   {t("presets.defaultPolicyLabel")}
                 </label>
                 <SegmentedControl<DefaultPolicyKind>
-                  size="sm"
                   value={policyType}
                   onChange={setPolicyType}
                   options={[
@@ -948,7 +948,6 @@ export function PresetsPage({
               <div className="field span-2">
                 <label className="field-label">{t("presets.modeLabel")}</label>
                 <SegmentedControl<MihomoMode>
-                  size="sm"
                   value={mihomoModeInput}
                   onChange={setMihomoModeInput}
                   options={[
