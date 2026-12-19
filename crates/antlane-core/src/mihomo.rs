@@ -3425,37 +3425,100 @@ fn determine_dns_outbound_strategy(
 #[derive(Debug, Default)]
 struct SocksHealthProbeCache {
     epoch: u64,
+    next_seq: u64,
+    last_committed_seq: u64,
+    last_published_ver: (u64, u64),
     last_ok: Option<(u32, u16, Instant, Option<u64>)>,
 }
 
 impl SocksHealthProbeCache {
+    fn begin_probe(&mut self) -> (u64, u64) {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        (self.epoch, self.next_seq)
+    }
+
+    fn is_current(&self, expected_epoch: u64, seq: u64) -> bool {
+        self.epoch == expected_epoch && seq > self.last_committed_seq
+    }
+
     fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.last_ok = None;
     }
 
-    fn invalidate_if_epoch(&mut self, expected_epoch: u64) -> bool {
-        if self.epoch != expected_epoch {
-            return false;
-        }
+    fn claim_sync_unhealthy_token(&mut self) -> (u64, u64) {
         self.epoch = self.epoch.wrapping_add(1);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.last_committed_seq = self.next_seq;
         self.last_ok = None;
-        true
+        (self.epoch, self.next_seq)
     }
 
-    fn commit_ok_if_epoch(
+    fn commit_cache_hit_if_current(
         &mut self,
         expected_epoch: u64,
+        seq: u64,
+        pid: u32,
+        port: u16,
+        now: Instant,
+    ) -> Option<(Option<u64>, (u64, u64))> {
+        if !self.is_current(expected_epoch, seq) {
+            return None;
+        }
+        let latency_ms = cached_socks_health_probe_latency(self.last_ok, pid, port, now)?;
+        self.last_committed_seq = seq;
+        Some((latency_ms, (self.epoch, seq)))
+    }
+
+    fn commit_ok_if_current(
+        &mut self,
+        expected_epoch: u64,
+        seq: u64,
         pid: u32,
         port: u16,
         now: Instant,
         latency_ms: Option<u64>,
-    ) -> bool {
-        if self.epoch != expected_epoch || pid == 0 {
-            return false;
+    ) -> Option<(u64, u64)> {
+        if !self.is_current(expected_epoch, seq) || pid == 0 {
+            return None;
         }
+        self.last_committed_seq = seq;
         self.last_ok = Some((pid, port, now, latency_ms));
-        true
+        Some((self.epoch, seq))
+    }
+
+    fn invalidate_if_current(&mut self, expected_epoch: u64, seq: u64) -> Option<(u64, u64)> {
+        if !self.is_current(expected_epoch, seq) {
+            return None;
+        }
+        self.last_committed_seq = seq;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.last_ok = None;
+        Some((self.epoch, seq))
+    }
+
+    fn try_claim_publish(&mut self, token: (u64, u64)) -> bool {
+        if token.0 == self.epoch
+            && token.1 == self.last_committed_seq
+            && token > self.last_published_ver
+        {
+            self.last_published_ver = token;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MihomoHealthProbeOutcome {
+    pub status: ProxyHealthStatus,
+    pub publish_token: Option<(u64, u64)>,
+}
+
+impl MihomoHealthProbeOutcome {
+    pub fn is_fresh(&self) -> bool {
+        self.publish_token.is_some()
     }
 }
 
@@ -11277,6 +11340,36 @@ impl MihomoManager {
         if let Some(mut rt) = self.runtime.lock().await.take() {
             let _ = rt.child.kill().await;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_published_health_probe_endpoints_for_test(
+        &self,
+        pid: u32,
+        ctrl_port: u16,
+        ctrl_secret: &str,
+        socks_port: u16,
+    ) {
+        {
+            let mut cfg = self.config.write().unwrap();
+            cfg.enabled = true;
+            cfg.mode = MihomoMode::Rule;
+        }
+        self.published_pid.store(pid, Ordering::SeqCst);
+        *self.published_controller.write().unwrap() = Some((ctrl_port, ctrl_secret.to_string()));
+        *self.published_proxy.write().unwrap() = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Built-in mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: socks_port,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        });
     }
 
     pub fn effective_builtin_mihomo_source_path(&self) -> Option<PathBuf> {
@@ -20691,15 +20784,30 @@ impl MihomoManager {
         self.socks_health_probe_cache.lock().unwrap().invalidate();
     }
 
+    pub fn try_claim_health_publish(&self, token: (u64, u64)) -> bool {
+        self.socks_health_probe_cache
+            .lock()
+            .unwrap()
+            .try_claim_publish(token)
+    }
+
     pub async fn probe_health(&self) -> ProxyHealthStatus {
-        self.probe_health_with_freshness().await.0
+        self.probe_health_outcome().await.status
     }
 
     /// Probes controller and internal SOCKS5 health using a shared cache epoch across both
     /// controller and SOCKS5 steps. Returns `(status, fresh)` where `fresh == false` means a
-    /// concurrent invalidation superseded this probe; callers MUST NOT overwrite runtime health
-    /// state with stale results.
+    /// concurrent invalidation or newer probe superseded this probe.
     pub async fn probe_health_with_freshness(&self) -> (ProxyHealthStatus, bool) {
+        let outcome = self.probe_health_outcome().await;
+        let fresh = outcome.is_fresh();
+        (outcome.status, fresh)
+    }
+
+    /// Probes controller and internal SOCKS5 health with monotonic `(epoch, seq)` total ordering.
+    /// Callers publishing into runtime health state MUST hold their state write lock and verify
+    /// `try_claim_health_publish(token)` returns `true`.
+    pub async fn probe_health_outcome(&self) -> MihomoHealthProbeOutcome {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -20707,16 +20815,21 @@ impl MihomoManager {
 
         let cfg = self.config.read().unwrap().clone();
         if !cfg.enabled {
-            return (
-                ProxyHealthStatus {
+            let token = self
+                .socks_health_probe_cache
+                .lock()
+                .unwrap()
+                .claim_sync_unhealthy_token();
+            return MihomoHealthProbeOutcome {
+                status: ProxyHealthStatus {
                     proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                     healthy: false,
                     latency_ms: None,
                     last_checked_ms: now_ms,
                     last_error: Some("内置 mihomo 未启用".into()),
                 },
-                true,
-            );
+                publish_token: Some(token),
+            };
         }
 
         let proxy_opt = self.published_proxy.read().unwrap().clone();
@@ -20728,99 +20841,108 @@ impl MihomoManager {
                 .unwrap()
                 .clone()
                 .unwrap_or_else(|| "内置 mihomo 未运行".into());
-            return (
-                ProxyHealthStatus {
+            let token = self
+                .socks_health_probe_cache
+                .lock()
+                .unwrap()
+                .claim_sync_unhealthy_token();
+            return MihomoHealthProbeOutcome {
+                status: ProxyHealthStatus {
                     proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                     healthy: false,
                     latency_ms: None,
                     last_checked_ms: now_ms,
                     last_error: Some(err),
                 },
-                true,
-            );
+                publish_token: Some(token),
+            };
         };
 
         let cur_pid = self.published_pid.load(Ordering::Acquire);
-        let probe_epoch = self.socks_health_probe_cache.lock().unwrap().epoch;
+        let (probe_epoch, probe_seq) = self.socks_health_probe_cache.lock().unwrap().begin_probe();
 
         let ctrl_ok = fetch_controller_version(ctrl_port, &ctrl_secret).await;
         let ver = match ctrl_ok {
             Ok(v) => v,
             Err(e) => {
-                let fresh = self
+                let publish_token = self
                     .socks_health_probe_cache
                     .lock()
                     .unwrap()
-                    .invalidate_if_epoch(probe_epoch);
-                return (
-                    ProxyHealthStatus {
+                    .invalidate_if_current(probe_epoch, probe_seq);
+                return MihomoHealthProbeOutcome {
+                    status: ProxyHealthStatus {
                         proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                         healthy: false,
                         latency_ms: None,
                         last_checked_ms: now_ms,
                         last_error: Some(e.to_string()),
                     },
-                    fresh,
-                );
+                    publish_token,
+                };
             }
         };
 
         let now = Instant::now();
         let cached_opt = {
-            let guard = self.socks_health_probe_cache.lock().unwrap();
-            if guard.epoch != probe_epoch {
-                return (
-                    ProxyHealthStatus {
+            let mut guard = self.socks_health_probe_cache.lock().unwrap();
+            if !guard.is_current(probe_epoch, probe_seq) {
+                return MihomoHealthProbeOutcome {
+                    status: ProxyHealthStatus {
                         proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                         healthy: false,
                         latency_ms: None,
                         last_checked_ms: now_ms,
                         last_error: Some("探活结果已过期".into()),
                     },
-                    false,
-                );
+                    publish_token: None,
+                };
             }
-            cached_socks_health_probe_latency(guard.last_ok, cur_pid, proxy.port, now)
+            guard.commit_cache_hit_if_current(probe_epoch, probe_seq, cur_pid, proxy.port, now)
         };
-        if let Some(cached_latency_ms) = cached_opt {
+        if let Some((cached_latency_ms, token)) = cached_opt {
             *self.published_version.write().unwrap() = Some(ver);
-            return (
-                ProxyHealthStatus {
+            return MihomoHealthProbeOutcome {
+                status: ProxyHealthStatus {
                     proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                     healthy: true,
                     latency_ms: cached_latency_ms,
                     last_checked_ms: now_ms,
                     last_error: None,
                 },
-                true,
-            );
+                publish_token: Some(token),
+            };
         }
 
         let socks_probe = crate::proxy_client::probe_proxy(&proxy).await;
         if socks_probe.healthy {
-            let fresh = self
+            let publish_token = self
                 .socks_health_probe_cache
                 .lock()
                 .unwrap()
-                .commit_ok_if_epoch(
+                .commit_ok_if_current(
                     probe_epoch,
+                    probe_seq,
                     cur_pid,
                     proxy.port,
                     Instant::now(),
                     socks_probe.latency_ms,
                 );
-            if fresh {
+            if publish_token.is_some() {
                 *self.published_version.write().unwrap() = Some(ver);
             }
-            (socks_probe, fresh)
+            MihomoHealthProbeOutcome {
+                status: socks_probe,
+                publish_token,
+            }
         } else {
-            let fresh = self
+            let publish_token = self
                 .socks_health_probe_cache
                 .lock()
                 .unwrap()
-                .invalidate_if_epoch(probe_epoch);
-            (
-                ProxyHealthStatus {
+                .invalidate_if_current(probe_epoch, probe_seq);
+            MihomoHealthProbeOutcome {
+                status: ProxyHealthStatus {
                     proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                     healthy: false,
                     latency_ms: None,
@@ -20831,8 +20953,8 @@ impl MihomoManager {
                             .unwrap_or_else(|| "内部 SOCKS5 通道探活失败".into()),
                     ),
                 },
-                fresh,
-            )
+                publish_token,
+            }
         }
     }
 
@@ -67940,11 +68062,13 @@ rules:
         let dir = std::env::temp_dir().join(format!("antlane-socks-cache-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
-        let initial_epoch = {
+        let (initial_epoch, initial_seq) = {
             let mut guard = mgr.socks_health_probe_cache.lock().unwrap();
-            let ep = guard.epoch;
-            assert!(guard.commit_ok_if_epoch(ep, 123, 19080, t0, Some(17)));
-            ep
+            let (ep, seq) = guard.begin_probe();
+            assert!(guard
+                .commit_ok_if_current(ep, seq, 123, 19080, t0, Some(17))
+                .is_some());
+            (ep, seq)
         };
         assert_eq!(
             cached_socks_health_probe_latency(
@@ -67959,7 +68083,9 @@ rules:
         {
             let mut guard = mgr.socks_health_probe_cache.lock().unwrap();
             assert_eq!(guard.last_ok, None);
-            assert!(!guard.commit_ok_if_epoch(initial_epoch, 123, 19080, t0, Some(9)));
+            assert!(guard
+                .commit_ok_if_current(initial_epoch, initial_seq, 123, 19080, t0, Some(9))
+                .is_none());
             assert_eq!(guard.last_ok, None);
         }
         let _ = fs::remove_dir_all(&dir);
@@ -68234,6 +68360,191 @@ rules:
             mgr.socks_health_probe_cache.lock().unwrap().last_ok,
             cached_after_b,
             "stale controller error must not clear newer valid cache"
+        );
+
+        socks_srv.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn socks_health_probe_same_epoch_concurrent_stale_failure_does_not_clear_newer_result() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-socks-same-epoch-fail-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let mock_ctrl = MockControllerServerGuard::spawn(|mut stream| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let body = br#"{"version":"v1.19.35"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+            });
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let accepted_a = Arc::new(tokio::sync::Notify::new());
+        let accepted_a_srv = Arc::clone(&accepted_a);
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let socks_srv = tokio::spawn(async move {
+            // Connection 1 (Probe A): accept and pause; will close (fail) after Probe B succeeds.
+            let (mut sock_a, _) = listener.accept().await.unwrap();
+            let mut req_a = [0u8; 4];
+            let _ = sock_a.read(&mut req_a).await;
+            accepted_a_srv.notify_one();
+
+            // Connection 2 (Probe B): reply SOCKS5 no-auth success immediately.
+            let (mut sock_b, _) = listener.accept().await.unwrap();
+            let mut req_b = [0u8; 4];
+            let _ = sock_b.read(&mut req_b).await;
+            let _ = sock_b.write_all(&[0x05, 0x00]).await;
+            let _ = sock_b.flush().await;
+            drop(sock_b);
+
+            let _ = release_a_rx.await;
+            drop(sock_a);
+            drop(listener);
+        });
+
+        mgr.set_published_health_probe_endpoints_for_test(7171, mock_ctrl.port, "secret", socks_port);
+
+        // Start Probe A and let it block in SOCKS5 handshake.
+        let mgr_a = Arc::clone(&mgr);
+        let probe_a_task = tokio::spawn(async move { mgr_a.probe_health_outcome().await });
+        accepted_a.notified().await;
+
+        // Without calling invalidate (same epoch!), run Probe B and let it succeed.
+        let outcome_b = mgr.probe_health_outcome().await;
+        assert!(outcome_b.status.healthy);
+        let token_b = outcome_b
+            .publish_token
+            .expect("Probe B must be fresh and publishable");
+        assert!(mgr.try_claim_health_publish(token_b));
+        let cached_after_b = mgr.socks_health_probe_cache.lock().unwrap().last_ok;
+        assert!(cached_after_b.is_some());
+
+        // Release Probe A so it fails; same-epoch seq guard must mark it stale and preserve Probe B's cache.
+        let _ = release_a_tx.send(());
+        let outcome_a = probe_a_task.await.unwrap();
+        assert!(!outcome_a.status.healthy);
+        assert!(
+            outcome_a.publish_token.is_none(),
+            "stale same-epoch failure must not receive publish token"
+        );
+        assert_eq!(
+            mgr.socks_health_probe_cache.lock().unwrap().last_ok,
+            cached_after_b,
+            "stale same-epoch failure must not clear newer valid cache"
+        );
+
+        socks_srv.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn socks_health_probe_same_epoch_concurrent_stale_success_does_not_poison_newer_failure_and_publish_order() {
+        // Direct unit check for out-of-order publish token rejection.
+        let mut cache = SocksHealthProbeCache::default();
+        let (ep_a, seq_a) = cache.begin_probe();
+        let (ep_b, seq_b) = cache.begin_probe();
+        let tok_a = cache
+            .commit_ok_if_current(ep_a, seq_a, 100, 1080, Instant::now(), Some(5))
+            .expect("first commit should succeed");
+        let tok_b = cache
+            .invalidate_if_current(ep_b, seq_b)
+            .expect("newer seq should supersede earlier commit");
+        assert!(
+            !cache.try_claim_publish(tok_a),
+            "older publish token must be rejected after newer commit"
+        );
+        assert!(
+            cache.try_claim_publish(tok_b),
+            "latest publish token must succeed once"
+        );
+        assert!(
+            !cache.try_claim_publish(tok_b),
+            "replayed publish token must be rejected"
+        );
+
+        // Reverse same-epoch concurrency race: Probe A succeeds late after Probe B failed.
+        let dir =
+            std::env::temp_dir().join(format!("antlane-socks-same-epoch-ok-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let mock_ctrl = MockControllerServerGuard::spawn(|mut stream| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let body = br#"{"version":"v1.19.35"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+            });
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let accepted_a = Arc::new(tokio::sync::Notify::new());
+        let accepted_a_srv = Arc::clone(&accepted_a);
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let socks_srv = tokio::spawn(async move {
+            // Connection 1 (Probe A): accept, pause, then reply SOCKS5 no-auth success.
+            let (mut sock_a, _) = listener.accept().await.unwrap();
+            let mut req_a = [0u8; 4];
+            let _ = sock_a.read(&mut req_a).await;
+            accepted_a_srv.notify_one();
+
+            // Connection 2 (Probe B): drop immediately (failure).
+            let (mut sock_b, _) = listener.accept().await.unwrap();
+            let mut req_b = [0u8; 4];
+            let _ = sock_b.read(&mut req_b).await;
+            drop(sock_b);
+
+            let _ = release_a_rx.await;
+            let _ = sock_a.write_all(&[0x05, 0x00]).await;
+            let _ = sock_a.flush().await;
+            drop(sock_a);
+            drop(listener);
+        });
+
+        mgr.set_published_health_probe_endpoints_for_test(7272, mock_ctrl.port, "secret", socks_port);
+
+        let mgr_a = Arc::clone(&mgr);
+        let probe_a_task = tokio::spawn(async move { mgr_a.probe_health_outcome().await });
+        accepted_a.notified().await;
+
+        // Same epoch Probe B fails immediately and publishes.
+        let outcome_b = mgr.probe_health_outcome().await;
+        assert!(!outcome_b.status.healthy);
+        let token_b = outcome_b
+            .publish_token
+            .expect("Probe B failure must be fresh and publishable");
+        assert!(mgr.try_claim_health_publish(token_b));
+        assert!(mgr.socks_health_probe_cache.lock().unwrap().last_ok.is_none());
+
+        // Release Probe A so it succeeds; must be rejected as stale and must not poison cache.
+        let _ = release_a_tx.send(());
+        let outcome_a = probe_a_task.await.unwrap();
+        assert!(outcome_a.status.healthy);
+        assert!(
+            outcome_a.publish_token.is_none(),
+            "stale same-epoch success must not receive publish token"
+        );
+        assert!(
+            mgr.socks_health_probe_cache.lock().unwrap().last_ok.is_none(),
+            "stale same-epoch success must not poison cache after newer failure"
         );
 
         socks_srv.await.unwrap();

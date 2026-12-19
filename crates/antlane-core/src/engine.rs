@@ -1188,12 +1188,13 @@ impl AntlaneEngine {
             );
         }
         if !config_load_failed && (mihomo.config().enabled || config_references_builtin_mihomo(&config)) {
-            let mihomo_health = mihomo.probe_health().await;
-            state
-                .health
-                .write()
-                .unwrap()
-                .insert(BUILTIN_MIHOMO_PROXY_ID, mihomo_health);
+            let outcome = mihomo.probe_health_outcome().await;
+            if let Some(token) = outcome.publish_token {
+                let mut guard = state.health.write().unwrap();
+                if mihomo.try_claim_health_publish(token) {
+                    guard.insert(BUILTIN_MIHOMO_PROXY_ID, outcome.status);
+                }
+            }
         }
 
         let mut initial_wfp_applied_gateways = WfpAppliedGatewayState::Unsynced;
@@ -1926,28 +1927,29 @@ impl AntlaneEngine {
         let mut next_health = HashMap::new();
 
         self.maybe_invalidate_mihomo_socks_cache_on_connect_errors();
-        let (mut mh, fresh) = self.mihomo.probe_health_with_freshness().await;
-        if !fresh {
+        let outcome = self.mihomo.probe_health_outcome().await;
+        let Some(publish_token) = outcome.publish_token else {
             return;
-        }
-        if !mh.healthy && self.mihomo.is_in_reload_grace() {
-            let was_healthy = self
-                .state
-                .health
-                .read()
-                .unwrap()
-                .get(&BUILTIN_MIHOMO_PROXY_ID)
-                .map(|h| h.healthy)
-                .unwrap_or(false);
-            if was_healthy {
-                mh.healthy = true;
-                mh.last_error = None;
-            }
-        }
-        next_health.insert(BUILTIN_MIHOMO_PROXY_ID, mh);
+        };
+        let mut mh = outcome.status;
 
         {
             let mut guard = self.state.health.write().unwrap();
+            if !self.mihomo.try_claim_health_publish(publish_token) {
+                return;
+            }
+            if !mh.healthy && self.mihomo.is_in_reload_grace() {
+                let was_healthy = guard
+                    .get(&BUILTIN_MIHOMO_PROXY_ID)
+                    .map(|h| h.healthy)
+                    .unwrap_or(false);
+                if was_healthy {
+                    mh.healthy = true;
+                    mh.last_error = None;
+                }
+            }
+            next_health.insert(BUILTIN_MIHOMO_PROXY_ID, mh);
+
             for (id, new_st) in &next_health {
                 if guard.get(id).map(|old| old.healthy) != Some(new_st.healthy) {
                     changed = true;
@@ -4581,17 +4583,25 @@ impl AntlaneEngine {
             .get(&BUILTIN_MIHOMO_PROXY_ID)
             .is_some_and(|h| h.healthy);
         if !already_healthy {
-            self.maybe_invalidate_mihomo_socks_cache_on_connect_errors();
-            let (probed, fresh) = self.mihomo.probe_health_with_freshness().await;
-            let healthy = probed.healthy;
-            let err = probed.last_error.clone();
-            if fresh {
-                self.state
-                    .health
-                    .write()
-                    .unwrap()
-                    .insert(BUILTIN_MIHOMO_PROXY_ID, probed);
+            const MAX_RUN_READY_PROBE_ATTEMPTS: usize = 3;
+            let mut resolved = None;
+            for _ in 0..MAX_RUN_READY_PROBE_ATTEMPTS {
+                self.maybe_invalidate_mihomo_socks_cache_on_connect_errors();
+                let outcome = self.mihomo.probe_health_outcome().await;
+                if let Some(token) = outcome.publish_token {
+                    let mut guard = self.state.health.write().unwrap();
+                    if self.mihomo.try_claim_health_publish(token) {
+                        let healthy = outcome.status.healthy;
+                        let err = outcome.status.last_error.clone();
+                        guard.insert(BUILTIN_MIHOMO_PROXY_ID, outcome.status);
+                        resolved = Some((healthy, err));
+                        break;
+                    }
+                }
             }
+            let Some((healthy, err)) = resolved else {
+                return Err(anyhow!("Antlane 内置内核健康状态正在刷新，请稍后重试"));
+            };
             if !healthy {
                 return Err(anyhow!(
                     "Antlane 内置内核健康检查未通过：{}",
@@ -26165,6 +26175,206 @@ rules:
             Some(vec![gw_c])
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn spawn_mock_controller_version_server() -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    let body = br#"{"version":"v1.19.35"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn ensure_run_ready_reprobes_instead_of_trusting_stale_healthy_result() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-run-ready-stale-ok-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(dir.join("config.json")));
+        engine.state.config.write().unwrap().engine_enabled = true;
+        engine.windivert_loaded.store(true, Ordering::SeqCst);
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let (ctrl_port, ctrl_task) = spawn_mock_controller_version_server().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let accepted_a = Arc::new(tokio::sync::Notify::new());
+        let accepted_a_srv = Arc::clone(&accepted_a);
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let socks_srv = tokio::spawn(async move {
+            // Conn 1 (ensure_run_ready's first probe A): pause, then reply SOCKS5 ok (becomes stale).
+            let (mut sock_a, _) = listener.accept().await.unwrap();
+            let mut req_a = [0u8; 4];
+            let _ = sock_a.read(&mut req_a).await;
+            accepted_a_srv.notify_one();
+
+            // Conn 2 (intervening check_all_proxies_and_sync_wfp): close immediately (unhealthy).
+            let (mut sock_b, _) = listener.accept().await.unwrap();
+            let mut req_b = [0u8; 4];
+            let _ = sock_b.read(&mut req_b).await;
+            drop(sock_b);
+
+            let _ = release_a_rx.await;
+            let _ = sock_a.write_all(&[0x05, 0x00]).await;
+            let _ = sock_a.flush().await;
+            drop(sock_a);
+
+            // Conn 3 (ensure_run_ready's retry probe C): close immediately (unhealthy).
+            let (mut sock_c, _) = listener.accept().await.unwrap();
+            let mut req_c = [0u8; 4];
+            let _ = sock_c.read(&mut req_c).await;
+            drop(sock_c);
+            drop(listener);
+        });
+
+        engine
+            .mihomo
+            .set_published_health_probe_endpoints_for_test(8181, ctrl_port, "secret", socks_port);
+
+        let engine_run = Arc::clone(&engine);
+        let run_task = tokio::spawn(async move { engine_run.ensure_run_ready().await });
+        accepted_a.notified().await;
+
+        // While Probe A is blocked, invalidate cache and publish current unhealthy state via Conn 2.
+        engine.mihomo.invalidate_socks_health_probe_cache();
+        engine.check_all_proxies_and_sync_wfp().await;
+        assert_eq!(
+            engine
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy),
+            Some(false)
+        );
+
+        // Release Probe A (healthy, but stale) -> ensure_run_ready must retry and fail on Conn 3.
+        let _ = release_a_tx.send(());
+        let res = run_task.await.unwrap();
+        assert!(
+            res.is_err(),
+            "ensure_run_ready must not allow startup based on stale healthy probe: {res:?}"
+        );
+        assert_eq!(
+            engine
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy),
+            Some(false)
+        );
+
+        socks_srv.await.unwrap();
+        ctrl_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_run_ready_reprobes_instead_of_rejecting_on_stale_unhealthy_result() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-run-ready-stale-fail-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(dir.join("config.json")));
+        engine.state.config.write().unwrap().engine_enabled = true;
+        engine.windivert_loaded.store(true, Ordering::SeqCst);
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let (ctrl_port, ctrl_task) = spawn_mock_controller_version_server().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let accepted_a = Arc::new(tokio::sync::Notify::new());
+        let accepted_a_srv = Arc::clone(&accepted_a);
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let socks_srv = tokio::spawn(async move {
+            // Conn 1 (ensure_run_ready's first probe A): pause, then close (fails, becomes stale).
+            let (mut sock_a, _) = listener.accept().await.unwrap();
+            let mut req_a = [0u8; 4];
+            let _ = sock_a.read(&mut req_a).await;
+            accepted_a_srv.notify_one();
+
+            // Conn 2 (intervening same-epoch check_all_proxies_and_sync_wfp): reply SOCKS5 ok.
+            let (mut sock_b, _) = listener.accept().await.unwrap();
+            let mut req_b = [0u8; 4];
+            let _ = sock_b.read(&mut req_b).await;
+            let _ = sock_b.write_all(&[0x05, 0x00]).await;
+            let _ = sock_b.flush().await;
+            drop(sock_b);
+
+            let _ = release_a_rx.await;
+            drop(sock_a);
+            drop(listener);
+        });
+
+        engine
+            .mihomo
+            .set_published_health_probe_endpoints_for_test(8282, ctrl_port, "secret", socks_port);
+
+        let engine_run = Arc::clone(&engine);
+        let run_task = tokio::spawn(async move { engine_run.ensure_run_ready().await });
+        accepted_a.notified().await;
+
+        // Same-epoch check succeeds and populates valid cache + healthy runtime state.
+        engine.check_all_proxies_and_sync_wfp().await;
+        assert_eq!(
+            engine
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy),
+            Some(true)
+        );
+
+        // Release Probe A (unhealthy, stale) -> ensure_run_ready must retry (hitting valid cache) and return Ok(Rule).
+        let _ = release_a_tx.send(());
+        let res = run_task.await.unwrap();
+        assert_eq!(res.unwrap(), MihomoMode::Rule);
+        assert_eq!(
+            engine
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy),
+            Some(true)
+        );
+
+        socks_srv.await.unwrap();
+        ctrl_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
