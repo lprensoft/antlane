@@ -850,6 +850,26 @@ pub(crate) async fn replace_file_atomic_win_async(
     }
 }
 
+async fn rename_file_with_transient_retry_async(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        match fs::rename(src, dest) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if is_transient_win_replace_error(&e)
+                    && attempt < WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS.len() =>
+            {
+                tokio::time::sleep(Duration::from_millis(
+                    WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS[attempt],
+                ))
+                .await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub(crate) fn ensure_regular_non_reparse_file(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("找不到内核文件: {}", path.display()))?;
@@ -933,7 +953,10 @@ fn has_existing_managed_alias_state(home_dir: &Path) -> bool {
     !matches!(load_managed_bundled_aliases_strict(home_dir), Ok(list) if list.is_empty())
 }
 
-fn save_managed_bundled_aliases(home_dir: &Path, names: &[String]) -> Result<()> {
+fn prepare_managed_bundled_aliases_tmp(
+    home_dir: &Path,
+    names: &[String],
+) -> Result<Option<(PathBuf, PathBuf)>> {
     let manifest_path = managed_bundled_aliases_manifest_path(home_dir);
     validate_path_no_reparse_ancestors(&manifest_path)?;
     if fs::symlink_metadata(&manifest_path).is_ok() {
@@ -959,7 +982,7 @@ fn save_managed_bundled_aliases(home_dir: &Path, names: &[String]) -> Result<()>
                 ));
             }
         }
-        return Ok(());
+        return Ok(None);
     }
     let payload = ManagedBundledAliasManifest {
         managed_files: deduped,
@@ -971,6 +994,15 @@ fn save_managed_bundled_aliases(home_dir: &Path, names: &[String]) -> Result<()>
         format!("写入托管内核清单临时文件 {} 失败", tmp_path.display())
     })?;
     harden_program_data_path(&tmp_path);
+    Ok(Some((tmp_path, manifest_path)))
+}
+
+#[cfg(test)]
+fn save_managed_bundled_aliases(home_dir: &Path, names: &[String]) -> Result<()> {
+    let Some((tmp_path, manifest_path)) = prepare_managed_bundled_aliases_tmp(home_dir, names)?
+    else {
+        return Ok(());
+    };
     if let Err(e) = replace_file_atomic_win(&tmp_path, &manifest_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(anyhow!(
@@ -982,6 +1014,23 @@ fn save_managed_bundled_aliases(home_dir: &Path, names: &[String]) -> Result<()>
     Ok(())
 }
 
+async fn save_managed_bundled_aliases_async(home_dir: &Path, names: &[String]) -> Result<()> {
+    let Some((tmp_path, manifest_path)) = prepare_managed_bundled_aliases_tmp(home_dir, names)?
+    else {
+        return Ok(());
+    };
+    if let Err(e) = replace_file_atomic_win_async(&tmp_path, &manifest_path).await {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(anyhow!(
+            "原子替换托管内核清单 {} 失败: {e}",
+            manifest_path.display()
+        ));
+    }
+    harden_program_data_path(&manifest_path);
+    Ok(())
+}
+
+#[cfg(test)]
 fn record_managed_bundled_alias(home_dir: &Path, alias_name: &str) -> Result<()> {
     let Some(norm) = normalize_manifest_alias_entry(alias_name) else {
         return Ok(());
@@ -994,7 +1043,19 @@ fn record_managed_bundled_alias(home_dir: &Path, alias_name: &str) -> Result<()>
     Ok(())
 }
 
-fn forget_managed_bundled_alias(home_dir: &Path, alias_name: &str) -> Result<()> {
+async fn record_managed_bundled_alias_async(home_dir: &Path, alias_name: &str) -> Result<()> {
+    let Some(norm) = normalize_manifest_alias_entry(alias_name) else {
+        return Ok(());
+    };
+    let mut names = load_managed_bundled_aliases_strict(home_dir)?;
+    if !names.iter().any(|n| n.eq_ignore_ascii_case(&norm)) {
+        names.push(norm);
+        save_managed_bundled_aliases_async(home_dir, &names).await?;
+    }
+    Ok(())
+}
+
+async fn forget_managed_bundled_alias(home_dir: &Path, alias_name: &str) -> Result<()> {
     let Some(norm) = normalize_manifest_alias_entry(alias_name) else {
         return Ok(());
     };
@@ -1002,7 +1063,7 @@ fn forget_managed_bundled_alias(home_dir: &Path, alias_name: &str) -> Result<()>
     let before = names.len();
     names.retain(|n| !n.eq_ignore_ascii_case(&norm));
     if names.len() != before {
-        save_managed_bundled_aliases(home_dir, &names)?;
+        save_managed_bundled_aliases_async(home_dir, &names).await?;
     }
     Ok(())
 }
@@ -1079,14 +1140,17 @@ fn ensure_default_bundled_binary_ready_for_reset(
     }
 }
 
-fn cleanup_stale_bundled_alias_files(
+struct StagedBundledAliasCleanup {
+    remaining_manifest: Option<Vec<String>>,
+    staged_removals: Vec<(PathBuf, PathBuf)>,
+}
+
+fn stage_stale_bundled_alias_cleanup(
     home_dir: &Path,
     bin_dir: &Path,
     keep_name: Option<&str>,
-) {
-    let Ok(bin_meta) = fs::symlink_metadata(bin_dir) else {
-        return;
-    };
+) -> Option<StagedBundledAliasCleanup> {
+    let bin_meta = fs::symlink_metadata(bin_dir).ok()?;
     if bin_meta.file_type().is_symlink()
         || (bin_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
         || !bin_meta.is_dir()
@@ -1095,7 +1159,7 @@ fn cleanup_stale_bundled_alias_files(
             "Skipping bundled alias cleanup because bin dir is not a regular directory: {}",
             bin_dir.display()
         );
-        return;
+        return None;
     }
     if let Err(e) = validate_path_no_reparse_ancestors(bin_dir) {
         warn!(
@@ -1103,7 +1167,7 @@ fn cleanup_stale_bundled_alias_files(
             bin_dir.display(),
             e
         );
-        return;
+        return None;
     }
 
     let keep_norm = keep_name.and_then(normalize_manifest_alias_entry);
@@ -1115,7 +1179,7 @@ fn cleanup_stale_bundled_alias_files(
                 home_dir.display(),
                 e
             );
-            return;
+            return None;
         }
     };
     let existing_managed_lower: HashSet<String> = existing_managed
@@ -1123,9 +1187,7 @@ fn cleanup_stale_bundled_alias_files(
         .map(|s| s.to_ascii_lowercase())
         .collect();
 
-    let Ok(entries) = fs::read_dir(bin_dir) else {
-        return;
-    };
+    let entries = fs::read_dir(bin_dir).ok()?;
     let mut enumeration_incomplete = false;
     let mut seen_entries_lower = HashSet::new();
     let mut stale_tmp_paths: Vec<PathBuf> = Vec::new();
@@ -1232,33 +1294,79 @@ fn cleanup_stale_bundled_alias_files(
             )
         },
     );
-    if remaining_manifest.len() != existing_managed.len() {
-        match save_managed_bundled_aliases(home_dir, &remaining_manifest) {
-            Ok(()) => {
-                for (_, staged_tmp) in staged_removals {
-                    let _ = fs::remove_file(&staged_tmp);
-                }
+    let remaining_manifest = if remaining_manifest.len() != existing_managed.len() {
+        Some(remaining_manifest)
+    } else {
+        None
+    };
+    Some(StagedBundledAliasCleanup {
+        remaining_manifest,
+        staged_removals,
+    })
+}
+
+fn finish_stale_bundled_alias_cleanup(
+    home_dir: &Path,
+    staged_removals: Vec<(PathBuf, PathBuf)>,
+    save_result: Option<Result<()>>,
+) {
+    match save_result {
+        Some(Ok(())) => {
+            for (_, staged_tmp) in staged_removals {
+                let _ = fs::remove_file(&staged_tmp);
             }
-            Err(e) => {
-                warn!(
-                    "Failed updating managed bundled alias manifest in {} during cleanup ({}); restoring staged files",
-                    home_dir.display(),
-                    e
-                );
-                for (orig_path, staged_tmp) in staged_removals {
-                    if fs::symlink_metadata(&orig_path).is_err() {
-                        let _ = fs::rename(&staged_tmp, &orig_path);
-                    }
+        }
+        Some(Err(e)) => {
+            warn!(
+                "Failed updating managed bundled alias manifest in {} during cleanup ({}); restoring staged files",
+                home_dir.display(),
+                e
+            );
+            for (orig_path, staged_tmp) in staged_removals {
+                if fs::symlink_metadata(&orig_path).is_err() {
+                    let _ = fs::rename(&staged_tmp, &orig_path);
                 }
             }
         }
-    } else if !staged_removals.is_empty() {
-        for (orig_path, staged_tmp) in staged_removals {
-            if fs::symlink_metadata(&orig_path).is_err() {
-                let _ = fs::rename(&staged_tmp, &orig_path);
+        None => {
+            for (orig_path, staged_tmp) in staged_removals {
+                if fs::symlink_metadata(&orig_path).is_err() {
+                    let _ = fs::rename(&staged_tmp, &orig_path);
+                }
             }
         }
     }
+}
+
+#[cfg(test)]
+fn cleanup_stale_bundled_alias_files(
+    home_dir: &Path,
+    bin_dir: &Path,
+    keep_name: Option<&str>,
+) {
+    let Some(staged) = stage_stale_bundled_alias_cleanup(home_dir, bin_dir, keep_name) else {
+        return;
+    };
+    let save_result = staged
+        .remaining_manifest
+        .as_deref()
+        .map(|remaining| save_managed_bundled_aliases(home_dir, remaining));
+    finish_stale_bundled_alias_cleanup(home_dir, staged.staged_removals, save_result);
+}
+
+async fn cleanup_stale_bundled_alias_files_async(
+    home_dir: &Path,
+    bin_dir: &Path,
+    keep_name: Option<&str>,
+) {
+    let Some(staged) = stage_stale_bundled_alias_cleanup(home_dir, bin_dir, keep_name) else {
+        return;
+    };
+    let save_result = match staged.remaining_manifest.as_deref() {
+        Some(remaining) => Some(save_managed_bundled_aliases_async(home_dir, remaining).await),
+        None => None,
+    };
+    finish_stale_bundled_alias_cleanup(home_dir, staged.staged_removals, save_result);
 }
 
 /// Verifies that `binary_path` is an authentic mihomo executable by running `<bin> -v`
@@ -10283,7 +10391,7 @@ fn remove_file_if_present(path: &Path) -> Result<()> {
     }
 }
 
-fn restore_file_from_backup(bak: &Path, dest: &Path) -> Result<()> {
+async fn restore_file_from_backup(bak: &Path, dest: &Path) -> Result<()> {
     ensure_regular_non_reparse_file(bak)?;
     if fs::symlink_metadata(dest).is_ok() {
         ensure_regular_non_reparse_file(dest)?;
@@ -10305,7 +10413,7 @@ fn restore_file_from_backup(bak: &Path, dest: &Path) -> Result<()> {
         .unwrap_or_else(|| PathBuf::from(&tmp_name));
     fs::copy(bak, &tmp)?;
     harden_program_data_path(&tmp);
-    if let Err(e) = replace_file_atomic_win(&tmp, dest) {
+    if let Err(e) = replace_file_atomic_win_async(&tmp, dest).await {
         let _ = fs::remove_file(&tmp);
         return Err(anyhow!("{e}"));
     }
@@ -10876,7 +10984,7 @@ impl MihomoManager {
 
         if let Some(ref bak_name) = tx.bak_exe {
             let bak_path = core_dir.join(bak_name);
-            if let Err(e) = restore_file_from_backup(&bak_path, &managed_exe) {
+            if let Err(e) = restore_file_from_backup(&bak_path, &managed_exe).await {
                 errors.push(format!("恢复托管内核文件失败: {e}"));
             } else {
                 bak_paths.push(bak_path);
@@ -10887,7 +10995,7 @@ impl MihomoManager {
 
         if let Some(ref bak_name) = tx.bak_manifest {
             let bak_path = core_dir.join(bak_name);
-            if let Err(e) = restore_file_from_backup(&bak_path, &managed_manifest) {
+            if let Err(e) = restore_file_from_backup(&bak_path, &managed_manifest).await {
                 errors.push(format!("恢复托管内核清单失败: {e}"));
             } else {
                 bak_paths.push(bak_path);
@@ -10900,7 +11008,7 @@ impl MihomoManager {
             let alias_dest = self.bundled_alias_binary_path(alias_name);
             if let Some(ref bak_name) = tx.bak_alias {
                 let bak_path = core_dir.join(bak_name);
-                if let Err(e) = restore_file_from_backup(&bak_path, &alias_dest) {
+                if let Err(e) = restore_file_from_backup(&bak_path, &alias_dest).await {
                     errors.push(format!("恢复改名内核副本失败: {e}"));
                 } else {
                     bak_paths.push(bak_path);
@@ -11705,7 +11813,7 @@ impl MihomoManager {
                 }
             }
             if opts.cleanup_stale {
-                cleanup_stale_bundled_alias_files(&self.home_dir, &bin_dir, None);
+                cleanup_stale_bundled_alias_files_async(&self.home_dir, &bin_dir, None).await;
             }
             return Ok(false);
         };
@@ -11754,11 +11862,12 @@ impl MihomoManager {
                     };
                     if cache_hit {
                         if opts.cleanup_stale {
-                            cleanup_stale_bundled_alias_files(
+                            cleanup_stale_bundled_alias_files_async(
                                 &self.home_dir,
                                 &bin_dir,
                                 Some(&alias_name),
-                            );
+                            )
+                            .await;
                         }
                         return Ok(false);
                     }
@@ -11779,11 +11888,12 @@ impl MihomoManager {
                         sha256: src_hash,
                     });
                     if opts.cleanup_stale {
-                        cleanup_stale_bundled_alias_files(
+                        cleanup_stale_bundled_alias_files_async(
                             &self.home_dir,
                             &bin_dir,
                             Some(&alias_name),
-                        );
+                        )
+                        .await;
                     }
                     return Ok(false);
                 }
@@ -11833,7 +11943,8 @@ impl MihomoManager {
                     ));
                 }
                 harden_program_data_path(&target_path);
-                if let Err(e) = record_managed_bundled_alias(&self.home_dir, &alias_name) {
+                if let Err(e) = record_managed_bundled_alias_async(&self.home_dir, &alias_name).await
+                {
                     if !target_existed_before {
                         let _ = fs::remove_file(&target_path);
                     }
@@ -11854,11 +11965,12 @@ impl MihomoManager {
                     self.invalidate_bundled_alias_sync_cache();
                 }
                 if opts.cleanup_stale {
-                    cleanup_stale_bundled_alias_files(
+                    cleanup_stale_bundled_alias_files_async(
                         &self.home_dir,
                         &bin_dir,
                         Some(&alias_name),
-                    );
+                    )
+                    .await;
                 }
                 info!(
                     "Synced renamed built-in mihomo binary to {}",
@@ -11912,7 +12024,7 @@ impl MihomoManager {
                 ));
             }
             harden_program_data_path(&target_path);
-            if let Err(e) = record_managed_bundled_alias(&self.home_dir, &alias_name) {
+            if let Err(e) = record_managed_bundled_alias_async(&self.home_dir, &alias_name).await {
                 if !target_existed_before {
                     let _ = fs::remove_file(&target_path);
                 }
@@ -11933,11 +12045,12 @@ impl MihomoManager {
                 self.invalidate_bundled_alias_sync_cache();
             }
             if opts.cleanup_stale {
-                cleanup_stale_bundled_alias_files(
+                cleanup_stale_bundled_alias_files_async(
                     &self.home_dir,
                     &bin_dir,
                     Some(&alias_name),
-                );
+                )
+                .await;
             }
             info!(
                 "Synced renamed built-in mihomo binary to {}",
@@ -11955,11 +12068,12 @@ impl MihomoManager {
             );
             harden_program_data_path(&target_path);
             if opts.cleanup_stale {
-                cleanup_stale_bundled_alias_files(
+                cleanup_stale_bundled_alias_files_async(
                     &self.home_dir,
                     &bin_dir,
                     Some(&alias_name),
-                );
+                )
+                .await;
             }
             return Ok(false);
         }
@@ -12025,7 +12139,8 @@ impl MihomoManager {
                         ));
                     }
                     harden_program_data_path(&target_path);
-                    if let Err(e) = record_managed_bundled_alias(&self.home_dir, &alias_name) {
+                    if let Err(e) = record_managed_bundled_alias_async(&self.home_dir, &alias_name).await
+                    {
                         if !target_existed_before {
                             let _ = fs::remove_file(&target_path);
                         }
@@ -12033,11 +12148,12 @@ impl MihomoManager {
                         return Err(e);
                     }
                     if opts.cleanup_stale {
-                        cleanup_stale_bundled_alias_files(
+                        cleanup_stale_bundled_alias_files_async(
                             &self.home_dir,
                             &bin_dir,
                             Some(&alias_name),
-                        );
+                        )
+                        .await;
                     }
                     info!(
                         "Staged renamed managed built-in mihomo binary to {}",
@@ -13983,11 +14099,12 @@ impl MihomoManager {
 
         if !self.config_load_failed.load(Ordering::Acquire) {
             let keep_alias = alias_name_to_preserve_for_config(&cfg);
-            cleanup_stale_bundled_alias_files(
+            cleanup_stale_bundled_alias_files_async(
                 &self.home_dir,
                 &self.bundled_alias_dir(),
                 keep_alias.as_deref(),
-            );
+            )
+            .await;
         }
 
         Ok(())
@@ -14107,11 +14224,12 @@ impl MihomoManager {
                 .await?;
             if !self.config_load_failed.load(Ordering::Acquire) {
                 let keep_alias = alias_name_to_preserve_for_config(&cfg);
-                cleanup_stale_bundled_alias_files(
+                cleanup_stale_bundled_alias_files_async(
                     &self.home_dir,
                     &self.bundled_alias_dir(),
                     keep_alias.as_deref(),
-                );
+                )
+                .await;
             }
             return Ok(restart_profile_changed);
         }
@@ -14412,7 +14530,11 @@ impl MihomoManager {
         .await
     }
 
-    fn rollback_staged_bundled_alias(&self, staged_alias_path: &Path, staged_alias_name: &str) {
+    async fn rollback_staged_bundled_alias(
+        &self,
+        staged_alias_path: &Path,
+        staged_alias_name: &str,
+    ) {
         let bin_dir = self.bundled_alias_dir();
         let staged_tmp =
             bin_dir.join(format!("bundled-alias.{}.exe.tmp", Uuid::new_v4().simple()));
@@ -14429,7 +14551,7 @@ impl MihomoManager {
             }
         };
 
-        match forget_managed_bundled_alias(&self.home_dir, staged_alias_name) {
+        match forget_managed_bundled_alias(&self.home_dir, staged_alias_name).await {
             Ok(()) => {
                 if moved_aside {
                     let _ = fs::remove_file(&staged_tmp);
@@ -14855,7 +14977,8 @@ impl MihomoManager {
                         }
 
                         if let Err(e) =
-                            replace_file_atomic_win_async(&candidate_bin, &staged_path).await
+                            rename_file_with_transient_retry_async(&candidate_bin, &staged_path)
+                                .await
                         {
                             let _ = fs::remove_file(&candidate_bin);
                             return Err(anyhow!("安装自定义 mihomo 内核失败: {e}"));
@@ -15020,7 +15143,8 @@ impl MihomoManager {
 
         if let Err(e) = commit_res {
             if let Some((staged_alias_path, staged_alias_name)) = rollback_staged_alias {
-                self.rollback_staged_bundled_alias(&staged_alias_path, &staged_alias_name);
+                self.rollback_staged_bundled_alias(&staged_alias_path, &staged_alias_name)
+                    .await;
                 self.invalidate_bundled_alias_sync_cache();
             }
             return Err(e);
@@ -15093,7 +15217,8 @@ impl MihomoManager {
                     }
                     if let Some((staged_alias_path, staged_alias_name)) = rollback_staged_alias.take()
                     {
-                        self.rollback_staged_bundled_alias(&staged_alias_path, &staged_alias_name);
+                        self.rollback_staged_bundled_alias(&staged_alias_path, &staged_alias_name)
+                            .await;
                     }
                     return Err(hook_err);
                 }
@@ -15129,7 +15254,8 @@ impl MihomoManager {
                     }
                     if let Some((staged_alias_path, staged_alias_name)) = rollback_staged_alias.take()
                     {
-                        self.rollback_staged_bundled_alias(&staged_alias_path, &staged_alias_name);
+                        self.rollback_staged_bundled_alias(&staged_alias_path, &staged_alias_name)
+                            .await;
                     }
                     if let Some(hook) = pre_start_hook.as_mut() {
                         let prev_exe = self.verified_wfp_exempt_binary_path_for_config(&existing_cfg);
@@ -15165,11 +15291,12 @@ impl MihomoManager {
             } else {
                 new_cfg.bundled_binary_name.as_deref()
             };
-            cleanup_stale_bundled_alias_files(
+            cleanup_stale_bundled_alias_files_async(
                 &self.home_dir,
                 &self.bundled_alias_dir(),
                 keep_alias,
-            );
+            )
+            .await;
         }
         Ok((existing_cfg, new_cfg))
     }
@@ -19117,7 +19244,8 @@ impl MihomoManager {
             }
         };
         if let Err(e) =
-            crate::mihomo_updater::save_pending_managed_core_tx(&self.home_dir, &pending_tx)
+            crate::mihomo_updater::save_pending_managed_core_tx_async(&self.home_dir, &pending_tx)
+                .await
         {
             backups.cleanup();
             cleanup_staged();
@@ -19144,7 +19272,8 @@ impl MihomoManager {
                     )
                 })?;
             harden_program_data_path(&backups.managed_exe);
-            crate::mihomo_updater::save_managed_core_manifest(&self.home_dir, &manifest)?;
+            crate::mihomo_updater::save_managed_core_manifest_async(&self.home_dir, &manifest)
+                .await?;
             Ok(())
         }
         .await;
@@ -19407,7 +19536,8 @@ impl MihomoManager {
             }
         };
         if let Err(e) =
-            crate::mihomo_updater::save_pending_managed_core_tx(&self.home_dir, &pending_tx)
+            crate::mihomo_updater::save_pending_managed_core_tx_async(&self.home_dir, &pending_tx)
+                .await
         {
             backups.cleanup();
             return Err(e);
@@ -19745,8 +19875,11 @@ impl MihomoManager {
             alias_name: tx_alias_name.clone(),
             created_at_ms: crate::mihomo_profiles::now_unix_ms(),
         };
-        if let Err(e) =
-            crate::mihomo_updater::save_pending_managed_core_tx(&self.home_dir, &force_reset_tx)
+        if let Err(e) = crate::mihomo_updater::save_pending_managed_core_tx_async(
+            &self.home_dir,
+            &force_reset_tx,
+        )
+        .await
         {
             tx_guard.finish_recovery_pending();
             let msg = format!("写入强制恢复事务标记失败，已保持待恢复锁定状态: {e}");
@@ -19992,7 +20125,7 @@ impl MihomoManager {
         }
 
         if backups.had_prev_exe {
-            if let Err(e) = restore_file_from_backup(&backups.bak_exe, &backups.managed_exe) {
+            if let Err(e) = restore_file_from_backup(&backups.bak_exe, &backups.managed_exe).await {
                 report.file_errors.push(format!("恢复托管内核文件失败: {e}"));
             }
         } else if let Err(e) = remove_file_if_present(&backups.managed_exe) {
@@ -20001,7 +20134,7 @@ impl MihomoManager {
 
         if backups.had_prev_manifest {
             if let Err(e) =
-                restore_file_from_backup(&backups.bak_manifest, &backups.managed_manifest)
+                restore_file_from_backup(&backups.bak_manifest, &backups.managed_manifest).await
             {
                 report.file_errors.push(format!("恢复托管内核清单失败: {e}"));
             }
@@ -20015,7 +20148,7 @@ impl MihomoManager {
         if !has_custom {
             if let Some(ref alias_dest) = backups.alias_dest {
                 if backups.had_prev_alias {
-                    if let Err(e) = restore_file_from_backup(&backups.bak_alias, alias_dest) {
+                    if let Err(e) = restore_file_from_backup(&backups.bak_alias, alias_dest).await {
                         report.file_errors.push(format!("恢复改名内核副本失败: {e}"));
                     }
                 } else {
@@ -48089,6 +48222,196 @@ rules:
     }
 
     #[tokio::test]
+    async fn rename_file_with_transient_retry_async_overwrites_shared_delete_reader_and_retries_exclusive_lock()
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_rename_retry_async_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("candidate.exe.tmp");
+        let dest = dir.join("custom-mihomo.exe");
+
+        // Part 1: destination held by a reader with FILE_SHARE_READ | FILE_SHARE_DELETE.
+        // fs::rename preserves Windows POSIX rename fallback instead of failing with error 5.
+        fs::write(&dest, b"OLD_CUSTOM_CORE").unwrap();
+        let reader_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(&dest)
+            .unwrap();
+        fs::write(&src, b"NEW_CUSTOM_CORE").unwrap();
+        let started = Instant::now();
+        rename_file_with_transient_retry_async(&src, &dest)
+            .await
+            .expect("fs::rename must overwrite dest held with FILE_SHARE_DELETE");
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "shared-delete overwrite should succeed immediately via POSIX rename semantics"
+        );
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"NEW_CUSTOM_CORE");
+        drop(reader_handle);
+
+        // Part 2: transient exclusive lock on source is retried until released.
+        fs::write(&src, b"NEW_CUSTOM_CORE_V2").unwrap();
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&src)
+            .unwrap();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(lock_file);
+        });
+        rename_file_with_transient_retry_async(&src, &dest)
+            .await
+            .expect("rename_file_with_transient_retry_async should retry transient lock");
+        releaser.await.unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"NEW_CUSTOM_CORE_V2");
+
+        // Part 3: persistent exclusive lock still surfaces ERROR_SHARING_VIOLATION (32).
+        let src_locked = dir.join("candidate-locked.exe.tmp");
+        fs::write(&src_locked, b"LOCKED").unwrap();
+        let persistent_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&src_locked)
+            .unwrap();
+        let err = rename_file_with_transient_retry_async(&src_locked, &dest)
+            .await
+            .expect_err("persistent share_mode(0) lock must still fail after retries");
+        assert_eq!(err.raw_os_error(), Some(WINDOWS_ERROR_SHARING_VIOLATION));
+        drop(persistent_lock);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_manifest_and_backup_restore_retries_do_not_block_current_thread_tokio_runtime() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_async_retry_nonblocking_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let home_dir = dir.join("mihomo");
+        let core_dir = crate::mihomo_updater::managed_core_dir(&home_dir);
+        fs::create_dir_all(&core_dir).unwrap();
+
+        // 1) restore_file_from_backup
+        let bak = core_dir.join("mihomo.exe.bak");
+        let dest = core_dir.join("mihomo.exe");
+        fs::write(&bak, b"RESTORED_CORE_BYTES").unwrap();
+        fs::write(&dest, b"STALE_CORE_BYTES").unwrap();
+        let lock_dest = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&dest)
+            .unwrap();
+        let timer_start = Instant::now();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            timer_start.elapsed()
+        });
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(lock_dest);
+        });
+        restore_file_from_backup(&bak, &dest)
+            .await
+            .expect("restore_file_from_backup should retry asynchronously");
+        releaser.await.unwrap();
+        let timer_elapsed = timer.await.unwrap();
+        assert!(
+            timer_elapsed < Duration::from_millis(180),
+            "restore_file_from_backup blocked current_thread runtime: timer={timer_elapsed:?}"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"RESTORED_CORE_BYTES");
+
+        // 2) save_managed_core_manifest_async
+        let manifest = crate::mihomo_updater::ManagedCoreManifest {
+            schema_version: 1,
+            version: "v1.19.35".to_string(),
+            channel: antlane_common::MihomoCoreChannel::Stable,
+            asset_name: "mihomo-windows-amd64-compatible-v1.19.35.zip".to_string(),
+            sha256: "0".repeat(64),
+            updated_at_ms: 1000,
+        };
+        crate::mihomo_updater::save_managed_core_manifest(&home_dir, &manifest).unwrap();
+        let manifest_path = crate::mihomo_updater::managed_core_manifest_path(&home_dir);
+        let lock_manifest = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&manifest_path)
+            .unwrap();
+        let timer_start = Instant::now();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            timer_start.elapsed()
+        });
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(lock_manifest);
+        });
+        crate::mihomo_updater::save_managed_core_manifest_async(&home_dir, &manifest)
+            .await
+            .expect("save_managed_core_manifest_async should retry asynchronously");
+        releaser.await.unwrap();
+        let timer_elapsed = timer.await.unwrap();
+        assert!(
+            timer_elapsed < Duration::from_millis(180),
+            "save_managed_core_manifest_async blocked current_thread runtime: timer={timer_elapsed:?}"
+        );
+
+        // 3) save_managed_bundled_aliases_async
+        let aliases = vec!["alias.exe".to_string()];
+        save_managed_bundled_aliases(&home_dir, &aliases).unwrap();
+        let alias_manifest_path = managed_bundled_aliases_manifest_path(&home_dir);
+        let lock_alias_manifest = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&alias_manifest_path)
+            .unwrap();
+        let timer_start = Instant::now();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            timer_start.elapsed()
+        });
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(lock_alias_manifest);
+        });
+        save_managed_bundled_aliases_async(&home_dir, &aliases)
+            .await
+            .expect("save_managed_bundled_aliases_async should retry asynchronously");
+        releaser.await.unwrap();
+        let timer_elapsed = timer.await.unwrap();
+        assert!(
+            timer_elapsed < Duration::from_millis(180),
+            "save_managed_bundled_aliases_async blocked current_thread runtime: timer={timer_elapsed:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn bundled_alias_rollback_write_failure_preserves_staged_copy_matching_disk_config() {
         let real_bundled = repo_bundled_mihomo_path();
         assert!(
@@ -49277,7 +49600,7 @@ rules:
             .share_mode(FILE_SHARE_READ_ONLY)
             .open(&manifest_path)
             .unwrap();
-        mgr.rollback_staged_bundled_alias(&b_path, "b.exe");
+        mgr.rollback_staged_bundled_alias(&b_path, "b.exe").await;
         assert!(b_path.is_file());
         assert!(is_managed_bundled_alias(&mgr.home_dir, "b.exe"));
         assert!(
@@ -49289,7 +49612,7 @@ rules:
         );
 
         drop(manifest_lock);
-        mgr.rollback_staged_bundled_alias(&b_path, "b.exe");
+        mgr.rollback_staged_bundled_alias(&b_path, "b.exe").await;
         assert!(!b_path.exists());
         assert!(!is_managed_bundled_alias(&mgr.home_dir, "b.exe"));
 
