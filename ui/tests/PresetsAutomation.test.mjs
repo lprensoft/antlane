@@ -249,6 +249,12 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "conn.diagSummary",
     "conn.userDiagSummary",
     "presets.title",
+    "presets.headerSummary",
+    "presets.headerSummaryNoActive",
+    "presets.colName",
+    "presets.colPolicy",
+    "presets.colProfileRouting",
+    "presets.colStatus",
     "presets.newBtn",
     "presets.badgeMissingProfile",
     "presets.ipv6WarnHint",
@@ -1040,6 +1046,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(stdHtml.includes("订阅缺失"));
     assert.ok(stdHtml.includes("默认: 代理"));
     assert.ok(stdHtml.includes("默认: 阻止"));
+    assert.ok(stdHtml.includes("preset-row is-active"));
     // Work has allow_standard_user_switch=true and valid refs -> 启用 button should NOT be disabled
     const workActivateMatch = /Work[\s\S]*?<button[^>]*>启用<\/button>/.exec(stdHtml);
     assert.ok(workActivateMatch);

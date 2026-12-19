@@ -483,16 +483,14 @@ export function AutomationPage({
                 <table className="rules-table automation-rules-table">
                   <thead>
                     <tr>
-                      <th className="col-enabled">
-                        {t("automation.colEnabled")}
-                      </th>
                       <th className="col-ssid">{t("automation.colSsid")}</th>
                       <th className="col-preset">
                         {t("automation.colTargetPreset")}
                       </th>
-                      <th className="col-actions">
-                        {t("automation.colActions")}
+                      <th className="col-enabled">
+                        {t("automation.colEnabled")}
                       </th>
+                      <th className="col-actions" aria-label={t("automation.colActions")} />
                     </tr>
                   </thead>
                   <tbody>
@@ -503,17 +501,9 @@ export function AutomationPage({
                       return (
                         <tr
                           key={rule.id}
+                          data-lane={rule.enabled ? "proxy" : undefined}
                           className={`rule-row ${!rule.enabled ? "is-disabled" : ""}`}
                         >
-                          <td className="col-enabled">
-                            <ToggleSwitch
-                              size="sm"
-                              checked={rule.enabled}
-                              disabled={writeDisabled}
-                              onChange={(next) => handleToggleRule(rule, next)}
-                              ariaLabel={rule.ssid}
-                            />
-                          </td>
                           <td className="col-ssid">
                             <div className="automation-ssid-cell">
                               <span className="automation-ssid-name mono">
@@ -535,29 +525,37 @@ export function AutomationPage({
                               </Badge>
                             )}
                           </td>
+                          <td className="col-enabled">
+                            <ToggleSwitch
+                              size="sm"
+                              checked={rule.enabled}
+                              disabled={writeDisabled}
+                              onChange={(next) => handleToggleRule(rule, next)}
+                              ariaLabel={rule.ssid}
+                            />
+                          </td>
                           <td className="col-actions">
                             <div className="rule-actions-cell">
-                              <Button
-                                size="sm"
-                                iconOnly
+                              <button
+                                type="button"
+                                className="rule-icon-btn"
                                 disabled={writeDisabled}
                                 title={t("presets.editBtn")}
                                 aria-label={t("presets.editBtn")}
                                 onClick={() => openEditModal(rule)}
                               >
-                                <EditIcon />
-                              </Button>
-                              <Button
-                                variant="danger"
-                                size="sm"
-                                iconOnly
+                                <EditIcon width={15} height={15} />
+                              </button>
+                              <button
+                                type="button"
+                                className="rule-icon-btn is-danger"
                                 disabled={writeDisabled}
                                 title={t("presets.deleteBtn")}
                                 aria-label={t("presets.deleteBtn")}
                                 onClick={() => setPendingDelete(rule)}
                               >
-                                <TrashIcon />
-                              </Button>
+                                <TrashIcon width={15} height={15} />
+                              </button>
                             </div>
                           </td>
                         </tr>

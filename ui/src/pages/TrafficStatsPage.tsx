@@ -689,6 +689,7 @@ export function TrafficStatsPage({
             ariaLabel={t("traffic.proxyOnlyNotice")}
           />
           <Button
+            variant="warn"
             size="sm"
             iconOnly
             disabled={serviceOffline || isElevated !== true}

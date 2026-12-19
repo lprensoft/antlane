@@ -1458,7 +1458,7 @@ export function SettingsPage({
           description={t("settings.unlockDesc")}
           control={
             <Button
-              variant="danger"
+              variant="warn"
               size="sm"
               disabled={unlockPending}
               onClick={() => setShowUnlockConfirm(true)}
