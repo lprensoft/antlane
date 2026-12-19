@@ -94,5 +94,5 @@ Strictly use only the 6 canonical Keep a Changelog 1.1.0 categories in this orde
 
 Cargo does not automatically garbage-collect stale build artifacts when crate metadata hashes change. Because all workspace members inherit `[workspace.package].version`, every version bump creates a new set of `incremental/`, `deps/`, and `build/` artifacts on disk.
 
-1. **Clean Workspace Artifacts After Every Release**: Immediately after bumping the version or completing a release, run `cargo clean --workspace` to remove stale artifacts for the workspace crates while preserving cached third-party dependency builds.
+1. **Clean Workspace Artifacts After Every Release**: Immediately after bumping the version or completing a release/packaging build, run both `cargo clean --workspace` and `cargo clean --workspace --release`. Because `cargo clean --workspace` defaults to the `dev` (`debug`) profile, running both removes stale workspace crate artifacts from `debug` and `release` while preserving cached third-party dependency builds.
 2. **Keep Dev Debug Symbols Bounded**: Retain the `[profile.dev]` debug-info settings in the root `Cargo.toml` (`debug = "line-tables-only"`, with `debug = false` for third-party dependencies and `build-override`) unless full local-variable debugging is temporarily needed.
