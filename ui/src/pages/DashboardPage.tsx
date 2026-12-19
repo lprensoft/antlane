@@ -8,7 +8,7 @@ import {
 } from "react";
 import type { TranslationKey } from "../i18n";
 import type { SettingsFocusTarget } from "./SettingsPage";
-import { isProtectStateLive, type ProtectState } from "../protectState";
+import type { ProtectState } from "../protectState";
 import {
   LaneMap,
   type LaneApp,
@@ -702,13 +702,6 @@ export function DashboardPage({
   const driverDegraded = Boolean(
     !serviceOffline && engineEnabled && status && !status.windivert_loaded,
   );
-  const statusPillLabel = serviceOffline
-    ? t("dash.statusOfflinePill")
-    : driverDegraded
-      ? t("dash.statusDriverDegradedPill")
-      : engineEnabled
-        ? t("dash.statusActivePill")
-        : t("dash.statusPausedPill");
 
   const activePresetName = status?.active_preset_name?.trim() || "Default";
   const activeDefaultPolicy: DefaultAppPolicy =
@@ -738,14 +731,6 @@ export function DashboardPage({
       : engineEnabled
         ? t("dash.heroActiveTitle")
         : t("dash.heroPausedTitle");
-
-  const heroDesc = serviceOffline
-    ? t("dash.heroOfflineDesc")
-    : driverDegraded
-      ? t("dash.heroDriverDegradedDesc", { mixed: mixedSuffix })
-      : engineEnabled
-        ? t("dash.heroActiveDesc", { rules: enabledRulesCount, mixed: mixedSuffix })
-        : t("dash.heroPausedDesc");
 
   const upBps = mihomo?.running ? (mihomo.telemetry?.up_bytes_per_sec ?? 0) : 0;
   const downBps = mihomo?.running ? (mihomo.telemetry?.down_bytes_per_sec ?? 0) : 0;
@@ -855,22 +840,26 @@ export function DashboardPage({
   }, [heldLanes]);
 
   /* ---------------- Protection state & hero ---------------- */
-  const live = isProtectStateLive(protectState);
   const coreDown = protectState === "locked" || protectState === "core_down";
   const heroTitleText = coreDown
     ? t("dash.heroCoreDownTitle")
     : protectState === "ok" && (activeAppsCount ?? 0) > 0
       ? t("dash.heroActiveAppsTitle", { count: activeAppsCount! })
       : heroTitle;
-  const heroDescText =
-    protectState === "locked"
-      ? t("dash.heroCoreDownDesc")
-      : protectState === "core_down"
-        ? t("dash.heroCoreDownNoKsDesc")
-        : heroDesc;
-  const heroPillRaw = coreDown ? t("dash.statusCoreDownPill") : statusPillLabel;
-  // Avoid echoing the title in the eyebrow (e.g. paused: pill == title).
-  const heroPillText = heroPillRaw === heroTitleText ? t("dash.title") : heroPillRaw;
+  const heroDescText: string | null =
+    protectState === "ok"
+      ? null
+      : protectState === "locked"
+        ? t("dash.heroCoreDownDesc")
+        : protectState === "core_down"
+          ? t("dash.heroCoreDownNoKsDesc")
+          : serviceOffline
+            ? t("dash.heroOfflineDesc")
+            : driverDegraded
+              ? t("dash.heroDriverDegradedDesc", { mixed: mixedSuffix })
+              : !engineEnabled
+                ? t("dash.heroPausedDesc")
+                : null;
   const hubSubText =
     protectState === "ok"
       ? t("dash.hubOk")
@@ -1237,12 +1226,8 @@ export function DashboardPage({
       {/* Hero: protection posture + primary controls */}
       <section className={`dash-hero is-${protectState}`}>
         <div className="dash-hero-copy">
-          <div className="dash-hero-eyebrow">
-            <span className={`status-dot is-state ${live ? "is-live" : ""}`} />
-            <span>{heroPillText}</span>
-          </div>
           <h1 className="dash-hero-title">{heroTitleText}</h1>
-          <p className="dash-hero-desc">{heroDescText}</p>
+          {heroDescText && <p className="dash-hero-desc">{heroDescText}</p>}
         </div>
         <div className="dash-hero-actions">
           <SegmentedControl<MihomoMode>
