@@ -81,7 +81,9 @@ export function LaneMap({
   onAppClick,
 }: LaneMapProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const emptyColRef = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(0);
+  const [emptyHeight, setEmptyHeight] = useState(0);
   const [hoverId, setHoverId] = useState<string | null>(null);
 
   useLayoutEffect(() => {
@@ -97,12 +99,30 @@ export function LaneMap({
     return () => ro.disconnect();
   }, []);
 
+  useLayoutEffect(() => {
+    if (apps.length > 0) {
+      setEmptyHeight(0);
+      return;
+    }
+    const el = emptyColRef.current;
+    if (!el) return;
+    const measure = () => {
+      const nextH = Math.ceil(el.getBoundingClientRect().height);
+      setEmptyHeight((prev) => (prev === nextH ? prev : nextH));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [apps.length, width]);
+
   const live = isProtectStateLive(state);
   const locked = state === "locked";
 
   const leftRows = apps.length + (overflowLabel ? 1 : 0);
   const leftH =
-    apps.length === 0 ? 120 : leftRows * APP_ROW_H + (leftRows - 1) * APP_ROW_GAP;
+    apps.length === 0 ? emptyHeight : leftRows * APP_ROW_H + (leftRows - 1) * APP_ROW_GAP;
   const rightH = outputs.length * OUT_ROW_H + (outputs.length - 1) * OUT_ROW_GAP;
   const height = Math.max(leftH, rightH, MIN_HEIGHT);
 
@@ -111,7 +131,7 @@ export function LaneMap({
   const rightW = clamp(W * 0.3, 180, 260);
   const hubX = leftW + (W - leftW - rightW) / 2;
   const hubY = height / 2;
-  const leftTop = (height - leftH) / 2;
+  const leftTop = apps.length === 0 ? 0 : (height - leftH) / 2;
   const rightTop = (height - rightH) / 2;
 
   const hovered = hoverId ? apps.find((a) => a.id === hoverId) ?? null : null;
@@ -181,8 +201,19 @@ export function LaneMap({
         </svg>
       )}
 
-      <div className="lane-col is-apps" style={{ width: leftW, top: leftTop, gap: APP_ROW_GAP }}>
-        {apps.length === 0 && emptyContent}
+      <div
+        className={`lane-col is-apps ${apps.length === 0 ? "is-empty-col" : ""}`}
+        style={
+          apps.length === 0
+            ? { width: leftW, top: 0, height }
+            : { width: leftW, top: leftTop, gap: APP_ROW_GAP }
+        }
+      >
+        {apps.length === 0 && (
+          <div ref={emptyColRef} className="lane-empty-wrap">
+            {emptyContent}
+          </div>
+        )}
         {apps.map((app) => (
           <button
             key={app.id}

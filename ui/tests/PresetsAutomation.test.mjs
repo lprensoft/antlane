@@ -230,6 +230,7 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "dash.defaultPolicyDirectBadge",
     "dash.defaultPolicyProxyBadge",
     "dash.defaultPolicyBlockBadge",
+    "dash.laneNoActiveDescNoRules",
     "presets.title",
     "presets.newBtn",
     "presets.badgeMissingProfile",
@@ -682,6 +683,106 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(!pausedHtml.includes('class="banner'));
     assert.ok(pausedHtml.includes("代理已暂停"));
     assert.ok(pausedHtml.includes("还没有启用的应用规则"));
+
+    // Paused state suppresses stale status.live_apps so stopped engine never displays active lanes
+    const pausedWithStaleLiveHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          enabled_rules_count: 1,
+          active_apps: 1,
+          live_apps: [
+            {
+              id: "r-stale",
+              rule_key: "r-stale",
+              rule_name: "StaleApp",
+              app_name: "stale.exe",
+              exe_path: "C:\\stale.exe",
+              kill_switch: false,
+              active_connections: 2,
+              upload_bytes: 10,
+              download_bytes: 20,
+              outbound: "SG-01",
+            },
+          ],
+          config: {
+            engine_enabled: false,
+            default_proxy_id: null,
+            proxies: [],
+            rules: [],
+            block_ipv6_on_proxy: true,
+            scan_app_dir_for_kill_switch: true,
+          },
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        isElevated: true,
+        protectState: "paused",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(!pausedWithStaleLiveHtml.includes("StaleApp"));
+
+    // WSL-only setup with 0 app rules shows rule-free waiting copy rather than "已启用 0 条规则"
+    const wslOnlyEmptyHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          rules_count: 0,
+          enabled_rules_count: 0,
+          active_apps: 0,
+          live_apps: [],
+          config: {
+            engine_enabled: true,
+            default_proxy_id: null,
+            proxies: [],
+            rules: [],
+            block_ipv6_on_proxy: true,
+            scan_app_dir_for_kill_switch: true,
+            wsl_proxy: { enabled: true },
+          },
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        isElevated: true,
+        protectState: "ok",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(wslOnlyEmptyHtml.includes("受控流量发起连接后实时显示"));
+    assert.ok(!wslOnlyEmptyHtml.includes("已启用 0 条规则"));
 
     // Active app lane rendering in admin mode
     const activeLanesHtml = renderToStaticMarkup(

@@ -760,22 +760,19 @@ export function DashboardPage({
 
   const isStandardUserScope =
     !serviceOffline && (isElevated === false || Boolean(status?.user_scoped));
+  const lanesSuppressed =
+    serviceOffline || isStandardUserScope || (!engineEnabled && protectState !== "locked");
 
   // Keep recently active lanes visible (as idle) for LANE_HOLD_MS so short-lived
   // connections do not make the lane map jitter on every poll.
   useEffect(() => {
-    if (
-      serviceOffline ||
-      isStandardUserScope ||
-      (!engineEnabled && protectState !== "locked")
-    ) {
+    if (lanesSuppressed) {
       setHeldLanes((prev) => (prev.length === 0 ? prev : []));
       return;
     }
 
     const incoming = status?.live_apps ?? [];
     const now = Date.now();
-    let timerId: number | null = null;
 
     setHeldLanes((prev) => {
       const next: Array<{ lane: LiveAppLane; lastSeenAt: number; active: boolean }> = [];
@@ -799,35 +796,34 @@ export function DashboardPage({
         }
       }
 
-      let earliestExpiry = Infinity;
-      for (const entry of next) {
-        if (!entry.active) {
-          const exp = entry.lastSeenAt + LANE_HOLD_MS;
-          if (exp < earliestExpiry) earliestExpiry = exp;
-        }
-      }
-      if (Number.isFinite(earliestExpiry)) {
-        const delay = Math.max(50, earliestExpiry - now);
-        timerId = window.setTimeout(() => {
-          const tickNow = Date.now();
-          setHeldLanes((cur) =>
-            cur.filter((e) => e.active || tickNow - e.lastSeenAt < LANE_HOLD_MS),
-          );
-        }, delay);
-      }
-
       if (next.length === 0 && prev.length === 0) {
         return prev;
       }
       return next;
     });
+  }, [status?.live_apps, lanesSuppressed]);
 
-    return () => {
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
+  useEffect(() => {
+    let earliestExpiry = Infinity;
+    for (const entry of heldLanes) {
+      if (!entry.active) {
+        const exp = entry.lastSeenAt + LANE_HOLD_MS;
+        if (exp < earliestExpiry) earliestExpiry = exp;
       }
-    };
-  }, [status?.live_apps, serviceOffline, engineEnabled, isStandardUserScope, protectState]);
+    }
+    if (!Number.isFinite(earliestExpiry)) return;
+    const delay = Math.max(50, earliestExpiry - Date.now());
+    const id = window.setTimeout(() => {
+      const tickNow = Date.now();
+      setHeldLanes((cur) => {
+        const filtered = cur.filter(
+          (e) => e.active || tickNow - e.lastSeenAt < LANE_HOLD_MS,
+        );
+        return filtered.length === cur.length ? cur : filtered;
+      });
+    }, delay);
+    return () => window.clearTimeout(id);
+  }, [heldLanes]);
 
   /* ---------------- Protection state & hero ---------------- */
   const live = isProtectStateLive(protectState);
@@ -907,8 +903,9 @@ export function DashboardPage({
     };
 
     // Fallback to raw status.live_apps when heldLanes has not yet populated (e.g., first paint / SSR).
-    const sourceEntries: Array<{ lane: LiveAppLane; active: boolean }> =
-      heldLanes.length > 0
+    const sourceEntries: Array<{ lane: LiveAppLane; active: boolean }> = lanesSuppressed
+      ? []
+      : heldLanes.length > 0
         ? heldLanes.map((e) => ({ lane: e.lane, active: e.active }))
         : (status?.live_apps ?? []).map((lane) => ({ lane, active: true }));
 
@@ -988,7 +985,7 @@ export function DashboardPage({
         ? matchedRule.action.type === "proxy"
           ? "proxy"
           : matchedRule.action.type
-        : target;
+        : "proxy";
 
       const details: LaneAppDetail[] = [
         {
@@ -1097,6 +1094,7 @@ export function DashboardPage({
   }, [
     status,
     heldLanes,
+    lanesSuppressed,
     isStandardUserScope,
     enabledRulesCount,
     activeAppsCount,
@@ -1276,13 +1274,17 @@ export function DashboardPage({
                   </Button>
                 )}
               </div>
-            ) : enabledRulesCount > 0 || status?.config.wsl_proxy?.enabled ? (
+            ) : enabledRulesCount > 0 ||
+              Boolean(status?.config.wsl_proxy?.enabled) ||
+              activeDefaultPolicy.type === "proxy" ? (
               <div className="lane-empty-card is-idle">
                 <div className="lane-empty-card-title">
                   {t("dash.laneNoActiveTitle")}
                 </div>
                 <div className="lane-empty-card-desc">
-                  {t("dash.laneNoActiveDesc", { rules: enabledRulesCount })}
+                  {enabledRulesCount > 0
+                    ? t("dash.laneNoActiveDesc", { rules: enabledRulesCount })
+                    : t("dash.laneNoActiveDescNoRules")}
                 </div>
               </div>
             ) : (

@@ -272,6 +272,20 @@ pub struct TrafficStatsCollector {
     persist_lock: Mutex<()>,
 }
 
+fn should_replace_outbound(
+    current: Option<(u64, &str)>,
+    candidate_bytes: u64,
+    candidate_name: &str,
+) -> bool {
+    match current {
+        None => true,
+        Some((cur_bytes, cur_name)) => {
+            candidate_bytes > cur_bytes
+                || (candidate_bytes == cur_bytes && candidate_name < cur_name)
+        }
+    }
+}
+
 impl TrafficStatsCollector {
     pub fn new_in_memory() -> Arc<Self> {
         Arc::new(Self {
@@ -496,7 +510,7 @@ impl TrafficStatsCollector {
     }
 
     pub(crate) fn live_app_lanes_at(&self, now: Instant) -> Vec<LiveAppLane> {
-        let mut lanes: HashMap<String, LiveAppLane> = HashMap::new();
+        let mut lanes: HashMap<String, (LiveAppLane, u64)> = HashMap::new();
         for entry in self.live_flows.iter() {
             let flow = entry.value();
             let id = if flow.rule_key == TRAFFIC_DEFAULT_POLICY_KEY
@@ -512,23 +526,29 @@ impl TrafficStatsCollector {
             };
             let up = flow.counters.up.load(Ordering::Relaxed);
             let down = flow.counters.down.load(Ordering::Relaxed);
+            let flow_bytes = up.saturating_add(down);
             let outbound = match flow.outbound.read().unwrap().as_ref() {
                 Some(FlowOutbound::Proxy(name)) if !name.is_empty() => Some(name.clone()),
                 _ => None,
             };
 
-            let lane = lanes.entry(id.clone()).or_insert_with(|| LiveAppLane {
-                id,
-                rule_key: flow.rule_key.clone(),
-                rule_name: flow.rule_name.clone(),
-                app_name: flow.app_name.clone(),
-                exe_path: flow.exe_path.clone(),
-                mihomo_target: flow.mihomo_target.clone(),
-                kill_switch: flow.kill_switch,
-                active_connections: 0,
-                upload_bytes: 0,
-                download_bytes: 0,
-                outbound: None,
+            let (lane, best_out_bytes) = lanes.entry(id.clone()).or_insert_with(|| {
+                (
+                    LiveAppLane {
+                        id,
+                        rule_key: flow.rule_key.clone(),
+                        rule_name: flow.rule_name.clone(),
+                        app_name: flow.app_name.clone(),
+                        exe_path: flow.exe_path.clone(),
+                        mihomo_target: flow.mihomo_target.clone(),
+                        kill_switch: flow.kill_switch,
+                        active_connections: 0,
+                        upload_bytes: 0,
+                        download_bytes: 0,
+                        outbound: None,
+                    },
+                    0,
+                )
             });
             lane.active_connections += 1;
             lane.upload_bytes = lane.upload_bytes.saturating_add(up);
@@ -543,39 +563,61 @@ impl TrafficStatsCollector {
             if lane.mihomo_target.is_none() && flow.mihomo_target.is_some() {
                 lane.mihomo_target = flow.mihomo_target.clone();
             }
-            if lane.outbound.is_none() && outbound.is_some() {
-                lane.outbound = outbound;
+            if let Some(out_name) = outbound {
+                if should_replace_outbound(
+                    lane.outbound.as_deref().map(|s| (*best_out_bytes, s)),
+                    flow_bytes,
+                    &out_name,
+                ) {
+                    lane.outbound = Some(out_name);
+                    *best_out_bytes = flow_bytes;
+                }
             }
         }
 
         {
             let state = self.mixed_live_state.lock().unwrap();
             if !Self::is_mixed_state_stale(&state, now) && state.wsl_count > 0 {
-                let lane = lanes
+                let (lane, best_out_bytes) = lanes
                     .entry(TRAFFIC_WSL_PROXY_KEY.to_string())
-                    .or_insert_with(|| LiveAppLane {
-                        id: TRAFFIC_WSL_PROXY_KEY.to_string(),
-                        rule_key: TRAFFIC_WSL_PROXY_KEY.to_string(),
-                        rule_name: TRAFFIC_WSL_PROXY_KEY.to_string(),
-                        app_name: "WSL 2".to_string(),
-                        exe_path: String::new(),
-                        mihomo_target: None,
-                        kill_switch: false,
-                        active_connections: 0,
-                        upload_bytes: 0,
-                        download_bytes: 0,
-                        outbound: None,
+                    .or_insert_with(|| {
+                        (
+                            LiveAppLane {
+                                id: TRAFFIC_WSL_PROXY_KEY.to_string(),
+                                rule_key: TRAFFIC_WSL_PROXY_KEY.to_string(),
+                                rule_name: TRAFFIC_WSL_PROXY_KEY.to_string(),
+                                app_name: "WSL 2".to_string(),
+                                exe_path: String::new(),
+                                mihomo_target: None,
+                                kill_switch: false,
+                                active_connections: 0,
+                                upload_bytes: 0,
+                                download_bytes: 0,
+                                outbound: None,
+                            },
+                            0,
+                        )
                     });
                 lane.active_connections += state.wsl_count;
                 lane.upload_bytes = lane.upload_bytes.saturating_add(state.wsl_upload_bytes);
                 lane.download_bytes = lane.download_bytes.saturating_add(state.wsl_download_bytes);
-                if lane.outbound.is_none() && state.wsl_outbound.is_some() {
-                    lane.outbound = state.wsl_outbound.clone();
+                if let Some(wsl_out) = state.wsl_outbound.as_deref() {
+                    let wsl_bytes = state
+                        .wsl_upload_bytes
+                        .saturating_add(state.wsl_download_bytes);
+                    if should_replace_outbound(
+                        lane.outbound.as_deref().map(|s| (*best_out_bytes, s)),
+                        wsl_bytes,
+                        wsl_out,
+                    ) {
+                        lane.outbound = Some(wsl_out.to_string());
+                        *best_out_bytes = wsl_bytes;
+                    }
                 }
             }
         }
 
-        let mut list: Vec<LiveAppLane> = lanes.into_values().collect();
+        let mut list: Vec<LiveAppLane> = lanes.into_values().map(|(lane, _)| lane).collect();
         list.sort_by(|a, b| {
             b.active_connections
                 .cmp(&a.active_connections)
@@ -651,6 +693,7 @@ impl TrafficStatsCollector {
         let mut wsl_up = 0u64;
         let mut wsl_down = 0u64;
         let mut wsl_outbound: Option<String> = None;
+        let mut wsl_outbound_best_bytes = 0u64;
         let mut pending_deltas: Vec<(String, String, String, String, String, String, u64, u64, u64)> =
             Vec::new();
 
@@ -673,8 +716,16 @@ impl TrafficStatsCollector {
                 ) else {
                     continue;
                 };
-                if is_wsl && wsl_outbound.is_none() {
-                    wsl_outbound = Some(proxy_name.clone());
+                if is_wsl {
+                    let conn_bytes = conn.upload.saturating_add(conn.download);
+                    if should_replace_outbound(
+                        wsl_outbound.as_deref().map(|s| (wsl_outbound_best_bytes, s)),
+                        conn_bytes,
+                        &proxy_name,
+                    ) {
+                        wsl_outbound = Some(proxy_name.clone());
+                        wsl_outbound_best_bytes = conn_bytes;
+                    }
                 }
                 let mut mixed_guard = self.active_mixed_conns.lock().unwrap();
                 let entry = mixed_guard.entry(conn.id.clone()).or_default();
@@ -3507,5 +3558,82 @@ mod tests {
         assert!(collector
             .live_app_lanes_at(now + MIXED_LIVE_SNAPSHOT_STALE_AFTER + Duration::from_secs(1))
             .is_empty());
+    }
+
+    #[test]
+    fn live_app_lanes_picks_deterministic_heaviest_outbound() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let now = Instant::now();
+
+        let light = collector.register_flow(
+            FlowProto::Tcp,
+            Some(62001),
+            "rule-multi".to_string(),
+            "Multi".to_string(),
+            r"c:\multi.exe".to_string(),
+            "multi.exe".to_string(),
+            r"C:\multi.exe".to_string(),
+            None,
+            false,
+        );
+        light.add_up(40);
+        light.add_down(60);
+
+        let heavy = collector.register_flow(
+            FlowProto::Tcp,
+            Some(62002),
+            "rule-multi".to_string(),
+            "Multi".to_string(),
+            r"c:\multi.exe".to_string(),
+            "multi.exe".to_string(),
+            r"C:\multi.exe".to_string(),
+            None,
+            false,
+        );
+        heavy.add_up(200);
+        heavy.add_down(300);
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn("c-light", "tcp", 62001, "tproxy", vec!["US-01", "Proxy"], 40, 60),
+                make_conn("c-heavy", "tcp", 62002, "tproxy", vec!["JP-01", "Proxy"], 200, 300),
+                make_conn("w-light", "tcp", 63001, "antlane-wsl-mixed-lo", vec!["US-01", "Proxy"], 10, 10),
+                make_conn("w-heavy", "tcp", 63002, "antlane-wsl-mixed-lo", vec!["SG-01", "Proxy"], 90, 90),
+            ],
+        };
+        collector.reconcile_at_hour_with_now(&snap, &[], hour, now);
+
+        let lanes = collector.live_app_lanes_at(now);
+        assert_eq!(
+            lanes.iter().find(|l| l.rule_key == "rule-multi").and_then(|l| l.outbound.as_deref()),
+            Some("JP-01")
+        );
+        assert_eq!(
+            lanes.iter().find(|l| l.rule_key == TRAFFIC_WSL_PROXY_KEY).and_then(|l| l.outbound.as_deref()),
+            Some("SG-01")
+        );
+
+        // Equal-byte tie breaks deterministically to lexicographically smaller outbound name.
+        light.add_up(400);
+        let tie_snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn("c-us", "tcp", 62001, "tproxy", vec!["US-01", "Proxy"], 440, 60),
+                make_conn("c-hk", "tcp", 62002, "tproxy", vec!["HK-01", "Proxy"], 200, 300),
+                make_conn("w-us", "tcp", 63001, "antlane-wsl-mixed-lo", vec!["US-01", "Proxy"], 50, 50),
+                make_conn("w-hk", "tcp", 63002, "antlane-wsl-mixed-lo", vec!["HK-01", "Proxy"], 50, 50),
+            ],
+        };
+        collector.reconcile_at_hour_with_now(&tie_snap, &[], hour, now);
+
+        let tie_lanes = collector.live_app_lanes_at(now);
+        assert_eq!(
+            tie_lanes.iter().find(|l| l.rule_key == "rule-multi").and_then(|l| l.outbound.as_deref()),
+            Some("HK-01")
+        );
+        assert_eq!(
+            tie_lanes.iter().find(|l| l.rule_key == TRAFFIC_WSL_PROXY_KEY).and_then(|l| l.outbound.as_deref()),
+            Some("HK-01")
+        );
     }
 }

@@ -6158,6 +6158,14 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   left: 0;
 }
 
+.lane-col.is-apps.is-empty-col {
+  justify-content: center;
+}
+
+.lane-empty-wrap {
+  width: 100%;
+}
+
 .lane-col.is-outputs {
   right: 0;
 }
