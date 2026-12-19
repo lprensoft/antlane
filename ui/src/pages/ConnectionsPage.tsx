@@ -273,7 +273,7 @@ export function ConnectionsPage({
   const [decisionFilter, setDecisionFilter] = useState<DecisionFilter>("all");
   const [selectedLogRow, setSelectedLogRow] = useState<CompactConnectionRow | null>(null);
   const seenIdsRef = useRef<Set<number> | null>(null);
-  const [freshIds, setFreshIds] = useState<Set<number>>(() => new Set());
+  const [freshUntil, setFreshUntil] = useState<Map<number, number>>(() => new Map());
 
   useEffect(() => {
     if (events.length === 0) return;
@@ -289,27 +289,48 @@ export function ConnectionsPage({
       }
     }
     if (seenIdsRef.current.size > 2000) {
-      const keep = new Set(events.map((ev) => ev.id));
-      seenIdsRef.current = keep;
+      seenIdsRef.current = new Set(events.map((ev) => ev.id));
     }
     if (added.length === 0) return;
-    setFreshIds((prev) => {
-      const next = new Set(prev);
-      for (const id of added) next.add(id);
+    const now = Date.now();
+    const expiry = now + 1500;
+    setFreshUntil((prev) => {
+      const next = new Map<number, number>();
+      for (const [id, exp] of prev) {
+        if (exp > now) next.set(id, exp);
+      }
+      for (const id of added) {
+        next.set(id, expiry);
+      }
       return next;
     });
+  }, [events]);
+
+  useEffect(() => {
+    if (freshUntil.size === 0) return;
+    let earliest = Infinity;
+    for (const exp of freshUntil.values()) {
+      if (exp < earliest) earliest = exp;
+    }
+    if (!Number.isFinite(earliest)) return;
+    const delay = Math.max(50, earliest - Date.now());
     const timer = window.setTimeout(() => {
-      setFreshIds((prev) => {
+      const now = Date.now();
+      setFreshUntil((prev) => {
         let changed = false;
-        const next = new Set(prev);
-        for (const id of added) {
-          if (next.delete(id)) changed = true;
+        const next = new Map<number, number>();
+        for (const [id, exp] of prev) {
+          if (exp > now) {
+            next.set(id, exp);
+          } else {
+            changed = true;
+          }
         }
         return changed ? next : prev;
       });
-    }, 1500);
+    }, delay);
     return () => window.clearTimeout(timer);
-  }, [events]);
+  }, [freshUntil]);
 
   const setListEl = useCallback(
     (el: HTMLDivElement | null) => {
@@ -458,7 +479,7 @@ export function ConnectionsPage({
               try {
                 await api.clearEvents();
                 seenIdsRef.current = new Set();
-                setFreshIds(new Set());
+                setFreshUntil(new Map());
                 onClearEvents();
                 setSelectedLogRow(null);
               } catch (err) {
@@ -619,7 +640,7 @@ export function ConnectionsPage({
                   key={ev.id}
                   role="listitem"
                   data-lane={lane}
-                  className={`conn-log-row ${freshIds.has(ev.id) ? "is-new" : ""}`}
+                  className={`conn-log-row ${freshUntil.has(ev.id) ? "is-new" : ""}`}
                   onDoubleClick={(e) => {
                     if (
                       (e.target as HTMLElement).closest(

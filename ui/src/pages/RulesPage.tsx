@@ -2424,7 +2424,7 @@ export function RulesPage({
                         })()}
                       </td>
                       <td className="col-kill-switch">
-                        <div className="rule-switch-cell">
+                        <div className="rule-kill-switch-cell">
                           <button
                             type="button"
                             className={`rule-lock-btn ${killSwitchChecked ? "is-on" : ""} ${r.action.type === "block" ? "is-block" : ""}`}
