@@ -262,7 +262,6 @@ struct ActiveRelayFlow {
     connection_counted: AtomicBool,
     udp_seen_by_mihomo: AtomicBool,
     outbound: RwLock<Option<FlowOutbound>>,
-    live_outbound: RwLock<Option<(u64, FlowLiveOutbound)>>,
     commit_lock: Mutex<()>,
 }
 
@@ -335,7 +334,7 @@ pub struct TrafficStatsCollector {
     routing_context: RwLock<RoutingContext>,
     next_flow_id: AtomicU64,
     clear_epoch: AtomicU64,
-    mihomo_live_gen: AtomicU64,
+    live_outbounds: RwLock<HashMap<u64, FlowLiveOutbound>>,
     dirty: AtomicBool,
     persist_lock: Mutex<()>,
 }
@@ -353,7 +352,7 @@ impl TrafficStatsCollector {
             routing_context: RwLock::new(RoutingContext::default()),
             next_flow_id: AtomicU64::new(1),
             clear_epoch: AtomicU64::new(0),
-            mihomo_live_gen: AtomicU64::new(0),
+            live_outbounds: RwLock::new(HashMap::new()),
             dirty: AtomicBool::new(false),
             persist_lock: Mutex::new(()),
         })
@@ -415,7 +414,7 @@ impl TrafficStatsCollector {
             routing_context: RwLock::new(RoutingContext::default()),
             next_flow_id: AtomicU64::new(1),
             clear_epoch: AtomicU64::new(0),
-            mihomo_live_gen: AtomicU64::new(0),
+            live_outbounds: RwLock::new(HashMap::new()),
             dirty: AtomicBool::new(false),
             persist_lock: Mutex::new(()),
         })
@@ -490,7 +489,6 @@ impl TrafficStatsCollector {
             connection_counted: AtomicBool::new(false),
             udp_seen_by_mihomo: AtomicBool::new(false),
             outbound: RwLock::new(None),
-            live_outbound: RwLock::new(None),
             commit_lock: Mutex::new(()),
         });
         self.live_flows.insert(flow_id, Arc::clone(&flow));
@@ -567,13 +565,13 @@ impl TrafficStatsCollector {
     }
 
     pub(crate) fn live_app_lanes_at(&self, now: Instant) -> Vec<LiveAppLane> {
-        let current_gen = self.mihomo_live_gen.load(Ordering::Acquire);
         let live_snap_stale = {
             let state = self.mixed_live_state.lock().unwrap();
             state.last_success_at.is_some_and(|ts| {
                 now.saturating_duration_since(ts) >= MIXED_LIVE_SNAPSHOT_STALE_AFTER
             })
         };
+        let live_outbounds = self.live_outbounds.read().unwrap();
         let mut lanes: HashMap<String, (LiveAppLane, Option<(u64, FlowLiveOutbound)>)> =
             HashMap::new();
         for entry in self.live_flows.iter() {
@@ -595,10 +593,10 @@ impl TrafficStatsCollector {
             let live_out = if live_snap_stale {
                 FlowLiveOutbound::Unknown
             } else {
-                match flow.live_outbound.read().unwrap().as_ref() {
-                    Some((flow_gen, v)) if *flow_gen == current_gen => v.clone(),
-                    _ => FlowLiveOutbound::Unknown,
-                }
+                live_outbounds
+                    .get(&flow.flow_id)
+                    .cloned()
+                    .unwrap_or(FlowLiveOutbound::Unknown)
             };
 
             let (lane, best_out) = lanes.entry(id.clone()).or_insert_with(|| {
@@ -641,6 +639,7 @@ impl TrafficStatsCollector {
                 *best_out = Some((flow_bytes, live_out));
             }
         }
+        drop(live_outbounds);
 
         {
             let state = self.mixed_live_state.lock().unwrap();
@@ -740,7 +739,7 @@ impl TrafficStatsCollector {
     }
 
     pub fn clear_mihomo_tracked_conns(&self) {
-        self.mihomo_live_gen.fetch_add(1, Ordering::AcqRel);
+        self.live_outbounds.write().unwrap().clear();
         self.active_mixed_conns.lock().unwrap().clear();
         self.active_udp_conns.lock().unwrap().clear();
         *self.mixed_live_state.lock().unwrap() = MixedLiveSnapshotState::default();
@@ -775,7 +774,7 @@ impl TrafficStatsCollector {
         now: Instant,
     ) {
         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
-        let snap_gen = self.mihomo_live_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut next_live_outbounds: HashMap<u64, FlowLiveOutbound> = HashMap::new();
         let proxies_snap = self.routing_context.read().unwrap().proxies_snap.clone();
         let mut seen_mixed_ids = HashSet::new();
         let mut seen_udp_ids = HashSet::new();
@@ -959,13 +958,7 @@ impl TrafficStatsCollector {
                     custom_proxies,
                 );
                 let _guard = flow.commit_lock.lock().unwrap();
-                {
-                    let mut live_guard = flow.live_outbound.write().unwrap();
-                    let next = (snap_gen, live_out);
-                    if live_guard.as_ref() != Some(&next) {
-                        *live_guard = Some(next);
-                    }
-                }
+                next_live_outbounds.insert(flow.flow_id, live_out);
                 match classified {
                     Some(proxy_name) => {
                         let proxy_ref = proxy_name.as_ref();
@@ -1025,13 +1018,10 @@ impl TrafficStatsCollector {
             }
         }
 
-        for (_, (flow, _, live_out)) in udp_flow_best {
-            let mut live_guard = flow.live_outbound.write().unwrap();
-            let next = (snap_gen, live_out);
-            if live_guard.as_ref() != Some(&next) {
-                *live_guard = Some(next);
-            }
+        for (flow_id, (_, _, live_out)) in udp_flow_best {
+            next_live_outbounds.insert(flow_id, live_out);
         }
+        *self.live_outbounds.write().unwrap() = next_live_outbounds;
         {
             let mut mixed_guard = self.active_mixed_conns.lock().unwrap();
             mixed_guard.retain(|id, _| seen_mixed_ids.contains(id));
@@ -4004,5 +3994,61 @@ mod tests {
         );
         assert_eq!(stale[0].outbound_kind, Some(LiveLaneOutboundKind::Unknown));
         assert_eq!(stale[0].outbound, None);
+    }
+
+    #[test]
+    fn live_app_lanes_has_no_unknown_gap_during_concurrent_reconcile() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let now = Instant::now();
+
+        let udp = collector.register_flow(
+            FlowProto::Udp,
+            Some(64101),
+            "rule-udp-race".to_string(),
+            "UdpRace".to_string(),
+            r"c:\udp-race.exe".to_string(),
+            "udp-race.exe".to_string(),
+            r"C:\udp-race.exe".to_string(),
+            None,
+            false,
+        );
+        udp.add_up(64);
+
+        let direct_snap = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "u-dir-race",
+                "udp",
+                64101,
+                "tproxy",
+                vec!["DIRECT"],
+                64,
+                0,
+            )],
+        };
+        collector.reconcile_at_hour_with_now(&direct_snap, &[], hour, now);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_w = Arc::clone(&done);
+        let col_w = Arc::clone(&collector);
+        let writer = std::thread::spawn(move || {
+            for _ in 0..400 {
+                col_w.reconcile_at_hour_with_now(&direct_snap, &[], hour, now);
+            }
+            done_w.store(true, Ordering::Release);
+        });
+
+        let mut reads = 0usize;
+        while !done.load(Ordering::Acquire) || reads < 200 {
+            let lanes = collector.live_app_lanes_at(now);
+            assert_eq!(lanes.len(), 1);
+            assert_eq!(
+                lanes[0].outbound_kind,
+                Some(LiveLaneOutboundKind::Direct),
+                "unexpected transient non-Direct outbound at read #{reads}"
+            );
+            reads += 1;
+        }
+        writer.join().unwrap();
     }
 }
