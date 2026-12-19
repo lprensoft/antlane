@@ -33,8 +33,8 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
-    HKEY_USERS, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
@@ -2517,43 +2517,72 @@ const SHARED_CLI_REGISTRY_QUERY_VARS: &[&str] = &[
     "SystemDrive",
 ];
 
-fn expand_windows_env_tokens(raw: &str, lookup: &HashMap<String, String>) -> String {
-    let mut current = raw.to_string();
-    for _ in 0..4 {
-        let mut out = String::with_capacity(current.len());
-        let mut rest = current.as_str();
-        let mut changed = false;
-        while let Some(start) = rest.find('%') {
-            out.push_str(&rest[..start]);
-            let after_start = &rest[start + 1..];
-            if let Some(end) = after_start.find('%') {
-                let token = &after_start[..end];
-                if !token.is_empty() {
-                    if let Some(val) = lookup.get(&token.to_ascii_lowercase()) {
-                        out.push_str(val);
-                        changed = true;
-                        rest = &after_start[end + 1..];
-                        continue;
-                    }
-                }
-                out.push('%');
-                out.push_str(token);
-                out.push('%');
-                rest = &after_start[end + 1..];
-            } else {
-                out.push('%');
-                out.push_str(after_start);
-                rest = "";
-                break;
-            }
+const MAX_REG_ENV_STRING_BYTES: u32 = 8 * 1024;
+const MAX_ENV_EXPANSION_LEN: usize = 4096;
+const MAX_ENV_EXPANSION_DEPTH: usize = 8;
+
+fn is_valid_reg_env_byte_len(len: u32) -> bool {
+    len > 0 && len <= MAX_REG_ENV_STRING_BYTES
+}
+
+fn push_bounded(out: &mut String, slice: &str) -> Option<()> {
+    if out.len().checked_add(slice.len())? > MAX_ENV_EXPANSION_LEN {
+        return None;
+    }
+    out.push_str(slice);
+    Some(())
+}
+
+fn expand_windows_env_tokens_inner(
+    input: &str,
+    lookup: &HashMap<String, String>,
+    visiting: &mut HashSet<String>,
+    depth: usize,
+    out: &mut String,
+) -> Option<()> {
+    if depth > MAX_ENV_EXPANSION_DEPTH || input.len() > MAX_ENV_EXPANSION_LEN {
+        return None;
+    }
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        push_bounded(out, &rest[..start])?;
+        let after_start = &rest[start + 1..];
+        let end = after_start.find('%')?;
+        let token = &after_start[..end];
+        if token.is_empty() {
+            return None;
         }
-        out.push_str(rest);
-        current = out;
-        if !changed {
-            break;
+        let key = token.to_ascii_lowercase();
+        let val = lookup.get(&key)?;
+        if !visiting.insert(key.clone()) {
+            return None;
+        }
+        let nested_res = expand_windows_env_tokens_inner(val, lookup, visiting, depth + 1, out);
+        visiting.remove(&key);
+        nested_res?;
+        rest = &after_start[end + 1..];
+    }
+    push_bounded(out, rest)
+}
+
+fn expand_windows_env_tokens(
+    raw: &str,
+    lookup: &HashMap<String, String>,
+    root_key: Option<&str>,
+) -> Option<String> {
+    if raw.len() > MAX_ENV_EXPANSION_LEN {
+        return None;
+    }
+    let mut visiting = HashSet::new();
+    if let Some(root) = root_key {
+        let lower = root.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            visiting.insert(lower);
         }
     }
-    current
+    let mut out = String::with_capacity(raw.len().min(MAX_ENV_EXPANSION_LEN));
+    expand_windows_env_tokens_inner(raw, lookup, &mut visiting, 0, &mut out)?;
+    Some(out)
 }
 
 fn collect_shared_cli_bin_dirs_from_env_entries<'a>(
@@ -2565,8 +2594,9 @@ fn collect_shared_cli_bin_dirs_from_env_entries<'a>(
 
     if let Some(pd) = std::env::var_os("ProgramData") {
         let s = pd.to_string_lossy().into_owned();
-        if !s.trim().is_empty() {
-            lookup.insert("programdata".to_string(), s);
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && trimmed.len() <= MAX_ENV_EXPANSION_LEN {
+            lookup.insert("programdata".to_string(), trimmed.to_string());
         }
     } else {
         lookup.insert("programdata".to_string(), r"C:\ProgramData".to_string());
@@ -2574,8 +2604,9 @@ fn collect_shared_cli_bin_dirs_from_env_entries<'a>(
 
     if let Some(sd) = std::env::var_os("SystemDrive") {
         let s = sd.to_string_lossy().into_owned();
-        if !s.trim().is_empty() {
-            lookup.insert("systemdrive".to_string(), s);
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && trimmed.len() <= MAX_ENV_EXPANSION_LEN {
+            lookup.insert("systemdrive".to_string(), trimmed.to_string());
         }
     } else if let Some(prof) = profile_dir {
         let b = prof.trim().as_bytes();
@@ -2590,53 +2621,46 @@ fn collect_shared_cli_bin_dirs_from_env_entries<'a>(
 
     if let Some(prof) = profile_dir {
         let prof_trimmed = prof.trim();
-        if !prof_trimmed.is_empty() {
-            let prof_path = Path::new(prof_trimmed);
-            lookup.insert("userprofile".to_string(), prof_trimmed.to_string());
-            raw_map
-                .entry("userprofile".to_string())
-                .or_insert_with(|| prof_trimmed.to_string());
-            lookup.insert(
-                "localappdata".to_string(),
-                prof_path
-                    .join("AppData")
-                    .join("Local")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-            raw_map
-                .entry("localappdata".to_string())
-                .or_insert_with(|| {
-                    prof_path
+        if !prof_trimmed.is_empty() && prof_trimmed.len() <= MAX_ENV_EXPANSION_LEN {
+            if let Some(expanded_prof) =
+                expand_windows_env_tokens(prof_trimmed, &lookup, Some("userprofile"))
+            {
+                let expanded_trimmed = expanded_prof.trim();
+                if !expanded_trimmed.is_empty() && !normalize_win_path(Path::new(expanded_trimmed)).is_empty()
+                {
+                    let prof_path = Path::new(expanded_trimmed);
+                    let local_app_data = prof_path
                         .join("AppData")
                         .join("Local")
                         .to_string_lossy()
-                        .into_owned()
-                });
-            lookup.insert(
-                "appdata".to_string(),
-                prof_path
-                    .join("AppData")
-                    .join("Roaming")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-            raw_map
-                .entry("appdata".to_string())
-                .or_insert_with(|| {
-                    prof_path
+                        .into_owned();
+                    let roaming_app_data = prof_path
                         .join("AppData")
                         .join("Roaming")
                         .to_string_lossy()
-                        .into_owned()
-                });
+                        .into_owned();
+
+                    lookup.insert("userprofile".to_string(), expanded_trimmed.to_string());
+                    raw_map
+                        .entry("userprofile".to_string())
+                        .or_insert_with(|| expanded_trimmed.to_string());
+                    lookup.insert("localappdata".to_string(), local_app_data.clone());
+                    raw_map
+                        .entry("localappdata".to_string())
+                        .or_insert(local_app_data);
+                    lookup.insert("appdata".to_string(), roaming_app_data.clone());
+                    raw_map
+                        .entry("appdata".to_string())
+                        .or_insert(roaming_app_data);
+                }
+            }
         }
     }
 
     for (k, v) in entries {
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim();
-        if key.is_empty() || val.is_empty() {
+        if key.is_empty() || val.is_empty() || val.len() > MAX_ENV_EXPANSION_LEN {
             continue;
         }
         raw_map.insert(key.clone(), val.to_string());
@@ -2648,10 +2672,9 @@ fn collect_shared_cli_bin_dirs_from_env_entries<'a>(
         let Some(raw_val) = raw_map.get(&var.to_ascii_lowercase()) else {
             continue;
         };
-        let expanded = expand_windows_env_tokens(raw_val, &lookup);
-        if expanded.contains('%') {
+        let Some(expanded) = expand_windows_env_tokens(raw_val, &lookup, Some(var)) else {
             continue;
-        }
+        };
         let base = Path::new(expanded.trim());
         if normalize_win_path(base).is_empty() {
             continue;
@@ -2668,10 +2691,9 @@ fn collect_shared_cli_bin_dirs_from_env_entries<'a>(
         let Some(raw_val) = raw_map.get(&var.to_ascii_lowercase()) else {
             continue;
         };
-        let expanded = expand_windows_env_tokens(raw_val, &lookup);
-        if expanded.contains('%') {
+        let Some(expanded) = expand_windows_env_tokens(raw_val, &lookup, Some(var)) else {
             continue;
-        }
+        };
         let norm = normalize_win_path(Path::new(expanded.trim()));
         if !norm.is_empty() {
             dirs.insert(norm);
@@ -2707,7 +2729,10 @@ fn read_reg_env_string(hkey: HKEY, name: &str) -> Option<String> {
             &mut data_len,
         )
     };
-    if rc != ERROR_SUCCESS || data_len == 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+    if rc != ERROR_SUCCESS
+        || !is_valid_reg_env_byte_len(data_len)
+        || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
+    {
         return None;
     }
     let u16_len = (data_len as usize).div_ceil(2);
@@ -2723,7 +2748,10 @@ fn read_reg_env_string(hkey: HKEY, name: &str) -> Option<String> {
             &mut actual_len,
         )
     };
-    if rc2 != ERROR_SUCCESS || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+    if rc2 != ERROR_SUCCESS
+        || !is_valid_reg_env_byte_len(actual_len)
+        || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
+    {
         return None;
     }
     let used_u16 = (actual_len as usize / 2).min(buf.len());
@@ -2751,10 +2779,15 @@ fn read_reg_env_entries_from_key(hkey: HKEY) -> Vec<(String, String)> {
 fn collect_registry_shared_cli_bin_dirs() -> HashSet<String> {
     let mut dirs = HashSet::new();
 
-    // 1. Machine-wide environment variables
-    let machine_env_path = wide_literal(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
+    // Trust boundary: read ONLY Admin/SYSTEM-owned HKLM sources (never user-writable
+    // HKEY_USERS\<SID>\Environment hives). Both sources are also available at boot before
+    // any interactive user logs in.
+
+    // 1. Machine-wide admin-configured environment variables
+    let machine_env_path =
+        wide_literal(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
     let mut machine_hkey: HKEY = std::ptr::null_mut();
-    let machine_entries = if unsafe {
+    if unsafe {
         RegOpenKeyExW(
             HKEY_LOCAL_MACHINE,
             machine_env_path.as_ptr(),
@@ -2769,86 +2802,72 @@ fn collect_registry_shared_cli_bin_dirs() -> HashSet<String> {
         let entries = read_reg_env_entries_from_key(machine_hkey);
         let refs = entries.iter().map(|(k, v)| (k.as_str(), v.as_str()));
         dirs.extend(collect_shared_cli_bin_dirs_from_env_entries(refs, None));
-        entries
-    } else {
-        Vec::new()
-    };
+    }
 
-    // 2. Loaded interactive user hives under HKEY_USERS (crucial when service runs as LocalSystem)
-    let mut idx = 0u32;
-    loop {
-        let mut sub_buf = [0u16; 256];
-        let mut sub_len = sub_buf.len() as u32;
-        let rc = unsafe {
-            RegEnumKeyExW(
-                HKEY_USERS,
-                idx,
-                sub_buf.as_mut_ptr(),
-                &mut sub_len,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if rc == ERROR_NO_MORE_ITEMS || idx >= 256 {
-            break;
-        }
-        idx += 1;
-        if rc != ERROR_SUCCESS || sub_len == 0 {
-            continue;
-        }
-        let sid = String::from_utf16_lossy(&sub_buf[..sub_len as usize]);
-        if !sid.starts_with("S-1-5-21-") || sid.ends_with("_Classes") {
-            continue;
-        }
-
-        let profile_key_path = wide_literal(&format!(
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}"
-        ));
-        let mut profile_hkey: HKEY = std::ptr::null_mut();
-        let profile_dir = if unsafe {
-            RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                profile_key_path.as_ptr(),
-                0,
-                KEY_READ,
-                &mut profile_hkey,
-            )
-        } == ERROR_SUCCESS
-            && !profile_hkey.is_null()
-        {
-            let _guard = RegKeyGuard(profile_hkey);
-            read_reg_env_string(profile_hkey, "ProfileImagePath")
-        } else {
-            None
-        };
-
-        let user_env_path = wide_literal(&format!(r"{sid}\Environment"));
-        let mut user_hkey: HKEY = std::ptr::null_mut();
-        let user_entries = if unsafe {
-            RegOpenKeyExW(
-                HKEY_USERS,
-                user_env_path.as_ptr(),
-                0,
-                KEY_READ,
-                &mut user_hkey,
-            )
-        } == ERROR_SUCCESS
-            && !user_hkey.is_null()
-        {
-            let _guard = RegKeyGuard(user_hkey);
-            read_reg_env_entries_from_key(user_hkey)
-        } else {
-            Vec::new()
-        };
-
-        if profile_dir.is_some() || !user_entries.is_empty() {
-            let merged = machine_entries.iter().chain(user_entries.iter());
-            dirs.extend(collect_shared_cli_bin_dirs_from_env_entries(
-                merged.map(|(k, v)| (k.as_str(), v.as_str())),
-                profile_dir.as_deref(),
-            ));
+    // 2. Machine-registered user profile directories (fixed default CLI bin subdirs only)
+    let profile_list_path =
+        wide_literal(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
+    let mut profile_list_hkey: HKEY = std::ptr::null_mut();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            profile_list_path.as_ptr(),
+            0,
+            KEY_READ,
+            &mut profile_list_hkey,
+        )
+    } == ERROR_SUCCESS
+        && !profile_list_hkey.is_null()
+    {
+        let _list_guard = RegKeyGuard(profile_list_hkey);
+        let mut idx = 0u32;
+        loop {
+            let mut sub_buf = [0u16; 256];
+            let mut sub_len = sub_buf.len() as u32;
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    profile_list_hkey,
+                    idx,
+                    sub_buf.as_mut_ptr(),
+                    &mut sub_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc == ERROR_NO_MORE_ITEMS || idx >= 256 {
+                break;
+            }
+            idx += 1;
+            if rc != ERROR_SUCCESS || sub_len == 0 {
+                continue;
+            }
+            let sid = String::from_utf16_lossy(&sub_buf[..sub_len as usize]);
+            if !sid.starts_with("S-1-5-21-") {
+                continue;
+            }
+            let sid_w = wide_literal(&sid);
+            let mut profile_hkey: HKEY = std::ptr::null_mut();
+            if unsafe {
+                RegOpenKeyExW(
+                    profile_list_hkey,
+                    sid_w.as_ptr(),
+                    0,
+                    KEY_READ,
+                    &mut profile_hkey,
+                )
+            } == ERROR_SUCCESS
+                && !profile_hkey.is_null()
+            {
+                let _guard = RegKeyGuard(profile_hkey);
+                if let Some(profile_dir) = read_reg_env_string(profile_hkey, "ProfileImagePath") {
+                    dirs.extend(collect_shared_cli_bin_dirs_from_env_entries(
+                        std::iter::empty(),
+                        Some(&profile_dir),
+                    ));
+                }
+            }
         }
     }
 
@@ -2885,7 +2904,9 @@ fn has_shared_cli_bin_fs_markers(dir: &Path) -> bool {
     if dir.join("volta-shim.exe").is_file() || dir.join("npm.cmd").is_file() {
         return true;
     }
-    if dir.join("pnpm.cmd").is_file() && dir.join("global").is_dir() {
+    if (dir.join("pnpm.cmd").is_file() || dir.join("pnpm.exe").is_file())
+        && dir.join("global").is_dir()
+    {
         return true;
     }
     let dir_name_lower = dir
@@ -4819,5 +4840,68 @@ mod tests {
         assert!(!got_npm_dir.contains(&normalize_win_path(&deep_exe)));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn expand_windows_env_tokens_blocks_cycles_bombs_and_oversized_inputs() {
+        assert!(!is_valid_reg_env_byte_len(0));
+        assert!(is_valid_reg_env_byte_len(2));
+        assert!(is_valid_reg_env_byte_len(MAX_REG_ENV_STRING_BYTES));
+        assert!(!is_valid_reg_env_byte_len(MAX_REG_ENV_STRING_BYTES + 2));
+
+        // Direct self-cycle
+        let mut self_lookup = HashMap::new();
+        self_lookup.insert("cargo_home".to_string(), r"%CARGO_HOME%\sub".to_string());
+        assert_eq!(
+            expand_windows_env_tokens(r"%CARGO_HOME%\sub", &self_lookup, Some("CARGO_HOME")),
+            None
+        );
+
+        // Mutual cycle
+        let mut mutual_lookup = HashMap::new();
+        mutual_lookup.insert("cargo_home".to_string(), "%SCOOP%".to_string());
+        mutual_lookup.insert("scoop".to_string(), "%CARGO_HOME%".to_string());
+        assert_eq!(
+            expand_windows_env_tokens("%SCOOP%", &mutual_lookup, Some("CARGO_HOME")),
+            None
+        );
+
+        // Exponential repeated-reference bomb
+        let mut bomb_lookup = HashMap::new();
+        bomb_lookup.insert("c".to_string(), "x".repeat(256));
+        bomb_lookup.insert("b".to_string(), "%C%".repeat(16));
+        bomb_lookup.insert("a".to_string(), "%B%".repeat(16));
+        assert_eq!(expand_windows_env_tokens("%A%", &bomb_lookup, None), None);
+
+        // Oversized input and unclosed percent
+        let huge = "a".repeat(MAX_ENV_EXPANSION_LEN + 1);
+        assert_eq!(expand_windows_env_tokens(&huge, &HashMap::new(), None), None);
+        assert_eq!(
+            expand_windows_env_tokens(r"%LOCALAPPDATA\Volta", &HashMap::new(), None),
+            None
+        );
+
+        // ProfileImagePath using %SystemDrive% expands cleanly
+        let expanded_profile_dirs = collect_shared_cli_bin_dirs_from_env_entries(
+            [("SystemDrive", "C:")].into_iter(),
+            Some(r"%SystemDrive%\Users\alice"),
+        );
+        assert!(expanded_profile_dirs.contains(r"c:\users\alice\.local\bin"));
+        assert!(expanded_profile_dirs.contains(r"c:\users\alice\appdata\local\volta\bin"));
+
+        // Cyclic/bomb entries are ignored without breaking valid entries
+        let bomb_b = "%C%".repeat(16);
+        let bomb_c = "x".repeat(256);
+        let mixed_dirs = collect_shared_cli_bin_dirs_from_env_entries(
+            [
+                ("CARGO_HOME", r"%CARGO_HOME%\sub"),
+                ("SCOOP", bomb_b.as_str()),
+                ("C", bomb_c.as_str()),
+                ("GOPATH", r"D:\GoTools"),
+            ]
+            .into_iter(),
+            None,
+        );
+        assert!(mixed_dirs.contains(r"d:\gotools\bin"));
     }
 }

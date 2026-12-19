@@ -10913,7 +10913,7 @@ pub(crate) fn validate_run_target_process(
     Ok(())
 }
 
-fn is_script_wrapper_target(pattern: &str) -> bool {
+pub(crate) fn is_script_wrapper_target(pattern: &str) -> bool {
     let lower = pattern.trim().to_ascii_lowercase();
     let ext = Path::new(&lower)
         .extension()

@@ -1,6 +1,7 @@
 use crate::engine::{
-    harden_program_data_dir, harden_program_data_path, migrate_legacy_external_proxy_rules,
-    normalize_and_validate_custom_proxy, validate_rule_target, PASSWORD_MASK,
+    harden_program_data_dir, harden_program_data_path, is_script_wrapper_target,
+    migrate_legacy_external_proxy_rules, normalize_and_validate_custom_proxy, validate_rule_target,
+    PASSWORD_MASK,
 };
 use crate::mihomo::{
     extract_custom_rule_target, is_loopback_host_str, is_valid_rule_target_input,
@@ -1582,6 +1583,22 @@ fn validate_and_normalize_rules(
             && (rule.pattern.contains('\\') || rule.pattern.contains('/'))
         {
             bail!("进程名规则「{}」不能包含路径分隔符", rule.pattern);
+        }
+        if matches!(
+            rule.match_mode,
+            antlane_common::MatchMode::ExecutablePath | antlane_common::MatchMode::ProcessName
+        ) && is_script_wrapper_target(&rule.pattern)
+        {
+            let display_name = if rule.name.is_empty() {
+                rule.pattern.as_str()
+            } else {
+                rule.name.as_str()
+            };
+            skipped_items.push(format!(
+                "应用规则「{}」(脚本包装器目标 {} 不再支持，已跳过；请改用原生 .exe 或 antlane run --fail-closed)",
+                display_name, rule.pattern
+            ));
+            continue;
         }
         validate_rule_target(rule.match_mode, &rule.pattern, active_mihomo_exe)?;
         if rule.name.is_empty() {
@@ -4688,5 +4705,139 @@ mod tests {
             prepared_no_presets.automation.wifi_rules[0].target_preset_id,
             DEFAULT_PRESET_ID
         );
+    }
+
+    #[test]
+    fn prepare_backup_import_skips_legacy_script_wrapper_rules_without_failing_restore() {
+        let valid_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "ClaudeNative".to_string(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: r"C:\Users\alice\.local\bin\claude.exe".to_string(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        let legacy_cmd_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "LegacyCodexCmd".to_string(),
+            pattern: r"C:\Users\alice\AppData\Roaming\npm\codex.cmd".to_string(),
+            ..valid_rule.clone()
+        };
+        let legacy_ps1_proc_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "LegacyClaudePs1".to_string(),
+            match_mode: MatchMode::ProcessName,
+            pattern: "claude.ps1".to_string(),
+            ..valid_rule.clone()
+        };
+        let second_preset_id = Uuid::new_v4();
+        let second_valid_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "CodexNative".to_string(),
+            pattern: r"D:\Tools\codex.exe".to_string(),
+            ..valid_rule.clone()
+        };
+        let second_legacy_js_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "LegacyCliJs".to_string(),
+            pattern: r"C:\Users\alice\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js".to_string(),
+            ..valid_rule.clone()
+        };
+
+        let mut app = AppConfig::default();
+        app.rules = vec![valid_rule.clone(), legacy_cmd_rule, legacy_ps1_proc_rule];
+        let mihomo = MihomoConfig::default();
+        let presets = PresetRegistry {
+            active_preset_id: DEFAULT_PRESET_ID,
+            revision: 1,
+            presets: vec![
+                ConfigPreset {
+                    id: DEFAULT_PRESET_ID,
+                    name: "Default".to_string(),
+                    default_app_policy: app.default_app_policy.clone(),
+                    rules: app.rules.clone(),
+                    active_profile_id: None,
+                    active_routing_template_id: None,
+                    mihomo_mode: mihomo.mode,
+                    group_selections: HashMap::new(),
+                    group_selections_state: GroupSelectionsState::FreshBlank,
+                    allow_standard_user_switch: false,
+                    pending_selection_caller_elevated: None,
+                    pending_unverified_groups: Vec::new(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+                ConfigPreset {
+                    id: second_preset_id,
+                    name: "Work".to_string(),
+                    default_app_policy: app.default_app_policy.clone(),
+                    rules: vec![second_valid_rule.clone(), second_legacy_js_rule],
+                    active_profile_id: None,
+                    active_routing_template_id: None,
+                    mihomo_mode: mihomo.mode,
+                    group_selections: HashMap::new(),
+                    group_selections_state: GroupSelectionsState::FreshBlank,
+                    allow_standard_user_switch: false,
+                    pending_selection_caller_elevated: None,
+                    pending_unverified_groups: Vec::new(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+            ],
+        };
+
+        let json = build_backup_json_v3(
+            &app,
+            &mihomo,
+            None,
+            None,
+            Some(&presets),
+            None,
+            None,
+            false,
+            None,
+        )
+        .expect("export legacy backup JSON");
+
+        let prepared = prepare_backup_import(&json, None, 19081, &[], None)
+            .expect("legacy script wrapper rules must be skipped instead of failing restore");
+        assert_eq!(prepared.app_config.rules.len(), 1);
+        assert_eq!(prepared.app_config.rules[0].name, "ClaudeNative");
+        let work_preset = prepared
+            .presets
+            .presets
+            .iter()
+            .find(|p| p.id == second_preset_id)
+            .unwrap();
+        assert_eq!(work_preset.rules.len(), 1);
+        assert_eq!(work_preset.rules[0].name, "CodexNative");
+        assert!(
+            prepared.preview.skipped_items.len() >= 3,
+            "expected all legacy script rules recorded in skipped_items, got: {:?}",
+            prepared.preview.skipped_items
+        );
+        assert!(prepared
+            .preview
+            .skipped_items
+            .iter()
+            .any(|s| s.contains("LegacyCodexCmd")));
+        assert!(prepared
+            .preview
+            .skipped_items
+            .iter()
+            .any(|s| s.contains("LegacyClaudePs1")));
+        assert!(prepared
+            .preview
+            .skipped_items
+            .iter()
+            .any(|s| s.contains("LegacyCliJs")));
     }
 }
