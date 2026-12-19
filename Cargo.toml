@@ -55,3 +55,16 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-service = "0.8"
+
+[profile.dev]
+# Keep file/line info for panic backtraces while drastically reducing Windows MSVC
+# .rlib/.pdb and incremental cache footprint.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Third-party dependencies do not need full debug symbols during routine development.
+debug = false
+
+[profile.dev.build-override]
+# Prevent build scripts (e.g. tauri-build) from emitting large debug PDBs per hash.
+debug = false
