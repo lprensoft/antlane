@@ -14692,6 +14692,7 @@ impl MihomoManager {
         .await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn save_config_for_engine_with_bundled_source_and_options(
         &self,

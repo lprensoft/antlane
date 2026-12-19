@@ -376,6 +376,7 @@ impl AutomationCoordinator {
     }
 
     /// Synchronizes coordinator state after a backup import replaced `automation.json`.
+    #[cfg(test)]
     pub async fn sync_after_backup_import(&self) {
         let mut state = self.state.lock().await;
         self.sync_after_backup_import_locked(&mut state, None).await;
