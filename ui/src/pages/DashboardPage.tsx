@@ -7,7 +7,6 @@ import {
 } from "react";
 import type { TranslationKey } from "../i18n";
 import type { SettingsFocusTarget } from "./SettingsPage";
-import { isWifiPermissionRequired } from "../presetConflict";
 import { isProtectStateLive, type ProtectState } from "../protectState";
 import {
   LaneMap,
@@ -22,7 +21,6 @@ import {
   parseCustomProxyMihomoName,
   type AiServiceProbeResult,
   type AppRule,
-  type AutomationRuntimeSummary,
   type DefaultAppPolicy,
   type EngineStatus,
   type ExitIpInfo,
@@ -69,8 +67,6 @@ interface DashboardPageProps {
   proxiesSnapshot: MihomoProxiesSnapshot | null;
   trafficHistory: TrafficPoint[];
   mihomoPending: boolean;
-  automationPending?: boolean;
-  automationSummary?: AutomationRuntimeSummary | null;
   locale: Locale;
   exitIpInfo: ExitIpInfo | null;
   exitIpLoading: boolean;
@@ -81,11 +77,10 @@ interface DashboardPageProps {
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onToggleEngine: () => void;
   onStartDaemon: () => void;
-  onToggleAutomation?: (enabled: boolean) => void;
   onSaveMihomoPatch: (patch: Partial<MihomoConfig>) => void;
   onSetMihomoMode: (mode: MihomoMode) => void;
   onNavigate: (
-    page: "proxies" | "rules" | "profiles" | "presets" | "automation" | "settings",
+    page: "proxies" | "rules" | "profiles" | "presets" | "settings",
     opts?: {
       openNewRule?: boolean;
       openAddSub?: boolean;
@@ -553,8 +548,6 @@ export function DashboardPage({
   proxiesSnapshot,
   trafficHistory,
   mihomoPending,
-  automationPending = false,
-  automationSummary,
   locale,
   exitIpInfo,
   exitIpLoading,
@@ -565,7 +558,6 @@ export function DashboardPage({
   t,
   onToggleEngine,
   onStartDaemon,
-  onToggleAutomation,
   onSaveMihomoPatch,
   onSetMihomoMode,
   onNavigate,
@@ -616,9 +608,6 @@ export function DashboardPage({
     (status?.config.rules.length
       ? status.config.rules.filter((r) => r.enabled).length
       : rulesCount);
-  const killSwitchAppsCount =
-    status?.kill_switch_rules_count ??
-    (status?.config.rules ?? []).filter((r) => r.enabled && r.kill_switch).length;
   const activeConnectionsCount =
     !serviceOffline && typeof status?.active_connections === "number"
       ? status.active_connections
@@ -678,35 +667,6 @@ export function DashboardPage({
         ? { tone: "danger" as const, label: t("dash.defaultPolicyBlockBadge") }
         : { tone: "accent" as const, label: t("dash.defaultPolicyDirectBadge") };
 
-  const effectiveAutomation = automationSummary ?? status?.automation ?? null;
-  const automationEnabled = Boolean(effectiveAutomation?.enabled);
-  const automationWifiStatusText = (() => {
-    if (!effectiveAutomation || !automationEnabled) {
-      return t("dash.automationStateOff");
-    }
-    const wlan = effectiveAutomation.wlan_state;
-    if (wlan?.type === "connected") {
-      return wlan.ssids.length > 0
-        ? wlan.ssids.join(", ")
-        : t("dash.automationStateDisconnected");
-    }
-    if (wlan?.type === "disconnected") {
-      return t("dash.automationStateDisconnected");
-    }
-    if (wlan?.type === "unavailable") {
-      return isWifiPermissionRequired(wlan.reason)
-        ? t("dash.automationStatePermRequired")
-        : t("dash.automationStateUnavailable");
-    }
-    if ((effectiveAutomation.current_ssids?.length ?? 0) > 0) {
-      return effectiveAutomation.current_ssids.join(", ");
-    }
-    return t("dash.automationStateDisconnected");
-  })();
-  const automationWifiWarn = Boolean(
-    automationEnabled &&
-      effectiveAutomation?.wlan_state?.type === "unavailable",
-  );
   const mixedSuffix =
     !serviceOffline && mihomo?.running && mixedEnabled
       ? t("dash.heroMixedSuffix", { port: mihomo.mixed_port ?? mixedPort })
@@ -1217,48 +1177,6 @@ export function DashboardPage({
               </span>
             </div>
 
-            <div
-              className="dash-kv-row is-clickable"
-              role="button"
-              tabIndex={0}
-              onClick={() => onNavigate("automation")}
-              onKeyDown={activateOnKey(() => onNavigate("automation"))}
-            >
-              <span className="dash-kv-key">{t("dash.automationCardTitle")}</span>
-              <span className="dash-kv-val">
-                <span
-                  className={`dash-kv-text ${automationWifiWarn ? "is-warn" : ""} ${
-                    !automationEnabled ? "is-muted" : ""
-                  }`}
-                  title={automationWifiStatusText}
-                >
-                  {automationEnabled
-                    ? `${t("dash.automationWifiLabel")} · ${automationWifiStatusText}`
-                    : automationWifiStatusText}
-                </span>
-                <span
-                  onClick={(e) => e.stopPropagation()}
-                  onKeyDown={(e) => e.stopPropagation()}
-                >
-                  <ToggleSwitch
-                    size="sm"
-                    checked={automationEnabled}
-                    disabled={
-                      serviceOffline ||
-                      adminUnavailable ||
-                      automationPending ||
-                      !onToggleAutomation
-                    }
-                    onChange={(next) => onToggleAutomation?.(next)}
-                    ariaLabel={t("dash.automationToggleAria")}
-                    title={
-                      adminUnavailable ? t("automation.adminOnlyBannerTitle") : undefined
-                    }
-                  />
-                </span>
-              </span>
-            </div>
-
             <div className="dash-kv-row" title={mixedHintText}>
               <span className="dash-kv-key">
                 {t("dash.mixedPortSwitchLabel", { port: mixedPort })}
@@ -1321,23 +1239,6 @@ export function DashboardPage({
               <span className="dash-kv-key">{t("dash.wfpLocksLabel")}</span>
               <Badge tone={status?.wfp_active ? "accent" : "neutral"} mono>
                 {status ? status.persistent_kill_switch_rules : "-"}
-              </Badge>
-            </div>
-            <div
-              className="dash-kv-row is-clickable"
-              role="button"
-              tabIndex={0}
-              onClick={() => onNavigate("rules")}
-              onKeyDown={activateOnKey(() => onNavigate("rules"))}
-            >
-              <span className="dash-kv-key">{t("dash.killSwitchCoverageLabel")}</span>
-              <Badge tone={killSwitchAppsCount > 0 ? "accent" : "neutral"}>
-                {status
-                  ? t("dash.killSwitchCoverageValue", {
-                      on: killSwitchAppsCount,
-                      total: enabledRulesCount,
-                    })
-                  : "-"}
               </Badge>
             </div>
             <div

@@ -476,7 +476,6 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         t,
         onToggleEngine: () => {},
         onStartDaemon: () => {},
-        onToggleAutomation: () => {},
         onSaveMihomoPatch: () => {},
         onSetMihomoMode: () => {},
         onNavigate: () => {},
@@ -496,13 +495,13 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(normalHtml.includes("lane-map is-ok"));
     assert.ok(normalHtml.includes("Work"));
     assert.ok(normalHtml.includes("默认: 代理"));
-    assert.ok(normalHtml.includes("Wi-Fi · Office-5G"));
+    assert.ok(!normalHtml.includes("Wi-Fi · Office-5G"));
+    assert.ok(!normalHtml.includes(t("dash.automationCardTitle")));
     assert.ok(normalHtml.includes("当前订阅"));
     // Dashboard live counts must reflect active_connections (6) and active_apps (2), not total_proxied (80) or active_tracked_pids (3)
     assert.ok(metricValue(normalHtml, "活动连接", 6));
     assert.ok(metricValue(normalHtml, "活动应用", 2));
-    // Core card carries the kill-switch coverage row so both cards stay balanced
-    assert.ok(normalHtml.includes("网络锁覆盖"));
+    assert.ok(!normalHtml.includes("网络锁覆盖"));
 
     // Standard-user mode also renders active_connections / active_apps, while offline falls back to "-"
     const userScopedHtml = renderToStaticMarkup(
@@ -532,7 +531,6 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         t: (k, p) => mod.translate("en", k, p),
         onToggleEngine: () => {},
         onStartDaemon: () => {},
-        onToggleAutomation: () => {},
         onSaveMihomoPatch: () => {},
         onSetMihomoMode: () => {},
         onNavigate: () => {},
@@ -564,7 +562,6 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         t,
         onToggleEngine: () => {},
         onStartDaemon: () => {},
-        onToggleAutomation: () => {},
         onSaveMihomoPatch: () => {},
         onSetMihomoMode: () => {},
         onNavigate: () => {},
@@ -600,7 +597,6 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         t,
         onToggleEngine: () => {},
         onStartDaemon: () => {},
-        onToggleAutomation: () => {},
         onSaveMihomoPatch: () => {},
         onSetMihomoMode: () => {},
         onNavigate: () => {},
@@ -635,7 +631,6 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         t,
         onToggleEngine: () => {},
         onStartDaemon: () => {},
-        onToggleAutomation: () => {},
         onSaveMihomoPatch: () => {},
         onSetMihomoMode: () => {},
         onNavigate: () => {},
@@ -674,7 +669,6 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         t,
         onToggleEngine: () => {},
         onStartDaemon: () => {},
-        onToggleAutomation: () => {},
         onSaveMihomoPatch: () => {},
         onSetMihomoMode: () => {},
         onNavigate: () => {},

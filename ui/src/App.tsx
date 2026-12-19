@@ -261,7 +261,6 @@ export default function App() {
     useState<PresetRegistrySnapshot | null>(null);
   const [automationSnapshot, setAutomationSnapshot] =
     useState<AutomationStatusSnapshot | null>(null);
-  const [automationPending, setAutomationPending] = useState(false);
   const [pendingRuleOps, setPendingRuleOps] = useState<Record<string, boolean>>({});
   const [lastUpdateError, setLastUpdateError] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState<string>("");
@@ -1896,27 +1895,6 @@ export default function App() {
     }
   };
 
-  const handleToggleAutomation = async (enabled: boolean) => {
-    if (automationPending || serviceOffline || adminUnavailable) return;
-    setErrorMsg(null);
-    setAutomationPending(true);
-    try {
-      const current =
-        automationSnapshot ?? (await api.getAutomationStatus());
-      const updated = await api.saveAutomationConfig({
-        ...current.config,
-        enabled,
-      });
-      setAutomationSnapshot(updated);
-      await refreshStatus(true);
-    } catch (e) {
-      handleMutationError(e);
-      await refreshAutomationSnapshot();
-    } finally {
-      setAutomationPending(false);
-    }
-  };
-
   const handleRefreshAllPresetDomain = async () => {
     invalidateExitIpCache();
     await Promise.all([
@@ -2994,20 +2972,6 @@ export default function App() {
                 proxiesSnapshot={mihomoProxiesSnap}
                 trafficHistory={trafficHistory}
                 mihomoPending={mihomoPending}
-                automationPending={automationPending}
-                automationSummary={
-                  status?.automation ??
-                  (automationSnapshot
-                    ? {
-                        enabled: automationSnapshot.config.enabled,
-                        wlan_state:
-                          automationSnapshot.runtime.wlan_state ?? null,
-                        current_ssids: automationSnapshot.runtime.current_ssids,
-                        last_error:
-                          automationSnapshot.runtime.last_error ?? null,
-                      }
-                    : null)
-                }
                 locale={locale}
                 exitIpInfo={exitIpInfo}
                 exitIpLoading={exitIpLoading || waitingMihomoSnap}
@@ -3018,7 +2982,6 @@ export default function App() {
                 t={t}
                 onToggleEngine={() => void handleToggleEngine()}
                 onStartDaemon={() => void handleStartDaemon()}
-                onToggleAutomation={(next) => void handleToggleAutomation(next)}
                 onSaveMihomoPatch={(patch) =>
                   void saveMihomoConfigPatch(patch)
                 }

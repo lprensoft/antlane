@@ -903,8 +903,6 @@ const zhCN = {
   "dash.statusCoreDownPill": "内核不可用",
   "dash.liveRate": "实时速率",
   "dash.uptimeLabel": "运行时间",
-  "dash.killSwitchCoverageLabel": "网络锁覆盖",
-  "dash.killSwitchCoverageValue": "{on} / {total} 个应用",
 
   "proxies.tabMihomo": "内置内核策略组",
   "proxies.tabProviders": "代理集合 ({count})",
@@ -2247,8 +2245,6 @@ const zhTW: Record<TranslationKey, string> = {
   "dash.statusCoreDownPill": "核心無法使用",
   "dash.liveRate": "即時速率",
   "dash.uptimeLabel": "執行時間",
-  "dash.killSwitchCoverageLabel": "網路鎖涵蓋",
-  "dash.killSwitchCoverageValue": "{on} / {total} 個應用",
 
   "proxies.tabMihomo": "內建核心策略群組",
   "proxies.tabProviders": "代理集合 ({count})",
@@ -3589,8 +3585,6 @@ const en: Record<TranslationKey, string> = {
   "dash.statusCoreDownPill": "Core Down",
   "dash.liveRate": "Throughput",
   "dash.uptimeLabel": "Uptime",
-  "dash.killSwitchCoverageLabel": "Kill Switch Coverage",
-  "dash.killSwitchCoverageValue": "{on} / {total} apps",
 
   "proxies.tabMihomo": "Built-in Core Nodes",
   "proxies.tabProviders": "Proxy Providers ({count})",
@@ -4931,8 +4925,6 @@ const ru: Record<TranslationKey, string> = {
   "dash.statusCoreDownPill": "Ядро недоступно",
   "dash.liveRate": "Скорость",
   "dash.uptimeLabel": "Время работы",
-  "dash.killSwitchCoverageLabel": "Покрытие Kill Switch",
-  "dash.killSwitchCoverageValue": "{on} из {total} прил.",
 
   "proxies.tabMihomo": "Узлы встроенного ядра",
   "proxies.tabProviders": "Провайдеры прокси ({count})",
