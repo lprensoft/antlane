@@ -1,7 +1,7 @@
 use crate::engine::{harden_program_data_dir, harden_program_data_path};
 use crate::mihomo::{
     ensure_regular_non_reparse_file, replace_file_atomic_win, replace_file_atomic_win_async,
-    validate_path_no_reparse_ancestors, verify_mihomo_binary_version,
+    validate_path_no_reparse_ancestors, verify_mihomo_binary_version, TempFileCleanupGuard,
 };
 use crate::mihomo_profiles::{format_reqwest_error_sanitized, now_unix_ms};
 use antlane_common::{MihomoCoreChannel, MihomoCoreUpdateTarget, MihomoManagedCoreInfo};
@@ -347,13 +347,14 @@ pub async fn save_managed_core_manifest_async(
     manifest: &ManagedCoreManifest,
 ) -> Result<()> {
     let (tmp_path, manifest_path) = prepare_managed_core_manifest_tmp(home_dir, manifest)?;
+    let mut tmp_guard = TempFileCleanupGuard::new(tmp_path.clone());
     if let Err(e) = replace_file_atomic_win_async(&tmp_path, &manifest_path).await {
-        let _ = fs::remove_file(&tmp_path);
         return Err(anyhow!(
             "原子替换托管内核清单 {} 失败: {e}",
             manifest_path.display()
         ));
     }
+    tmp_guard.disarm();
     harden_program_data_path(&manifest_path);
     Ok(())
 }
@@ -415,13 +416,14 @@ pub async fn save_pending_managed_core_tx_async(
     tx: &ManagedCorePendingTx,
 ) -> Result<()> {
     let (tmp_path, pending_path) = prepare_pending_managed_core_tx_tmp(home_dir, tx)?;
+    let mut tmp_guard = TempFileCleanupGuard::new(tmp_path.clone());
     if let Err(e) = replace_file_atomic_win_async(&tmp_path, &pending_path).await {
-        let _ = fs::remove_file(&tmp_path);
         return Err(anyhow!(
             "原子写入托管内核事务标记 {} 失败: {e}",
             pending_path.display()
         ));
     }
+    tmp_guard.disarm();
     harden_program_data_path(&pending_path);
     Ok(())
 }
