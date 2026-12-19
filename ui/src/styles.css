@@ -28,6 +28,9 @@
   --nav-count-bg: var(--icon-badge-bg);
   --nav-active-bg: #2e3430;
   --nav-hover-bg: #242926;
+  --seg-track-bg: var(--pane-bg);
+  --seg-active-bg: var(--nav-active-bg);
+  --seg-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
   --border: #2a302c;
   --border-strong: #3a423d;
   --divider: #232825;
@@ -79,6 +82,9 @@
   --nav-count-bg: rgba(15, 23, 19, 0.065);
   --nav-active-bg: #e1e7e3;
   --nav-hover-bg: #e8ece9;
+  --seg-track-bg: var(--icon-badge-bg);
+  --seg-active-bg: #ffffff;
+  --seg-active-shadow: 0 1px 2px rgba(15, 23, 19, 0.08);
   --border: #dde3df;
   --border-strong: #c5cec8;
   --divider: #e9eeeb;
@@ -3106,7 +3112,7 @@ tbody tr:hover td {
   height: var(--control-height-md);
   padding: 2px;
   border-radius: var(--control-radius-md);
-  background: var(--icon-badge-bg);
+  background: var(--seg-track-bg);
   border: 1px solid var(--border);
   flex-shrink: 0;
 }
@@ -3135,10 +3141,10 @@ tbody tr:hover td {
 }
 
 .seg-btn.active {
-  background: var(--card-bg);
+  background: var(--seg-active-bg);
   color: var(--accent);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16), 0 0 0 1px var(--border-strong);
+  box-shadow: var(--seg-active-shadow);
 }
 
 .seg-btn:disabled {
@@ -3147,7 +3153,7 @@ tbody tr:hover td {
 }
 
 .seg-control.is-surface {
-  background: var(--icon-badge-bg);
+  background: var(--seg-track-bg);
 }
 
 .seg-control.is-surface .seg-btn {
@@ -3160,10 +3166,10 @@ tbody tr:hover td {
 }
 
 .seg-control.is-surface .seg-btn.active {
-  background: var(--card-bg);
+  background: var(--seg-active-bg);
   color: var(--text);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16), 0 0 0 1px var(--border-strong);
+  box-shadow: var(--seg-active-shadow);
 }
 
 .seg-control.is-sm {
@@ -4143,7 +4149,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   height: var(--control-height-md);
   padding: 2px;
   border-radius: var(--control-radius-md);
-  background: var(--icon-badge-bg);
+  background: var(--seg-track-bg);
   border: 1px solid var(--border);
   margin-bottom: 14px;
 }
@@ -4172,10 +4178,10 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 .subtab-btn.active {
-  background: var(--card-bg);
+  background: var(--seg-active-bg);
   color: var(--text);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16), 0 0 0 1px var(--border-strong);
+  box-shadow: var(--seg-active-shadow);
 }
 
 .subtab-btn:disabled {
