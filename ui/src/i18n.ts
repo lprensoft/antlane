@@ -823,7 +823,6 @@ const zhCN = {
 
   "dash.title": "仪表盘",
   "dash.heroActiveTitle": "代理已启用",
-  "dash.heroActiveDesc": "已配置应用规则正在通过 Antlane 透明路由（{rules} 条规则生效{mixed}）。",
   "dash.heroMixedSuffix": " · Mixed 端口 {port} 已开启",
   "dash.heroPausedTitle": "代理已暂停",
   "dash.heroPausedDesc": "代理引擎已暂停；已启用的 WFP 内核网络锁仍保持防泄漏保护。",
@@ -1293,7 +1292,6 @@ const zhCN = {
   "presetConflict.bannerGeneric": "当前激活方案已被切换或更新，请刷新页面确认最新配置后再重试操作。",
   "presetConflict.refreshBtn": "刷新状态",
 
-  "dash.statusActivePill": "代理已启用",
   "dash.statusPausedPill": "代理已暂停",
   "dash.statusDriverDegradedPill": "驱动未就绪",
   "dash.statusOfflinePill": "服务未连接",
@@ -2210,7 +2208,6 @@ const zhTW: Record<TranslationKey, string> = {
 
   "dash.title": "儀表板",
   "dash.heroActiveTitle": "代理已啟用",
-  "dash.heroActiveDesc": "已設定應用規則正透過 Antlane 透明路由（{rules} 條規則生效{mixed}）。",
   "dash.heroMixedSuffix": " · Mixed 連接埠 {port} 已開啟",
   "dash.heroPausedTitle": "代理已暫停",
   "dash.heroPausedDesc": "代理引擎已暫停；已啟用的 WFP 核心網路鎖仍維持防外洩保護。",
@@ -2680,7 +2677,6 @@ const zhTW: Record<TranslationKey, string> = {
   "presetConflict.bannerGeneric": "目前啟用的組態方案已被切換或更新，請重新整理頁面確認最新組態後再重試操作。",
   "presetConflict.refreshBtn": "重新整理狀態",
 
-  "dash.statusActivePill": "代理已啟用",
   "dash.statusPausedPill": "代理已暫停",
   "dash.statusDriverDegradedPill": "驅動未就緒",
   "dash.statusOfflinePill": "服務未連線",
@@ -3595,7 +3591,6 @@ const en: Record<TranslationKey, string> = {
 
   "dash.title": "Dashboard",
   "dash.heroActiveTitle": "Proxy Active",
-  "dash.heroActiveDesc": "Configured app rules are actively routed through Antlane ({rules} active rules{mixed}).",
   "dash.heroMixedSuffix": " · Mixed port {port} active",
   "dash.heroPausedTitle": "Proxy Paused",
   "dash.heroPausedDesc": "Proxy engine paused; armed WFP Kill Switch rules remain enforced.",
@@ -4065,7 +4060,6 @@ const en: Record<TranslationKey, string> = {
   "presetConflict.bannerGeneric": "Active preset has changed or been updated. Please refresh the page before retrying.",
   "presetConflict.refreshBtn": "Refresh Status",
 
-  "dash.statusActivePill": "Proxy Active",
   "dash.statusPausedPill": "Proxy Paused",
   "dash.statusDriverDegradedPill": "Driver Unavailable",
   "dash.statusOfflinePill": "Service Offline",
@@ -4980,7 +4974,6 @@ const ru: Record<TranslationKey, string> = {
 
   "dash.title": "Обзор",
   "dash.heroActiveTitle": "Прокси активен",
-  "dash.heroActiveDesc": "Трафик приложений по настроенным правилам маршрутизируется через Antlane (активных правил: {rules}{mixed}).",
   "dash.heroMixedSuffix": " · порт Mixed {port} активен",
   "dash.heroPausedTitle": "Прокси приостановлен",
   "dash.heroPausedDesc": "Движок прокси на паузе; активные правила WFP Kill Switch продолжают действовать.",
@@ -5450,7 +5443,6 @@ const ru: Record<TranslationKey, string> = {
   "presetConflict.bannerGeneric": "Активный пресет был переключён или обновлён. Обновите страницу перед повторной попыткой.",
   "presetConflict.refreshBtn": "Обновить статус",
 
-  "dash.statusActivePill": "Прокси активен",
   "dash.statusPausedPill": "Прокси приостановлен",
   "dash.statusDriverDegradedPill": "Драйвер недоступен",
   "dash.statusOfflinePill": "Служба не запущена",

@@ -236,7 +236,6 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "presetConflict.bannerWithName",
     "presetConflict.bannerGeneric",
     "presetConflict.refreshBtn",
-    "dash.statusActivePill",
     "dash.statusPausedPill",
     "dash.statusDriverDegradedPill",
     "dash.statusOfflinePill",
@@ -803,6 +802,45 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     const heroMatch = /<section class="dash-hero[\s\S]*?<\/section>/.exec(pausedHtml);
     assert.ok(heroMatch);
     assert.ok(heroMatch[0].includes("btn is-primary is-sm"));
+
+    // Degraded state retains driver-unavailable description (including Mixed port suffix)
+    const degradedHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({ windivert_loaded: false }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        protectState: "degraded",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(degradedHtml.includes("dash-hero is-degraded"));
+    assert.ok(!degradedHtml.includes("dash-hero-eyebrow"));
+    assert.ok(degradedHtml.includes(t("dash.heroDriverDegradedTitle")));
+    assert.ok(degradedHtml.includes("dash-hero-desc"));
+    assert.ok(
+      degradedHtml.includes(
+        t("dash.heroDriverDegradedDesc", {
+          mixed: t("dash.heroMixedSuffix", { port: 7897 }),
+        }),
+      ),
+    );
 
     // Paused state suppresses stale status.live_apps so stopped engine never displays active lanes
     const pausedWithStaleLiveHtml = renderToStaticMarkup(
