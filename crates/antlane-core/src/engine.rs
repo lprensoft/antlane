@@ -1724,6 +1724,7 @@ impl AntlaneEngine {
                     if should_poll_mihomo_connections_on_tick(
                         ticks,
                         eng5.traffic_stats.has_active_flows(),
+                        eng5.traffic_stats.has_unconfirmed_active_flows(),
                         mixed_port_enabled,
                         wsl_mixed_port_active,
                         eng5.traffic_stats.has_active_mixed_conns(),
@@ -10769,6 +10770,7 @@ fn should_poll_mihomo_connections(
 fn should_poll_mihomo_connections_on_tick(
     ticks: u64,
     has_active_flows: bool,
+    has_unconfirmed_active_flows: bool,
     mixed_port_enabled: bool,
     wsl_mixed_port_active: bool,
     has_active_mixed_conns: bool,
@@ -10781,9 +10783,11 @@ fn should_poll_mihomo_connections_on_tick(
     ) {
         return false;
     }
-    let needs_fast_mixed_poll =
-        mixed_port_enabled || wsl_mixed_port_active || has_active_mixed_conns;
-    needs_fast_mixed_poll || ticks % 2 == 1
+    let needs_fast_poll = has_unconfirmed_active_flows
+        || mixed_port_enabled
+        || wsl_mixed_port_active
+        || has_active_mixed_conns;
+    needs_fast_poll || ticks % 2 == 1
 }
 
 fn wsl_firewall_cache_matches(
@@ -17395,21 +17399,24 @@ rules:
     #[test]
     fn mihomo_connections_poll_cadence_keeps_1s_for_mixed_and_2s_for_transparent_only() {
         // Mixed Port enabled -> every tick (1s)
-        assert!(should_poll_mihomo_connections_on_tick(1, false, true, false, false));
-        assert!(should_poll_mihomo_connections_on_tick(2, false, true, false, false));
+        assert!(should_poll_mihomo_connections_on_tick(1, false, false, true, false, false));
+        assert!(should_poll_mihomo_connections_on_tick(2, false, false, true, false, false));
         // WSL Mixed Port active -> every tick (1s)
-        assert!(should_poll_mihomo_connections_on_tick(1, false, false, true, false));
-        assert!(should_poll_mihomo_connections_on_tick(2, false, false, true, false));
+        assert!(should_poll_mihomo_connections_on_tick(1, false, false, false, true, false));
+        assert!(should_poll_mihomo_connections_on_tick(2, false, false, false, true, false));
         // Active tracked mixed connections -> every tick (1s)
-        assert!(should_poll_mihomo_connections_on_tick(1, false, false, false, true));
-        assert!(should_poll_mihomo_connections_on_tick(2, false, false, false, true));
-        // Transparent-only flows -> odd ticks only (2s)
-        assert!(should_poll_mihomo_connections_on_tick(1, true, false, false, false));
-        assert!(!should_poll_mihomo_connections_on_tick(2, true, false, false, false));
-        assert!(should_poll_mihomo_connections_on_tick(3, true, false, false, false));
+        assert!(should_poll_mihomo_connections_on_tick(1, false, false, false, false, true));
+        assert!(should_poll_mihomo_connections_on_tick(2, false, false, false, false, true));
+        // Unconfirmed transparent flow -> every tick (1s)
+        assert!(should_poll_mihomo_connections_on_tick(1, true, true, false, false, false));
+        assert!(should_poll_mihomo_connections_on_tick(2, true, true, false, false, false));
+        // Confirmed transparent-only flows -> odd ticks only (2s)
+        assert!(should_poll_mihomo_connections_on_tick(1, true, false, false, false, false));
+        assert!(!should_poll_mihomo_connections_on_tick(2, true, false, false, false, false));
+        assert!(should_poll_mihomo_connections_on_tick(3, true, false, false, false, false));
         // Idle -> never poll
-        assert!(!should_poll_mihomo_connections_on_tick(1, false, false, false, false));
-        assert!(!should_poll_mihomo_connections_on_tick(2, false, false, false, false));
+        assert!(!should_poll_mihomo_connections_on_tick(1, false, false, false, false, false));
+        assert!(!should_poll_mihomo_connections_on_tick(2, false, false, false, false, false));
     }
 
     #[test]

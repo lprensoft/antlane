@@ -509,6 +509,17 @@ impl TrafficStatsCollector {
         !self.active_flows.is_empty()
     }
 
+    pub fn has_unconfirmed_active_flows(&self) -> bool {
+        self.active_flows.iter().any(|entry| {
+            let (proto, _) = *entry.key();
+            let flow = entry.value();
+            match proto {
+                FlowProto::Tcp => flow.outbound.read().unwrap().is_none(),
+                FlowProto::Udp => true,
+            }
+        })
+    }
+
     pub fn has_active_mixed_conns(&self) -> bool {
         !self.active_mixed_conns.lock().unwrap().is_empty()
             || self.mixed_live_state.lock().unwrap().count > 0
@@ -4050,5 +4061,54 @@ mod tests {
             reads += 1;
         }
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn has_unconfirmed_active_flows_tracks_tcp_confirmation_and_udp_flows() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        assert!(!collector.has_unconfirmed_active_flows());
+
+        let tcp_guard = collector.register_flow(
+            FlowProto::Tcp,
+            Some(45678),
+            "r1".into(),
+            "Rule 1".into(),
+            "app.exe".into(),
+            "app.exe".into(),
+            "C:\\app.exe".into(),
+            None,
+            false,
+        );
+        assert!(collector.has_unconfirmed_active_flows());
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "tcp-1",
+                "tcp",
+                45678,
+                "antlane-internal-socks",
+                vec!["NodeA", "Proxy"],
+                120,
+                800,
+            )],
+        };
+        collector.reconcile_at_hour(&snap, &[], 100);
+        assert!(!collector.has_unconfirmed_active_flows());
+
+        let udp_guard = collector.register_flow(
+            FlowProto::Udp,
+            Some(55555),
+            "r1".into(),
+            "Rule 1".into(),
+            "app.exe".into(),
+            "app.exe".into(),
+            "C:\\app.exe".into(),
+            None,
+            false,
+        );
+        assert!(collector.has_unconfirmed_active_flows());
+        drop(udp_guard);
+        assert!(!collector.has_unconfirmed_active_flows());
+        drop(tcp_guard);
     }
 }
