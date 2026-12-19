@@ -437,16 +437,12 @@ describe("api.ts preset/automation wrappers and concurrency tokens", () => {
 describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", () => {
   const t = (k, p) => mod.translate("zh-CN", k, p);
 
-  it("Sidebar renders 6 items under Config with presets badge and clean automation item", () => {
+  it("Sidebar renders 6 items under Config with presets badge, clean automation item, and two-line privilege switcher", () => {
     const html = renderToStaticMarkup(
       React.createElement(mod.Sidebar, {
         page: "presets",
         onSelectPage: () => {},
-        status: makeStatus(),
         isElevated: true,
-        serviceOffline: false,
-        isStartingService: false,
-        protectState: "ok",
         proxiesCount: 10,
         rulesCount: 5,
         routingRulesCount: 100,
@@ -468,6 +464,9 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(html.includes(">4<"));
     assert.ok(html.includes("自动化"));
     assert.ok(!html.includes("订阅配置"));
+    assert.ok(!html.includes("sidebar-service-status"));
+    assert.ok(html.includes("sidebar-priv-label"));
+    assert.ok(html.includes("sidebar-priv-sub"));
     // Automation button must have no .nav-count or .nav-update-dot inside it
     const autoBtnMatch =
       /<button[^>]*>(?:(?!<\/button>)[\s\S])*?自动化(?:(?!<\/button>)[\s\S])*?<\/button>/.exec(
@@ -479,13 +478,11 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     // Automation nav uses ZapIcon rather than WifiIcon
     assert.ok(autoBtnMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
     assert.ok(!autoBtnMatch[0].includes("M5 12.55a11 11 0 0 1 14.08 0"));
-    // Service status dot follows the shared protection state without pulse animation
-    assert.ok(html.includes("status-dot is-state"));
-    assert.ok(!html.includes("status-dot is-state is-live"));
-    // Brand moved to merged TitleBar; service status lives in sidebar footer
+    // Brand and service/protection status live in the merged TitleBar
     assert.ok(!html.includes("sidebar-brand"));
-    assert.ok(html.includes("sidebar-service-status"));
-    assert.ok(html.includes("后台服务运行中"));
+    assert.ok(!html.includes("sidebar-service-status"));
+    assert.ok(!html.includes("status-dot is-state"));
+    assert.ok(!html.includes("后台服务运行中"));
   });
 
   it("TitleBar renders brand, version, protection state chip, and window controls", () => {

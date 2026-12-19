@@ -1,10 +1,5 @@
 import type { TranslationKey } from "../i18n";
-import type { ProtectState } from "../protectState";
-import type {
-  EngineStatus,
-  MihomoProxiesSnapshot,
-  MinimalEngineStatus,
-} from "../types";
+import type { MihomoProxiesSnapshot } from "../types";
 import { countRealMihomoNodes } from "../pages/DashboardPage";
 import {
   ActivityIcon,
@@ -44,12 +39,7 @@ function formatNavCount(count: number): string {
 interface SidebarProps {
   page: NavPage;
   onSelectPage: (page: NavPage) => void;
-  status: EngineStatus | null;
-  minimalStatus?: MinimalEngineStatus | null;
   isElevated?: boolean | null;
-  serviceOffline: boolean;
-  isStartingService: boolean;
-  protectState: ProtectState;
   proxiesCount: number;
   rulesCount: number;
   routingRulesCount: number | null;
@@ -68,12 +58,7 @@ interface SidebarProps {
 export function Sidebar({
   page,
   onSelectPage,
-  status,
-  minimalStatus,
   isElevated,
-  serviceOffline,
-  isStartingService,
-  protectState,
   proxiesCount,
   rulesCount,
   routingRulesCount,
@@ -88,27 +73,6 @@ export function Sidebar({
   onRelaunchAsStandardUser,
   t,
 }: SidebarProps) {
-  const isReadOnlyOnline =
-    isElevated === false &&
-    !serviceOffline &&
-    status === null &&
-    Boolean(minimalStatus);
-  const effectiveEngineEnabled = isReadOnlyOnline
-    ? Boolean(minimalStatus?.engine_enabled)
-    : Boolean(status?.config.engine_enabled);
-
-  const statusSummaryText = serviceOffline
-    ? isStartingService
-      ? t("sidebar.statusStarting")
-      : t("sidebar.statusOffline")
-    : isReadOnlyOnline
-      ? effectiveEngineEnabled
-        ? t("sidebar.statusRunningReadOnly")
-        : t("sidebar.statusPausedReadOnly")
-      : effectiveEngineEnabled
-        ? t("sidebar.statusRunning")
-        : t("sidebar.statusPaused");
-
   const modeLabel = isElevated
     ? t("sidebar.modeAdmin")
     : t("sidebar.modeStandard");
@@ -277,12 +241,8 @@ export function Sidebar({
         </div>
       </nav>
 
-      <div className="sidebar-footer">
-        <div className="sidebar-service-status">
-          <span className="status-dot is-state" />
-          <span>{statusSummaryText}</span>
-        </div>
-        {isElevated !== null && (
+      {isElevated !== null && (
+        <div className="sidebar-footer">
           <button
             type="button"
             className={`sidebar-priv-trigger ${isElevated ? "is-admin" : ""}`}
@@ -293,20 +253,21 @@ export function Sidebar({
           >
             <span className="sidebar-priv-badge" aria-hidden="true">
               {isElevated ? (
-                <ShieldIcon width={13} height={13} />
+                <ShieldIcon width={16} height={16} />
               ) : (
-                <LockIcon width={13} height={13} />
+                <LockIcon width={16} height={16} />
               )}
             </span>
             <span className="sidebar-priv-text">
-              {modeLabel} · {actionLabel}
+              <span className="sidebar-priv-label">{modeLabel}</span>
+              <span className="sidebar-priv-sub">{actionLabel}</span>
             </span>
             <span className="sidebar-priv-switch" aria-hidden="true">
-              <ArrowLeftRightIcon width={12} height={12} />
+              <ArrowLeftRightIcon width={13} height={13} />
             </span>
           </button>
-        )}
-      </div>
+        </div>
+      )}
     </aside>
   );
 }

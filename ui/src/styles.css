@@ -394,28 +394,6 @@ textarea,
   background: var(--shell-bg);
 }
 
-.sidebar-service-status {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 3px 10px;
-  font-size: 11.5px;
-  color: var(--muted);
-  min-width: 0;
-}
-
-.sidebar-service-status .status-dot {
-  width: 6px;
-  height: 6px;
-}
-
-.sidebar-service-status > span:last-child {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .status-dot {
   width: 7px;
   height: 7px;
@@ -578,9 +556,6 @@ textarea,
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--divider);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
   flex-shrink: 0;
 }
 
@@ -588,21 +563,19 @@ textarea,
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
+  gap: 10px;
+  padding: 7px 10px;
   border: none;
-  border-radius: 6px;
+  border-radius: 7px;
   background: transparent;
-  font-size: 11.5px;
-  color: var(--muted);
+  color: var(--text-secondary);
   text-align: left;
   cursor: pointer;
-  transition: background-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+  transition: background-color 0.14s ease, opacity 0.14s ease;
 }
 
 .sidebar-priv-trigger:not(:disabled):hover {
   background: var(--nav-hover-bg);
-  color: var(--text);
 }
 
 .sidebar-priv-trigger:focus-visible {
@@ -629,10 +602,32 @@ textarea,
 .sidebar-priv-text {
   flex: 1;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.sidebar-priv-label {
+  font-size: 12px;
+  font-weight: 600;
   line-height: 1.35;
+  color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.sidebar-priv-sub {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color 0.14s ease;
+}
+
+.sidebar-priv-trigger:not(:disabled):hover .sidebar-priv-sub {
+  color: var(--accent);
 }
 
 .sidebar-priv-switch {
@@ -640,14 +635,13 @@ textarea,
   align-items: center;
   flex-shrink: 0;
   color: var(--muted);
-  opacity: 0.65;
-  transition: opacity 0.14s ease, color 0.14s ease;
+  opacity: 0;
+  transition: opacity 0.14s ease;
 }
 
 .sidebar-priv-trigger:not(:disabled):hover .sidebar-priv-switch,
 .sidebar-priv-trigger:focus-visible .sidebar-priv-switch {
   opacity: 1;
-  color: var(--text);
 }
 
 /* Right Functional Workspace: inset pane with a rounded top-left corner and an

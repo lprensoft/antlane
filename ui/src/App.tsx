@@ -2653,13 +2653,8 @@ export default function App() {
         <Sidebar
           page={page}
           onSelectPage={setPage}
-          status={status}
-        minimalStatus={minimalStatus}
-        isElevated={isElevated}
-        serviceOffline={serviceOffline}
-        isStartingService={isStartingService}
-        protectState={protectState}
-        proxiesCount={proxies.length}
+          isElevated={isElevated}
+          proxiesCount={proxies.length}
         rulesCount={status?.rules_count ?? rules.length}
         routingRulesCount={mihomoRules ? mihomoRules.length : null}
         customRulesCount={status?.mihomo?.config.custom_rules?.length ?? 0}
