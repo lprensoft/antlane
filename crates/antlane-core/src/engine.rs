@@ -4,12 +4,12 @@ use crate::interceptor::{
 };
 use crate::mihomo::{
     capture_mihomo_pre_import_disk_snapshot, close_all_controller_connections,
-    fetch_controller_connections, is_direct_like_outbound, is_loopback_host_str,
+    is_direct_like_outbound, is_loopback_host_str,
     is_valid_rule_target_input, resolve_system_updater_fallback_proxy_id,
     restore_mihomo_pre_import_disk_snapshot, KillSwitchRulePolicy, MihomoBackupRestoreError,
     MihomoConnectionsSnapshot, MihomoManager, MihomoPreImportDiskSnapshot,
-    PresetMihomoSwitchOutcome, PresetMihomoSwitchPlan, PresetRuntimeSwitchError,
-    RuleTargetBinding, SelectProxyOutcome, SystemUpdaterRuntimeRoute,
+    PersistentControllerConnectionsClient, PresetMihomoSwitchOutcome, PresetMihomoSwitchPlan,
+    PresetRuntimeSwitchError, RuleTargetBinding, SelectProxyOutcome, SystemUpdaterRuntimeRoute,
 };
 pub use crate::mihomo::validate_standard_user_mihomo_config_change;
 use crate::mihomo_profiles::now_unix_ms;
@@ -1674,6 +1674,7 @@ impl AntlaneEngine {
             let mut last_proxy_seed_tick: Option<u64> = None;
             let mut last_conn_err_log_tick: Option<u64> = None;
             let mut cached_custom_proxies = Arc::new(Vec::<ProxyServerConfig>::new());
+            let mut conn_client = PersistentControllerConnectionsClient::new();
             loop {
                 ticker.tick().await;
                 ticks = ticks.wrapping_add(1);
@@ -1717,13 +1718,15 @@ impl AntlaneEngine {
                     if !mixed_listener_active {
                         eng5.traffic_stats.clear_mixed_poll_failure_if_idle();
                     }
-                    if should_poll_mihomo_connections(
-                        eng5.traffic_stats.has_active_flows(),
-                        mixed_port_enabled,
-                        wsl_mixed_port_active,
-                        eng5.traffic_stats.has_active_mixed_conns(),
-                    ) {
-                        match fetch_controller_connections(port, &secret).await {
+                    if ticks % 2 == 1
+                        && should_poll_mihomo_connections(
+                            eng5.traffic_stats.has_active_flows(),
+                            mixed_port_enabled,
+                            wsl_mixed_port_active,
+                            eng5.traffic_stats.has_active_mixed_conns(),
+                        )
+                    {
+                        match conn_client.fetch(port, &secret).await {
                             Ok(snap) => {
                                 last_conn_err_log_tick = None;
                                 eng5.traffic_stats
@@ -1748,6 +1751,7 @@ impl AntlaneEngine {
                         }
                     }
                 } else {
+                    conn_client.reset();
                     eng5.traffic_stats.clear_mihomo_tracked_conns();
                 }
 

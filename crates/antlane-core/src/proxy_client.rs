@@ -123,6 +123,13 @@ pub(crate) fn resolve_tls_server_name(proxy: &ProxyServerConfig) -> Result<Strin
     Ok(fallback.to_string())
 }
 
+pub(crate) fn configure_tcp_keepalive(stream: &TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
+}
+
 async fn connect_proxy_transport_until(
     proxy: &ProxyServerConfig,
     deadline: TokioInstant,
@@ -133,6 +140,7 @@ async fn connect_proxy_transport_until(
         .with_context(|| format!("Timed out connecting to proxy {proxy_addr}"))?
         .with_context(|| format!("Failed connecting to proxy {proxy_addr}"))?;
     let _ = tcp.set_nodelay(true);
+    configure_tcp_keepalive(&tcp);
 
     if !proxy.tls {
         return Ok(ProxyStream::Plain(tcp));
@@ -4281,5 +4289,23 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err_over.to_string().contains("HTTP response headers"));
+    }
+
+    #[tokio::test]
+    async fn configure_tcp_keepalive_succeeds_on_loopback_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = accept.await.unwrap();
+
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(60))
+            .with_interval(Duration::from_secs(15));
+        socket2::SockRef::from(&client)
+            .set_tcp_keepalive(&keepalive)
+            .expect("set_tcp_keepalive should succeed on loopback client socket");
+        configure_tcp_keepalive(&client);
+        configure_tcp_keepalive(&server);
     }
 }

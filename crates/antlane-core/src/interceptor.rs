@@ -8,7 +8,9 @@ use crate::nat_table::{
 use crate::process_tree::{
     query_live_process, ActiveRunProtection, ProcessTreeTracker, ResolvedProcess,
 };
-use crate::proxy_client::{connect_via_proxy, Socks5UdpRelay, TargetAddr};
+use crate::proxy_client::{
+    configure_tcp_keepalive, connect_via_proxy, Socks5UdpRelay, TargetAddr,
+};
 use crate::service_resolver::{ServicePidResolver, TcpEndpointHint};
 use crate::sniffer::{sniff_domain, tls_client_hello_expected_len, MAX_TLS_CLIENT_HELLO_SNIFF_LEN};
 use crate::traffic_stats::{FlowByteCounters, FlowProto, TrafficStatsCollector};
@@ -8173,12 +8175,54 @@ fn is_wsl_flow_still_authorized(
     is_wsl_runtime_authorized(state, expected_port, expected_route)
 }
 
+const TCP_HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn relay_bidirectional_with_half_close_timeout<A, B>(
+    a: &mut A,
+    b: &mut B,
+    half_close_timeout: Duration,
+) where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut a_rd, mut a_wr) = tokio::io::split(a);
+    let (mut b_rd, mut b_wr) = tokio::io::split(b);
+
+    let a_to_b = async {
+        let res = tokio::io::copy(&mut a_rd, &mut b_wr).await;
+        let _ = b_wr.shutdown().await;
+        res
+    };
+    let b_to_a = async {
+        let res = tokio::io::copy(&mut b_rd, &mut a_wr).await;
+        let _ = a_wr.shutdown().await;
+        res
+    };
+
+    tokio::pin!(a_to_b);
+    tokio::pin!(b_to_a);
+
+    tokio::select! {
+        res_ab = &mut a_to_b => {
+            if res_ab.is_ok() {
+                let _ = tokio::time::timeout(half_close_timeout, &mut b_to_a).await;
+            }
+        }
+        res_ba = &mut b_to_a => {
+            if res_ba.is_ok() {
+                let _ = tokio::time::timeout(half_close_timeout, &mut a_to_b).await;
+            }
+        }
+    }
+}
+
 async fn handle_relayed_wsl_tcp(
     mut client_stream: TcpStream,
     flow: WslNatFlowEntry,
     state: Arc<SharedInterceptorState>,
 ) -> Result<()> {
     let _ = client_stream.set_nodelay(true);
+    configure_tcp_keepalive(&client_stream);
     let flow_guard = WslFlowCleanupGuard::try_attach(Arc::clone(&state), &flow).ok_or_else(|| {
         anyhow!(
             "WSL NAT flow {} already closing or forward-disabled",
@@ -8219,6 +8263,7 @@ async fn handle_relayed_wsl_tcp(
         .await
         {
             Ok(Ok(mut upstream)) => {
+                configure_tcp_keepalive(&upstream);
                 if !is_wsl_flow_still_authorized(
                     &state,
                     &flow,
@@ -8256,7 +8301,7 @@ async fn handle_relayed_wsl_tcp(
                     }
                 };
                 tokio::select! {
-                    _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream) => {}
+                    _ = relay_bidirectional_with_half_close_timeout(&mut client_stream, &mut upstream, TCP_HALF_CLOSE_TIMEOUT) => {}
                     _ = wait_revoked => {}
                 }
             }
@@ -8392,7 +8437,7 @@ async fn handle_relayed_wsl_tcp(
                 }
             };
             tokio::select! {
-                _ = tokio::io::copy_bidirectional(&mut client_stream, &mut counted_upstream) => {}
+                _ = relay_bidirectional_with_half_close_timeout(&mut client_stream, &mut counted_upstream, TCP_HALF_CLOSE_TIMEOUT) => {}
                 _ = wait_revoked => {}
             }
         }
@@ -8424,6 +8469,7 @@ async fn handle_relayed_tcp(
     state: Arc<SharedInterceptorState>,
 ) -> Result<()> {
     let _ = client_stream.set_nodelay(true);
+    configure_tcp_keepalive(&client_stream);
     let local_addr = client_stream.local_addr()?;
 
     let (IpAddr::V4(client_ip), IpAddr::V4(orig_dst_ip)) = (local_addr.ip(), peer_addr.ip())
@@ -8494,6 +8540,7 @@ async fn handle_relayed_tcp(
         .await
         {
             Ok(Ok(mut upstream)) => {
+                configure_tcp_keepalive(&upstream);
                 if !is_tcp_flow_still_authorized(&state, &flow, orig_dst_ip) {
                     return Ok(());
                 }
@@ -8521,7 +8568,7 @@ async fn handle_relayed_tcp(
                     }
                 };
                 tokio::select! {
-                    _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream) => {}
+                    _ = relay_bidirectional_with_half_close_timeout(&mut client_stream, &mut upstream, TCP_HALF_CLOSE_TIMEOUT) => {}
                     _ = wait_revoked => {
                         debug!("Revoked active TCP DNS flow {} after policy/DNS update", flow.flow_id);
                     }
@@ -8706,7 +8753,7 @@ async fn handle_relayed_tcp(
                 }
             };
             tokio::select! {
-                _ = tokio::io::copy_bidirectional(&mut client_stream, &mut counted_upstream) => {}
+                _ = relay_bidirectional_with_half_close_timeout(&mut client_stream, &mut counted_upstream, TCP_HALF_CLOSE_TIMEOUT) => {}
                 _ = wait_revoked => {
                     debug!("Revoked active relayed TCP flow {} after policy/health update", flow.flow_id);
                 }
@@ -15789,5 +15836,67 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(nat.get(&key).is_none());
         assert!(nat.try_insert_flow(key, colliding_8443));
+    }
+
+    #[tokio::test]
+    async fn relay_bidirectional_delivers_normal_half_close_reply() {
+        let (mut client_ext, mut client_relay) = tokio::io::duplex(1024);
+        let (mut server_relay, mut server_ext) = tokio::io::duplex(1024);
+
+        let relay_task = tokio::spawn(async move {
+            relay_bidirectional_with_half_close_timeout(
+                &mut client_relay,
+                &mut server_relay,
+                Duration::from_secs(2),
+            )
+            .await;
+        });
+
+        let server_task = tokio::spawn(async move {
+            let mut req = Vec::new();
+            server_ext.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req, b"ping-half-close");
+            server_ext.write_all(b"pong-after-eof").await.unwrap();
+            server_ext.shutdown().await.unwrap();
+        });
+
+        client_ext.write_all(b"ping-half-close").await.unwrap();
+        client_ext.shutdown().await.unwrap();
+
+        let mut resp = Vec::new();
+        client_ext.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"pong-after-eof");
+
+        server_task.await.unwrap();
+        relay_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_bidirectional_times_out_stalled_half_close() {
+        let (mut client_ext, mut client_relay) = tokio::io::duplex(1024);
+        let (mut server_relay, mut server_ext) = tokio::io::duplex(1024);
+
+        let started = Instant::now();
+        let relay_task = tokio::spawn(async move {
+            relay_bidirectional_with_half_close_timeout(
+                &mut client_relay,
+                &mut server_relay,
+                Duration::from_millis(50),
+            )
+            .await;
+        });
+
+        // Client closes write side; server reads EOF but intentionally stalls its write side open.
+        client_ext.write_all(b"bye").await.unwrap();
+        client_ext.shutdown().await.unwrap();
+        let mut req = Vec::new();
+        server_ext.read_to_end(&mut req).await.unwrap();
+        assert_eq!(req, b"bye");
+
+        tokio::time::timeout(Duration::from_secs(2), relay_task)
+            .await
+            .expect("stalled half-close must terminate promptly")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
