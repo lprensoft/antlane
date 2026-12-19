@@ -2040,6 +2040,11 @@ fn set_window_theme(app: tauri::AppHandle, mode: String) -> Result<String, Strin
 }
 
 #[tauri::command]
+fn is_window_mica_active(app: tauri::AppHandle) -> bool {
+    app.state::<tray::AppLifecycleState>().is_mica_active()
+}
+
+#[tauri::command]
 fn set_active_view_state(app: tauri::AppHandle, view_state: RelaunchViewState) {
     app.state::<tray::AppLifecycleState>()
         .set_active_view_state(view_state);
@@ -2586,6 +2591,7 @@ pub fn run() {
             install_service_elevated,
             uninstall_service_elevated,
             set_window_theme,
+            is_window_mica_active,
             set_app_locale,
             set_active_view_state,
             take_pending_navigation,

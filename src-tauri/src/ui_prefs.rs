@@ -10,6 +10,15 @@ pub const DEFAULT_WINDOW_HEIGHT: u32 = 740;
 pub const MIN_WINDOW_WIDTH: u32 = 900;
 pub const MIN_WINDOW_HEIGHT: u32 = 580;
 
+pub const MICA_INIT_SCRIPT: &str = r#"window.__ANTLANE_MICA__ = true;
+if (document.documentElement) {
+  document.documentElement.dataset.mica = "on";
+} else {
+  document.addEventListener("DOMContentLoaded", function () {
+    if (document.documentElement) document.documentElement.dataset.mica = "on";
+  }, { once: true });
+}"#;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedWindowBounds {
     pub x: i32,
@@ -236,6 +245,65 @@ mod win_reg {
         }
         u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) != 0
     }
+}
+
+#[cfg(target_os = "windows")]
+mod win_ver {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+    pub fn detect_os_version() -> Option<(u32, u32)> {
+        type RtlGetVersionFn = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
+
+        unsafe {
+            let module = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(module, b"RtlGetVersion\0".as_ptr())?;
+            let rtl_get_version: RtlGetVersionFn = std::mem::transmute(proc);
+            let mut info: OSVERSIONINFOW = std::mem::zeroed();
+            info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+            if rtl_get_version(&mut info) == 0 {
+                Some((info.dwMajorVersion, info.dwBuildNumber))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub fn supports_mica_for_version(major: u32, build: u32) -> bool {
+    major > 10 || (major == 10 && build >= 22_000)
+}
+
+pub fn supports_windows_mica() -> bool {
+    use std::sync::OnceLock;
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            win_ver::detect_os_version()
+                .is_some_and(|(major, build)| supports_mica_for_version(major, build))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    })
+}
+
+pub fn mica_effects_for_is_light(is_light: bool) -> tauri::utils::config::WindowEffectsConfig {
+    let effect = if is_light {
+        tauri::window::Effect::MicaLight
+    } else {
+        tauri::window::Effect::MicaDark
+    };
+    tauri::window::EffectsBuilder::new().effect(effect).build()
+}
+
+pub fn resolve_mica_effects(theme_mode: &str) -> tauri::utils::config::WindowEffectsConfig {
+    mica_effects_for_is_light(resolve_effective_is_light(theme_mode))
 }
 
 pub fn detect_windows_ui_locale() -> AppLocale {
@@ -483,6 +551,31 @@ mod tests {
         assert_eq!(
             resolve_background_color("dark"),
             tauri::window::Color(0x15, 0x18, 0x16, 0xFF)
+        );
+    }
+
+    #[test]
+    fn supports_mica_for_version_matches_windows_11_boundary() {
+        assert!(!supports_mica_for_version(6, 7601));
+        assert!(!supports_mica_for_version(10, 17763));
+        assert!(!supports_mica_for_version(10, 19045));
+        assert!(!supports_mica_for_version(10, 21999));
+        assert!(supports_mica_for_version(10, 22000));
+        assert!(supports_mica_for_version(10, 22621));
+        assert!(supports_mica_for_version(10, 26100));
+        assert!(supports_mica_for_version(10, 26300));
+        assert!(supports_mica_for_version(11, 0));
+    }
+
+    #[test]
+    fn resolve_mica_effects_matches_light_and_dark_modes() {
+        assert_eq!(
+            resolve_mica_effects("light").effects,
+            vec![tauri::window::Effect::MicaLight]
+        );
+        assert_eq!(
+            resolve_mica_effects("dark").effects,
+            vec![tauri::window::Effect::MicaDark]
         );
     }
 }

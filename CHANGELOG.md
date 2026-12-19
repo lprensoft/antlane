@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### 新增
 
+- **Windows 11 Mica 窗口材质**：在 Windows 11 上为主窗口标题栏与侧边栏启用原生 Mica 背景材质，跟随应用浅色/深色主题及系统主题变化实时切换，内容区保持圆角内嵌纯色面板以保证阅读清晰度；在 Windows 10 上自动回落为纯色背景，避免窗口透明异常。
 - **仪表盘实时通道图**：仪表盘新增「应用 → Antlane → 出口」三段式通道图，改为实时展示当前活动的透明代理应用规则与 WSL 2 通道（不包含普通 Mixed 端口连接），应用连接刚结束时保留 8 秒淡出防抖动，并以流动光点表示活跃通道（流速随实时吞吐变化）；悬停应用可高亮其通道，并弹出详情卡片展示程序路径（或 MSIX 包名）、动作、命中规则、代理目标、活动连接数、当前流量、子进程范围与网络锁状态，已开启网络锁的应用带锁形标识。内置内核不可用时，已开启网络锁的应用通道会实时转向拦截出口；普通用户模式下显示权限提示与管理员重启按钮（不暴露受控规则详情，也不误显示新建规则入口）。
 
 #### 变更
@@ -26,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Added
 
+- **Windows 11 Mica Window Backdrop**: Enables the native Mica backdrop material for the main window title bar and sidebar on Windows 11, updating live with app light/dark and system theme changes while keeping the rounded inset workspace opaque for legibility; automatically falls back to a solid background on Windows 10.
 - **Dashboard Live Lanes**: The dashboard now shows an "app → Antlane → outcome" lane map displaying currently active transparent-proxy app rules and the WSL 2 lane (regular Mixed Port connections are excluded), retaining recently closed lanes for 8 seconds as idle to prevent flicker. Flowing dots indicate active lanes with speed following live throughput. Hovering an app highlights its lane and shows a detail card with the program path (or MSIX package), action, matched rule, proxy target, active connection count, live traffic, child-process scope and Kill Switch state; apps with Kill Switch enabled carry a lock marker. When the built-in core is unavailable, lanes of Kill Switch apps switch to the block outcome in real time. In standard-user mode, the lane map shows an elevation prompt and restart-as-administrator button instead of exposing rule details or showing a misleading new-rule empty state.
 
 #### Changed

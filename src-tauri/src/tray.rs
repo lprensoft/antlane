@@ -568,6 +568,7 @@ pub struct AppLifecycleState {
     window_ready: AtomicBool,
     pending_maximize: AtomicBool,
     lightweight_mode: AtomicBool,
+    mica_active: AtomicBool,
     window_generation: AtomicU64,
     locale: Mutex<AppLocale>,
     theme_mode: Mutex<String>,
@@ -590,6 +591,7 @@ impl AppLifecycleState {
             window_ready: AtomicBool::new(false),
             pending_maximize: AtomicBool::new(false),
             lightweight_mode: AtomicBool::new(true),
+            mica_active: AtomicBool::new(false),
             window_generation: AtomicU64::new(0),
             locale: Mutex::new(AppLocale::En),
             theme_mode: Mutex::new("system".to_string()),
@@ -602,6 +604,14 @@ impl AppLifecycleState {
             last_hover_refresh: Mutex::new(None),
             runtime: Mutex::new(TrayRuntimeState::default()),
         }
+    }
+
+    pub fn is_mica_active(&self) -> bool {
+        self.mica_active.load(Ordering::SeqCst)
+    }
+
+    pub fn set_mica_active(&self, active: bool) {
+        self.mica_active.store(active, Ordering::SeqCst);
     }
 
     pub fn init_from_prefs(&self, prefs: &DesktopUiPrefs) {
@@ -952,6 +962,8 @@ pub fn create_main_window_now(app: &AppHandle) -> Result<(), String> {
     let locale = lifecycle.locale();
     let theme_mode = lifecycle.theme_mode();
     let saved_bounds = lifecycle.window_bounds.lock().ok().and_then(|g| *g);
+    let use_mica = ui_prefs::supports_windows_mica();
+    lifecycle.set_mica_active(use_mica);
 
     let mut built = None;
     let mut last_err = String::new();
@@ -965,16 +977,22 @@ pub fn create_main_window_now(app: &AppHandle) -> Result<(), String> {
             }
             return Ok(());
         }
-        match WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
             .title(locale.window_title())
             .inner_size(f64::from(DEFAULT_WINDOW_WIDTH), f64::from(DEFAULT_WINDOW_HEIGHT))
             .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
             .center()
             .visible(false)
-            .theme(ui_prefs::resolve_tauri_theme(&theme_mode))
-            .background_color(ui_prefs::resolve_background_color(&theme_mode))
-            .build()
-        {
+            .theme(ui_prefs::resolve_tauri_theme(&theme_mode));
+        if use_mica {
+            builder = builder
+                .transparent(true)
+                .effects(ui_prefs::resolve_mica_effects(&theme_mode))
+                .initialization_script(ui_prefs::MICA_INIT_SCRIPT);
+        } else {
+            builder = builder.background_color(ui_prefs::resolve_background_color(&theme_mode));
+        }
+        match builder.build() {
             Ok(win) => {
                 built = Some(win);
                 break;
@@ -1040,7 +1058,7 @@ pub fn create_main_window_now(app: &AppHandle) -> Result<(), String> {
         }
     });
 
-    app_log::info("Main window created");
+    app_log::info(&format!("Main window created (mica: {use_mica})"));
     Ok(())
 }
 
@@ -1104,7 +1122,11 @@ pub fn set_window_theme_mode(app: &AppHandle, mode: &str) {
 
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_theme(ui_prefs::resolve_tauri_theme(normalized));
-        let _ = win.set_background_color(Some(ui_prefs::resolve_background_color(normalized)));
+        if lifecycle.is_mica_active() {
+            let _ = win.set_effects(ui_prefs::resolve_mica_effects(normalized));
+        } else {
+            let _ = win.set_background_color(Some(ui_prefs::resolve_background_color(normalized)));
+        }
     }
 }
 

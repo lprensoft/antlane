@@ -115,6 +115,55 @@
   --state-color: var(--accent);
 }
 
+/* Windows 11 native Mica backdrop: expose DWM Mica through the shell & sidebar
+ * while keeping the inset workspace opaque for crisp content legibility.
+ * Scoped strictly to [data-mica="on"] so Windows 10 falls back to solid --shell-bg. */
+html[data-mica="on"] {
+  background: transparent;
+  --shell-bg: transparent;
+}
+
+html[data-mica="on"] .sidebar .nav-item:hover,
+html[data-mica="on"] .sidebar .sidebar-priv-trigger:not(:disabled):hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+html[data-mica="on"] .sidebar .nav-item.active {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+html[data-mica="on"] .sidebar .nav-update-dot,
+html[data-mica="on"] .sidebar .nav-item.active .nav-update-dot {
+  box-shadow: none;
+}
+
+html[data-mica="on"] .sidebar-footer {
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+
+html[data-mica="on"] .workspace {
+  border-left-color: rgba(255, 255, 255, 0.08);
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+
+html[data-theme="light"][data-mica="on"] .sidebar .nav-item:hover,
+html[data-theme="light"][data-mica="on"] .sidebar .sidebar-priv-trigger:not(:disabled):hover {
+  background: rgba(15, 23, 19, 0.05);
+}
+
+html[data-theme="light"][data-mica="on"] .sidebar .nav-item.active {
+  background: rgba(15, 23, 19, 0.085);
+}
+
+html[data-theme="light"][data-mica="on"] .sidebar-footer {
+  border-top-color: rgba(15, 23, 19, 0.08);
+}
+
+html[data-theme="light"][data-mica="on"] .workspace {
+  border-left-color: rgba(15, 23, 19, 0.08);
+  border-top-color: rgba(15, 23, 19, 0.08);
+}
+
 .app-layout[data-protect="locked"],
 .app-layout[data-protect="degraded"] {
   --state-color: var(--warn);

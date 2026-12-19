@@ -21,6 +21,9 @@
                 : "light";
           document.documentElement.dataset.theme = resolved;
           document.documentElement.style.colorScheme = resolved;
+          if (window.__ANTLANE_MICA__ === true) {
+            document.documentElement.dataset.mica = "on";
+          }
         } catch (e) {
           document.documentElement.dataset.theme = "dark";
           document.documentElement.style.colorScheme = "dark";

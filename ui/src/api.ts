@@ -345,6 +345,7 @@ export const api = {
   uninstallServiceElevated: () =>
     invoke<WindowsServiceState>("uninstall_service_elevated"),
   setWindowTheme: (mode: ThemeMode) => invoke<ResolvedTheme>("set_window_theme", { mode }),
+  isWindowMicaActive: () => invoke<boolean>("is_window_mica_active"),
   setAppLocale: (locale: Locale) => invoke<void>("set_app_locale", { locale }),
   setActiveViewState: (viewState: RelaunchViewState) =>
     invoke<void>("set_active_view_state", { viewState }),

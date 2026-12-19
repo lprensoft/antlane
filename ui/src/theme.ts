@@ -39,6 +39,24 @@ export function useTheme() {
     themeMode === "system" ? systemTheme : themeMode;
 
   useEffect(() => {
+    let cancelled = false;
+    api
+      .isWindowMicaActive()
+      .then((active) => {
+        if (cancelled) return;
+        if (active) {
+          document.documentElement.dataset.mica = "on";
+        } else {
+          delete document.documentElement.dataset.mica;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     document.documentElement.dataset.theme = resolvedTheme;
     document.documentElement.style.colorScheme = resolvedTheme;
   }, [resolvedTheme]);
@@ -68,6 +86,7 @@ export function useTheme() {
     const mql = window.matchMedia("(prefers-color-scheme: dark)");
     const onChange = (ev: MediaQueryListEvent) => {
       setSystemTheme(ev.matches ? "dark" : "light");
+      api.setWindowTheme("system").catch(() => {});
     };
     setSystemTheme(mql.matches ? "dark" : "light");
     mql.addEventListener("change", onChange);
