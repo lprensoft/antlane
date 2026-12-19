@@ -1,7 +1,7 @@
 use crate::engine::{harden_program_data_dir, harden_program_data_path};
 use crate::mihomo::MihomoConnectionsSnapshot;
 use antlane_common::{
-    parse_custom_proxy_mihomo_name, AppConfig, MihomoMode, MihomoProxiesSnapshot,
+    parse_custom_proxy_mihomo_name, AppConfig, LiveAppLane, MihomoMode, MihomoProxiesSnapshot,
     ProxyServerConfig, TrafficAppStat, TrafficBucketPoint, TrafficBucketWindow, TrafficProxyStat,
     TrafficRuleStat, TrafficStatsSnapshot, DEFAULT_POLICY_RULE_ID, KS_AUTO_GROUP_PREFIX,
     MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_LISTENER_NAME, TRAFFIC_APP_RULES_SUMMARY_KEY,
@@ -213,6 +213,11 @@ struct MixedLiveSnapshotState {
     /// successful Mihomo `/connections` poll (including `DIRECT`, independent of proxy-only
     /// `active_mixed_conns` byte accounting).
     count: usize,
+    /// WSL Mixed Port subset for the Dashboard lane map (regular Mixed Port is excluded).
+    wsl_count: usize,
+    wsl_upload_bytes: u64,
+    wsl_download_bytes: u64,
+    wsl_outbound: Option<String>,
     last_success_at: Option<Instant>,
     failing_since: Option<Instant>,
 }
@@ -256,7 +261,7 @@ pub struct TrafficStatsCollector {
     storage_path: Option<PathBuf>,
     buckets: Mutex<BTreeMap<i64, HourBucket>>,
     active_flows: DashMap<(FlowProto, u16), Arc<ActiveRelayFlow>>,
-    live_flows: DashMap<u64, Arc<str>>,
+    live_flows: DashMap<u64, Arc<ActiveRelayFlow>>,
     active_mixed_conns: Mutex<HashMap<String, MixedConnTracker>>,
     mixed_live_state: Mutex<MixedLiveSnapshotState>,
     active_udp_conns: Mutex<HashMap<String, MixedConnTracker>>,
@@ -417,8 +422,7 @@ impl TrafficStatsCollector {
             outbound: RwLock::new(None),
             commit_lock: Mutex::new(()),
         });
-        self.live_flows
-            .insert(flow_id, Arc::from(flow.app_key.as_str()));
+        self.live_flows.insert(flow_id, Arc::clone(&flow));
         if let Some(port) = local_port.filter(|&p| p > 0) {
             self.active_flows.insert((proto, port), Arc::clone(&flow));
         }
@@ -452,26 +456,17 @@ impl TrafficStatsCollector {
 
     pub(crate) fn live_counts_at(&self, now: Instant) -> (Option<usize>, usize) {
         let mut active_relay_conns = 0usize;
-        let mut apps: HashSet<Arc<str>> = HashSet::new();
+        let mut apps: HashSet<String> = HashSet::new();
         for entry in self.live_flows.iter() {
             active_relay_conns += 1;
-            let app_key = entry.value();
+            let app_key = entry.value().app_key.as_str();
             if !app_key.is_empty() {
-                apps.insert(Arc::clone(app_key));
+                apps.insert(app_key.to_string());
             }
         }
         let mixed_count = {
             let state = self.mixed_live_state.lock().unwrap();
-            let stale = if state.count > 0 {
-                state
-                    .last_success_at
-                    .map(|ts| now.saturating_duration_since(ts) >= MIXED_LIVE_SNAPSHOT_STALE_AFTER)
-                    .unwrap_or(true)
-            } else if let Some(failing_since) = state.failing_since {
-                now.saturating_duration_since(failing_since) >= MIXED_LIVE_SNAPSHOT_STALE_AFTER
-            } else {
-                false
-            };
+            let stale = Self::is_mixed_state_stale(&state, now);
             if stale {
                 None
             } else {
@@ -479,6 +474,119 @@ impl TrafficStatsCollector {
             }
         };
         (mixed_count.map(|m| active_relay_conns + m), apps.len())
+    }
+
+    fn is_mixed_state_stale(state: &MixedLiveSnapshotState, now: Instant) -> bool {
+        if state.count > 0 {
+            state
+                .last_success_at
+                .map(|ts| now.saturating_duration_since(ts) >= MIXED_LIVE_SNAPSHOT_STALE_AFTER)
+                .unwrap_or(true)
+        } else if let Some(failing_since) = state.failing_since {
+            now.saturating_duration_since(failing_since) >= MIXED_LIVE_SNAPSHOT_STALE_AFTER
+        } else {
+            false
+        }
+    }
+
+    /// Aggregates active transparent-proxy flows (grouped by rule, or per-app for default-policy
+    /// and CLI-run sentinels) plus fresh WSL mixed-port connections (excluding regular Mixed Port).
+    pub fn live_app_lanes(&self) -> Vec<LiveAppLane> {
+        self.live_app_lanes_at(Instant::now())
+    }
+
+    pub(crate) fn live_app_lanes_at(&self, now: Instant) -> Vec<LiveAppLane> {
+        let mut lanes: HashMap<String, LiveAppLane> = HashMap::new();
+        for entry in self.live_flows.iter() {
+            let flow = entry.value();
+            let id = if flow.rule_key == TRAFFIC_DEFAULT_POLICY_KEY
+                || flow.rule_key == TRAFFIC_RUN_SESSION_KEY
+            {
+                if !flow.app_key.is_empty() {
+                    format!("{}:{}", flow.rule_key, flow.app_key)
+                } else {
+                    flow.rule_key.clone()
+                }
+            } else {
+                flow.rule_key.clone()
+            };
+            let up = flow.counters.up.load(Ordering::Relaxed);
+            let down = flow.counters.down.load(Ordering::Relaxed);
+            let outbound = match flow.outbound.read().unwrap().as_ref() {
+                Some(FlowOutbound::Proxy(name)) if !name.is_empty() => Some(name.clone()),
+                _ => None,
+            };
+
+            let lane = lanes.entry(id.clone()).or_insert_with(|| LiveAppLane {
+                id,
+                rule_key: flow.rule_key.clone(),
+                rule_name: flow.rule_name.clone(),
+                app_name: flow.app_name.clone(),
+                exe_path: flow.exe_path.clone(),
+                mihomo_target: flow.mihomo_target.clone(),
+                kill_switch: flow.kill_switch,
+                active_connections: 0,
+                upload_bytes: 0,
+                download_bytes: 0,
+                outbound: None,
+            });
+            lane.active_connections += 1;
+            lane.upload_bytes = lane.upload_bytes.saturating_add(up);
+            lane.download_bytes = lane.download_bytes.saturating_add(down);
+            lane.kill_switch |= flow.kill_switch;
+            if lane.exe_path.is_empty() && !flow.exe_path.is_empty() {
+                lane.exe_path = flow.exe_path.clone();
+            }
+            if lane.app_name.is_empty() && !flow.app_name.is_empty() {
+                lane.app_name = flow.app_name.clone();
+            }
+            if lane.mihomo_target.is_none() && flow.mihomo_target.is_some() {
+                lane.mihomo_target = flow.mihomo_target.clone();
+            }
+            if lane.outbound.is_none() && outbound.is_some() {
+                lane.outbound = outbound;
+            }
+        }
+
+        {
+            let state = self.mixed_live_state.lock().unwrap();
+            if !Self::is_mixed_state_stale(&state, now) && state.wsl_count > 0 {
+                let lane = lanes
+                    .entry(TRAFFIC_WSL_PROXY_KEY.to_string())
+                    .or_insert_with(|| LiveAppLane {
+                        id: TRAFFIC_WSL_PROXY_KEY.to_string(),
+                        rule_key: TRAFFIC_WSL_PROXY_KEY.to_string(),
+                        rule_name: TRAFFIC_WSL_PROXY_KEY.to_string(),
+                        app_name: "WSL 2".to_string(),
+                        exe_path: String::new(),
+                        mihomo_target: None,
+                        kill_switch: false,
+                        active_connections: 0,
+                        upload_bytes: 0,
+                        download_bytes: 0,
+                        outbound: None,
+                    });
+                lane.active_connections += state.wsl_count;
+                lane.upload_bytes = lane.upload_bytes.saturating_add(state.wsl_upload_bytes);
+                lane.download_bytes = lane.download_bytes.saturating_add(state.wsl_download_bytes);
+                if lane.outbound.is_none() && state.wsl_outbound.is_some() {
+                    lane.outbound = state.wsl_outbound.clone();
+                }
+            }
+        }
+
+        let mut list: Vec<LiveAppLane> = lanes.into_values().collect();
+        list.sort_by(|a, b| {
+            b.active_connections
+                .cmp(&a.active_connections)
+                .then_with(|| {
+                    b.upload_bytes
+                        .saturating_add(b.download_bytes)
+                        .cmp(&a.upload_bytes.saturating_add(a.download_bytes))
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        list
     }
 
     pub fn record_mihomo_poll_failure(&self, mixed_listener_active: bool) {
@@ -539,6 +647,10 @@ impl TrafficStatsCollector {
         let proxies_snap = self.routing_context.read().unwrap().proxies_snap.clone();
         let mut seen_mixed_ids = HashSet::new();
         let mut seen_udp_ids = HashSet::new();
+        let mut wsl_seen_count = 0usize;
+        let mut wsl_up = 0u64;
+        let mut wsl_down = 0u64;
+        let mut wsl_outbound: Option<String> = None;
         let mut pending_deltas: Vec<(String, String, String, String, String, String, u64, u64, u64)> =
             Vec::new();
 
@@ -549,6 +661,11 @@ impl TrafficStatsCollector {
                 .starts_with(antlane_common::WSL_MIXED_LISTENER_PREFIX);
             if conn.metadata.inbound_name == MIXED_PORT_LISTENER_NAME || is_wsl {
                 seen_mixed_ids.insert(conn.id.clone());
+                if is_wsl {
+                    wsl_seen_count += 1;
+                    wsl_up = wsl_up.saturating_add(conn.upload);
+                    wsl_down = wsl_down.saturating_add(conn.download);
+                }
                 let Some(proxy_name) = classify_mihomo_chains(
                     &conn.chains,
                     proxies_snap.as_deref(),
@@ -556,6 +673,9 @@ impl TrafficStatsCollector {
                 ) else {
                     continue;
                 };
+                if is_wsl && wsl_outbound.is_none() {
+                    wsl_outbound = Some(proxy_name.clone());
+                }
                 let mut mixed_guard = self.active_mixed_conns.lock().unwrap();
                 let entry = mixed_guard.entry(conn.id.clone()).or_default();
                 let delta_up = conn.upload.saturating_sub(entry.last_up);
@@ -734,6 +854,10 @@ impl TrafficStatsCollector {
         {
             let mut live_mixed = self.mixed_live_state.lock().unwrap();
             live_mixed.count = seen_mixed_ids.len();
+            live_mixed.wsl_count = wsl_seen_count;
+            live_mixed.wsl_upload_bytes = wsl_up;
+            live_mixed.wsl_download_bytes = wsl_down;
+            live_mixed.wsl_outbound = wsl_outbound;
             live_mixed.last_success_at = Some(now);
             live_mixed.failing_since = None;
         }
@@ -3232,5 +3356,156 @@ mod tests {
         assert_eq!(win_app.download_bytes, 80);
         assert_eq!(win_app.connections, 1);
         assert_eq!(collector.live_counts(), (Some(2), 0));
+    }
+
+    #[test]
+    fn live_app_lanes_groups_rules_separates_default_policy_and_merges_wsl_only() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let now = Instant::now();
+
+        // Two flows (parent + child) under the same explicit AppRule collapse into one lane.
+        let r_parent = collector.register_flow(
+            FlowProto::Tcp,
+            Some(60001),
+            "rule-app-1".to_string(),
+            "Claude Code".to_string(),
+            r"c:\claude.exe".to_string(),
+            "claude.exe".to_string(),
+            r"C:\claude.exe".to_string(),
+            Some("SG-01".to_string()),
+            true,
+        );
+        r_parent.add_up(100);
+        r_parent.add_down(500);
+        let r_child = collector.register_flow(
+            FlowProto::Udp,
+            Some(60002),
+            "rule-app-1".to_string(),
+            "Claude Code".to_string(),
+            r"c:\node.exe".to_string(),
+            "node.exe".to_string(),
+            r"C:\node.exe".to_string(),
+            Some("SG-01".to_string()),
+            true,
+        );
+        r_child.add_up(50);
+        r_child.add_down(200);
+
+        // Two distinct apps under default policy stay separate lanes.
+        let d_a = collector.register_flow(
+            FlowProto::Tcp,
+            Some(60003),
+            TRAFFIC_DEFAULT_POLICY_KEY.to_string(),
+            TRAFFIC_DEFAULT_POLICY_KEY.to_string(),
+            r"c:\alpha.exe".to_string(),
+            "alpha.exe".to_string(),
+            r"C:\alpha.exe".to_string(),
+            None,
+            false,
+        );
+        d_a.add_down(30);
+        let d_b = collector.register_flow(
+            FlowProto::Tcp,
+            Some(60004),
+            TRAFFIC_DEFAULT_POLICY_KEY.to_string(),
+            TRAFFIC_DEFAULT_POLICY_KEY.to_string(),
+            r"c:\beta.exe".to_string(),
+            "beta.exe".to_string(),
+            r"C:\beta.exe".to_string(),
+            None,
+            false,
+        );
+        d_b.add_down(10);
+
+        // Transparent WSL flow + WSL mixed-port conn merge; regular Mixed Port is excluded.
+        let wsl_tcp = collector.register_flow(
+            FlowProto::Tcp,
+            Some(60005),
+            TRAFFIC_WSL_PROXY_KEY.to_string(),
+            "WSL 代理".to_string(),
+            TRAFFIC_WSL_PROXY_KEY.to_string(),
+            "WSL 2".to_string(),
+            String::new(),
+            None,
+            false,
+        );
+        wsl_tcp.add_up(25);
+        wsl_tcp.add_down(75);
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn(
+                    "wsl-mixed-1",
+                    "tcp",
+                    61001,
+                    "antlane-wsl-mixed-lo",
+                    vec!["JP-01", "Proxy"],
+                    100,
+                    300,
+                ),
+                make_conn(
+                    "regular-mixed-1",
+                    "tcp",
+                    61002,
+                    MIXED_PORT_LISTENER_NAME,
+                    vec!["US-01", "Proxy"],
+                    999,
+                    999,
+                ),
+            ],
+        };
+        collector.reconcile_at_hour_with_now(&snap, &[], hour, now);
+
+        let lanes = collector.live_app_lanes_at(now);
+        assert_eq!(lanes.len(), 4);
+        assert!(
+            !lanes.iter().any(|l| l.rule_key == TRAFFIC_MIXED_PORT_KEY),
+            "regular Mixed Port must be excluded from live_app_lanes"
+        );
+
+        let app_lane = lanes
+            .iter()
+            .find(|l| l.rule_key == "rule-app-1")
+            .expect("explicit app rule lane");
+        assert_eq!(app_lane.active_connections, 2);
+        assert_eq!(app_lane.upload_bytes, 150);
+        assert_eq!(app_lane.download_bytes, 700);
+        assert!(app_lane.kill_switch);
+        assert_eq!(app_lane.mihomo_target.as_deref(), Some("SG-01"));
+
+        let wsl_lane = lanes
+            .iter()
+            .find(|l| l.rule_key == TRAFFIC_WSL_PROXY_KEY)
+            .expect("merged WSL lane");
+        assert_eq!(wsl_lane.active_connections, 2);
+        assert_eq!(wsl_lane.upload_bytes, 125);
+        assert_eq!(wsl_lane.download_bytes, 375);
+        assert_eq!(wsl_lane.outbound.as_deref(), Some("JP-01"));
+
+        assert!(lanes
+            .iter()
+            .any(|l| l.id == format!("{}:{}", TRAFFIC_DEFAULT_POLICY_KEY, r"c:\alpha.exe")));
+        assert!(lanes
+            .iter()
+            .any(|l| l.id == format!("{}:{}", TRAFFIC_DEFAULT_POLICY_KEY, r"c:\beta.exe")));
+
+        // Dropping flow guards removes them cleanly; stale mixed snapshot drops WSL mixed-port part.
+        drop(r_parent);
+        drop(r_child);
+        drop(d_a);
+        drop(d_b);
+        drop(wsl_tcp);
+        assert_eq!(
+            collector
+                .live_app_lanes_at(now)
+                .iter()
+                .map(|l| (l.rule_key.as_str(), l.active_connections))
+                .collect::<Vec<_>>(),
+            vec![(TRAFFIC_WSL_PROXY_KEY, 1)]
+        );
+        assert!(collector
+            .live_app_lanes_at(now + MIXED_LIVE_SNAPSHOT_STALE_AFTER + Duration::from_secs(1))
+            .is_empty());
     }
 }

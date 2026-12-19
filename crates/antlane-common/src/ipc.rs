@@ -544,6 +544,30 @@ pub struct WslRuntimeStatus {
     pub last_error: Option<String>,
 }
 
+/// Aggregated live lane snapshot for the admin Dashboard lane map.
+/// Deliberately omitted from `UserEngineStatus` so standard users cannot inspect
+/// controlled application rules, paths, or active app identities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveAppLane {
+    pub id: String,
+    pub rule_key: String,
+    pub rule_name: String,
+    pub app_name: String,
+    #[serde(default)]
+    pub exe_path: String,
+    #[serde(default)]
+    pub mihomo_target: Option<String>,
+    #[serde(default)]
+    pub kill_switch: bool,
+    pub active_connections: usize,
+    #[serde(default)]
+    pub upload_bytes: u64,
+    #[serde(default)]
+    pub download_bytes: u64,
+    #[serde(default)]
+    pub outbound: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub service_running: bool,
@@ -565,6 +589,8 @@ pub struct EngineStatus {
     pub active_connections: Option<usize>,
     #[serde(default)]
     pub active_apps: Option<usize>,
+    #[serde(default)]
+    pub live_apps: Vec<LiveAppLane>,
     #[serde(default)]
     pub rules_count: Option<usize>,
     #[serde(default)]
@@ -878,6 +904,7 @@ impl EngineStatus {
             active_tracked_pids: u.active_tracked_pids,
             active_connections: u.active_connections,
             active_apps: u.active_apps,
+            live_apps: Vec::new(),
             rules_count: Some(u.rules_count),
             enabled_rules_count: Some(u.enabled_rules_count),
             kill_switch_rules_count: Some(u.kill_switch_rules_count),

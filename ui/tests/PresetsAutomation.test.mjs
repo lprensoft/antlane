@@ -642,6 +642,8 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     const pausedHtml = renderToStaticMarkup(
       React.createElement(mod.DashboardPage, {
         status: makeStatus({
+          rules_count: 0,
+          enabled_rules_count: 0,
           config: {
             engine_enabled: false,
             default_proxy_id: null,
@@ -680,6 +682,152 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(!pausedHtml.includes('class="banner'));
     assert.ok(pausedHtml.includes("代理已暂停"));
     assert.ok(pausedHtml.includes("还没有启用的应用规则"));
+
+    // Active app lane rendering in admin mode
+    const activeLanesHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          enabled_rules_count: 2,
+          active_apps: 1,
+          live_apps: [
+            {
+              id: "r1",
+              rule_key: "r1",
+              rule_name: "Claude Code",
+              app_name: "claude.exe",
+              exe_path: "C:\\Program Files\\Claude\\claude.exe",
+              mihomo_target: "SG-01",
+              kill_switch: true,
+              active_connections: 3,
+              upload_bytes: 1024,
+              download_bytes: 2048,
+              outbound: "SG-01",
+            },
+          ],
+          config: {
+            engine_enabled: true,
+            default_proxy_id: null,
+            proxies: [],
+            rules: [
+              {
+                id: "r1",
+                name: "Claude Code",
+                enabled: true,
+                match_mode: "executable_path",
+                pattern: "C:\\Program Files\\Claude\\claude.exe",
+                include_children: true,
+                kill_switch: true,
+                action: { type: "proxy", proxy_id: "00000000-0000-4000-8000-6d69686f6d6f" },
+                mihomo_target: "SG-01",
+              },
+            ],
+            block_ipv6_on_proxy: true,
+            scan_app_dir_for_kill_switch: true,
+          },
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        isElevated: true,
+        protectState: "ok",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(activeLanesHtml.includes("Claude Code"));
+    assert.ok(activeLanesHtml.includes("3 条连接"));
+    assert.ok(!activeLanesHtml.includes("当前没有活动应用"));
+
+    // Admin mode with enabled rules but no live apps shows quiet idle state (not "no rules")
+    const idleLanesHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          enabled_rules_count: 3,
+          active_apps: 0,
+          live_apps: [],
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        isElevated: true,
+        protectState: "ok",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(idleLanesHtml.includes("当前没有活动应用"));
+    assert.ok(!idleLanesHtml.includes("还没有启用的应用规则"));
+
+    // Standard-user mode shows elevation prompt with button and hides "new rule" button
+    const standardUserHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          user_scoped: true,
+          enabled_rules_count: 4,
+          active_apps: 2,
+          live_apps: [],
+        }),
+        serviceOffline: false,
+        adminUnavailable: true,
+        isStartingService: false,
+        isElevated: false,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        protectState: "ok",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(standardUserHtml.includes("需管理员权限查看"));
+    assert.ok(standardUserHtml.includes("4 条规则生效 · 2 个活动应用"));
+    assert.ok(standardUserHtml.includes(t("banner.relaunchAdminBtn")));
+    assert.ok(!standardUserHtml.includes("还没有启用的应用规则"));
+    assert.ok(!standardUserHtml.includes(t("rules.newRule")));
   });
 
   it("PresetsPage renders missing-subscription blocker and enforces standard-user switch authorization", () => {

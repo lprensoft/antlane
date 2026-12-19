@@ -875,7 +875,7 @@ textarea,
   flex-shrink: 0;
 }
 
-/* Toggle Switch (Windows 11 style: outlined when off, filled when on) */
+/* Toggle Switch (rounded-rectangle style matching Antlane's badge/control geometry) */
 .switch {
   position: relative;
   display: inline-flex;
@@ -884,7 +884,7 @@ textarea,
   height: 22px;
   padding: 0;
   border: 1px solid var(--toggle-off-border);
-  border-radius: 999px;
+  border-radius: 6px;
   background: var(--toggle-off-bg);
   cursor: pointer;
   flex-shrink: 0;
@@ -915,7 +915,7 @@ textarea,
   left: 4px;
   width: 12px;
   height: 12px;
-  border-radius: 999px;
+  border-radius: 3.5px;
   background: var(--toggle-off-knob);
   transition:
     transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
@@ -936,12 +936,14 @@ textarea,
 .switch.is-sm {
   width: 34px;
   height: 18px;
+  border-radius: 5px;
 }
 
 .switch.is-sm .switch-thumb {
   left: 3px;
   width: 10px;
   height: 10px;
+  border-radius: 3px;
 }
 
 .switch.is-sm.is-on .switch-thumb {
@@ -5674,7 +5676,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   height: 24px;
   padding: 0 10px;
   border: none;
-  border-radius: 999px;
+  border-radius: 6px;
   background: var(--icon-badge-bg);
   color: var(--text-secondary);
   font-size: 11.5px;
@@ -6154,6 +6156,58 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   white-space: normal;
 }
 
+.lane-node.is-idle {
+  opacity: 0.62;
+}
+
+.lane-empty-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  padding: 12px 13px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 10px;
+  background: var(--pane-bg);
+}
+
+.lane-empty-card.is-elevate {
+  border-style: solid;
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+
+.lane-empty-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lane-node-glyph.is-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.lane-empty-card-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+}
+
+.lane-empty-card-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.lane-empty-card-action {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
 .lane-node-more {
   padding: 0 12px;
   border-style: dashed;
@@ -6474,7 +6528,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 .dash-exit-via {
   max-width: 180px;
   padding: 2px 9px;
-  border-radius: 999px;
+  border-radius: 6px;
   background: var(--icon-badge-bg);
   color: var(--text-secondary);
   font-size: 11.5px;
@@ -6591,7 +6645,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   gap: 6px;
   height: 22px;
   padding: 0 9px;
-  border-radius: 999px;
+  border-radius: 6px;
   font-size: 11.5px;
   font-weight: 600;
 }
@@ -6654,7 +6708,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 
 .dash-exit-tag {
   padding: 1px 8px;
-  border-radius: 999px;
+  border-radius: 6px;
   background: var(--icon-badge-bg);
   color: var(--text-secondary);
   font-size: 11px;

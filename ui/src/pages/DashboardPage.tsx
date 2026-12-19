@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
+  type ReactNode,
 } from "react";
 import type { TranslationKey } from "../i18n";
 import type { SettingsFocusTarget } from "./SettingsPage";
@@ -18,6 +19,10 @@ import {
 import { RuleAppIcon } from "../components/RuleAppIcon";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
+  TRAFFIC_DEFAULT_POLICY_KEY,
+  TRAFFIC_RUN_SESSION_KEY,
+  TRAFFIC_SYSTEM_UPDATER_KEY,
+  TRAFFIC_WSL_PROXY_KEY,
   parseCustomProxyMihomoName,
   type AiServiceProbeResult,
   type AppRule,
@@ -25,6 +30,7 @@ import {
   type EngineStatus,
   type ExitIpInfo,
   type ExitIpNetworkType,
+  type LiveAppLane,
   type Locale,
   type MihomoConfig,
   type MihomoMode,
@@ -42,6 +48,7 @@ import {
   PlayIcon,
   PlusIcon,
   RefreshIcon,
+  ShieldIcon,
   StopIcon,
   XIcon,
 } from "../components/Icons";
@@ -62,6 +69,9 @@ interface DashboardPageProps {
   serviceOffline: boolean;
   adminUnavailable: boolean;
   isStartingService: boolean;
+  isElevated?: boolean | null;
+  relaunchingAdmin?: boolean;
+  onRelaunchAsAdmin?: () => void;
   protectState: ProtectState;
   profiles: MihomoProfile[];
   proxiesSnapshot: MihomoProxiesSnapshot | null;
@@ -527,8 +537,19 @@ function buildSmoothTrafficPaths(
   return { line, area };
 }
 
+function formatCompactBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  return `${(mb / 1024).toFixed(2)} GB`;
+}
+
 const MASK_EXIT_IP_STORAGE_KEY = "antlane.mask_exit_ip";
 const MAX_LANE_APPS = 5;
+const LANE_HOLD_MS = 8000;
 
 function readStoredMaskExitIp(): boolean {
   try {
@@ -543,6 +564,9 @@ export function DashboardPage({
   serviceOffline,
   adminUnavailable,
   isStartingService,
+  isElevated,
+  relaunchingAdmin = false,
+  onRelaunchAsAdmin,
   protectState,
   profiles,
   proxiesSnapshot,
@@ -565,6 +589,9 @@ export function DashboardPage({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [maskExitIp, setMaskExitIp] = useState(readStoredMaskExitIp);
   const [copiedExitIp, setCopiedExitIp] = useState(false);
+  const [heldLanes, setHeldLanes] = useState<
+    Array<{ lane: LiveAppLane; lastSeenAt: number; active: boolean }>
+  >([]);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -731,13 +758,84 @@ export function DashboardPage({
     return { up, down };
   }, [trafficHistory]);
 
+  const isStandardUserScope =
+    !serviceOffline && (isElevated === false || Boolean(status?.user_scoped));
+
+  // Keep recently active lanes visible (as idle) for LANE_HOLD_MS so short-lived
+  // connections do not make the lane map jitter on every poll.
+  useEffect(() => {
+    if (
+      serviceOffline ||
+      isStandardUserScope ||
+      (!engineEnabled && protectState !== "locked")
+    ) {
+      setHeldLanes((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+
+    const incoming = status?.live_apps ?? [];
+    const now = Date.now();
+    let timerId: number | null = null;
+
+    setHeldLanes((prev) => {
+      const next: Array<{ lane: LiveAppLane; lastSeenAt: number; active: boolean }> = [];
+      const incomingById = new Map<string, LiveAppLane>();
+      for (const lane of incoming) {
+        incomingById.set(lane.id, lane);
+      }
+      const seen = new Set<string>();
+      for (const entry of prev) {
+        const updated = incomingById.get(entry.lane.id);
+        if (updated) {
+          next.push({ lane: updated, lastSeenAt: now, active: true });
+          seen.add(entry.lane.id);
+        } else if (now - entry.lastSeenAt < LANE_HOLD_MS) {
+          next.push({ lane: entry.lane, lastSeenAt: entry.lastSeenAt, active: false });
+        }
+      }
+      for (const lane of incoming) {
+        if (!seen.has(lane.id)) {
+          next.push({ lane, lastSeenAt: now, active: true });
+        }
+      }
+
+      let earliestExpiry = Infinity;
+      for (const entry of next) {
+        if (!entry.active) {
+          const exp = entry.lastSeenAt + LANE_HOLD_MS;
+          if (exp < earliestExpiry) earliestExpiry = exp;
+        }
+      }
+      if (Number.isFinite(earliestExpiry)) {
+        const delay = Math.max(50, earliestExpiry - now);
+        timerId = window.setTimeout(() => {
+          const tickNow = Date.now();
+          setHeldLanes((cur) =>
+            cur.filter((e) => e.active || tickNow - e.lastSeenAt < LANE_HOLD_MS),
+          );
+        }, delay);
+      }
+
+      if (next.length === 0 && prev.length === 0) {
+        return prev;
+      }
+      return next;
+    });
+
+    return () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [status?.live_apps, serviceOffline, engineEnabled, isStandardUserScope, protectState]);
+
   /* ---------------- Protection state & hero ---------------- */
   const live = isProtectStateLive(protectState);
   const coreDown = protectState === "locked";
   const heroTitleText = coreDown
     ? t("dash.heroCoreDownTitle")
-    : protectState === "ok" && enabledRulesCount > 0
-      ? t("dash.heroLaneTitle", { count: enabledRulesCount })
+    : protectState === "ok" && (activeAppsCount ?? 0) > 0
+      ? t("dash.heroActiveAppsTitle", { count: activeAppsCount! })
       : heroTitle;
   const heroDescText = coreDown ? t("dash.heroCoreDownDesc") : heroDesc;
   const heroPillRaw = coreDown ? t("dash.statusCoreDownPill") : statusPillLabel;
@@ -758,10 +856,25 @@ export function DashboardPage({
 
   /* ---------------- Lane map model ---------------- */
   const laneModel = useMemo(() => {
+    if (isStandardUserScope) {
+      const targets = new Set<LaneKind>();
+      if (enabledRulesCount > 0 || (activeAppsCount ?? 0) > 0) {
+        targets.add(mihomoMode === "direct" ? "direct" : "proxy");
+      }
+      if (coreDown && (status?.kill_switch_rules_count ?? 0) > 0) {
+        targets.add("block");
+      }
+      return { visible: [] as LaneApp[], overflow: 0, targets };
+    }
+
     const rules = status?.config.rules ?? [];
+    const rulesById = new Map<string, AppRule>();
+    for (const r of rules) {
+      rulesById.set(r.id, r);
+    }
     const proxies = status?.config.proxies ?? [];
 
-    const resolveTarget = (rule: AppRule): LaneKind => {
+    const resolveRuleTarget = (rule: AppRule): LaneKind => {
       if (rule.action.type === "direct") return "direct";
       if (rule.action.type === "block") return "block";
       const builtin = rule.action.proxy_id === BUILTIN_MIHOMO_PROXY_ID;
@@ -777,7 +890,7 @@ export function DashboardPage({
           ? t("rules.actionDirectShort")
           : t("rules.actionBlockShort");
 
-    const proxyTargetOf = (rule: AppRule): string | null => {
+    const proxyTargetOfRule = (rule: AppRule): string | null => {
       if (rule.action.type !== "proxy") return null;
       const proxyId = rule.action.proxy_id;
       return proxyId === BUILTIN_MIHOMO_PROXY_ID
@@ -785,92 +898,213 @@ export function DashboardPage({
         : (proxies.find((p) => p.id === proxyId)?.name ?? proxyId);
     };
 
-    const describeRule = (rule: AppRule): string => {
-      const base =
-        proxyTargetOf(rule) ??
-        (rule.action.type === "direct" ? t("dash.laneDirect") : t("dash.laneBlock"));
-      return rule.include_children ? `${base} · ${t("rules.withChildren")}` : base;
+    const specialRuleLabel = (ruleKey: string): string | null => {
+      if (ruleKey === TRAFFIC_WSL_PROXY_KEY) return t("dash.wslRowLabel");
+      if (ruleKey === TRAFFIC_DEFAULT_POLICY_KEY) return t("dash.laneRuleDefault");
+      if (ruleKey === TRAFFIC_RUN_SESSION_KEY) return t("dash.laneRuleCliRun");
+      if (ruleKey === TRAFFIC_SYSTEM_UPDATER_KEY) return t("dash.laneRuleSystemUpdater");
+      return null;
     };
 
-    const ruleDetails = (rule: AppRule, target: LaneKind): LaneAppDetail[] => {
-      const configured: LaneKind =
-        rule.action.type === "proxy" ? "proxy" : rule.action.type;
+    // Fallback to raw status.live_apps when heldLanes has not yet populated (e.g., first paint / SSR).
+    const sourceEntries: Array<{ lane: LiveAppLane; active: boolean }> =
+      heldLanes.length > 0
+        ? heldLanes.map((e) => ({ lane: e.lane, active: e.active }))
+        : (status?.live_apps ?? []).map((lane) => ({ lane, active: true }));
+
+    const all: LaneApp[] = sourceEntries.map(({ lane, active }) => {
+      const matchedRule = rulesById.get(lane.rule_key);
+      const isWsl = lane.rule_key === TRAFFIC_WSL_PROXY_KEY;
+      const specialLabel = specialRuleLabel(lane.rule_key);
+
+      let target: LaneKind;
+      let killSwitch: boolean;
+      let name: string;
+      let path: string | null;
+      let icon: ReactNode;
+      let proxyTargetLabel: string | null;
+
+      if (matchedRule) {
+        target = resolveRuleTarget(matchedRule);
+        killSwitch = matchedRule.kill_switch || lane.kill_switch;
+        name = matchedRule.name;
+        path = matchedRule.pattern;
+        proxyTargetLabel = proxyTargetOfRule(matchedRule);
+        icon = (
+          <RuleAppIcon
+            matchMode={matchedRule.match_mode}
+            pattern={matchedRule.pattern}
+            iconTone="info"
+          />
+        );
+      } else if (isWsl) {
+        target = mihomoMode === "direct" ? "direct" : "proxy";
+        killSwitch = false;
+        name = t("dash.wslRowLabel");
+        path = null;
+        proxyTargetLabel = t("rules.wslFollowRules");
+        icon = (
+          <span className="lane-node-glyph">
+            <CpuIcon width={15} height={15} />
+          </span>
+        );
+      } else {
+        killSwitch = lane.kill_switch;
+        target =
+          coreDown && killSwitch
+            ? "block"
+            : mihomoMode === "direct"
+              ? "direct"
+              : "proxy";
+        name =
+          lane.rule_key === TRAFFIC_SYSTEM_UPDATER_KEY
+            ? t("dash.laneRuleSystemUpdater")
+            : lane.app_name || specialLabel || lane.rule_name;
+        path = lane.exe_path || null;
+        proxyTargetLabel = lane.mihomo_target?.trim() || null;
+        icon = lane.exe_path ? (
+          <RuleAppIcon
+            matchMode="executable_path"
+            pattern={lane.exe_path}
+            iconTone="info"
+          />
+        ) : (
+          <span className="lane-node-glyph">
+            <CpuIcon width={15} height={15} />
+          </span>
+        );
+      }
+
+      const sub = !active
+        ? t("dash.laneIdleSub")
+        : [
+            t("dash.laneActiveConns", { count: lane.active_connections }),
+            lane.outbound || proxyTargetLabel,
+          ]
+            .filter(Boolean)
+            .join(" · ");
+
+      const configuredKind: LaneKind = matchedRule
+        ? matchedRule.action.type === "proxy"
+          ? "proxy"
+          : matchedRule.action.type
+        : target;
+
       const details: LaneAppDetail[] = [
         {
           label: t("rules.colAction"),
           value:
-            target === configured
-              ? actionLabel(configured)
-              : `${actionLabel(configured)} → ${actionLabel(target)}`,
+            target === configuredKind
+              ? actionLabel(configuredKind)
+              : `${actionLabel(configuredKind)} → ${actionLabel(target)}`,
           tone: "lane",
         },
       ];
-      const proxyTarget = proxyTargetOf(rule);
-      if (proxyTarget) {
-        details.push({ label: t("rules.colProxy"), value: proxyTarget });
+      if (!matchedRule && (specialLabel || lane.rule_name)) {
+        details.push({
+          label: t("dash.laneDetailRule"),
+          value: specialLabel || lane.rule_name,
+        });
+      }
+      if (lane.outbound || proxyTargetLabel) {
+        details.push({
+          label: t("rules.colProxy"),
+          value: lane.outbound || proxyTargetLabel!,
+        });
       }
       details.push({
-        label: t("rules.colType"),
-        value: rule.include_children ? t("rules.withChildren") : t("rules.selfOnly"),
+        label: t("dash.laneDetailConns"),
+        value: active ? String(lane.active_connections) : "0",
       });
       details.push({
-        label: t("rules.colKillSwitch"),
-        value: rule.kill_switch
-          ? t("rules.summaryStateEnabled")
-          : t("rules.summaryStateDisabled"),
-        tone: rule.kill_switch ? "accent" : "muted",
+        label: t("dash.laneDetailTraffic"),
+        value: `↑ ${formatCompactBytes(lane.upload_bytes)} · ↓ ${formatCompactBytes(lane.download_bytes)}`,
       });
-      return details;
-    };
+      if (matchedRule) {
+        details.push({
+          label: t("rules.colType"),
+          value: matchedRule.include_children
+            ? t("rules.withChildren")
+            : t("rules.selfOnly"),
+        });
+        details.push({
+          label: t("rules.colKillSwitch"),
+          value: killSwitch
+            ? t("rules.summaryStateEnabled")
+            : t("rules.summaryStateDisabled"),
+          tone: killSwitch ? "accent" : "muted",
+        });
+      }
 
-    const all: LaneApp[] = rules
-      .filter((r) => r.enabled)
-      .map((rule) => {
-        const target = resolveTarget(rule);
-        return {
-          id: rule.id,
-          name: rule.name,
-          sub: describeRule(rule),
-          target,
-          killSwitch: rule.kill_switch,
-          path: rule.pattern,
-          details: ruleDetails(rule, target),
-          icon: (
-            <RuleAppIcon
-              matchMode={rule.match_mode}
-              pattern={rule.pattern}
-              iconTone="info"
-            />
-          ),
-        };
-      });
+      return {
+        id: lane.id,
+        name,
+        sub,
+        target,
+        killSwitch,
+        path,
+        details,
+        icon,
+        idle: !active,
+      };
+    });
 
-    if (status?.config.wsl_proxy?.enabled) {
-      const wslPort = status.wsl_status?.active_port ?? null;
-      const wslTarget: LaneKind = mihomoMode === "direct" ? "direct" : "proxy";
-      all.push({
-        id: "__wsl__",
-        name: t("dash.wslRowLabel"),
-        sub: wslPort ? `WSL 2 · :${wslPort}` : t("dash.wslChipPending"),
-        target: wslTarget,
-        killSwitch: false,
-        details: [
-          { label: t("rules.colAction"), value: actionLabel(wslTarget), tone: "lane" },
-          { label: t("rules.colProxy"), value: t("rules.wslFollowRules") },
-        ],
-        icon: (
-          <span className="lane-node-glyph">
-            <CpuIcon width={15} height={15} />
-          </span>
-        ),
-      });
+    // When the core is down and no active blocked lane is reported yet, keep
+    // enabled Kill Switch rules visible on the block lane so protection stays clear.
+    if (protectState === "locked" && !all.some((a) => a.target === "block")) {
+      for (const rule of rules) {
+        if (
+          rule.enabled &&
+          rule.kill_switch &&
+          rule.action.type === "proxy" &&
+          rule.action.proxy_id === BUILTIN_MIHOMO_PROXY_ID
+        ) {
+          all.push({
+            id: `ks:${rule.id}`,
+            name: rule.name,
+            sub: t("dash.hubLocked"),
+            target: "block",
+            killSwitch: true,
+            path: rule.pattern,
+            details: [
+              {
+                label: t("rules.colAction"),
+                value: `${actionLabel("proxy")} → ${actionLabel("block")}`,
+                tone: "lane",
+              },
+              {
+                label: t("rules.colKillSwitch"),
+                value: t("rules.summaryStateEnabled"),
+                tone: "accent",
+              },
+            ],
+            icon: (
+              <RuleAppIcon
+                matchMode={rule.match_mode}
+                pattern={rule.pattern}
+                iconTone="info"
+              />
+            ),
+          });
+        }
+      }
     }
 
     const visible = all.length > MAX_LANE_APPS ? all.slice(0, MAX_LANE_APPS - 1) : all;
     const overflow = all.length - visible.length;
-    const targets = new Set(all.map((a) => a.target));
+    const targets = new Set(all.filter((a) => !a.idle).map((a) => a.target));
     return { visible, overflow, targets };
-  }, [status, mihomoMode, protectState, t]);
+  }, [
+    status,
+    heldLanes,
+    isStandardUserScope,
+    enabledRulesCount,
+    activeAppsCount,
+    coreDown,
+    mihomoMode,
+    protectState,
+    t,
+  ]);
 
   const formatCount = (v: number | null | undefined) =>
     typeof v === "number" && !serviceOffline ? v.toLocaleString("en-US") : null;
@@ -986,15 +1220,17 @@ export function DashboardPage({
             <span className="is-proxy">{t("dash.laneProxy")}</span>
             <span className="is-direct">{t("dash.laneDirect")}</span>
             <span className="is-block">{t("dash.laneBlock")}</span>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={openNewRule}
-              title={adminUnavailable ? t("automation.adminOnlyBannerTitle") : undefined}
-            >
-              <PlusIcon width={14} height={14} />
-              <span>{t("rules.newRule")}</span>
-            </Button>
+            {!isStandardUserScope && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={openNewRule}
+                title={adminUnavailable ? t("automation.adminOnlyBannerTitle") : undefined}
+              >
+                <PlusIcon width={14} height={14} />
+                <span>{t("rules.newRule")}</span>
+              </Button>
+            )}
           </div>
         </div>
         <LaneMap
@@ -1010,15 +1246,56 @@ export function DashboardPage({
           killSwitchLabel={t("dash.wfpLocksLabel")}
           onAppClick={() => onNavigate("rules")}
           emptyContent={
-            <button type="button" className="lane-node is-empty" onClick={openNewRule}>
-              <span className="lane-node-glyph">
-                <PlusIcon width={15} height={15} />
-              </span>
-              <span className="lane-node-text">
-                <span className="lane-node-name">{t("dash.laneEmpty")}</span>
-                <span className="lane-node-sub">{t("rules.newRule")}</span>
-              </span>
-            </button>
+            isStandardUserScope ? (
+              <div className="lane-empty-card is-elevate">
+                <div className="lane-empty-card-head">
+                  <span className="lane-node-glyph is-warn">
+                    <ShieldIcon width={15} height={15} />
+                  </span>
+                  <span className="lane-empty-card-title">
+                    {t("dash.laneAdminRequiredTitle")}
+                  </span>
+                </div>
+                <div className="lane-empty-card-desc">
+                  {t("dash.laneAdminRequiredDesc", {
+                    rules: enabledRulesCount,
+                    apps: activeAppsCount ?? 0,
+                  })}
+                </div>
+                {onRelaunchAsAdmin && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={relaunchingAdmin}
+                    onClick={onRelaunchAsAdmin}
+                    className="lane-empty-card-action"
+                  >
+                    {relaunchingAdmin
+                      ? t("banner.relaunchingAdminBtn")
+                      : t("banner.relaunchAdminBtn")}
+                  </Button>
+                )}
+              </div>
+            ) : enabledRulesCount > 0 || status?.config.wsl_proxy?.enabled ? (
+              <div className="lane-empty-card is-idle">
+                <div className="lane-empty-card-title">
+                  {t("dash.laneNoActiveTitle")}
+                </div>
+                <div className="lane-empty-card-desc">
+                  {t("dash.laneNoActiveDesc", { rules: enabledRulesCount })}
+                </div>
+              </div>
+            ) : (
+              <button type="button" className="lane-node is-empty" onClick={openNewRule}>
+                <span className="lane-node-glyph">
+                  <PlusIcon width={15} height={15} />
+                </span>
+                <span className="lane-node-text">
+                  <span className="lane-node-name">{t("dash.laneEmpty")}</span>
+                  <span className="lane-node-sub">{t("rules.newRule")}</span>
+                </span>
+              </button>
+            )
           }
         />
       </section>

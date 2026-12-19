@@ -2967,6 +2967,9 @@ export default function App() {
                 serviceOffline={serviceOffline}
                 adminUnavailable={adminUnavailable}
                 isStartingService={isStartingService}
+                isElevated={isElevated}
+                relaunchingAdmin={relaunchingAdmin}
+                onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
                 protectState={protectState}
                 profiles={mihomoProfiles}
                 proxiesSnapshot={mihomoProxiesSnap}

@@ -13,11 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### 新增
 
-- **仪表盘实时通道图**：仪表盘新增「应用 → Antlane → 出口」三段式通道图，直观展示每条已启用应用规则当前流向代理、直连或拦截出口，并以流动光点表示活跃通道（流速随实时吞吐变化）；悬停应用可高亮其通道，并弹出详情卡片展示程序路径（或 MSIX 包名）、动作、代理目标、子进程范围与网络锁状态，已开启网络锁的应用带锁形标识。内置内核不可用时，已开启网络锁的应用通道会实时转向拦截出口。
+- **仪表盘实时通道图**：仪表盘新增「应用 → Antlane → 出口」三段式通道图，改为实时展示当前活动的透明代理应用规则与 WSL 2 通道（不包含普通 Mixed 端口连接），应用连接刚结束时保留 8 秒淡出防抖动，并以流动光点表示活跃通道（流速随实时吞吐变化）；悬停应用可高亮其通道，并弹出详情卡片展示程序路径（或 MSIX 包名）、动作、命中规则、代理目标、活动连接数、当前流量、子进程范围与网络锁状态，已开启网络锁的应用带锁形标识。内置内核不可用时，已开启网络锁的应用通道会实时转向拦截出口；普通用户模式下显示权限提示与管理员重启按钮（不暴露受控规则详情，也不误显示新建规则入口）。
 
 #### 变更
 
-- **界面视觉焕新**：侧边栏改为更轻量的导航样式（无底色计数、当前页左侧指示条、精简的权限模式入口），内容区采用左上圆角内嵌面板；全局主题新增随防护状态变化的氛围色（正常为绿色、网络锁接管或驱动异常为琥珀色、暂停为灰色、服务离线为红色），同步作用于侧边栏状态点、导航指示条与内容区顶部光晕。开关改为 Windows 11 风格（关闭时描边、开启时填充），分段选择器改为浮起式选中样式，停止类按钮默认中性显示、悬停时才呈现危险色。
+- **界面视觉焕新**：侧边栏改为更轻量的导航样式（无底色计数、当前页左侧指示条、精简的权限模式入口），内容区采用左上圆角内嵌面板；全局主题新增随防护状态变化的氛围色（正常为绿色、网络锁接管或驱动异常为琥珀色、暂停为灰色、服务离线为红色），同步作用于侧边栏状态点、导航指示条与内容区顶部光晕。开关及仪表盘状态/出口标签统一为克制的圆角矩形风格（与全局徽标及控件保持一致），分段选择器改为浮起式选中样式，停止类按钮默认中性显示、悬停时才呈现危险色。
 - **仪表盘布局重组**：顶部改为状态标题区，集中展示防护状态、代理模式切换与启停按钮，不再额外显示重复的状态告警横幅；实时指标改为无边框横向指标条（活动连接、活动应用、实时速率、内存、运行时间），数值统一为大号等宽数字搭配小号单位，速率区采用固定宽度避免趋势图随数值变化拉伸；配置方案并入「路由与入口」卡片，移除仪表盘上的低频自动化开关（自动化入口仍保留在侧边栏）与「内核与防护」中的网络锁覆盖行（两张卡片保持各 3 行对称），卡片内部改用分隔线替代嵌套边框；移除底部代理、规则、订阅数量卡片（数量仍显示于侧边栏），新建规则入口移至通道图标题栏。
 
 ---
@@ -26,11 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Added
 
-- **Dashboard Live Lanes**: The dashboard now shows an "app → Antlane → outcome" lane map that visualizes where each enabled app rule is currently routed (proxy, direct or block), with flowing dots on active lanes whose speed follows live throughput. Hovering an app highlights its lane and shows a detail card with the program path (or MSIX package), action, proxy target, child-process scope and Kill Switch state, and apps with Kill Switch enabled carry a lock marker. When the built-in core is unavailable, lanes of Kill Switch apps switch to the block outcome in real time.
+- **Dashboard Live Lanes**: The dashboard now shows an "app → Antlane → outcome" lane map displaying currently active transparent-proxy app rules and the WSL 2 lane (regular Mixed Port connections are excluded), retaining recently closed lanes for 8 seconds as idle to prevent flicker. Flowing dots indicate active lanes with speed following live throughput. Hovering an app highlights its lane and shows a detail card with the program path (or MSIX package), action, matched rule, proxy target, active connection count, live traffic, child-process scope and Kill Switch state; apps with Kill Switch enabled carry a lock marker. When the built-in core is unavailable, lanes of Kill Switch apps switch to the block outcome in real time. In standard-user mode, the lane map shows an elevation prompt and restart-as-administrator button instead of exposing rule details or showing a misleading new-rule empty state.
 
 #### Changed
 
-- **Visual Refresh**: The sidebar uses a lighter navigation style (plain counters, a left indicator for the current page and a simplified privilege entry), and the content area is an inset panel with a rounded top-left corner. A new ambient color follows the protection state (green when protected, amber when the Kill Switch takes over or the driver is unavailable, grey when paused, red when the service is offline) across the sidebar status dot, navigation indicator and the glow at the top of the content area. Toggles adopt the Windows 11 style (outlined when off, filled when on), segmented controls use a raised selection, and stop-style buttons stay neutral until hovered.
+- **Visual Refresh**: The sidebar uses a lighter navigation style (plain counters, a left indicator for the current page and a simplified privilege entry), and the content area is an inset panel with a rounded top-left corner. A new ambient color follows the protection state (green when protected, amber when the Kill Switch takes over or the driver is unavailable, grey when paused, red when the service is offline) across the sidebar status dot, navigation indicator and the glow at the top of the content area. Toggles and dashboard status/exit tags are unified to rounded rectangles matching the app-wide badge and control geometry, segmented controls use a raised selection, and stop-style buttons stay neutral until hovered.
 - **Dashboard Layout**: The top of the dashboard is now a status hero that combines protection state, proxy mode and the start/stop button, replacing the duplicate status banner. Live metrics are shown as a borderless strip (active connections, active apps, throughput, memory and uptime) with large monospaced numbers and small unit labels; the throughput slot has a fixed width so the sparkline no longer stretches as values change. Presets are merged into the "Routing & Mixed Port" card, the low-frequency Automation toggle is removed from the Dashboard (Automation remains in the sidebar), the Kill Switch coverage row is removed from "Core & Protection" so both cards stay balanced at 3 rows, and cards use dividers instead of nested borders. The bottom proxy, rule and subscription count tiles are removed (counts remain in the sidebar), and the new-rule shortcut moves to the lane map header.
 
 ---

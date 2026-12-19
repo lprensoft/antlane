@@ -21,6 +21,8 @@ export interface LaneApp {
   /** Program path / package family shown in the hover card. */
   path?: string | null;
   details?: LaneAppDetail[];
+  /** Recently active lane retained briefly to prevent flicker; stops animating ants. */
+  idle?: boolean;
 }
 
 export interface LaneOutput {
@@ -98,8 +100,9 @@ export function LaneMap({
   const live = isProtectStateLive(state);
   const locked = state === "locked";
 
-  const leftRows = apps.length + (overflowLabel ? 1 : 0) || 1;
-  const leftH = leftRows * APP_ROW_H + (leftRows - 1) * APP_ROW_GAP;
+  const leftRows = apps.length + (overflowLabel ? 1 : 0);
+  const leftH =
+    apps.length === 0 ? 120 : leftRows * APP_ROW_H + (leftRows - 1) * APP_ROW_GAP;
   const rightH = outputs.length * OUT_ROW_H + (outputs.length - 1) * OUT_ROW_GAP;
   const height = Math.max(leftH, rightH, MIN_HEIGHT);
 
@@ -115,7 +118,7 @@ export function LaneMap({
   const hoveredIndex = hovered ? apps.indexOf(hovered) : -1;
 
   const appLaneLive = (app: LaneApp) =>
-    live && !(locked && app.target === "proxy");
+    live && !app.idle && !(locked && app.target === "proxy");
   const outLaneLive = (out: LaneOutput) =>
     live && out.active && !(locked && out.kind === "proxy");
 
@@ -141,8 +144,8 @@ export function LaneMap({
               <g
                 key={app.id}
                 className={`lane is-${app.target} ${appLaneLive(app) ? "is-live" : ""} ${
-                  isOn ? "is-on" : ""
-                }`}
+                  app.idle ? "is-idle" : ""
+                } ${isOn ? "is-on" : ""}`}
               >
                 <path className="lane-base" d={d} />
                 <path
@@ -184,7 +187,9 @@ export function LaneMap({
           <button
             key={app.id}
             type="button"
-            className={`lane-node is-${app.target} ${hovered?.id === app.id ? "is-on" : ""}`}
+            className={`lane-node is-${app.target} ${app.idle ? "is-idle" : ""} ${
+              hovered?.id === app.id ? "is-on" : ""
+            }`}
             style={{ height: APP_ROW_H }}
             onMouseEnter={() => setHoverId(app.id)}
             onMouseLeave={() => setHoverId(null)}

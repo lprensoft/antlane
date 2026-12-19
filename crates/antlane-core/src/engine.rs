@@ -2786,6 +2786,7 @@ impl AntlaneEngine {
             active_tracked_pids,
             active_connections,
             active_apps: Some(active_apps),
+            live_apps: self.traffic_stats.live_app_lanes(),
             rules_count,
             enabled_rules_count,
             kill_switch_rules_count,

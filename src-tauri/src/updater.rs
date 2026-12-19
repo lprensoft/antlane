@@ -2067,6 +2067,7 @@ mod tests {
             active_tracked_pids: 0,
             active_connections: None,
             active_apps: None,
+            live_apps: vec![],
             rules_count: None,
             enabled_rules_count: None,
             kill_switch_rules_count: None,

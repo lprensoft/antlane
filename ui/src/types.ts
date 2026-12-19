@@ -724,6 +724,20 @@ export interface ResolvedRuleTarget {
   source: ResolvedRuleSource;
 }
 
+export interface LiveAppLane {
+  id: string;
+  rule_key: string;
+  rule_name: string;
+  app_name: string;
+  exe_path: string;
+  mihomo_target?: string | null;
+  kill_switch: boolean;
+  active_connections: number;
+  upload_bytes: number;
+  download_bytes: number;
+  outbound?: string | null;
+}
+
 export interface EngineStatus {
   service_running: boolean;
   engine_enabled: boolean;
@@ -738,6 +752,7 @@ export interface EngineStatus {
   active_tracked_pids: number;
   active_connections?: number | null;
   active_apps?: number | null;
+  live_apps?: LiveAppLane[];
   rules_count?: number | null;
   enabled_rules_count?: number | null;
   kill_switch_rules_count?: number | null;
