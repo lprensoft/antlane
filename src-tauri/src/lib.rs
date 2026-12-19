@@ -2045,6 +2045,50 @@ fn is_window_mica_active(app: tauri::AppHandle) -> bool {
 }
 
 #[tauri::command]
+fn window_start_dragging(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.start_dragging().map_err(map_err)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn window_minimize(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.minimize().map_err(map_err)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn window_toggle_maximize(app: tauri::AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("main") {
+        if win.is_maximized().unwrap_or(false) {
+            win.unmaximize().map_err(map_err)?;
+        } else {
+            win.maximize().map_err(map_err)?;
+        }
+        return Ok(win.is_maximized().unwrap_or(false));
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn window_close(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.close().map_err(map_err)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn is_window_maximized(app: tauri::AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|w| w.is_maximized().ok())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
 fn set_active_view_state(app: tauri::AppHandle, view_state: RelaunchViewState) {
     app.state::<tray::AppLifecycleState>()
         .set_active_view_state(view_state);
@@ -2592,6 +2636,11 @@ pub fn run() {
             uninstall_service_elevated,
             set_window_theme,
             is_window_mica_active,
+            window_start_dragging,
+            window_minimize,
+            window_toggle_maximize,
+            window_close,
+            is_window_maximized,
             set_app_locale,
             set_active_view_state,
             take_pending_navigation,

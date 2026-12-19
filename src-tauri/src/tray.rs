@@ -567,6 +567,7 @@ pub struct AppLifecycleState {
     window_creating: AtomicBool,
     window_ready: AtomicBool,
     pending_maximize: AtomicBool,
+    window_maximized: AtomicBool,
     lightweight_mode: AtomicBool,
     mica_active: AtomicBool,
     window_generation: AtomicU64,
@@ -590,6 +591,7 @@ impl AppLifecycleState {
             window_creating: AtomicBool::new(false),
             window_ready: AtomicBool::new(false),
             pending_maximize: AtomicBool::new(false),
+            window_maximized: AtomicBool::new(false),
             lightweight_mode: AtomicBool::new(true),
             mica_active: AtomicBool::new(false),
             window_generation: AtomicU64::new(0),
@@ -948,6 +950,7 @@ pub fn create_main_window_now(app: &AppHandle) -> Result<(), String> {
 
     lifecycle.window_ready.store(false, Ordering::SeqCst);
     lifecycle.pending_maximize.store(false, Ordering::SeqCst);
+    lifecycle.window_maximized.store(false, Ordering::SeqCst);
     lifecycle.reset_nav_listener();
     let generation = lifecycle.window_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
@@ -983,6 +986,8 @@ pub fn create_main_window_now(app: &AppHandle) -> Result<(), String> {
             .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
             .center()
             .visible(false)
+            .decorations(false)
+            .shadow(true)
             .theme(ui_prefs::resolve_tauri_theme(&theme_mode));
         if use_mica {
             builder = builder
@@ -2216,6 +2221,12 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
     let lifecycle = window.state::<AppLifecycleState>();
     match event {
         WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+            if matches!(event, WindowEvent::Resized(_)) {
+                let is_max = window.is_maximized().unwrap_or(false);
+                if lifecycle.window_maximized.swap(is_max, Ordering::SeqCst) != is_max {
+                    let _ = window.app_handle().emit("window-maximized-changed", is_max);
+                }
+            }
             if window.is_visible().unwrap_or(false)
                 && !window.is_minimized().unwrap_or(false)
                 && !window.is_maximized().unwrap_or(false)
@@ -2274,6 +2285,7 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
         WindowEvent::Destroyed => {
             lifecycle.window_ready.store(false, Ordering::SeqCst);
             lifecycle.pending_maximize.store(false, Ordering::SeqCst);
+            lifecycle.window_maximized.store(false, Ordering::SeqCst);
             lifecycle.reset_nav_listener();
             lifecycle.clear_active_view_state();
             lifecycle.window_generation.fetch_add(1, Ordering::SeqCst);

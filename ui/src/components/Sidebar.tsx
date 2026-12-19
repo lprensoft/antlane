@@ -44,7 +44,6 @@ function formatNavCount(count: number): string {
 interface SidebarProps {
   page: NavPage;
   onSelectPage: (page: NavPage) => void;
-  appVersion: string;
   status: EngineStatus | null;
   minimalStatus?: MinimalEngineStatus | null;
   isElevated?: boolean | null;
@@ -69,7 +68,6 @@ interface SidebarProps {
 export function Sidebar({
   page,
   onSelectPage,
-  appVersion,
   status,
   minimalStatus,
   isElevated,
@@ -128,31 +126,6 @@ export function Sidebar({
 
   return (
     <aside className="sidebar">
-      <div className="sidebar-brand">
-        <div className="brand-badge">
-          <img
-            src="/app-icon.png"
-            alt="Antlane"
-            className="brand-badge-img"
-            draggable={false}
-          />
-        </div>
-        <div className="brand-meta">
-          <div className="brand-title-row">
-            <div className="brand-title">Antlane</div>
-            {appVersion && <span className="brand-version">v{appVersion}</span>}
-          </div>
-          <div className="brand-subtitle">
-            <span
-              className={`status-dot is-state ${
-                isProtectStateLive(protectState) ? "is-live" : ""
-              }`}
-            />
-            <span>{statusSummaryText}</span>
-          </div>
-        </div>
-      </div>
-
       <nav className="sidebar-nav" aria-label={t("sidebar.navAria")}>
         <div>
           <div className="nav-list">
@@ -304,8 +277,16 @@ export function Sidebar({
         </div>
       </nav>
 
-      {isElevated !== null && (
-        <div className="sidebar-footer">
+      <div className="sidebar-footer">
+        <div className="sidebar-service-status">
+          <span
+            className={`status-dot is-state ${
+              isProtectStateLive(protectState) ? "is-live" : ""
+            }`}
+          />
+          <span>{statusSummaryText}</span>
+        </div>
+        {isElevated !== null && (
           <button
             type="button"
             className={`sidebar-priv-trigger ${isElevated ? "is-admin" : ""}`}
@@ -329,8 +310,8 @@ export function Sidebar({
               <ArrowLeftRightIcon width={13} height={13} />
             </span>
           </button>
-        </div>
-      )}
+        )}
+      </div>
     </aside>
   );
 }

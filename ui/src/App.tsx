@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { AlertIcon, RefreshIcon, ShieldIcon } from "./components/Icons";
 import { Sidebar, type NavPage } from "./components/Sidebar";
+import { TitleBar } from "./components/TitleBar";
 import { Badge, Banner, Button } from "./components/ui";
 import { UpdateModal } from "./components/UpdateModal";
 import { useI18n } from "./i18n";
@@ -198,8 +199,35 @@ function resolveSubTabKeyForView(
 
 export default function App() {
   const [page, setPage] = useState<NavPage>("dashboard");
+  const [isWindowMaximized, setIsWindowMaximized] = useState(false);
   const { themeMode, setThemeMode } = useTheme();
   const { locale, setLocale, t } = useI18n();
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    api
+      .isWindowMaximized()
+      .then((val) => {
+        if (!cancelled) setIsWindowMaximized(Boolean(val));
+      })
+      .catch(() => {});
+    listen<boolean>("window-maximized-changed", (ev) => {
+      setIsWindowMaximized(Boolean(ev.payload));
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   const workspaceRef = useRef<HTMLElement | null>(null);
   const workspaceInnerRef = useRef<HTMLDivElement | null>(null);
@@ -2597,11 +2625,26 @@ export default function App() {
 
   return (
     <div className="app-layout" data-protect={protectState}>
-      <Sidebar
-        page={page}
-        onSelectPage={setPage}
+      <TitleBar
         appVersion={appVersion}
-        status={status}
+        protectState={protectState}
+        isMaximized={isWindowMaximized}
+        onStartDragging={() => void api.windowStartDragging().catch(() => {})}
+        onMinimize={() => void api.windowMinimize().catch(() => {})}
+        onToggleMaximize={() =>
+          void api
+            .windowToggleMaximize()
+            .then((next) => setIsWindowMaximized(Boolean(next)))
+            .catch(() => {})
+        }
+        onClose={() => void api.windowClose().catch(() => {})}
+        t={t}
+      />
+      <div className="app-body">
+        <Sidebar
+          page={page}
+          onSelectPage={setPage}
+          status={status}
         minimalStatus={minimalStatus}
         isElevated={isElevated}
         serviceOffline={serviceOffline}
@@ -3282,6 +3325,7 @@ export default function App() {
           )}
         </div>
       </main>
+      </div>
 
       <UpdateModal
         open={showUpdateModal}

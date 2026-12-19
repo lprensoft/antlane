@@ -124,7 +124,8 @@ html[data-mica="on"] {
 }
 
 html[data-mica="on"] .sidebar .nav-item:hover,
-html[data-mica="on"] .sidebar .sidebar-priv-trigger:not(:disabled):hover {
+html[data-mica="on"] .sidebar .sidebar-priv-trigger:not(:disabled):hover,
+html[data-mica="on"] .titlebar-btn:not(.is-close):hover {
   background: rgba(255, 255, 255, 0.06);
 }
 
@@ -147,7 +148,8 @@ html[data-mica="on"] .workspace {
 }
 
 html[data-theme="light"][data-mica="on"] .sidebar .nav-item:hover,
-html[data-theme="light"][data-mica="on"] .sidebar .sidebar-priv-trigger:not(:disabled):hover {
+html[data-theme="light"][data-mica="on"] .sidebar .sidebar-priv-trigger:not(:disabled):hover,
+html[data-theme="light"][data-mica="on"] .titlebar-btn:not(.is-close):hover {
   background: rgba(15, 23, 19, 0.05);
 }
 
@@ -247,13 +249,122 @@ textarea,
   background: var(--scrollbar-thumb-hover);
 }
 
-/* Split-Pane App Shell */
+/* Split-Pane App Shell with Merged Custom Titlebar */
 .app-layout {
   display: flex;
+  flex-direction: column;
   height: 100vh;
   width: 100vw;
   overflow: hidden;
   background: var(--shell-bg);
+}
+
+.titlebar {
+  height: 38px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: stretch;
+  background: var(--shell-bg);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.titlebar-drag {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 14px;
+  padding-right: 10px;
+}
+
+.titlebar-logo {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: block;
+  flex-shrink: 0;
+  object-fit: contain;
+}
+
+.titlebar-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.titlebar-version {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.titlebar-spacer {
+  flex: 1;
+  min-width: 12px;
+}
+
+.titlebar-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--state-color);
+  background: color-mix(in srgb, var(--state-color) 12%, transparent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.titlebar-state.is-paused,
+.titlebar-state.is-starting {
+  color: var(--text-secondary);
+}
+
+.titlebar-controls {
+  display: flex;
+  align-items: stretch;
+  flex-shrink: 0;
+}
+
+.titlebar-btn {
+  width: 46px;
+  height: 38px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  display: grid;
+  place-items: center;
+  cursor: default;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.titlebar-btn:hover {
+  background: var(--nav-hover-bg);
+  color: var(--text);
+}
+
+.titlebar-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.titlebar-btn.is-close:hover {
+  background: #c42b1c;
+  color: #ffffff;
+}
+
+.app-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
 }
 
 /* Left Navigation Sidebar */
@@ -262,72 +373,21 @@ textarea,
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  padding: 14px 10px 12px;
+  padding: 4px 10px 12px;
   background: var(--shell-bg);
 }
 
-.sidebar-brand {
+.sidebar-service-status {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 4px 10px 16px;
-}
-
-.brand-badge {
-  width: 32px;
-  height: 32px;
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-}
-
-.brand-badge-img {
-  width: 32px;
-  height: 32px;
-  display: block;
-  object-fit: contain;
-  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.22));
-}
-
-.brand-meta {
-  min-width: 0;
-}
-
-.brand-title-row {
-  display: flex;
-  align-items: baseline;
-  gap: 7px;
-  min-width: 0;
-}
-
-.brand-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text);
-  letter-spacing: -0.01em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.brand-version {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--muted);
-  flex-shrink: 0;
-}
-
-.brand-subtitle {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  margin-top: 2px;
+  gap: 8px;
+  padding: 4px 10px 6px;
   font-size: 11.5px;
   color: var(--muted);
+  min-width: 0;
 }
 
-.brand-subtitle > span:last-child {
+.sidebar-service-status > span:last-child {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

@@ -59,6 +59,7 @@ before(async () => {
           getStatusPresetToken,
         } from "./src/presetConflict.ts";
         export { Sidebar } from "./src/components/Sidebar.tsx";
+        export { TitleBar } from "./src/components/TitleBar.tsx";
         export { DashboardPage } from "./src/pages/DashboardPage.tsx";
         export { PresetsPage } from "./src/pages/PresetsPage.tsx";
         export { AutomationPage } from "./src/pages/AutomationPage.tsx";
@@ -215,6 +216,16 @@ describe("i18n terminology and new keys across all 4 locales", () => {
   const newKeys = [
     "sidebar.navPresets",
     "sidebar.navAutomation",
+    "titlebar.stateOk",
+    "titlebar.stateLocked",
+    "titlebar.stateDegraded",
+    "titlebar.statePaused",
+    "titlebar.stateStarting",
+    "titlebar.stateOffline",
+    "titlebar.minimize",
+    "titlebar.maximize",
+    "titlebar.restore",
+    "titlebar.close",
     "presetConflict.bannerWithName",
     "presetConflict.bannerGeneric",
     "presetConflict.refreshBtn",
@@ -411,7 +422,6 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       React.createElement(mod.Sidebar, {
         page: "presets",
         onSelectPage: () => {},
-        appVersion: "0.9.0",
         status: makeStatus(),
         isElevated: true,
         serviceOffline: false,
@@ -451,6 +461,46 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(!autoBtnMatch[0].includes("M5 12.55a11 11 0 0 1 14.08 0"));
     // Service status dot follows the shared protection state and pulses while live
     assert.ok(html.includes("status-dot is-state is-live"));
+    // Brand moved to merged TitleBar; service status lives in sidebar footer
+    assert.ok(!html.includes("sidebar-brand"));
+    assert.ok(html.includes("sidebar-service-status"));
+    assert.ok(html.includes("后台服务运行中"));
+  });
+
+  it("TitleBar renders brand, version, protection state chip, and window controls", () => {
+    const okHtml = renderToStaticMarkup(
+      React.createElement(mod.TitleBar, {
+        appVersion: "1.0.1",
+        protectState: "ok",
+        isMaximized: false,
+        onStartDragging: () => {},
+        onMinimize: () => {},
+        onToggleMaximize: () => {},
+        onClose: () => {},
+        t,
+      }),
+    );
+    assert.ok(okHtml.includes("Antlane"));
+    assert.ok(okHtml.includes("v1.0.1"));
+    assert.ok(okHtml.includes("正在保护"));
+    assert.ok(okHtml.includes('aria-label="最小化"'));
+    assert.ok(okHtml.includes('aria-label="最大化"'));
+    assert.ok(okHtml.includes('aria-label="关闭"'));
+
+    const lockedMaxHtml = renderToStaticMarkup(
+      React.createElement(mod.TitleBar, {
+        appVersion: "1.0.1",
+        protectState: "locked",
+        isMaximized: true,
+        onStartDragging: () => {},
+        onMinimize: () => {},
+        onToggleMaximize: () => {},
+        onClose: () => {},
+        t,
+      }),
+    );
+    assert.ok(lockedMaxHtml.includes("网络锁已接管"));
+    assert.ok(lockedMaxHtml.includes('aria-label="还原"'));
   });
 
   it("DashboardPage renders state hero, lane map, metrics strip and divider-row cards", () => {
