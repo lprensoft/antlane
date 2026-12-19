@@ -60,6 +60,7 @@ import type {
   WindowsServiceState,
   WslProxyConfig,
 } from "./types";
+import type { RelaunchViewState } from "./relaunchViewState";
 
 function withPresetToken(token?: PresetConcurrencyToken): {
   expectedPresetId: string | null;
@@ -74,8 +75,10 @@ function withPresetToken(token?: PresetConcurrencyToken): {
 export const api = {
   isGuiElevated: () => invoke<boolean>("is_gui_elevated"),
   getMinimalStatus: () => invoke<MinimalEngineStatus>("get_minimal_status"),
-  relaunchAsAdmin: () => invoke<void>("relaunch_as_admin"),
-  relaunchAsStandardUser: () => invoke<void>("relaunch_as_standard_user"),
+  relaunchAsAdmin: (viewState?: RelaunchViewState | null) =>
+    invoke<void>("relaunch_as_admin", { viewState: viewState ?? null }),
+  relaunchAsStandardUser: (viewState?: RelaunchViewState | null) =>
+    invoke<void>("relaunch_as_standard_user", { viewState: viewState ?? null }),
   getStatus: () => invoke<EngineStatus>("get_status"),
   getStartupState: () => invoke<BackendStartupStatus>("get_startup_state"),
   getRecentEvents: (sinceId: number, limit = 200) =>
@@ -343,7 +346,10 @@ export const api = {
     invoke<WindowsServiceState>("uninstall_service_elevated"),
   setWindowTheme: (mode: ThemeMode) => invoke<ResolvedTheme>("set_window_theme", { mode }),
   setAppLocale: (locale: Locale) => invoke<void>("set_app_locale", { locale }),
-  takePendingNavigation: () => invoke<string | null>("take_pending_navigation"),
+  setActiveViewState: (viewState: RelaunchViewState) =>
+    invoke<void>("set_active_view_state", { viewState }),
+  takePendingNavigation: () =>
+    invoke<RelaunchViewState | null>("take_pending_navigation"),
   markWindowReady: () => invoke<void>("mark_window_ready"),
   getAppVersion: () => invoke<string>("get_app_version"),
   getAutostartEnabled: () => invoke<boolean>("get_autostart_enabled"),

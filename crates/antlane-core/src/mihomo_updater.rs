@@ -1,7 +1,7 @@
 use crate::engine::{harden_program_data_dir, harden_program_data_path};
 use crate::mihomo::{
-    ensure_regular_non_reparse_file, replace_file_atomic_win, validate_path_no_reparse_ancestors,
-    verify_mihomo_binary_version,
+    ensure_regular_non_reparse_file, replace_file_atomic_win, replace_file_atomic_win_async,
+    validate_path_no_reparse_ancestors, verify_mihomo_binary_version, TempFileCleanupGuard,
 };
 use crate::mihomo_profiles::{format_reqwest_error_sanitized, now_unix_ms};
 use antlane_common::{MihomoCoreChannel, MihomoCoreUpdateTarget, MihomoManagedCoreInfo};
@@ -303,8 +303,10 @@ pub fn load_verified_managed_core_strict(home_dir: &Path) -> Option<(PathBuf, Ma
     Some((bin_path, manifest))
 }
 
-/// Atomically persists `core-manifest.json` under `<home_dir>\core` with hardened ACLs.
-pub fn save_managed_core_manifest(home_dir: &Path, manifest: &ManagedCoreManifest) -> Result<()> {
+fn prepare_managed_core_manifest_tmp(
+    home_dir: &Path,
+    manifest: &ManagedCoreManifest,
+) -> Result<(PathBuf, PathBuf)> {
     let core_dir = managed_core_dir(home_dir);
     validate_path_no_reparse_ancestors(home_dir)?;
     fs::create_dir_all(&core_dir)
@@ -322,6 +324,12 @@ pub fn save_managed_core_manifest(home_dir: &Path, manifest: &ManagedCoreManifes
         format!("写入托管内核清单临时文件失败: {}", tmp_path.display())
     })?;
     harden_program_data_path(&tmp_path);
+    Ok((tmp_path, manifest_path))
+}
+
+/// Atomically persists `core-manifest.json` under `<home_dir>\core` with hardened ACLs.
+pub fn save_managed_core_manifest(home_dir: &Path, manifest: &ManagedCoreManifest) -> Result<()> {
+    let (tmp_path, manifest_path) = prepare_managed_core_manifest_tmp(home_dir, manifest)?;
     if let Err(e) = replace_file_atomic_win(&tmp_path, &manifest_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(anyhow!(
@@ -333,8 +341,28 @@ pub fn save_managed_core_manifest(home_dir: &Path, manifest: &ManagedCoreManifes
     Ok(())
 }
 
-/// Atomically persists `core-tx-pending.json` before mutating managed core files.
-pub fn save_pending_managed_core_tx(home_dir: &Path, tx: &ManagedCorePendingTx) -> Result<()> {
+/// Atomically persists `core-manifest.json` under `<home_dir>\core` without blocking Tokio workers on retry.
+pub async fn save_managed_core_manifest_async(
+    home_dir: &Path,
+    manifest: &ManagedCoreManifest,
+) -> Result<()> {
+    let (tmp_path, manifest_path) = prepare_managed_core_manifest_tmp(home_dir, manifest)?;
+    let mut tmp_guard = TempFileCleanupGuard::new(tmp_path.clone());
+    if let Err(e) = replace_file_atomic_win_async(&tmp_path, &manifest_path).await {
+        return Err(anyhow!(
+            "原子替换托管内核清单 {} 失败: {e}",
+            manifest_path.display()
+        ));
+    }
+    tmp_guard.disarm();
+    harden_program_data_path(&manifest_path);
+    Ok(())
+}
+
+fn prepare_pending_managed_core_tx_tmp(
+    home_dir: &Path,
+    tx: &ManagedCorePendingTx,
+) -> Result<(PathBuf, PathBuf)> {
     for fname in [
         tx.bak_exe.as_deref(),
         tx.bak_manifest.as_deref(),
@@ -365,6 +393,12 @@ pub fn save_pending_managed_core_tx(home_dir: &Path, tx: &ManagedCorePendingTx) 
         format!("写入托管内核事务标记临时文件失败: {}", tmp_path.display())
     })?;
     harden_program_data_path(&tmp_path);
+    Ok((tmp_path, pending_path))
+}
+
+/// Atomically persists `core-tx-pending.json` before mutating managed core files.
+pub fn save_pending_managed_core_tx(home_dir: &Path, tx: &ManagedCorePendingTx) -> Result<()> {
+    let (tmp_path, pending_path) = prepare_pending_managed_core_tx_tmp(home_dir, tx)?;
     if let Err(e) = replace_file_atomic_win(&tmp_path, &pending_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(anyhow!(
@@ -372,6 +406,24 @@ pub fn save_pending_managed_core_tx(home_dir: &Path, tx: &ManagedCorePendingTx) 
             pending_path.display()
         ));
     }
+    harden_program_data_path(&pending_path);
+    Ok(())
+}
+
+/// Atomically persists `core-tx-pending.json` without blocking Tokio workers on retry.
+pub async fn save_pending_managed_core_tx_async(
+    home_dir: &Path,
+    tx: &ManagedCorePendingTx,
+) -> Result<()> {
+    let (tmp_path, pending_path) = prepare_pending_managed_core_tx_tmp(home_dir, tx)?;
+    let mut tmp_guard = TempFileCleanupGuard::new(tmp_path.clone());
+    if let Err(e) = replace_file_atomic_win_async(&tmp_path, &pending_path).await {
+        return Err(anyhow!(
+            "原子写入托管内核事务标记 {} 失败: {e}",
+            pending_path.display()
+        ));
+    }
+    tmp_guard.disarm();
     harden_program_data_path(&pending_path);
     Ok(())
 }

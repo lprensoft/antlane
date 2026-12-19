@@ -35,7 +35,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [0.10.0] - 2026-12-18
+## [1.0.1] - 2026-12-19
+
+### 中文说明
+
+#### 变更
+
+- **权限切换重启保留当前页面与视图状态**：从侧边栏、页面横幅、设置页或系统托盘在「普通用户」与「管理员」模式之间切换重启时，不再强制跳回仪表盘，自动恢复原主页面、页面子页签（代理节点、分流规则、系统日志与流量统计维度及时间范围）以及滚动位置（覆盖主工作区与系统日志、实时连接、生效分流规则的独立滚动容器）；新窗口在首屏恢复目标视图后再显示以避免仪表盘闪烁，滚动恢复会等待异步数据加载就绪并在用户主动操作时立即让位，同时将连接记录首屏拉取上限调整为 400 条以匹配保留历史并支持较深位置恢复。
+
+#### 修复
+
+- **WinDivert 伪造包回环与热路径 CPU 占用异常**：修复拦截器对伪造网络包处理可能触发回环的问题，通过报文生存时间与跳数校验精准丢弃异常包而不全局放过第三方伪造流量；优化热路径进程归属查询，引入双栈 SYN 精确缓存与 UDP 进程查询记忆化，避免频繁扫描系统内核连接表导致的 CPU 占用偏高。
+- **NAT 连接关闭窗口生命周期与快速重连冲突**：重构透明代理与子系统代理的 NAT 流生命周期状态管理，以原子位掩码与代际版本号严格隔离过期中继清理守卫，修复连接关闭宽限期内被过早回收、快速直连重连时反向端口保留冲突或 ACK 被旧流误劫持的问题。
+
+---
+
+### English
+
+#### Changed
+
+- **Preserve Active View Across Privilege Relaunches**: Switching between **Standard User** and **Administrator** mode from the sidebar, page banners, **Settings**, or the system tray now restores the previous page, active sub-tab (**Proxies**, **Routing Rules**, **System Logs**, and **Traffic Statistics** breakdown/time range), and scroll position (including independent scroll containers in **System Logs**, **Connections**, and active **Routing Rules**) instead of returning to the **Dashboard**. The relaunched window restores the target view before showing to avoid Dashboard flicker, waits for asynchronous page data readiness while yielding immediately to user input, and fetches 400 initial connection records to match the retained history depth for deep scroll restoration.
+
+#### Fixed
+
+- **WinDivert Impostor Packet Loops & Hot-Path CPU Usage**: Prevented packet re-injection loops by validating IPv4 TTL and IPv6 hop limit on impostor packets without globally excluding third-party traffic, and reduced hot-path CPU overhead by avoiding redundant kernel TCP/UDP table scans through exact dual-stack SYN attribution caching and UDP PID lookup memoization.
+- **NAT Closing-Window Lifecycle & Direct Reconnect Conflicts**: Hardened transparent-proxy and WSL NAT flow lifecycles with atomic generation-fenced cleanup guards, fixing premature teardown during the closing grace window, stale guard reactivation, reverse-port reservation collisions, and ACK hijacking during rapid direct reconnects.
+
+---
+
+## [1.0.0] - 2026-12-18
 
 ### 中文说明
 
@@ -48,13 +76,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### 变更
 
-- **内置代理内核升级至 v1.19.35**：将随安装包内置的 mihomo 代理内核与默认订阅 User-Agent 升级至 `v1.19.35`（`clash.meta/v1.19.35`）。
+- **内置代理内核升级至 v1.19.35**：将随安装包内置的 mihomo 代理内核与默认订阅 User-Agent 升级至 `v1.19.35`。
 - **仪表盘实时状态改为活动连接与活动应用**：首页实时状态卡片的两个核心指标由累计代理连接数与整机追踪进程数调整为实时「活动连接」（当前活跃的透明代理连接与混合端口及子系统端口连接总数）与「活动应用」（按可执行文件去重统计的当前活跃透明代理应用数），零逐包热路径额外开销且兼容普通用户脱敏视图；当内置内核连接轮询持续不可用时自动显示为未知横杠而非停留过期数值。
 - **仪表盘顶部信息架构与全局术语统一**：首页顶部新增对称布局的配置方案与自动化快捷卡片，将原状态横幅精简为标题栏状态胶囊（仅在服务离线、引擎暂停或驱动异常时展示告警横幅），自动化入口采用闪电触发图标（无线网络状态行保留无线图标）；全局统一将旧称订阅配置调整为订阅管理与当前订阅，并统一子页签上方间距、状态胶囊圆角与卡片内边距。
 - **配置备份升级至第三版结构**：完整配置备份与还原现涵盖多配置方案、默认应用策略与无线网络自动化规则，导入前统一校验方案与规则引用并在还原后自动重新同步后台自动化状态，同时保持对旧版第一版与第二版备份文件的向后兼容。
 
 #### 修复
 
+- **系统休眠与睡眠唤醒后的网络与内核自动恢复**：新增系统电源休眠与唤醒事件监听（覆盖传统 S3/S4 休眠、现代待机与系统服务电源事件），设备唤醒后自动等待默认网关就绪、刷新系统 DNS 缓存与过期连接及转发缓存、清理内置内核失效连接并执行带失败退避的内核恢复流程，同时隔离跨休眠周期事件并避免重试时中断新建立的正常连接，解决休眠唤醒后代理与 DNS 解析异常的问题。
 - **混合端口与透明代理同源端口归属冲突**：修复内置内核连接对账阶段优先按源端口匹配透明代理流导致与透明代理源端口相同的混合端口或子系统混合端口连接被错误吞并的问题，现优先按入站监听器识别混合端口与子系统端口连接，避免活动连接数漏算或流量被错误归属至桌面应用。
 
 #### 安全
@@ -75,13 +104,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Changed
 
-- **Bundled Proxy Core Upgraded to v1.19.35**: Updated the bundled mihomo core binary and default subscription User-Agent to `v1.19.35` (`clash.meta/v1.19.35`).
+- **Bundled Proxy Core Upgraded to v1.19.35**: Updated the bundled mihomo core binary and default subscription User-Agent to `v1.19.35`.
 - **Dashboard Live Active Connections & Active Apps**: Replaced the cumulative proxied counter and machine-wide tracked PID count on the Dashboard **Live Status** card with real-time **Active Connections** (live transparent-proxy flows plus live mixed-port and WSL mixed-port connections) and **Active Apps** (unique active transparent-proxy applications deduplicated by executable), with negligible overhead and full standard-user compatibility. When core connection polling becomes stale or unavailable, active connections degrade cleanly to `-` instead of showing outdated counts.
 - **Dashboard Top-Row Architecture & Unified Terminology**: Added symmetrical **Preset** and **Automation** quick cards at the top of the Dashboard, streamlined the normal-state status indicator into a header pill (showing the banner only when offline, paused, or degraded), switched Automation entry icons to a trigger bolt icon (retaining the Wi-Fi icon for network status), unified subscription terminology across navigation and cards, and harmonized sub-tab header spacing, pill radii, and card padding.
 - **Backup Schema v3**: Extended full configuration backup and restore to include presets, default app policies, and Wi-Fi automation rules with unified reference validation and post-restore automation resynchronization, while maintaining backward compatibility with schema v1 and v2 backups.
 
 #### Fixed
 
+- **Automatic Network & Core Recovery After System Sleep/Hibernate**: Added Windows suspend/resume power monitoring (covering traditional S3/S4 sleep/hibernate, Modern Standby, and Windows Service power events) to wait for default gateway readiness after resume, flush the Windows DNS cache and stale NAT/relay caches, clear dead built-in core connections, and recover the core with failure backoff and suspend-cycle fencing without interrupting newly established live connections on retry.
 - **Source-Port Collision Between Mixed-Port and Transparent Flows**: Fixed connection reconciliation matching transparent flows by `(protocol, source_port)` before checking mixed-port and WSL mixed-port inbound listeners, preventing colliding source ports from dropping active connection counts or misattributing WSL/mixed-port traffic to Windows desktop applications.
 
 #### Security

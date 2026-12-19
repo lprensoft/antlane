@@ -59,6 +59,8 @@ interface SystemLogsPageProps {
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onOpenSettings: () => void;
   onError: (msg: string | null) => void;
+  onScrollContainerChange?: (el: HTMLElement | null) => void;
+  onDataReadyChange?: (ready: boolean) => void;
 }
 
 function stripAnsi(text: string): string {
@@ -273,6 +275,8 @@ export function SystemLogsPage({
   t,
   onOpenSettings,
   onError,
+  onScrollContainerChange,
+  onDataReadyChange,
 }: SystemLogsPageProps) {
   const [serviceLines, setServiceLines] = useState<string[]>([]);
   const [appLines, setAppLines] = useState<string[]>([]);
@@ -286,6 +290,14 @@ export function SystemLogsPage({
   const [refreshing, setRefreshing] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const setViewportEl = useCallback(
+    (el: HTMLDivElement | null) => {
+      viewportRef.current = el;
+      onScrollContainerChange?.(el);
+    },
+    [onScrollContainerChange],
+  );
+  const prevSubTabRef = useRef<SystemLogsTab>(activeSubTab);
   const copiedTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const requestEpochRef = useRef(0);
@@ -307,23 +319,36 @@ export function SystemLogsPage({
       inFlightRef.current = true;
       const epoch = requestEpochRef.current;
       const tab = activeSubTab;
+      const canMarkReady = isElevated !== null || serviceActuallyOffline;
       try {
         if (tab === "antlane") {
-          const [appRes, svcRes] = await Promise.all([
-            api.getAppLogs(1000).catch(() => [] as string[]),
-            serviceOffline
-              ? Promise.resolve(null)
-              : api.getServiceLogs(1500).catch(() => null),
+          const [appResult, svcResult] = await Promise.allSettled([
+            api.getAppLogs(1000),
+            serviceOffline ? Promise.resolve(null) : api.getServiceLogs(1500),
           ]);
           if (!mountedRef.current || epoch !== requestEpochRef.current) return;
-          setAppLines(appRes);
-          if (svcRes !== null) {
-            setServiceLines(svcRes);
+          if (appResult.status === "fulfilled") {
+            setAppLines(appResult.value);
+          }
+          if (svcResult.status === "fulfilled" && svcResult.value !== null) {
+            setServiceLines(svcResult.value);
+          }
+          const appOk = appResult.status === "fulfilled";
+          const svcOk =
+            serviceOffline ||
+            (svcResult.status === "fulfilled" && svcResult.value !== null);
+          if (appOk && svcOk && canMarkReady) {
+            onDataReadyChange?.(true);
           }
         } else if (!serviceOffline) {
           const mihomoRes = await api.getMihomoLogs(1500);
           if (!mountedRef.current || epoch !== requestEpochRef.current) return;
           setMihomoLines(mihomoRes);
+          if (canMarkReady) {
+            onDataReadyChange?.(true);
+          }
+        } else if (canMarkReady) {
+          onDataReadyChange?.(true);
         }
       } catch (err) {
         if (!mountedRef.current || epoch !== requestEpochRef.current) return;
@@ -334,18 +359,22 @@ export function SystemLogsPage({
         inFlightRef.current = false;
       }
     },
-    [activeSubTab, onError, serviceOffline],
+    [activeSubTab, isElevated, onDataReadyChange, onError, serviceActuallyOffline, serviceOffline],
   );
 
   useEffect(() => {
     requestEpochRef.current += 1;
-    setAtTop(true);
     setExportNotice(null);
-    if (viewportRef.current) {
-      viewportRef.current.scrollTop = 0;
+    onDataReadyChange?.(false);
+    if (prevSubTabRef.current !== activeSubTab) {
+      prevSubTabRef.current = activeSubTab;
+      setAtTop(true);
+      if (viewportRef.current) {
+        viewportRef.current.scrollTop = 0;
+      }
     }
     void fetchLogs(true);
-  }, [fetchLogs]);
+  }, [activeSubTab, fetchLogs, onDataReadyChange]);
 
   useEffect(() => {
     if (!liveUpdates) return;
@@ -740,7 +769,7 @@ export function SystemLogsPage({
       <div className="syslog-card">
         <div
           className="syslog-viewport"
-          ref={viewportRef}
+          ref={setViewportEl}
           onScroll={handleScrollViewport}
           role="log"
           aria-live="polite"

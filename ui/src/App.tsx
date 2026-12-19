@@ -40,7 +40,21 @@ import {
   type SettingsFocusRequest,
 } from "./pages/SettingsPage";
 import { SystemLogsPage, type SystemLogsTab } from "./pages/SystemLogsPage";
-import { TrafficStatsPage } from "./pages/TrafficStatsPage";
+import {
+  TrafficStatsPage,
+  type TrafficBreakdownTab,
+} from "./pages/TrafficStatsPage";
+import {
+  buildRelaunchViewState,
+  sanitizeRelaunchViewState,
+} from "./relaunchViewState";
+import {
+  createActiveViewSyncController,
+  createScrollRestoreController,
+  resolveRecentEventsFetchLimit,
+  type ActiveViewSyncController,
+  type ScrollRestoreController,
+} from "./scrollRestore";
 import { useTheme } from "./theme";
 import { getWinDivertErrorHintKey } from "./windivertHints";
 import { resolveProtectState } from "./protectState";
@@ -68,6 +82,7 @@ import {
   type PresetRegistrySnapshot,
   type RoutingTemplate,
   type SubscriptionRoutingSummary,
+  type TrafficRange,
   type UpdateCheckResult,
   type UpdateProgressEvent,
   type UserMihomoConfigPatch,
@@ -157,12 +172,58 @@ const VALID_TRAY_NAV_PAGES = new Set<NavPage>([
   "settings",
 ]);
 
+function resolveSubTabKeyForView(
+  targetPage: NavPage,
+  opts: {
+    proxySubTab: ProxySubTab;
+    routingSubTab: RoutingSubTab;
+    logsSubTab: SystemLogsTab;
+    trafficTab: TrafficBreakdownTab;
+    trafficRange: TrafficRange;
+  },
+): string {
+  switch (targetPage) {
+    case "proxies":
+      return opts.proxySubTab;
+    case "routing":
+      return opts.routingSubTab;
+    case "logs":
+      return opts.logsSubTab;
+    case "traffic":
+      return `${opts.trafficTab}:${opts.trafficRange}`;
+    default:
+      return "";
+  }
+}
+
 export default function App() {
   const [page, setPage] = useState<NavPage>("dashboard");
   const { themeMode, setThemeMode } = useTheme();
   const { locale, setLocale, t } = useI18n();
 
   const workspaceRef = useRef<HTMLElement | null>(null);
+  const workspaceInnerRef = useRef<HTMLDivElement | null>(null);
+  const pageScrollContainerRef = useRef<HTMLElement | null>(null);
+  const [pageScrollContainer, setPageScrollContainer] =
+    useState<HTMLElement | null>(null);
+  const handlePageScrollContainerChange = useCallback(
+    (el: HTMLElement | null) => {
+      pageScrollContainerRef.current = el;
+      setPageScrollContainer(el);
+    },
+    [],
+  );
+  const pendingRestoreScrollRef = useRef<{
+    page: NavPage;
+    subTabKey: string;
+    scrollTop: number;
+  } | null>(null);
+  const scrollRestoreControllerRef = useRef<ScrollRestoreController | null>(
+    null,
+  );
+  const viewSyncControllerRef = useRef<ActiveViewSyncController | null>(null);
+  const [navHydrated, setNavHydrated] = useState(false);
+  const [restoreScrollSeq, setRestoreScrollSeq] = useState(0);
   const wasOfflineRef = useRef(false);
   const statusReqSeqRef = useRef(0);
   const isElevatedRef = useRef<boolean | null>(null);
@@ -244,7 +305,13 @@ export default function App() {
     null,
   );
   const [mihomoProfilesSettled, setMihomoProfilesSettled] = useState(false);
+  const [routingTemplatesSettled, setRoutingTemplatesSettled] = useState(false);
+  const [eventsSettled, setEventsSettled] = useState(false);
+  const [logsDataReady, setLogsDataReady] = useState(false);
+  const [trafficDataReady, setTrafficDataReady] = useState(false);
   const [systemLogsTab, setSystemLogsTab] = useState<SystemLogsTab>("antlane");
+  const [trafficTab, setTrafficTab] = useState<TrafficBreakdownTab>("rules");
+  const [trafficRange, setTrafficRange] = useState<TrafficRange>("last_24h");
   const [trafficHistory, setTrafficHistory] = useState<TrafficPoint[]>(() =>
     Array.from({ length: 30 }, () => ({ up: 0, down: 0 })),
   );
@@ -460,6 +527,7 @@ export default function App() {
       setRoutingTemplates(res.items);
       setActiveRoutingTemplateId(res.active_template_id ?? null);
       setSubscriptionRouting(res.subscription_routing ?? null);
+      setRoutingTemplatesSettled(true);
     } catch {
       // ignore if service offline
     }
@@ -783,6 +851,7 @@ export default function App() {
       setMihomoProxiesSnapToken(null);
       setMihomoProxiesLoading(false);
       setMihomoProfilesSettled(false);
+      setRoutingTemplatesSettled(false);
       setSubscriptionRouting(null);
       setPresetsSnapshot(null);
       setAutomationSnapshot(null);
@@ -1301,15 +1370,22 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (userUnavailable || !recordingLogs) return;
+    if (userUnavailable || !recordingLogs) {
+      if (userUnavailable) {
+        setEventsSettled(false);
+      }
+      return;
+    }
     let active = true;
     let inFlight = false;
     const poll = async () => {
       if (!active || inFlight) return;
       inFlight = true;
       try {
-        const items = await api.getRecentEvents(lastEventIdRef.current, 200);
-        if (active && items.length > 0) {
+        const limit = resolveRecentEventsFetchLimit(lastEventIdRef.current);
+        const items = await api.getRecentEvents(lastEventIdRef.current, limit);
+        if (!active) return;
+        if (items.length > 0) {
           setEvents((prev) => {
             if (prev.length === 0) return items.slice(-400);
             const lastPrevId = prev[prev.length - 1].id;
@@ -1325,6 +1401,7 @@ export default function App() {
           });
           lastEventIdRef.current = items[items.length - 1].id;
         }
+        setEventsSettled(true);
       } catch {
         // ignore transient errors
       } finally {
@@ -1526,13 +1603,50 @@ export default function App() {
       api
         .takePendingNavigation()
         .then((target) => {
-          if (active && target && VALID_TRAY_NAV_PAGES.has(target as NavPage)) {
-            setPage(target as NavPage);
+          if (!active) return;
+          const restored = sanitizeRelaunchViewState(target);
+          if (!restored) return;
+          const nextProxySubTab = restored.proxy_sub_tab ?? "mihomo";
+          const nextRoutingSubTab = restored.routing_sub_tab ?? "active";
+          const nextLogsSubTab = restored.logs_sub_tab ?? "antlane";
+          const nextTrafficTab = restored.traffic_tab ?? "rules";
+          const nextTrafficRange = restored.traffic_range ?? "last_24h";
+
+          setPage(restored.page);
+          if (restored.proxy_sub_tab) {
+            setProxySubTab(restored.proxy_sub_tab);
+          }
+          if (restored.routing_sub_tab) {
+            setRoutingSubTab(restored.routing_sub_tab);
+          }
+          if (restored.logs_sub_tab) {
+            setSystemLogsTab(restored.logs_sub_tab);
+          }
+          if (restored.traffic_tab) {
+            setTrafficTab(restored.traffic_tab);
+          }
+          if (restored.traffic_range) {
+            setTrafficRange(restored.traffic_range);
+          }
+          if (restored.scroll_top && restored.scroll_top > 0) {
+            pendingRestoreScrollRef.current = {
+              page: restored.page,
+              subTabKey: resolveSubTabKeyForView(restored.page, {
+                proxySubTab: nextProxySubTab,
+                routingSubTab: nextRoutingSubTab,
+                logsSubTab: nextLogsSubTab,
+                trafficTab: nextTrafficTab,
+                trafficRange: nextTrafficRange,
+              }),
+              scrollTop: restored.scroll_top,
+            };
+            setRestoreScrollSeq((prev) => prev + 1);
           }
         })
         .catch(() => {})
         .finally(() => {
           if (!active) return;
+          setNavHydrated(true);
           raf1 = window.requestAnimationFrame(() => {
             raf2 = window.requestAnimationFrame(() => {
               if (active) {
@@ -2213,12 +2327,101 @@ export default function App() {
     }
   };
 
+  const isStartingService =
+    startupState?.phase === "checking" || startupState?.phase === "starting";
+  const isWindowsServiceInstalled =
+    windowsServiceState !== null && windowsServiceState !== "not_installed";
+
+  const protectState = resolveProtectState({
+    serviceOffline,
+    isStartingService,
+    engineEnabled: status
+      ? status.config.engine_enabled
+      : Boolean(minimalStatus?.engine_enabled),
+    driverLoaded: status
+      ? status.windivert_loaded
+      : (minimalStatus?.windivert_loaded ?? true),
+    coreEnabled: status?.mihomo?.enabled ?? minimalStatus?.mihomo_enabled ?? false,
+    coreRunning: status?.mihomo?.running ?? minimalStatus?.mihomo_running ?? false,
+    coreHealthy: status?.upstream_health?.[BUILTIN_MIHOMO_PROXY_ID]?.healthy,
+  });
+
+  const isFillHeightPage =
+    page === "logs" ||
+    page === "connections" ||
+    (page === "routing" && routingSubTab === "active");
+
+  const activeSubTabKey = resolveSubTabKeyForView(page, {
+    proxySubTab,
+    routingSubTab,
+    logsSubTab: systemLogsTab,
+    trafficTab,
+    trafficRange,
+  });
+
+  const getActiveScrollContainer = useCallback(
+    () => (isFillHeightPage ? pageScrollContainerRef.current : workspaceRef.current),
+    [isFillHeightPage],
+  );
+
+  const captureCurrentViewState = useCallback(
+    () =>
+      buildRelaunchViewState({
+        page,
+        proxySubTab,
+        routingSubTab,
+        logsSubTab: systemLogsTab,
+        trafficTab,
+        trafficRange,
+        scrollTop: getActiveScrollContainer()?.scrollTop ?? 0,
+      }),
+    [
+      page,
+      proxySubTab,
+      routingSubTab,
+      systemLogsTab,
+      trafficTab,
+      trafficRange,
+      getActiveScrollContainer,
+    ],
+  );
+
+  const captureCurrentViewStateRef = useRef(captureCurrentViewState);
+  captureCurrentViewStateRef.current = captureCurrentViewState;
+
+  useEffect(() => {
+    const controller = createActiveViewSyncController({
+      debounceMs: 100,
+      capture: () => captureCurrentViewStateRef.current(),
+      send: (viewState) => {
+        void api.setActiveViewState(viewState).catch(() => {});
+      },
+    });
+    viewSyncControllerRef.current = controller;
+    return () => {
+      controller.dispose();
+      viewSyncControllerRef.current = null;
+    };
+  }, []);
+
+  const activeScrollContainer = isFillHeightPage
+    ? pageScrollContainer
+    : workspaceRef.current;
+
+  useEffect(() => {
+    if (!navHydrated) return;
+    const controller = viewSyncControllerRef.current;
+    if (!controller) return;
+    controller.syncNow();
+    return controller.attach(activeScrollContainer, window, document);
+  }, [navHydrated, activeScrollContainer, captureCurrentViewState]);
+
   const handleRelaunchAsAdmin = async () => {
     if (relaunchingAdmin) return;
     setErrorMsg(null);
     setRelaunchingAdmin(true);
     try {
-      await api.relaunchAsAdmin();
+      await api.relaunchAsAdmin(captureCurrentViewState());
     } catch (err) {
       setErrorMsg(String(err));
       setRelaunchingAdmin(false);
@@ -2230,7 +2433,7 @@ export default function App() {
     setErrorMsg(null);
     setRelaunchingStandard(true);
     try {
-      await api.relaunchAsStandardUser();
+      await api.relaunchAsStandardUser(captureCurrentViewState());
     } catch (err) {
       setErrorMsg(String(err));
       setRelaunchingStandard(false);
@@ -2251,25 +2454,6 @@ export default function App() {
       setServiceOpPending(null);
     }
   };
-
-  const isStartingService =
-    startupState?.phase === "checking" || startupState?.phase === "starting";
-  const isWindowsServiceInstalled =
-    windowsServiceState !== null && windowsServiceState !== "not_installed";
-
-  const protectState = resolveProtectState({
-    serviceOffline,
-    isStartingService,
-    engineEnabled: status
-      ? status.config.engine_enabled
-      : Boolean(minimalStatus?.engine_enabled),
-    driverLoaded: status
-      ? status.windivert_loaded
-      : (minimalStatus?.windivert_loaded ?? true),
-    coreEnabled: status?.mihomo?.enabled ?? minimalStatus?.mihomo_enabled ?? false,
-    coreRunning: status?.mihomo?.running ?? minimalStatus?.mihomo_running ?? false,
-    coreHealthy: status?.upstream_health?.[BUILTIN_MIHOMO_PROXY_ID]?.healthy,
-  });
 
   const rules = status?.config.rules ?? [];
   const proxies = status?.config.proxies ?? [];
@@ -2292,16 +2476,146 @@ export default function App() {
     }
   };
 
-  const isFillHeightPage =
-    page === "logs" ||
-    page === "connections" ||
-    (page === "routing" && routingSubTab === "active");
+  useEffect(() => {
+    if (page !== "logs") {
+      setLogsDataReady(false);
+    }
+    if (page !== "traffic") {
+      setTrafficDataReady(false);
+    }
+  }, [page]);
+
+  const coreReady =
+    !isStartingService &&
+    (serviceOffline ||
+      (isElevated !== null && (status !== null || minimalStatus !== null)));
+
+  const isActivePageDataReady = (() => {
+    if (!coreReady) return false;
+    switch (page) {
+      case "profiles":
+        return userUnavailable || mihomoProfilesSettled;
+      case "presets":
+        return userUnavailable || presetsSnapshot !== null;
+      case "automation":
+        return userUnavailable || automationSnapshot !== null;
+      case "proxies":
+        if (proxySubTab === "mihomo") {
+          return (
+            userUnavailable ||
+            !status?.mihomo?.running ||
+            (!mihomoProxiesLoading && mihomoProxiesSnap !== null)
+          );
+        }
+        if (proxySubTab === "providers") {
+          return (
+            userUnavailable ||
+            !status?.mihomo?.running ||
+            (!mihomoProxyProvidersLoading && mihomoProxyProviders !== null)
+          );
+        }
+        return true;
+      case "routing":
+        if (routingSubTab === "active") {
+          return (
+            userUnavailable ||
+            !status?.mihomo?.running ||
+            (!mihomoRulesLoading && mihomoRules !== null)
+          );
+        }
+        if (routingSubTab === "providers") {
+          return (
+            userUnavailable ||
+            !status?.mihomo?.running ||
+            (!mihomoRuleProvidersLoading && mihomoRuleProviders !== null)
+          );
+        }
+        if (routingSubTab === "templates") {
+          return userUnavailable || routingTemplatesSettled;
+        }
+        return true;
+      case "connections":
+        return userUnavailable || !recordingLogs || eventsSettled;
+      case "traffic":
+        return userUnavailable || trafficDataReady;
+      case "logs":
+        return logsDataReady;
+      default:
+        return true;
+    }
+  })();
 
   useLayoutEffect(() => {
+    const pending = pendingRestoreScrollRef.current;
+    if (pending && pending.page === page && !isFillHeightPage) {
+      return;
+    }
+    if (pending && pending.page !== page) {
+      scrollRestoreControllerRef.current?.dispose();
+      scrollRestoreControllerRef.current = null;
+      pendingRestoreScrollRef.current = null;
+    }
     if (workspaceRef.current) {
       workspaceRef.current.scrollTop = 0;
     }
   }, [page, isFillHeightPage]);
+
+  useEffect(() => {
+    const pending = pendingRestoreScrollRef.current;
+    if (
+      !pending ||
+      pending.page !== page ||
+      pending.subTabKey !== activeSubTabKey
+    ) {
+      scrollRestoreControllerRef.current?.dispose();
+      scrollRestoreControllerRef.current = null;
+      if (pending) {
+        pendingRestoreScrollRef.current = null;
+      }
+      return;
+    }
+
+    if (!scrollRestoreControllerRef.current?.isActive()) {
+      scrollRestoreControllerRef.current = createScrollRestoreController({
+        targetScrollTop: pending.scrollTop,
+        onDone: () => {
+          scrollRestoreControllerRef.current = null;
+          pendingRestoreScrollRef.current = null;
+        },
+      });
+    }
+  }, [page, activeSubTabKey, restoreScrollSeq]);
+
+  useEffect(() => {
+    const controller = scrollRestoreControllerRef.current;
+    if (!controller?.isActive()) return;
+
+    const targetContainer = isFillHeightPage
+      ? pageScrollContainer
+      : workspaceRef.current;
+    const extraObserveTargets = isFillHeightPage
+      ? []
+      : [workspaceInnerRef.current];
+
+    controller.attach(targetContainer, extraObserveTargets, [
+      workspaceRef.current,
+    ]);
+    controller.setDataReady(isActivePageDataReady);
+  }, [
+    page,
+    activeSubTabKey,
+    isFillHeightPage,
+    pageScrollContainer,
+    isActivePageDataReady,
+    restoreScrollSeq,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      scrollRestoreControllerRef.current?.dispose();
+      scrollRestoreControllerRef.current = null;
+    };
+  }, []);
 
   return (
     <div className="app-layout" data-protect={protectState}>
@@ -2344,6 +2658,7 @@ export default function App() {
           className={`workspace-inner ${page === "dashboard" ? "is-dashboard" : ""} ${
             isFillHeightPage ? "is-fill-height" : ""
           }`}
+          ref={workspaceInnerRef}
         >
           {isElevated === false &&
             !serviceOffline &&
@@ -2787,6 +3102,7 @@ export default function App() {
               }}
               onGoProfiles={() => setPage("profiles")}
               onError={setErrorMsg}
+              onScrollContainerChange={handlePageScrollContainerChange}
             />
           )}
 
@@ -2894,6 +3210,7 @@ export default function App() {
               onToggleRecordingLogs={setRecordingLogs}
               onClearEvents={() => setEvents([])}
               onError={setErrorMsg}
+              onScrollContainerChange={handlePageScrollContainerChange}
             />
           )}
 
@@ -2905,9 +3222,14 @@ export default function App() {
               isElevated={isElevated}
               relaunchingAdmin={relaunchingAdmin}
               onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
+              range={trafficRange}
+              onRangeChange={setTrafficRange}
+              activeTab={trafficTab}
+              onTabChange={setTrafficTab}
               locale={locale}
               t={t}
               onError={setErrorMsg}
+              onDataReadyChange={setTrafficDataReady}
             />
           )}
 
@@ -2927,6 +3249,8 @@ export default function App() {
               t={t}
               onOpenSettings={() => setPage("settings")}
               onError={setErrorMsg}
+              onScrollContainerChange={handlePageScrollContainerChange}
+              onDataReadyChange={setLogsDataReady}
             />
           )}
 

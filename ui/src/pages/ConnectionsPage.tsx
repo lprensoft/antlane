@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
@@ -251,6 +251,7 @@ interface ConnectionsPageProps {
   onToggleRecordingLogs: (next: boolean) => void;
   onClearEvents: () => void;
   onError: (msg: string | null) => void;
+  onScrollContainerChange?: (el: HTMLElement | null) => void;
 }
 
 export function ConnectionsPage({
@@ -266,11 +267,18 @@ export function ConnectionsPage({
   onToggleRecordingLogs,
   onClearEvents,
   onError,
+  onScrollContainerChange,
 }: ConnectionsPageProps) {
   const [eventSearch, setEventSearch] = useState("");
   const [eventMatchMode, setEventMatchMode] = useState<SearchMatchMode>("include");
   const [decisionFilter, setDecisionFilter] = useState<DecisionFilter>("all");
   const [selectedLogRow, setSelectedLogRow] = useState<CompactConnectionRow | null>(null);
+  const setListEl = useCallback(
+    (el: HTMLDivElement | null) => {
+      onScrollContainerChange?.(el);
+    },
+    [onScrollContainerChange],
+  );
 
   const ruleIconByName = useMemo(() => {
     const map = new Map<
@@ -521,7 +529,7 @@ export function ConnectionsPage({
             }
           />
         ) : (
-          <div className="conn-log-list" role="list">
+          <div className="conn-log-list" role="list" ref={setListEl}>
             {compactEvents.map((row) => {
               const ev = row.event;
               const isMixedEvent = ev.process_name === TRAFFIC_MIXED_PORT_KEY;

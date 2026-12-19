@@ -8,6 +8,7 @@ use crate::ui_prefs::{
     self, DesktopUiPrefs, MonitorRect, SavedWindowBounds, DEFAULT_WINDOW_HEIGHT,
     DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
 };
+use crate::view_state::RelaunchViewState;
 use antlane_common::{
     custom_proxy_mihomo_name, EngineStatus, IpcRequest, IpcResponse, MihomoMode,
     MihomoProxiesSnapshot, MihomoProxyGroup, MinimalEngineStatus, MinimalPresetItem,
@@ -557,7 +558,7 @@ impl TrayRuntimeState {
 #[derive(Default)]
 struct NavRoutingState {
     listener_ready: bool,
-    pending: Option<String>,
+    pending: Option<RelaunchViewState>,
 }
 
 pub struct AppLifecycleState {
@@ -574,6 +575,7 @@ pub struct AppLifecycleState {
     last_saved_prefs: Mutex<Option<DesktopUiPrefs>>,
     prefs_save_lock: Mutex<()>,
     nav_state: Mutex<NavRoutingState>,
+    active_view_state: Mutex<Option<RelaunchViewState>>,
     last_destroyed_at: Mutex<Option<Instant>>,
     last_hover_refresh: Mutex<Option<Instant>>,
     runtime: Mutex<TrayRuntimeState>,
@@ -595,6 +597,7 @@ impl AppLifecycleState {
             last_saved_prefs: Mutex::new(None),
             prefs_save_lock: Mutex::new(()),
             nav_state: Mutex::new(NavRoutingState::default()),
+            active_view_state: Mutex::new(None),
             last_destroyed_at: Mutex::new(None),
             last_hover_refresh: Mutex::new(None),
             runtime: Mutex::new(TrayRuntimeState::default()),
@@ -718,15 +721,46 @@ impl AppLifecycleState {
             if guard.listener_ready {
                 return true;
             }
-            guard.pending = Some(page.to_string());
+            if let Some(view) = RelaunchViewState::page_only(page) {
+                guard.pending = Some(view);
+            }
         }
         false
     }
 
-    pub fn claim_nav_listener_and_take_pending(&self) -> Option<String> {
+    pub fn set_pending_view_state(&self, view: RelaunchViewState) {
+        let Some(clean) = view.sanitize() else {
+            return;
+        };
+        if let Ok(mut guard) = self.nav_state.lock() {
+            guard.pending = Some(clean);
+        }
+    }
+
+    pub fn claim_nav_listener_and_take_pending(&self) -> Option<RelaunchViewState> {
         let mut guard = self.nav_state.lock().ok()?;
         guard.listener_ready = true;
         guard.pending.take()
+    }
+
+    pub fn set_active_view_state(&self, view: RelaunchViewState) {
+        let clean = view.sanitize();
+        if let Ok(mut guard) = self.active_view_state.lock() {
+            *guard = clean;
+        }
+    }
+
+    pub fn active_view_state(&self) -> Option<RelaunchViewState> {
+        self.active_view_state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    pub fn clear_active_view_state(&self) {
+        if let Ok(mut guard) = self.active_view_state.lock() {
+            *guard = None;
+        }
     }
 
     pub fn snapshot_prefs(&self) -> DesktopUiPrefs {
@@ -1789,20 +1823,36 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             "relaunch_admin" => {
                 let handle = app.clone();
-                let locale = app.state::<AppLifecycleState>().locale();
+                let lifecycle = app.state::<AppLifecycleState>();
+                let locale = lifecycle.locale();
+                let view_state = if app.get_webview_window("main").is_some() {
+                    lifecycle.active_view_state()
+                } else {
+                    None
+                };
                 std::thread::spawn(move || {
-                    if let Err(err) = service_bootstrap::relaunch_gui_as_admin(&handle, locale) {
+                    if let Err(err) =
+                        service_bootstrap::relaunch_gui_as_admin(&handle, locale, view_state)
+                    {
                         app_log::warn(&format!("Tray relaunch as admin failed: {err}"));
                     }
                 });
             }
             "relaunch_standard" => {
                 let handle = app.clone();
-                let locale = app.state::<AppLifecycleState>().locale();
+                let lifecycle = app.state::<AppLifecycleState>();
+                let locale = lifecycle.locale();
+                let view_state = if app.get_webview_window("main").is_some() {
+                    lifecycle.active_view_state()
+                } else {
+                    None
+                };
                 std::thread::spawn(move || {
-                    if let Err(err) =
-                        service_bootstrap::relaunch_gui_as_standard_user(&handle, locale)
-                    {
+                    if let Err(err) = service_bootstrap::relaunch_gui_as_standard_user(
+                        &handle,
+                        locale,
+                        view_state,
+                    ) {
                         app_log::warn(&format!("Tray return to standard user failed: {err}"));
                     }
                 });
@@ -2203,6 +2253,7 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
             lifecycle.window_ready.store(false, Ordering::SeqCst);
             lifecycle.pending_maximize.store(false, Ordering::SeqCst);
             lifecycle.reset_nav_listener();
+            lifecycle.clear_active_view_state();
             lifecycle.window_generation.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut guard) = lifecycle.last_destroyed_at.lock() {
                 *guard = Some(Instant::now());
@@ -2630,7 +2681,7 @@ mod tests {
         // Atomically claim listener ready and drain pending
         assert_eq!(
             state.claim_nav_listener_and_take_pending(),
-            Some("connections".to_string())
+            RelaunchViewState::page_only("connections")
         );
 
         // After listener is ready: route emits immediately (true) without leaving stale pending
@@ -2639,6 +2690,74 @@ mod tests {
         // Next window open must NOT replay the already-executed navigation
         state.reset_nav_listener();
         assert_eq!(state.claim_nav_listener_and_take_pending(), None);
+    }
+
+    #[test]
+    fn pending_view_state_and_active_view_state_lifecycle() {
+        let state = AppLifecycleState::new();
+        state.set_pending_view_state(RelaunchViewState {
+            page: "settings".to_string(),
+            proxy_sub_tab: Some("providers".to_string()),
+            routing_sub_tab: None,
+            logs_sub_tab: None,
+            traffic_tab: None,
+            traffic_range: None,
+            scroll_top: Some(420),
+        });
+        assert_eq!(
+            state.claim_nav_listener_and_take_pending(),
+            Some(RelaunchViewState {
+                page: "settings".to_string(),
+                proxy_sub_tab: None,
+                routing_sub_tab: None,
+                logs_sub_tab: None,
+                traffic_tab: None,
+                traffic_range: None,
+                scroll_top: Some(420),
+            })
+        );
+
+        // Tray navigation before listener ready overrides restored view state
+        state.reset_nav_listener();
+        state.set_pending_view_state(RelaunchViewState {
+            page: "settings".to_string(),
+            proxy_sub_tab: None,
+            routing_sub_tab: None,
+            logs_sub_tab: None,
+            traffic_tab: None,
+            traffic_range: None,
+            scroll_top: Some(300),
+        });
+        assert!(!state.route_tray_navigation("proxies"));
+        assert_eq!(
+            state.claim_nav_listener_and_take_pending(),
+            RelaunchViewState::page_only("proxies")
+        );
+
+        // Active view state stores sanitized view and clears cleanly
+        state.set_active_view_state(RelaunchViewState {
+            page: "traffic".to_string(),
+            proxy_sub_tab: None,
+            routing_sub_tab: None,
+            logs_sub_tab: None,
+            traffic_tab: Some("proxies".to_string()),
+            traffic_range: Some("last_30d".to_string()),
+            scroll_top: Some(0),
+        });
+        assert_eq!(
+            state.active_view_state(),
+            Some(RelaunchViewState {
+                page: "traffic".to_string(),
+                proxy_sub_tab: None,
+                routing_sub_tab: None,
+                logs_sub_tab: None,
+                traffic_tab: Some("proxies".to_string()),
+                traffic_range: Some("last_30d".to_string()),
+                scroll_top: None,
+            })
+        );
+        state.clear_active_view_state();
+        assert_eq!(state.active_view_state(), None);
     }
 
     #[test]

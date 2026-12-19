@@ -832,6 +832,10 @@ mod tests {
         assert!(!should_dispatch_gui_args_to_cli(&os_vec(&[
             "--takeover-instance"
         ])));
+        assert!(!should_dispatch_gui_args_to_cli(&os_vec(&[
+            "--takeover-instance",
+            "--restore-view=page=settings,scroll=420"
+        ])));
     }
 
     #[test]
