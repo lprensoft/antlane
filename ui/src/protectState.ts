@@ -3,8 +3,10 @@
  * indicator) and the dashboard hero / lane map.
  *
  * - `ok`        engine running, driver loaded, outbound core healthy
- * - `locked`    engine running but the built-in core is down; kill-switch
- *               rules keep their apps blocked instead of leaking direct
+ * - `locked`    engine running, built-in core unavailable, and Kill Switch
+ *               protection is active (blocking controlled apps instead of leaking)
+ * - `core_down` engine running, built-in core unavailable, and no Kill Switch
+ *               protection is enabled
  * - `degraded`  engine running but the WinDivert driver is not loaded
  * - `paused`    engine master switch is off
  * - `offline`   background service not connected
@@ -13,6 +15,7 @@
 export type ProtectState =
   | "ok"
   | "locked"
+  | "core_down"
   | "degraded"
   | "paused"
   | "offline"
@@ -27,6 +30,8 @@ export interface ProtectStateInput {
   coreRunning: boolean;
   /** `undefined` when no health sample is available yet. */
   coreHealthy?: boolean;
+  /** Whether any Kill Switch protection is active when the core goes down. */
+  hasKillSwitchProtection?: boolean;
 }
 
 export function resolveProtectState(input: ProtectStateInput): ProtectState {
@@ -43,7 +48,7 @@ export function resolveProtectState(input: ProtectStateInput): ProtectState {
     input.coreEnabled &&
     (!input.coreRunning || input.coreHealthy === false)
   ) {
-    return "locked";
+    return input.hasKillSwitchProtection ? "locked" : "core_down";
   }
   return "ok";
 }

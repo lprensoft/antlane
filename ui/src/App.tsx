@@ -2338,6 +2338,20 @@ export default function App() {
   const isWindowsServiceInstalled =
     windowsServiceState !== null && windowsServiceState !== "not_installed";
 
+  const hasKillSwitchProtection = status
+    ? status.user_scoped
+      ? (status.kill_switch_rules_count ?? 0) > 0 ||
+        status.persistent_kill_switch_rules > 0
+      : status.persistent_kill_switch_rules > 0 ||
+        status.config.rules.some(
+          (r) =>
+            r.enabled &&
+            r.kill_switch &&
+            r.action.type === "proxy" &&
+            r.action.proxy_id === BUILTIN_MIHOMO_PROXY_ID,
+        )
+    : (minimalStatus?.persistent_kill_switch_rules ?? 0) > 0;
+
   const protectState = resolveProtectState({
     serviceOffline,
     isStartingService,
@@ -2350,6 +2364,7 @@ export default function App() {
     coreEnabled: status?.mihomo?.enabled ?? minimalStatus?.mihomo_enabled ?? false,
     coreRunning: status?.mihomo?.running ?? minimalStatus?.mihomo_running ?? false,
     coreHealthy: status?.upstream_health?.[BUILTIN_MIHOMO_PROXY_ID]?.healthy,
+    hasKillSwitchProtection,
   });
 
   const isFillHeightPage =

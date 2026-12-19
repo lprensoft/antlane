@@ -551,6 +551,28 @@ const MASK_EXIT_IP_STORAGE_KEY = "antlane.mask_exit_ip";
 const MAX_LANE_APPS = 5;
 const LANE_HOLD_MS = 8000;
 
+/**
+ * Place active lanes ahead of idle held lanes before applying the display cap,
+ * so newly active apps are never evicted into overflow by recently closed ones.
+ */
+export function orderLanesForDisplay<T extends { idle?: boolean }>(
+  lanes: T[],
+  maxItems: number,
+): { visible: T[]; overflow: number } {
+  const active: T[] = [];
+  const idle: T[] = [];
+  for (const lane of lanes) {
+    if (lane.idle) {
+      idle.push(lane);
+    } else {
+      active.push(lane);
+    }
+  }
+  const ordered = active.length > 0 && idle.length > 0 ? [...active, ...idle] : lanes;
+  const visible = ordered.length > maxItems ? ordered.slice(0, maxItems - 1) : ordered;
+  return { visible, overflow: ordered.length - visible.length };
+}
+
 function readStoredMaskExitIp(): boolean {
   try {
     return localStorage.getItem(MASK_EXIT_IP_STORAGE_KEY) === "true";
@@ -761,7 +783,9 @@ export function DashboardPage({
   const isStandardUserScope =
     !serviceOffline && (isElevated === false || Boolean(status?.user_scoped));
   const lanesSuppressed =
-    serviceOffline || isStandardUserScope || (!engineEnabled && protectState !== "locked");
+    serviceOffline ||
+    isStandardUserScope ||
+    (!engineEnabled && protectState !== "locked" && protectState !== "core_down");
 
   // Keep recently active lanes visible (as idle) for LANE_HOLD_MS so short-lived
   // connections do not make the lane map jitter on every poll.
@@ -827,13 +851,18 @@ export function DashboardPage({
 
   /* ---------------- Protection state & hero ---------------- */
   const live = isProtectStateLive(protectState);
-  const coreDown = protectState === "locked";
+  const coreDown = protectState === "locked" || protectState === "core_down";
   const heroTitleText = coreDown
     ? t("dash.heroCoreDownTitle")
     : protectState === "ok" && (activeAppsCount ?? 0) > 0
       ? t("dash.heroActiveAppsTitle", { count: activeAppsCount! })
       : heroTitle;
-  const heroDescText = coreDown ? t("dash.heroCoreDownDesc") : heroDesc;
+  const heroDescText =
+    protectState === "locked"
+      ? t("dash.heroCoreDownDesc")
+      : protectState === "core_down"
+        ? t("dash.heroCoreDownNoKsDesc")
+        : heroDesc;
   const heroPillRaw = coreDown ? t("dash.statusCoreDownPill") : statusPillLabel;
   // Avoid echoing the title in the eyebrow (e.g. paused: pill == title).
   const heroPillText = heroPillRaw === heroTitleText ? t("dash.title") : heroPillRaw;
@@ -842,13 +871,15 @@ export function DashboardPage({
       ? t("dash.hubOk")
       : protectState === "locked"
         ? t("dash.hubLocked")
-        : protectState === "degraded"
-          ? t("dash.statusDriverDegradedPill")
-          : protectState === "paused"
-            ? t("dash.statusPausedPill")
-            : protectState === "starting"
-              ? t("sidebar.statusStarting")
-              : t("dash.statusOfflinePill");
+        : protectState === "core_down"
+          ? t("dash.statusCoreDownPill")
+          : protectState === "degraded"
+            ? t("dash.statusDriverDegradedPill")
+            : protectState === "paused"
+              ? t("dash.statusPausedPill")
+              : protectState === "starting"
+                ? t("sidebar.statusStarting")
+                : t("dash.statusOfflinePill");
 
   /* ---------------- Lane map model ---------------- */
   const laneModel = useMemo(() => {
@@ -857,7 +888,7 @@ export function DashboardPage({
       if (enabledRulesCount > 0 || (activeAppsCount ?? 0) > 0) {
         targets.add(mihomoMode === "direct" ? "direct" : "proxy");
       }
-      if (coreDown && (status?.kill_switch_rules_count ?? 0) > 0) {
+      if (protectState === "locked" && (status?.kill_switch_rules_count ?? 0) > 0) {
         targets.add("block");
       }
       return { visible: [] as LaneApp[], overflow: 0, targets };
@@ -868,14 +899,31 @@ export function DashboardPage({
     for (const r of rules) {
       rulesById.set(r.id, r);
     }
+    const directBlockedRuleIds = new Set(
+      (status?.mihomo?.direct_blocked_rules ?? []).map((item) => item.rule_id),
+    );
+    const staleRuleIds = new Set(status?.mihomo?.stale_rule_bindings ?? []);
     const proxies = status?.config.proxies ?? [];
 
-    const resolveRuleTarget = (rule: AppRule): LaneKind => {
+    const resolveRuleTarget = (rule: AppRule, lane?: LiveAppLane): LaneKind => {
       if (rule.action.type === "direct") return "direct";
       if (rule.action.type === "block") return "block";
       const builtin = rule.action.proxy_id === BUILTIN_MIHOMO_PROXY_ID;
+      // Priority 1: Kill Switch / backend direct-block overrides.
+      if (builtin && directBlockedRuleIds.has(rule.id)) return "block";
+      if (
+        builtin &&
+        rule.kill_switch &&
+        (coreDown || mihomoMode === "direct" || staleRuleIds.has(rule.id))
+      ) {
+        return "block";
+      }
+      // Priority 2: Real outbound kind reported by Mihomo /connections.
+      if (lane?.outbound_kind === "block") return "block";
+      if (lane?.outbound_kind === "direct") return "direct";
+      if (lane?.outbound_kind === "proxy") return "proxy";
+      // Priority 3: Fallback to configured mode when live outbound is unknown.
       if (builtin && mihomoMode === "direct") return "direct";
-      if (builtin && protectState === "locked" && rule.kill_switch) return "block";
       return "proxy";
     };
 
@@ -922,7 +970,7 @@ export function DashboardPage({
       let proxyTargetLabel: string | null;
 
       if (matchedRule) {
-        target = resolveRuleTarget(matchedRule);
+        target = resolveRuleTarget(matchedRule, lane);
         killSwitch = matchedRule.kill_switch || lane.kill_switch;
         name = matchedRule.name;
         path = matchedRule.pattern;
@@ -935,7 +983,16 @@ export function DashboardPage({
           />
         );
       } else if (isWsl) {
-        target = mihomoMode === "direct" ? "direct" : "proxy";
+        target =
+          lane.outbound_kind === "block"
+            ? "block"
+            : lane.outbound_kind === "direct"
+              ? "direct"
+              : lane.outbound_kind === "proxy"
+                ? "proxy"
+                : mihomoMode === "direct"
+                  ? "direct"
+                  : "proxy";
         killSwitch = false;
         name = t("dash.wslRowLabel");
         path = null;
@@ -950,9 +1007,15 @@ export function DashboardPage({
         target =
           coreDown && killSwitch
             ? "block"
-            : mihomoMode === "direct"
-              ? "direct"
-              : "proxy";
+            : lane.outbound_kind === "block"
+              ? "block"
+              : lane.outbound_kind === "direct"
+                ? "direct"
+                : lane.outbound_kind === "proxy"
+                  ? "proxy"
+                  : mihomoMode === "direct"
+                    ? "direct"
+                    : "proxy";
         name =
           lane.rule_key === TRAFFIC_SYSTEM_UPDATER_KEY
             ? t("dash.laneRuleSystemUpdater")
@@ -1047,10 +1110,13 @@ export function DashboardPage({
     });
 
     // When the core is down and no active blocked lane is reported yet, keep
-    // enabled Kill Switch rules visible on the block lane so protection stays clear.
+    // enabled Kill Switch rules visible on the block lane (without duplicating
+    // any rule already represented in `all`).
+    const representedRuleIds = new Set(sourceEntries.map((e) => e.lane.rule_key));
     if (protectState === "locked" && !all.some((a) => a.target === "block")) {
       for (const rule of rules) {
         if (
+          !representedRuleIds.has(rule.id) &&
           rule.enabled &&
           rule.kill_switch &&
           rule.action.type === "proxy" &&
@@ -1087,8 +1153,7 @@ export function DashboardPage({
       }
     }
 
-    const visible = all.length > MAX_LANE_APPS ? all.slice(0, MAX_LANE_APPS - 1) : all;
-    const overflow = all.length - visible.length;
+    const { visible, overflow } = orderLanesForDisplay(all, MAX_LANE_APPS);
     const targets = new Set(all.filter((a) => !a.idle).map((a) => a.target));
     return { visible, overflow, targets };
   }, [
@@ -1138,7 +1203,7 @@ export function DashboardPage({
       title: t("dash.laneBlock"),
       sub: t("dash.laneBlockSub", { count: status?.persistent_kill_switch_rules ?? 0 }),
       count: formatCount(status?.total_blocked),
-      active: laneModel.targets.has("block") || coreDown,
+      active: laneModel.targets.has("block") || protectState === "locked",
     },
   ];
 

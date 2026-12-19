@@ -2344,9 +2344,25 @@ export function RulesPage({
                                   <span className={`rule-action-dot ${r.action.type}`} />
                                   <span>{actionShortLabel}</span>
                                 </span>
-                                {r.action.type === "block" && (
-                                  <span className="rule-meta-sub mono">WFP</span>
-                                )}
+                                {r.action.type === "block" && (() => {
+                                  const isProcessName = r.match_mode === "process_name";
+                                  const usesPersistentWfp =
+                                    !isProcessName && Boolean(status?.wfp_active);
+                                  return (
+                                    <span
+                                      className="rule-meta-sub"
+                                      title={
+                                        isProcessName
+                                          ? t("rules.blockViaServiceTip")
+                                          : undefined
+                                      }
+                                    >
+                                      {usesPersistentWfp
+                                        ? t("rules.blockViaWfp")
+                                        : t("rules.blockViaService")}
+                                    </span>
+                                  );
+                                })()}
                               </div>
                             );
                           }

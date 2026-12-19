@@ -119,6 +119,7 @@ export function LaneMap({
 
   const live = isProtectStateLive(state);
   const locked = state === "locked";
+  const coreUnavailable = state === "locked" || state === "core_down";
 
   const leftRows = apps.length + (overflowLabel ? 1 : 0);
   const leftH =
@@ -138,9 +139,9 @@ export function LaneMap({
   const hoveredIndex = hovered ? apps.indexOf(hovered) : -1;
 
   const appLaneLive = (app: LaneApp) =>
-    live && !app.idle && !(locked && app.target === "proxy");
+    live && !app.idle && !(coreUnavailable && app.target === "proxy");
   const outLaneLive = (out: LaneOutput) =>
-    live && out.active && !(locked && out.kind === "proxy");
+    live && out.active && !(coreUnavailable && out.kind === "proxy");
 
   return (
     <div

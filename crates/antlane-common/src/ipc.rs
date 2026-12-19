@@ -544,6 +544,16 @@ pub struct WslRuntimeStatus {
     pub last_error: Option<String>,
 }
 
+/// Actual outbound classification for a live dashboard lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveLaneOutboundKind {
+    Proxy,
+    Direct,
+    Block,
+    Unknown,
+}
+
 /// Aggregated live lane snapshot for the admin Dashboard lane map.
 /// Deliberately omitted from `UserEngineStatus` so standard users cannot inspect
 /// controlled application rules, paths, or active app identities.
@@ -566,6 +576,8 @@ pub struct LiveAppLane {
     pub download_bytes: u64,
     #[serde(default)]
     pub outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_kind: Option<LiveLaneOutboundKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

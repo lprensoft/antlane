@@ -60,7 +60,8 @@ before(async () => {
         } from "./src/presetConflict.ts";
         export { Sidebar } from "./src/components/Sidebar.tsx";
         export { TitleBar } from "./src/components/TitleBar.tsx";
-        export { DashboardPage } from "./src/pages/DashboardPage.tsx";
+        export { DashboardPage, orderLanesForDisplay } from "./src/pages/DashboardPage.tsx";
+        export { resolveProtectState } from "./src/protectState.ts";
         export { PresetsPage } from "./src/pages/PresetsPage.tsx";
         export { AutomationPage } from "./src/pages/AutomationPage.tsx";
         export { RulesPage } from "./src/pages/RulesPage.tsx";
@@ -220,6 +221,7 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "sidebar.navAutomation",
     "titlebar.stateOk",
     "titlebar.stateLocked",
+    "titlebar.stateCoreDown",
     "titlebar.stateDegraded",
     "titlebar.statePaused",
     "titlebar.stateStarting",
@@ -248,6 +250,9 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "rules.headerSummary",
     "rules.headerSummaryNoPid",
     "rules.otherChannelsSection",
+    "rules.blockViaWfp",
+    "rules.blockViaService",
+    "rules.blockViaServiceTip",
     "rules.directBypassAdminOnlyBadge",
     "rules.directBypassAdminOnlyTip",
     "conn.diagSummary",
@@ -271,6 +276,7 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "automation.fallbackDefault",
     "traffic.defaultPolicyLabel",
     "traffic.appsAdminOnlyTip",
+    "dash.heroCoreDownNoKsDesc",
   ];
 
   it("provides non-empty translations for all new keys in zh-CN, zh-TW, en, ru", () => {
@@ -1223,5 +1229,252 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       trafficHtml.match(/<button[^>]*>应用<\/button>/)?.[0] ?? "";
     assert.ok(appsBtn.includes("disabled"), `expected disabled Apps tab button: ${appsBtn}`);
     assert.ok(appsBtn.includes("按应用统计仅在管理员模式下可用"));
+  });
+
+  it("distinguishes core_down without Kill Switch from locked with Kill Switch", () => {
+    const base = {
+      serviceOffline: false,
+      isStartingService: false,
+      engineEnabled: true,
+      driverLoaded: true,
+      coreEnabled: true,
+      coreRunning: false,
+    };
+    assert.equal(
+      mod.resolveProtectState({ ...base, hasKillSwitchProtection: false }),
+      "core_down",
+    );
+    assert.equal(
+      mod.resolveProtectState({ ...base, hasKillSwitchProtection: true }),
+      "locked",
+    );
+
+    const coreDownBar = renderToStaticMarkup(
+      React.createElement(mod.TitleBar, {
+        appVersion: "1.0.1",
+        protectState: "core_down",
+        isMaximized: false,
+        onStartDragging: () => {},
+        onMinimize: () => {},
+        onToggleMaximize: () => {},
+        onClose: () => {},
+        t,
+      }),
+    );
+    assert.ok(coreDownBar.includes("内核不可用"));
+    assert.ok(!coreDownBar.includes("网络锁已接管"));
+
+    const coreDownDash = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          persistent_kill_switch_rules: 0,
+          mihomo: {
+            enabled: true,
+            running: false,
+            config: { enabled: true, mode: "rule", mixed_port_enabled: false, mixed_port: 7890 },
+          },
+          config: { engine_enabled: true, proxies: [], rules: [] },
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        isElevated: true,
+        protectState: "core_down",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(coreDownDash.includes("当前未启用网络锁保护"));
+    assert.ok(!coreDownDash.includes("网络锁接管"));
+  });
+
+  it("DashboardPage prioritizes Kill Switch blocks, real outbound_kind, and avoids duplicate lanes", () => {
+    const builtinId = "00000000-0000-4000-8000-6d69686f6d6f";
+    const ksRule = {
+      id: "rule-ks",
+      name: "StrictApp",
+      enabled: true,
+      match_mode: "executable_path",
+      pattern: "C:\\StrictApp.exe",
+      include_children: false,
+      kill_switch: true,
+      action: { type: "proxy", proxy_id: builtinId },
+      mihomo_target: "BadTarget",
+    };
+    const directRule = {
+      id: "rule-real-dir",
+      name: "RealDirectApp",
+      enabled: true,
+      match_mode: "executable_path",
+      pattern: "C:\\RealDirectApp.exe",
+      include_children: false,
+      kill_switch: false,
+      action: { type: "proxy", proxy_id: builtinId },
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          mihomo: {
+            enabled: true,
+            running: true,
+            config: { enabled: true, mode: "direct", mixed_port_enabled: false, mixed_port: 7890 },
+            direct_blocked_rules: [
+              { rule_id: "rule-ks", reason: "direct_mode", target: "BadTarget", detail: "" },
+            ],
+          },
+          config: { engine_enabled: true, proxies: [], rules: [ksRule, directRule] },
+          live_apps: [
+            {
+              id: "rule-ks",
+              rule_key: "rule-ks",
+              rule_name: "StrictApp",
+              app_name: "StrictApp",
+              exe_path: "C:\\StrictApp.exe",
+              kill_switch: true,
+              active_connections: 1,
+              upload_bytes: 0,
+              download_bytes: 0,
+              outbound: null,
+              outbound_kind: "block",
+            },
+            {
+              id: "rule-real-dir",
+              rule_key: "rule-real-dir",
+              rule_name: "RealDirectApp",
+              app_name: "RealDirectApp",
+              exe_path: "C:\\RealDirectApp.exe",
+              kill_switch: false,
+              active_connections: 1,
+              upload_bytes: 100,
+              download_bytes: 200,
+              outbound: null,
+              outbound_kind: "direct",
+            },
+          ],
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        isElevated: true,
+        protectState: "locked",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+
+    // StrictApp must render on block lane and appear only once (no duplicate ks:rule-ks row).
+    assert.equal((html.match(/class="lane-node-name"[^>]*>StrictApp</g) ?? []).length, 1);
+    assert.ok(/class="lane-node is-block[\s\S]*?>StrictApp</.test(html));
+    // RealDirectApp reports outbound_kind: "direct" -> direct lane.
+    assert.ok(/class="lane-node is-direct[\s\S]*?>RealDirectApp</.test(html));
+  });
+
+  it("RulesPage distinguishes persistent WFP block from dynamic process-name block", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(mod.RulesPage, {
+        status: makeStatus({
+          wfp_active: true,
+          config: {
+            engine_enabled: true,
+            proxies: [],
+            rules: [
+              {
+                id: "b-proc",
+                name: "ProcBlock",
+                enabled: true,
+                match_mode: "process_name",
+                pattern: "foo.exe",
+                include_children: false,
+                kill_switch: false,
+                action: { type: "block" },
+              },
+              {
+                id: "b-exe",
+                name: "ExeBlock",
+                enabled: true,
+                match_mode: "executable_path",
+                pattern: "C:\\bar.exe",
+                include_children: false,
+                kill_switch: false,
+                action: { type: "block" },
+              },
+            ],
+          },
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isElevated: true,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        mihomoProxiesSnap: null,
+        openNewRuleSignal: 0,
+        onConsumeOpenNewRule: () => {},
+        t,
+        onRefreshStatus: async () => {},
+        ruleCoordinator: {
+          isPending: () => false,
+          saveFormRule: async () => ({}),
+          updateRuleRealtime: async () => {},
+          deleteRule: async () => {},
+        },
+        pendingRuleOps: {},
+        onScrollTop: () => {},
+        onError: () => {},
+      }),
+    );
+
+    const procRow = html.match(/ProcBlock[\s\S]*?<\/tr>/)?.[0] ?? "";
+    const exeRow = html.match(/ExeBlock[\s\S]*?<\/tr>/)?.[0] ?? "";
+    assert.ok(procRow.includes("服务动态拦截"));
+    assert.ok(!procRow.includes("WFP 持久拦截"));
+    assert.ok(exeRow.includes("WFP 持久拦截"));
+  });
+
+  it("orderLanesForDisplay places active lanes ahead of idle held lanes before truncation", () => {
+    const lanes = [
+      { id: "idle-1", idle: true },
+      { id: "idle-2", idle: true },
+      { id: "idle-3", idle: true },
+      { id: "idle-4", idle: true },
+      { id: "idle-5", idle: true },
+      { id: "active-6", idle: false },
+    ];
+    const { visible, overflow } = mod.orderLanesForDisplay(lanes, 5);
+    assert.deepEqual(
+      visible.map((l) => l.id),
+      ["active-6", "idle-1", "idle-2", "idle-3"],
+    );
+    assert.equal(overflow, 2);
   });
 });

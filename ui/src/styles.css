@@ -12,6 +12,7 @@
   color-scheme: dark;
   --font-sans: "Twemoji Country Flags", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
   --font-mono: "Twemoji Country Flags", "Cascadia Mono", Consolas, "Segoe UI Variable Text", "Microsoft YaHei UI", monospace;
+  --titlebar-height: 38px;
   --control-height-md: 34px;
   --control-height-sm: 30px;
   --control-radius-md: 8px;
@@ -167,6 +168,7 @@ html[data-theme="light"][data-mica="on"] .workspace {
 }
 
 .app-layout[data-protect="locked"],
+.app-layout[data-protect="core_down"],
 .app-layout[data-protect="degraded"] {
   --state-color: var(--warn);
 }
@@ -260,7 +262,7 @@ textarea,
 }
 
 .titlebar {
-  height: 38px;
+  height: var(--titlebar-height);
   flex-shrink: 0;
   display: flex;
   align-items: stretch;
@@ -350,7 +352,7 @@ textarea,
 
 .titlebar-btn {
   width: 46px;
-  height: 38px;
+  height: var(--titlebar-height);
   padding: 0;
   border: none;
   background: transparent;
@@ -3434,7 +3436,10 @@ tbody tr:hover td {
 /* Process Picker Modal */
 .modal-backdrop {
   position: fixed;
-  inset: 0;
+  top: var(--titlebar-height);
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 1000;
   background: rgba(15, 23, 42, 0.52);
   backdrop-filter: blur(2px);
@@ -3446,7 +3451,7 @@ tbody tr:hover td {
 
 .modal-card {
   width: min(680px, 100%);
-  max-height: min(580px, calc(100vh - 48px));
+  max-height: min(580px, calc(100vh - var(--titlebar-height) - 48px));
   background: var(--card-bg);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -3466,7 +3471,7 @@ tbody tr:hover td {
 
 .modal-card.is-lg {
   width: min(720px, 100%);
-  max-height: min(640px, calc(100vh - 48px));
+  max-height: min(640px, calc(100vh - var(--titlebar-height) - 48px));
 }
 
 .modal-header-lead {
@@ -6658,7 +6663,8 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 .lane-map.is-paused .lane,
 .lane-map.is-offline .lane,
 .lane-map.is-starting .lane,
-.lane-map.is-locked .lane.is-proxy {
+.lane-map.is-locked .lane.is-proxy,
+.lane-map.is-core_down .lane.is-proxy {
   --lane-c: var(--muted);
 }
 
@@ -6905,7 +6911,8 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   background: var(--muted);
 }
 
-.lane-map.is-locked .lane-out.is-proxy {
+.lane-map.is-locked .lane-out.is-proxy,
+.lane-map.is-core_down .lane-out.is-proxy {
   opacity: 0.45;
 }
 

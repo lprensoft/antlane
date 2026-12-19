@@ -724,6 +724,8 @@ export interface ResolvedRuleTarget {
   source: ResolvedRuleSource;
 }
 
+export type LiveLaneOutboundKind = "proxy" | "direct" | "block" | "unknown";
+
 export interface LiveAppLane {
   id: string;
   rule_key: string;
@@ -736,6 +738,7 @@ export interface LiveAppLane {
   upload_bytes: number;
   download_bytes: number;
   outbound?: string | null;
+  outbound_kind?: LiveLaneOutboundKind | null;
 }
 
 export interface EngineStatus {

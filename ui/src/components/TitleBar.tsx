@@ -16,6 +16,7 @@ export interface TitleBarProps {
 const STATE_LABEL_KEY: Record<ProtectState, TranslationKey> = {
   ok: "titlebar.stateOk",
   locked: "titlebar.stateLocked",
+  core_down: "titlebar.stateCoreDown",
   degraded: "titlebar.stateDegraded",
   paused: "titlebar.statePaused",
   starting: "titlebar.stateStarting",
