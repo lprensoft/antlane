@@ -236,7 +236,6 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "presetConflict.bannerWithName",
     "presetConflict.bannerGeneric",
     "presetConflict.refreshBtn",
-    "dash.statusActivePill",
     "dash.statusPausedPill",
     "dash.statusDriverDegradedPill",
     "dash.statusOfflinePill",
@@ -565,8 +564,42 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       );
 
     assert.ok(normalHtml.includes("dash-hero is-ok"));
-    assert.ok(normalHtml.includes("代理已启用"));
+    assert.ok(normalHtml.includes("2 个应用正在路由"));
+    assert.ok(!normalHtml.includes("dash-hero-eyebrow"));
+    assert.ok(!normalHtml.includes("dash-hero-desc"));
     assert.ok(!normalHtml.includes("dash-status-pill"));
+
+    // Ok state with zero active apps shows base active title without eyebrow or subtitle
+    const idleOkHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({ active_apps: 0, live_apps: [] }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        protectState: "ok",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(idleOkHtml.includes("dash-hero is-ok"));
+    assert.ok(idleOkHtml.includes("代理已启用"));
+    assert.ok(!idleOkHtml.includes("dash-hero-eyebrow"));
+    assert.ok(!idleOkHtml.includes("dash-hero-desc"));
     assert.ok(!normalHtml.includes('class="banner'));
     assert.ok(normalHtml.includes("实时通道"));
     assert.ok(normalHtml.includes("lane-map is-ok"));
@@ -647,6 +680,9 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(metricValue(offlineHtml, "活动连接", "-"));
     assert.ok(metricValue(offlineHtml, "活动应用", "-"));
     assert.ok(offlineHtml.includes("dash-hero is-offline"));
+    assert.ok(!offlineHtml.includes("dash-hero-eyebrow"));
+    assert.ok(offlineHtml.includes("dash-hero-desc"));
+    assert.ok(offlineHtml.includes(t("dash.heroOfflineDesc")));
 
     // Stale Mihomo poll (active_connections: null) shows "-" for connections while keeping active_apps (2)
     const staleMixedHtml = renderToStaticMarkup(
@@ -756,6 +792,9 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
 
     // Paused state is carried by the hero itself; no duplicate banner.
     assert.ok(pausedHtml.includes("dash-hero is-paused"));
+    assert.ok(!pausedHtml.includes("dash-hero-eyebrow"));
+    assert.ok(pausedHtml.includes("dash-hero-desc"));
+    assert.ok(pausedHtml.includes(t("dash.heroPausedDesc")));
     assert.ok(!pausedHtml.includes('class="banner'));
     assert.ok(pausedHtml.includes("代理已暂停"));
     assert.ok(pausedHtml.includes("还没有启用的应用规则"));
@@ -763,6 +802,45 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     const heroMatch = /<section class="dash-hero[\s\S]*?<\/section>/.exec(pausedHtml);
     assert.ok(heroMatch);
     assert.ok(heroMatch[0].includes("btn is-primary is-sm"));
+
+    // Degraded state retains driver-unavailable description (including Mixed port suffix)
+    const degradedHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({ windivert_loaded: false }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        protectState: "degraded",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(degradedHtml.includes("dash-hero is-degraded"));
+    assert.ok(!degradedHtml.includes("dash-hero-eyebrow"));
+    assert.ok(degradedHtml.includes(t("dash.heroDriverDegradedTitle")));
+    assert.ok(degradedHtml.includes("dash-hero-desc"));
+    assert.ok(
+      degradedHtml.includes(
+        t("dash.heroDriverDegradedDesc", {
+          mixed: t("dash.heroMixedSuffix", { port: 7897 }),
+        }),
+      ),
+    );
 
     // Paused state suppresses stale status.live_apps so stopped engine never displays active lanes
     const pausedWithStaleLiveHtml = renderToStaticMarkup(
