@@ -1968,6 +1968,13 @@ impl AntlaneEngine {
         if changed {
             self.state.clear_caches();
             let _ = self.sync_wfp_state().await;
+            return self
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .cloned();
         }
 
         Some(mh)
@@ -26461,6 +26468,115 @@ rules:
             engine.wfp_error.read().unwrap().as_deref(),
             Some("wfp-sync-invoked-marker"),
             "ensure_run_ready recovery must trigger WFP sync on unhealthy -> healthy transition"
+        );
+
+        socks_srv.await.unwrap();
+        ctrl_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_run_ready_rejects_when_health_flips_unhealthy_during_wfp_sync() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-run-ready-wfp-flip-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(dir.join("config.json")));
+        engine.state.config.write().unwrap().engine_enabled = true;
+        engine.windivert_loaded.store(true, Ordering::SeqCst);
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        engine.state.health.write().unwrap().insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: false,
+                latency_ms: None,
+                last_checked_ms: 1,
+                last_error: Some("initial unhealthy".into()),
+            },
+        );
+
+        let (ctrl_port, ctrl_task) = spawn_mock_controller_version_server().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let socks_srv = tokio::spawn(async move {
+            // Conn 1 (CLI probe): reply SOCKS5 ok so CLI publishes healthy and hits WFP lock.
+            let (mut sock_a, _) = listener.accept().await.unwrap();
+            let mut req_a = [0u8; 4];
+            let _ = sock_a.read(&mut req_a).await;
+            let _ = sock_a.write_all(&[0x05, 0x00]).await;
+            let _ = sock_a.flush().await;
+            drop(sock_a);
+
+            // Conn 2 (background probe during WFP wait): close immediately (unhealthy).
+            let (mut sock_b, _) = listener.accept().await.unwrap();
+            let mut req_b = [0u8; 4];
+            let _ = sock_b.read(&mut req_b).await;
+            drop(sock_b);
+            drop(listener);
+        });
+
+        engine
+            .mihomo
+            .set_published_health_probe_endpoints_for_test(8484, ctrl_port, "secret", socks_port);
+
+        // Hold WFP lock before CLI starts so CLI blocks inside sync_wfp_state().
+        let wfp_lock = engine.wfp.lock().await;
+        let engine_cli = Arc::clone(&engine);
+        let cli_task = tokio::spawn(async move { engine_cli.ensure_run_ready().await });
+
+        // Wait until CLI has published healthy=true and proceeded to wait on WFP lock.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let is_healthy = engine
+                    .state
+                    .health
+                    .read()
+                    .unwrap()
+                    .get(&BUILTIN_MIHOMO_PROXY_ID)
+                    .is_some_and(|h| h.healthy);
+                if is_healthy {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("CLI probe should publish healthy before waiting on WFP lock");
+
+        // While CLI waits on WFP lock, a newer background probe fails and publishes unhealthy.
+        engine.mihomo.invalidate_socks_health_probe_cache();
+        let bg_outcome = engine.mihomo.probe_health_outcome().await;
+        assert!(!bg_outcome.status.healthy);
+        let bg_token = bg_outcome
+            .publish_token
+            .expect("background failure should be publishable");
+        {
+            let mut guard = engine.state.health.write().unwrap();
+            assert!(engine.mihomo.try_claim_health_publish(bg_token));
+            guard.insert(BUILTIN_MIHOMO_PROXY_ID, bg_outcome.status);
+        }
+
+        // Release WFP lock; CLI must re-read latest state.health (false) and reject startup.
+        drop(wfp_lock);
+        let res = cli_task.await.unwrap();
+        assert!(
+            res.is_err(),
+            "ensure_run_ready must reject when health flipped unhealthy during WFP sync: {res:?}"
+        );
+        assert_eq!(
+            engine
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy),
+            Some(false)
         );
 
         socks_srv.await.unwrap();
