@@ -3007,10 +3007,15 @@ tbody tr:hover td {
   transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
-.rule-icon-btn:hover {
+.rule-icon-btn:hover:not(:disabled) {
   background: var(--icon-badge-bg);
   border-color: var(--border);
   color: var(--text);
+}
+
+.rule-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 .rule-icon-btn:focus-visible {
@@ -3022,8 +3027,8 @@ tbody tr:hover td {
   color: var(--muted);
 }
 
-.rule-icon-btn.is-danger:hover,
-.rule-icon-btn.is-danger:focus-visible {
+.rule-icon-btn.is-danger:hover:not(:disabled),
+.rule-icon-btn.is-danger:focus-visible:not(:disabled) {
   background: var(--danger-soft);
   border-color: var(--danger-border);
   color: var(--danger);
@@ -3142,7 +3147,7 @@ tbody tr:hover td {
 }
 
 .seg-control.is-surface {
-  background: var(--card-bg);
+  background: var(--icon-badge-bg);
 }
 
 .seg-control.is-surface .seg-btn {
@@ -6972,7 +6977,8 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 @media (prefers-reduced-motion: reduce) {
   .lane-ants,
   .lane-hub-core,
-  .status-dot.is-live {
+  .status-dot.is-live,
+  .conn-recording-toggle.is-recording .conn-recording-dot {
     animation: none !important;
   }
 }

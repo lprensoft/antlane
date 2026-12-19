@@ -63,6 +63,8 @@ before(async () => {
         export { DashboardPage } from "./src/pages/DashboardPage.tsx";
         export { PresetsPage } from "./src/pages/PresetsPage.tsx";
         export { AutomationPage } from "./src/pages/AutomationPage.tsx";
+        export { RulesPage } from "./src/pages/RulesPage.tsx";
+        export { TrafficStatsPage } from "./src/pages/TrafficStatsPage.tsx";
         export { DEFAULT_PRESET_ID } from "./src/types.ts";
       `,
       resolveDir: uiRoot,
@@ -246,6 +248,8 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "rules.headerSummary",
     "rules.headerSummaryNoPid",
     "rules.otherChannelsSection",
+    "rules.directBypassAdminOnlyBadge",
+    "rules.directBypassAdminOnlyTip",
     "conn.diagSummary",
     "conn.userDiagSummary",
     "presets.title",
@@ -266,6 +270,7 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "automation.fallbackKeep",
     "automation.fallbackDefault",
     "traffic.defaultPolicyLabel",
+    "traffic.appsAdminOnlyTip",
   ];
 
   it("provides non-empty translations for all new keys in zh-CN, zh-TW, en, ru", () => {
@@ -1152,5 +1157,71 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
 
     const refreshBtn = allButtons.find((b) => b.includes("刷新"));
     assert.ok(refreshBtn && !refreshBtn.includes("disabled"), `expected enabled refresh button: ${refreshBtn}`);
+  });
+
+  it("RulesPage and TrafficStatsPage keep restricted features visible read-only in standard-user mode", () => {
+    const rulesHtml = renderToStaticMarkup(
+      React.createElement(mod.RulesPage, {
+        status: makeStatus({
+          user_scoped: true,
+          enabled_rules_count: 2,
+          rules_count: 3,
+          active_tracked_pids: 12,
+        }),
+        serviceOffline: false,
+        adminUnavailable: true,
+        isElevated: false,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        mihomoProxiesSnap: null,
+        openNewRuleSignal: 0,
+        onConsumeOpenNewRule: () => {},
+        t,
+        onRefreshStatus: async () => {},
+        ruleCoordinator: {
+          isPending: () => false,
+          saveFormRule: async () => ({}),
+          updateRuleRealtime: async () => {},
+          deleteRule: async () => {},
+        },
+        pendingRuleOps: {},
+        onScrollTop: () => {},
+        onError: () => {},
+      }),
+    );
+
+    assert.ok(rulesHtml.includes("直连旁路策略"));
+    assert.ok(rulesHtml.includes("仅管理员可查看"));
+    assert.ok(!rulesHtml.includes("内网目标:"));
+    assert.ok(!rulesHtml.includes("严格模式"));
+    assert.ok(!rulesHtml.includes("direct-bypass-panel"));
+    const expandBtn =
+      rulesHtml.match(/<button[^>]*>[\s\S]*?展开配置[\s\S]*?<\/button>/)?.[0] ?? "";
+    assert.ok(expandBtn.includes("disabled"), `expected disabled expand button: ${expandBtn}`);
+
+    const trafficHtml = renderToStaticMarkup(
+      React.createElement(mod.TrafficStatsPage, {
+        status: makeStatus({ user_scoped: true }),
+        serviceOffline: false,
+        serviceActuallyOffline: false,
+        isElevated: false,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        range: "today",
+        onRangeChange: () => {},
+        activeTab: "rules",
+        onTabChange: () => {},
+        locale: "zh-CN",
+        t,
+        onError: () => {},
+      }),
+    );
+
+    assert.ok(trafficHtml.includes(">规则<"));
+    assert.ok(trafficHtml.includes(">代理<"));
+    const appsBtn =
+      trafficHtml.match(/<button[^>]*>应用<\/button>/)?.[0] ?? "";
+    assert.ok(appsBtn.includes("disabled"), `expected disabled Apps tab button: ${appsBtn}`);
+    assert.ok(appsBtn.includes("按应用统计仅在管理员模式下可用"));
   });
 });

@@ -1403,6 +1403,11 @@ export function RulesPage({
         enabled: enabledRulesCount,
       });
 
+  const directBypassRestricted =
+    isElevated === false || Boolean(status?.user_scoped);
+  const showDirectBypassPanel =
+    directBypassExpanded && !directBypassRestricted;
+
   return (
     <>
       <PageHeader
@@ -2589,53 +2594,67 @@ export function RulesPage({
           )}
         </div>
 
-        {isElevated !== false && !status?.user_scoped && (
-          <div ref={directBypassGroupRef} className="direct-bypass-anchor rules-other-item">
-            <SettingRow
-              highlighted={directBypassHighlight}
-              icon={<RouteIcon />}
-              iconTone={
-                savedLanTargetsCount > 0 || savedAllowDuringKs
+        <div ref={directBypassGroupRef} className="direct-bypass-anchor rules-other-item">
+          <SettingRow
+            highlighted={directBypassHighlight}
+            icon={<RouteIcon />}
+            iconTone={
+              directBypassRestricted
+                ? "neutral"
+                : savedLanTargetsCount > 0 || savedAllowDuringKs
                   ? "info"
                   : "neutral"
-              }
-              title={
-                <span className="rules-other-row-title">
-                  <span>{t("rules.directBypassGroupTitle")}</span>
-                  <Badge tone={savedLanTargetsCount > 0 ? "info" : "neutral"}>
-                    {t("rules.directBypassLanCountBadge", {
-                      count: savedLanTargetsCount,
-                    })}
+            }
+            title={
+              <span className="rules-other-row-title">
+                <span>{t("rules.directBypassGroupTitle")}</span>
+                {directBypassRestricted ? (
+                  <Badge tone="neutral">
+                    {t("rules.directBypassAdminOnlyBadge")}
                   </Badge>
-                  <Badge tone={savedAllowDuringKs ? "warn" : "accent"}>
-                    {savedAllowDuringKs
-                      ? t("rules.directBypassModePracticalBadge")
-                      : t("rules.directBypassModeStrictBadge")}
-                  </Badge>
+                ) : (
+                  <>
+                    <Badge tone={savedLanTargetsCount > 0 ? "info" : "neutral"}>
+                      {t("rules.directBypassLanCountBadge", {
+                        count: savedLanTargetsCount,
+                      })}
+                    </Badge>
+                    <Badge tone={savedAllowDuringKs ? "warn" : "accent"}>
+                      {savedAllowDuringKs
+                        ? t("rules.directBypassModePracticalBadge")
+                        : t("rules.directBypassModeStrictBadge")}
+                    </Badge>
+                  </>
+                )}
+              </span>
+            }
+            description={t("rules.directBypassSummaryDesc")}
+            control={
+              <Button
+                size="sm"
+                disabled={adminUnavailable || directBypassRestricted}
+                title={
+                  directBypassRestricted
+                    ? t("rules.directBypassAdminOnlyTip")
+                    : undefined
+                }
+                onClick={() => setDirectBypassExpanded((v) => !v)}
+              >
+                <span>
+                  {showDirectBypassPanel
+                    ? t("rules.directBypassCollapseBtn")
+                    : t("rules.directBypassExpandBtn")}
                 </span>
-              }
-              description={t("rules.directBypassSummaryDesc")}
-              control={
-                <Button
-                  size="sm"
-                  disabled={adminUnavailable}
-                  onClick={() => setDirectBypassExpanded((v) => !v)}
-                >
-                  <span>
-                    {directBypassExpanded
-                      ? t("rules.directBypassCollapseBtn")
-                      : t("rules.directBypassExpandBtn")}
-                  </span>
-                  <ChevronDownIcon
-                    width={14}
-                    height={14}
-                    className={`direct-bypass-chevron ${directBypassExpanded ? "is-open" : ""}`}
-                  />
-                </Button>
-              }
-            />
+                <ChevronDownIcon
+                  width={14}
+                  height={14}
+                  className={`direct-bypass-chevron ${showDirectBypassPanel ? "is-open" : ""}`}
+                />
+              </Button>
+            }
+          />
 
-            {directBypassExpanded && (
+          {showDirectBypassPanel && (
               <div className="direct-bypass-panel">
                 <div className="direct-bypass-field">
                   <div className="direct-bypass-field-head">
@@ -2807,8 +2826,7 @@ export function RulesPage({
                 </div>
               </div>
             )}
-          </div>
-        )}
+        </div>
       </div>
 
       <Modal
