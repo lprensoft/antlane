@@ -8,11 +8,12 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
     FwpmFilterDeleteById0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
@@ -30,6 +31,10 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED, FWP_FILTER_ENUM_OVERLAPPING, FWP_MATCH_EQUAL,
     FWP_MATCH_FLAGS_NONE_SET, FWP_MATCH_RANGE, FWP_RANGE0, FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT32,
     FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
+};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
+    HKEY_USERS, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
@@ -2419,25 +2424,496 @@ pub fn is_unsafe_scan_dir(dir: &Path) -> bool {
 }
 
 /// Returns `true` for shared CLI shim / package-manager bin directories where unrelated
-/// executables live side-by-side (e.g., `%USERPROFILE%\.local\bin`, `.cargo\bin`, `npm`,
-/// `scoop\shims`). Used to skip sibling WFP Kill Switch scans without blocking explicit
-/// rules targeting a single executable inside those folders.
+/// executables live side-by-side (e.g., `%USERPROFILE%\.local\bin`, `.cargo\bin`,
+/// `%LOCALAPPDATA%\Volta\bin`, `npm`, `scoop\shims`). Used to skip sibling WFP Kill Switch
+/// scans without blocking explicit rules targeting a single executable inside those folders.
 pub fn is_shared_cli_bin_dir(dir: &Path) -> bool {
-    if is_shared_cli_bin_dir_lexical(dir) {
+    if is_shared_cli_bin_dir_single(dir) {
         return true;
     }
     if let Ok(canon) = std::fs::canonicalize(dir) {
-        if is_shared_cli_bin_dir_lexical(&canon) {
+        if is_shared_cli_bin_dir_single(&canon) {
             return true;
         }
     }
     false
 }
 
+fn is_shared_cli_bin_dir_single(dir: &Path) -> bool {
+    let trimmed = normalize_win_path(dir);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_shared_cli_bin_dir_lexical(dir) {
+        return true;
+    }
+    if get_registry_shared_cli_bin_dirs().contains(&trimmed) {
+        return true;
+    }
+    has_shared_cli_bin_fs_markers(dir)
+}
+
 /// Returns `true` when scanning siblings of an `ExecutablePath` rule would risk locking
 /// unrelated system, shared-folder, or shared CLI bin executables into persistent WFP rules.
 pub fn is_unsafe_sibling_scan_dir(dir: &Path) -> bool {
     is_unsafe_scan_dir(dir) || is_shared_cli_bin_dir(dir)
+}
+
+const SHARED_CLI_ENV_SUB_CHECKS: &[(&str, &[&str])] = &[
+    (
+        "USERPROFILE",
+        &[
+            r".local\bin",
+            r".cargo\bin",
+            r".bun\bin",
+            r".deno\bin",
+            r".volta\bin",
+            r".dotnet\tools",
+            r".pyenv\pyenv-win\shims",
+            r".local\share\mise\shims",
+            r"go\bin",
+            r"scoop\shims",
+        ],
+    ),
+    ("APPDATA", &["npm"]),
+    (
+        "LOCALAPPDATA",
+        &[
+            "pnpm",
+            r"yarn\bin",
+            r"volta\bin",
+            r"mise\shims",
+            r"microsoft\winget\links",
+            r"microsoft\windowsapps",
+        ],
+    ),
+    ("ProgramData", &[r"chocolatey\bin", r"scoop\shims"]),
+    ("CARGO_HOME", &["bin"]),
+    ("SCOOP", &["shims"]),
+    ("SCOOP_GLOBAL", &["shims"]),
+    ("GOPATH", &["bin"]),
+    ("BUN_INSTALL", &["bin"]),
+    ("DENO_INSTALL", &["bin"]),
+    ("VOLTA_HOME", &["bin"]),
+    ("ChocolateyInstall", &["bin"]),
+];
+
+const SHARED_CLI_ENV_EXACT_VARS: &[&str] = &["NPM_CONFIG_PREFIX", "PNPM_HOME"];
+
+const SHARED_CLI_REGISTRY_QUERY_VARS: &[&str] = &[
+    "CARGO_HOME",
+    "SCOOP",
+    "SCOOP_GLOBAL",
+    "GOPATH",
+    "BUN_INSTALL",
+    "DENO_INSTALL",
+    "VOLTA_HOME",
+    "ChocolateyInstall",
+    "NPM_CONFIG_PREFIX",
+    "PNPM_HOME",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "ProgramData",
+    "SystemDrive",
+];
+
+fn expand_windows_env_tokens(raw: &str, lookup: &HashMap<String, String>) -> String {
+    let mut current = raw.to_string();
+    for _ in 0..4 {
+        let mut out = String::with_capacity(current.len());
+        let mut rest = current.as_str();
+        let mut changed = false;
+        while let Some(start) = rest.find('%') {
+            out.push_str(&rest[..start]);
+            let after_start = &rest[start + 1..];
+            if let Some(end) = after_start.find('%') {
+                let token = &after_start[..end];
+                if !token.is_empty() {
+                    if let Some(val) = lookup.get(&token.to_ascii_lowercase()) {
+                        out.push_str(val);
+                        changed = true;
+                        rest = &after_start[end + 1..];
+                        continue;
+                    }
+                }
+                out.push('%');
+                out.push_str(token);
+                out.push('%');
+                rest = &after_start[end + 1..];
+            } else {
+                out.push('%');
+                out.push_str(after_start);
+                rest = "";
+                break;
+            }
+        }
+        out.push_str(rest);
+        current = out;
+        if !changed {
+            break;
+        }
+    }
+    current
+}
+
+fn collect_shared_cli_bin_dirs_from_env_entries<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a str)>,
+    profile_dir: Option<&str>,
+) -> HashSet<String> {
+    let mut raw_map: HashMap<String, String> = HashMap::new();
+    let mut lookup: HashMap<String, String> = HashMap::new();
+
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        let s = pd.to_string_lossy().into_owned();
+        if !s.trim().is_empty() {
+            lookup.insert("programdata".to_string(), s);
+        }
+    } else {
+        lookup.insert("programdata".to_string(), r"C:\ProgramData".to_string());
+    }
+
+    if let Some(sd) = std::env::var_os("SystemDrive") {
+        let s = sd.to_string_lossy().into_owned();
+        if !s.trim().is_empty() {
+            lookup.insert("systemdrive".to_string(), s);
+        }
+    } else if let Some(prof) = profile_dir {
+        let b = prof.trim().as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            lookup.insert("systemdrive".to_string(), prof.trim()[..2].to_string());
+        } else {
+            lookup.insert("systemdrive".to_string(), "C:".to_string());
+        }
+    } else {
+        lookup.insert("systemdrive".to_string(), "C:".to_string());
+    }
+
+    if let Some(prof) = profile_dir {
+        let prof_trimmed = prof.trim();
+        if !prof_trimmed.is_empty() {
+            let prof_path = Path::new(prof_trimmed);
+            lookup.insert("userprofile".to_string(), prof_trimmed.to_string());
+            raw_map
+                .entry("userprofile".to_string())
+                .or_insert_with(|| prof_trimmed.to_string());
+            lookup.insert(
+                "localappdata".to_string(),
+                prof_path
+                    .join("AppData")
+                    .join("Local")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            raw_map
+                .entry("localappdata".to_string())
+                .or_insert_with(|| {
+                    prof_path
+                        .join("AppData")
+                        .join("Local")
+                        .to_string_lossy()
+                        .into_owned()
+                });
+            lookup.insert(
+                "appdata".to_string(),
+                prof_path
+                    .join("AppData")
+                    .join("Roaming")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            raw_map
+                .entry("appdata".to_string())
+                .or_insert_with(|| {
+                    prof_path
+                        .join("AppData")
+                        .join("Roaming")
+                        .to_string_lossy()
+                        .into_owned()
+                });
+        }
+    }
+
+    for (k, v) in entries {
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        raw_map.insert(key.clone(), val.to_string());
+        lookup.insert(key, val.to_string());
+    }
+
+    let mut dirs = HashSet::new();
+    for (var, rels) in SHARED_CLI_ENV_SUB_CHECKS {
+        let Some(raw_val) = raw_map.get(&var.to_ascii_lowercase()) else {
+            continue;
+        };
+        let expanded = expand_windows_env_tokens(raw_val, &lookup);
+        if expanded.contains('%') {
+            continue;
+        }
+        let base = Path::new(expanded.trim());
+        if normalize_win_path(base).is_empty() {
+            continue;
+        }
+        for rel in *rels {
+            let norm = normalize_win_path(&base.join(rel));
+            if !norm.is_empty() {
+                dirs.insert(norm);
+            }
+        }
+    }
+
+    for var in SHARED_CLI_ENV_EXACT_VARS {
+        let Some(raw_val) = raw_map.get(&var.to_ascii_lowercase()) else {
+            continue;
+        };
+        let expanded = expand_windows_env_tokens(raw_val, &lookup);
+        if expanded.contains('%') {
+            continue;
+        }
+        let norm = normalize_win_path(Path::new(expanded.trim()));
+        if !norm.is_empty() {
+            dirs.insert(norm);
+        }
+    }
+
+    dirs
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn read_reg_env_string(hkey: HKEY, name: &str) -> Option<String> {
+    let name_w = wide_literal(name);
+    let mut reg_type: REG_VALUE_TYPE = 0;
+    let mut data_len: u32 = 0;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut data_len,
+        )
+    };
+    if rc != ERROR_SUCCESS || data_len == 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+        return None;
+    }
+    let u16_len = (data_len as usize).div_ceil(2);
+    let mut buf = vec![0u16; u16_len];
+    let mut actual_len = (buf.len() * 2) as u32;
+    let rc2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut actual_len,
+        )
+    };
+    if rc2 != ERROR_SUCCESS || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+        return None;
+    }
+    let used_u16 = (actual_len as usize / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..used_u16])
+        .trim_end_matches('\0')
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn read_reg_env_entries_from_key(hkey: HKEY) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for &var in SHARED_CLI_REGISTRY_QUERY_VARS {
+        if let Some(val) = read_reg_env_string(hkey, var) {
+            out.push((var.to_string(), val));
+        }
+    }
+    out
+}
+
+fn collect_registry_shared_cli_bin_dirs() -> HashSet<String> {
+    let mut dirs = HashSet::new();
+
+    // 1. Machine-wide environment variables
+    let machine_env_path = wide_literal(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
+    let mut machine_hkey: HKEY = std::ptr::null_mut();
+    let machine_entries = if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            machine_env_path.as_ptr(),
+            0,
+            KEY_READ,
+            &mut machine_hkey,
+        )
+    } == ERROR_SUCCESS
+        && !machine_hkey.is_null()
+    {
+        let _guard = RegKeyGuard(machine_hkey);
+        let entries = read_reg_env_entries_from_key(machine_hkey);
+        let refs = entries.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        dirs.extend(collect_shared_cli_bin_dirs_from_env_entries(refs, None));
+        entries
+    } else {
+        Vec::new()
+    };
+
+    // 2. Loaded interactive user hives under HKEY_USERS (crucial when service runs as LocalSystem)
+    let mut idx = 0u32;
+    loop {
+        let mut sub_buf = [0u16; 256];
+        let mut sub_len = sub_buf.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(
+                HKEY_USERS,
+                idx,
+                sub_buf.as_mut_ptr(),
+                &mut sub_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc == ERROR_NO_MORE_ITEMS || idx >= 256 {
+            break;
+        }
+        idx += 1;
+        if rc != ERROR_SUCCESS || sub_len == 0 {
+            continue;
+        }
+        let sid = String::from_utf16_lossy(&sub_buf[..sub_len as usize]);
+        if !sid.starts_with("S-1-5-21-") || sid.ends_with("_Classes") {
+            continue;
+        }
+
+        let profile_key_path = wide_literal(&format!(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}"
+        ));
+        let mut profile_hkey: HKEY = std::ptr::null_mut();
+        let profile_dir = if unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                profile_key_path.as_ptr(),
+                0,
+                KEY_READ,
+                &mut profile_hkey,
+            )
+        } == ERROR_SUCCESS
+            && !profile_hkey.is_null()
+        {
+            let _guard = RegKeyGuard(profile_hkey);
+            read_reg_env_string(profile_hkey, "ProfileImagePath")
+        } else {
+            None
+        };
+
+        let user_env_path = wide_literal(&format!(r"{sid}\Environment"));
+        let mut user_hkey: HKEY = std::ptr::null_mut();
+        let user_entries = if unsafe {
+            RegOpenKeyExW(
+                HKEY_USERS,
+                user_env_path.as_ptr(),
+                0,
+                KEY_READ,
+                &mut user_hkey,
+            )
+        } == ERROR_SUCCESS
+            && !user_hkey.is_null()
+        {
+            let _guard = RegKeyGuard(user_hkey);
+            read_reg_env_entries_from_key(user_hkey)
+        } else {
+            Vec::new()
+        };
+
+        if profile_dir.is_some() || !user_entries.is_empty() {
+            let merged = machine_entries.iter().chain(user_entries.iter());
+            dirs.extend(collect_shared_cli_bin_dirs_from_env_entries(
+                merged.map(|(k, v)| (k.as_str(), v.as_str())),
+                profile_dir.as_deref(),
+            ));
+        }
+    }
+
+    dirs
+}
+
+fn get_registry_shared_cli_bin_dirs() -> HashSet<String> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, HashSet<String>)>>> = OnceLock::new();
+    const CACHE_TTL: Duration = Duration::from_secs(30);
+
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let now = Instant::now();
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if now.saturating_duration_since(ts) < CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let fresh = collect_registry_shared_cli_bin_dirs();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((now, fresh.clone()));
+    }
+    fresh
+}
+
+/// Lightweight O(1) marker-file checks for custom-drive shared CLI bin directories
+/// when neither path heuristics nor registry environment variables match.
+fn has_shared_cli_bin_fs_markers(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if dir.join("volta-shim.exe").is_file() || dir.join("npm.cmd").is_file() {
+        return true;
+    }
+    if dir.join("pnpm.cmd").is_file() && dir.join("global").is_dir() {
+        return true;
+    }
+    let dir_name_lower = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match dir_name_lower.as_deref() {
+        Some("bin") => {
+            if dir.join("choco.exe").is_file() {
+                return true;
+            }
+            if let Some(parent) = dir.parent() {
+                if parent.join(".crates2.json").is_file() || parent.join(".crates.toml").is_file() {
+                    return true;
+                }
+            }
+        }
+        Some("shims") => {
+            if dir.join("scoop.ps1").is_file()
+                || dir.join("scoop.cmd").is_file()
+                || dir.join("scoop.shim").is_file()
+            {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    false
 }
 
 fn is_shared_cli_bin_dir_lexical(dir: &Path) -> bool {
@@ -2458,11 +2934,16 @@ fn is_shared_cli_bin_dir_lexical(dir: &Path) -> bool {
                         | ".bun\\bin"
                         | ".deno\\bin"
                         | ".volta\\bin"
+                        | ".dotnet\\tools"
+                        | ".pyenv\\pyenv-win\\shims"
+                        | ".local\\share\\mise\\shims"
                         | "go\\bin"
                         | "scoop\\shims"
                         | "appdata\\roaming\\npm"
                         | "appdata\\local\\pnpm"
                         | "appdata\\local\\yarn\\bin"
+                        | "appdata\\local\\volta\\bin"
+                        | "appdata\\local\\mise\\shims"
                         | "appdata\\local\\microsoft\\winget\\links"
                         | "appdata\\local\\microsoft\\windowsapps"
                 ) {
@@ -2478,41 +2959,7 @@ fn is_shared_cli_bin_dir_lexical(dir: &Path) -> bool {
         }
     }
 
-    let env_sub_checks: &[(&str, &[&str])] = &[
-        (
-            "USERPROFILE",
-            &[
-                r".local\bin",
-                r".cargo\bin",
-                r".bun\bin",
-                r".deno\bin",
-                r".volta\bin",
-                r"go\bin",
-                r"scoop\shims",
-            ],
-        ),
-        ("APPDATA", &["npm"]),
-        (
-            "LOCALAPPDATA",
-            &[
-                "pnpm",
-                r"yarn\bin",
-                r"microsoft\winget\links",
-                r"microsoft\windowsapps",
-            ],
-        ),
-        ("ProgramData", &[r"chocolatey\bin", r"scoop\shims"]),
-        ("CARGO_HOME", &["bin"]),
-        ("SCOOP", &["shims"]),
-        ("SCOOP_GLOBAL", &["shims"]),
-        ("GOPATH", &["bin"]),
-        ("BUN_INSTALL", &["bin"]),
-        ("DENO_INSTALL", &["bin"]),
-        ("VOLTA_HOME", &["bin"]),
-        ("ChocolateyInstall", &["bin"]),
-    ];
-
-    for (var, rels) in env_sub_checks {
+    for (var, rels) in SHARED_CLI_ENV_SUB_CHECKS {
         if let Some(val) = std::env::var_os(var) {
             let base = Path::new(&val);
             if normalize_win_path(base).is_empty() {
@@ -2526,7 +2973,7 @@ fn is_shared_cli_bin_dir_lexical(dir: &Path) -> bool {
         }
     }
 
-    for var in ["NPM_CONFIG_PREFIX", "PNPM_HOME"] {
+    for var in SHARED_CLI_ENV_EXACT_VARS {
         if let Some(val) = std::env::var_os(var) {
             let norm = normalize_win_path(Path::new(&val));
             if !norm.is_empty() && trimmed == norm {
@@ -4109,11 +4556,16 @@ mod tests {
             r"C:\Users\alice\.bun\bin",
             r"C:\Users\alice\.deno\bin",
             r"C:\Users\alice\.volta\bin",
+            r"C:\Users\alice\.dotnet\tools",
+            r"C:\Users\alice\.pyenv\pyenv-win\shims",
+            r"C:\Users\alice\.local\share\mise\shims",
             r"C:\Users\alice\go\bin",
             r"C:\Users\alice\scoop\shims",
             r"C:\Users\alice\AppData\Roaming\npm",
             r"C:\Users\alice\AppData\Local\pnpm",
             r"C:\Users\alice\AppData\Local\yarn\bin",
+            r"C:\Users\alice\AppData\Local\Volta\bin",
+            r"C:\Users\alice\AppData\Local\mise\shims",
             r"C:\Users\alice\AppData\Local\Microsoft\WinGet\Links",
             r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps",
             r"C:\ProgramData\chocolatey\bin",
@@ -4210,6 +4662,161 @@ mod tests {
         assert!(out_app.contains(&target_exe));
         assert!(out_app.contains(&sibling_exe));
         assert!(unreadable_app.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_shared_cli_bin_dirs_from_env_entries_expands_user_profile_and_custom_roots() {
+        let entries = [
+            ("CARGO_HOME", r"D:\CustomCargo"),
+            ("SCOOP", r"E:\MyScoop"),
+            ("PNPM_HOME", r"D:\pnpm"),
+            ("VOLTA_HOME", r"%LOCALAPPDATA%\Volta"),
+            ("NPM_CONFIG_PREFIX", r"%USERPROFILE%\custom-npm"),
+        ];
+        let dirs = collect_shared_cli_bin_dirs_from_env_entries(
+            entries.iter().copied(),
+            Some(r"C:\Users\alice"),
+        );
+
+        for expected in [
+            r"d:\customcargo\bin",
+            r"e:\myscoop\shims",
+            r"d:\pnpm",
+            r"c:\users\alice\appdata\local\volta\bin",
+            r"c:\users\alice\custom-npm",
+            r"c:\users\alice\.local\bin",
+            r"c:\users\alice\.dotnet\tools",
+            r"c:\users\alice\appdata\local\mise\shims",
+            r"c:\users\alice\.pyenv\pyenv-win\shims",
+        ] {
+            assert!(
+                dirs.contains(expected),
+                "expected {expected} in expanded shared CLI dirs: {dirs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_kill_switch_targets_integration_covers_shared_cli_npm_and_node_modules_boundaries() {
+        let root = std::env::temp_dir().join(format!(
+            "antlane_wfp_cli_integration_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 1. Shared CLI bin dir (custom Cargo home marker): sibling scan must be skipped.
+        let cargo_home = root.join("custom-cargo");
+        let cargo_bin = cargo_home.join("bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        std::fs::write(cargo_home.join(".crates2.json"), b"{}").unwrap();
+        let claude_exe = cargo_bin.join("claude.exe");
+        let uv_exe = cargo_bin.join("uv.exe");
+        std::fs::write(&claude_exe, b"").unwrap();
+        std::fs::write(&uv_exe, b"").unwrap();
+
+        let make_rule = |mode: MatchMode, pattern: PathBuf| AppRule {
+            id: Uuid::new_v4(),
+            name: "test".into(),
+            enabled: true,
+            match_mode: mode,
+            pattern: pattern.to_string_lossy().into_owned(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+
+        let mut cfg_cargo = AppConfig::default();
+        cfg_cargo.scan_app_dir_for_kill_switch = true;
+        cfg_cargo.rules.push(make_rule(MatchMode::ExecutablePath, claude_exe.clone()));
+        let got_cargo: HashSet<String> = collect_kill_switch_targets(&cfg_cargo)
+            .executables
+            .iter()
+            .map(|p| normalize_win_path(p))
+            .collect();
+        assert!(got_cargo.contains(&normalize_win_path(&claude_exe)));
+        assert!(!got_cargo.contains(&normalize_win_path(&uv_exe)));
+
+        // 2. Dedicated app dir: sibling exe is scanned, node_modules subdir is skipped.
+        let app_dir = root.join("dedicated-app");
+        let app_nm = app_dir.join("node_modules");
+        std::fs::create_dir_all(&app_nm).unwrap();
+        let app_exe = app_dir.join("app.exe");
+        let helper_exe = app_dir.join("helper.exe");
+        let app_nm_exe = app_nm.join("ignored.exe");
+        std::fs::write(&app_exe, b"").unwrap();
+        std::fs::write(&helper_exe, b"").unwrap();
+        std::fs::write(&app_nm_exe, b"").unwrap();
+
+        let mut cfg_app = AppConfig::default();
+        cfg_app.scan_app_dir_for_kill_switch = true;
+        cfg_app.rules.push(make_rule(MatchMode::ExecutablePath, app_exe.clone()));
+        let got_app: HashSet<String> = collect_kill_switch_targets(&cfg_app)
+            .executables
+            .iter()
+            .map(|p| normalize_win_path(p))
+            .collect();
+        assert!(got_app.contains(&normalize_win_path(&app_exe)));
+        assert!(got_app.contains(&normalize_win_path(&helper_exe)));
+        assert!(!got_app.contains(&normalize_win_path(&app_nm_exe)));
+
+        // 3. Explicit ExecutablePath inside node_modules: target & its own siblings are scanned,
+        //    nested node_modules is skipped.
+        let npm_root = root.join("npm-root");
+        let codex_dir = npm_root
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("vendor")
+            .join("codex");
+        let codex_nested_nm = codex_dir.join("node_modules");
+        std::fs::create_dir_all(&codex_nested_nm).unwrap();
+        let codex_exe = codex_dir.join("codex.exe");
+        let rg_exe = codex_dir.join("rg.exe");
+        let nested_exe = codex_nested_nm.join("nested.exe");
+        std::fs::write(&codex_exe, b"").unwrap();
+        std::fs::write(&rg_exe, b"").unwrap();
+        std::fs::write(&nested_exe, b"").unwrap();
+
+        let mut cfg_codex = AppConfig::default();
+        cfg_codex.scan_app_dir_for_kill_switch = true;
+        cfg_codex.rules.push(make_rule(MatchMode::ExecutablePath, codex_exe.clone()));
+        let got_codex: HashSet<String> = collect_kill_switch_targets(&cfg_codex)
+            .executables
+            .iter()
+            .map(|p| normalize_win_path(p))
+            .collect();
+        assert!(got_codex.contains(&normalize_win_path(&codex_exe)));
+        assert!(got_codex.contains(&normalize_win_path(&rg_exe)));
+        assert!(!got_codex.contains(&normalize_win_path(&nested_exe)));
+
+        // 4. Explicit DirectoryPrefix on npm-style root: top-level exe is scanned, node_modules is skipped.
+        std::fs::write(npm_root.join("npm.cmd"), b"").unwrap();
+        let top_exe = npm_root.join("top.exe");
+        let deep_exe = npm_root.join("node_modules").join("deep.exe");
+        std::fs::write(&top_exe, b"").unwrap();
+        std::fs::write(&deep_exe, b"").unwrap();
+
+        let mut cfg_npm_dir = AppConfig::default();
+        cfg_npm_dir.scan_app_dir_for_kill_switch = true;
+        cfg_npm_dir
+            .rules
+            .push(make_rule(MatchMode::DirectoryPrefix, npm_root.clone()));
+        let got_npm_dir: HashSet<String> = collect_kill_switch_targets(&cfg_npm_dir)
+            .executables
+            .iter()
+            .map(|p| normalize_win_path(p))
+            .collect();
+        assert!(got_npm_dir.contains(&normalize_win_path(&top_exe)));
+        assert!(!got_npm_dir.contains(&normalize_win_path(&deep_exe)));
 
         let _ = std::fs::remove_dir_all(&root);
     }

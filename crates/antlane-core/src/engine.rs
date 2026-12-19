@@ -10913,6 +10913,15 @@ pub(crate) fn validate_run_target_process(
     Ok(())
 }
 
+fn is_script_wrapper_target(pattern: &str) -> bool {
+    let lower = pattern.trim().to_ascii_lowercase();
+    let ext = Path::new(&lower)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    matches!(ext, "cmd" | "bat" | "ps1" | "js" | "mjs" | "cjs" | "vbs" | "wsf")
+}
+
 pub(crate) fn validate_rule_target(
     mode: MatchMode,
     norm_pattern: &str,
@@ -10972,6 +10981,12 @@ pub(crate) fn validate_rule_target(
                     norm_pattern
                 ));
             }
+            if is_script_wrapper_target(norm_pattern) {
+                return Err(anyhow!(
+                    "不能直接将脚本包装器 '{}' 作为应用规则目标：Windows 内核与 WFP 仅按实际 .exe 映像匹配。建议优先使用原生独立 .exe、从「运行中进程」选中真正联网的 .exe，或改用 `antlane run --fail-closed <命令>` 启动。",
+                    norm_pattern
+                ));
+            }
         }
         MatchMode::DirectoryPrefix => {
             if crate::wfp::is_unsafe_scan_dir(target_path)
@@ -10983,7 +10998,14 @@ pub(crate) fn validate_rule_target(
                 ));
             }
         }
-        MatchMode::ProcessName => {}
+        MatchMode::ProcessName => {
+            if is_script_wrapper_target(norm_pattern) {
+                return Err(anyhow!(
+                    "不能直接将脚本包装器 '{}' 作为应用规则目标：Windows 内核与 WFP 仅按实际 .exe 映像匹配。建议优先使用原生独立 .exe、从「运行中进程」选中真正联网的 .exe，或改用 `antlane run --fail-closed <命令>` 启动。",
+                    norm_pattern
+                ));
+            }
+        }
         MatchMode::PackageFamily => {
             if !is_valid_package_family_name(norm_pattern) {
                 return Err(anyhow!(
@@ -12684,7 +12706,37 @@ mod tests {
         assert!(validate_rule_target(MatchMode::DirectoryPrefix, r"c:\apps\..\windows\system32\", None).is_err());
         assert!(validate_rule_target(MatchMode::DirectoryPrefix, "c:\\users\\alice\\desktop\\", None).is_err());
         assert!(validate_rule_target(MatchMode::DirectoryPrefix, "d:\\apps\\cursor\\", None).is_ok());
+        assert!(validate_rule_target(MatchMode::DirectoryPrefix, "d:\\apps\\next.js\\", None).is_ok());
         assert!(validate_rule_target(MatchMode::ProcessName, "curl.exe", None).is_ok());
+
+        for script in [
+            r"C:\Users\alice\AppData\Roaming\npm\codex.cmd",
+            r"C:\Apps\run.bat",
+            r"C:\Users\alice\AppData\Roaming\npm\claude.ps1",
+            r"C:\Users\alice\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js",
+            r"C:\Apps\entry.mjs",
+            r"C:\Apps\entry.cjs",
+            r"C:\Apps\helper.vbs",
+            r"C:\Apps\helper.wsf",
+        ] {
+            let err = validate_rule_target(MatchMode::ExecutablePath, script, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("antlane run --fail-closed"),
+                "expected antlane run guidance for ExecutablePath {script}, got: {err}"
+            );
+        }
+
+        for proc_script in ["codex.cmd", "claude.ps1", "cli.js"] {
+            let err = validate_rule_target(MatchMode::ProcessName, proc_script, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("antlane run --fail-closed"),
+                "expected antlane run guidance for ProcessName {proc_script}, got: {err}"
+            );
+        }
     }
 
     #[test]
