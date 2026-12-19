@@ -6156,8 +6156,14 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 .automation-ssid-input-row .input {
-  flex: 1 1 200px;
-  min-width: 0;
+  flex: 1 1 140px;
+  min-width: 120px;
+}
+
+.automation-ssid-input-row .btn {
+  padding: 0 11px;
+  font-size: 12px;
+  max-width: 100%;
 }
 
 /* ============================================================================
