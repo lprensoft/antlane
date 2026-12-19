@@ -1829,16 +1829,16 @@ export function RoutingRulesPage({
                       <span>{t("routing.tplDuplicateBtn")}</span>
                     </Button>
                     {!isBuiltin && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        iconOnly
+                      <button
+                        type="button"
+                        className="rule-icon-btn is-danger"
                         disabled={serviceOffline || tplBusy}
                         title={t("routing.tplDeleteBtn")}
+                        aria-label={t("routing.tplDeleteBtn")}
                         onClick={() => setPendingDeleteTpl(tpl)}
                       >
-                        <TrashIcon width={13} height={13} />
-                      </Button>
+                        <TrashIcon width={14} height={14} />
+                      </button>
                     )}
                   </div>
                 </div>
@@ -2003,40 +2003,40 @@ export function RoutingRulesPage({
                         </span>
                       )}
                       <div className="routing-custom-actions">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          iconOnly
+                        <button
+                          type="button"
+                          className="rule-icon-btn"
                           disabled={serviceOffline || mihomoPending || idx === 0}
                           title={t("routing.moveUpTitle")}
+                          aria-label={t("routing.moveUpTitle")}
                           onClick={() => handleMoveCustomRule(idx, -1)}
                         >
                           <ArrowUpIcon width={14} height={14} />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          iconOnly
+                        </button>
+                        <button
+                          type="button"
+                          className="rule-icon-btn"
                           disabled={
                             serviceOffline ||
                             mihomoPending ||
                             idx === customRulesDraft.length - 1
                           }
                           title={t("routing.moveDownTitle")}
+                          aria-label={t("routing.moveDownTitle")}
                           onClick={() => handleMoveCustomRule(idx, 1)}
                         >
                           <ArrowDownIcon width={14} height={14} />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          iconOnly
+                        </button>
+                        <button
+                          type="button"
+                          className="rule-icon-btn is-danger"
                           disabled={serviceOffline || mihomoPending}
                           title={t("routing.deleteTitle")}
+                          aria-label={t("routing.deleteTitle")}
                           onClick={() => handleRemoveCustomRule(idx)}
                         >
                           <TrashIcon width={14} height={14} />
-                        </Button>
+                        </button>
                       </div>
                     </div>
                   );

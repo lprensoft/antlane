@@ -511,6 +511,34 @@ pub fn default_bundled_geoip_path() -> Option<PathBuf> {
         .map(|dir| dir.join("geoip.metadb"))
 }
 
+fn copy_bundled_geo_assets_from_dir(bundled_dir: &Path, home_dir: &Path) {
+    for (name, _) in GEO_ASSET_SOURCES {
+        let src = bundled_dir.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = home_dir.join(name);
+        let should_copy = match (fs::metadata(&src), fs::metadata(&dst)) {
+            (Ok(src_m), Ok(dst_m)) => {
+                let src_mod = src_m.modified().ok();
+                let dst_mod = dst_m.modified().ok();
+                matches!((src_mod, dst_mod), (Some(s), Some(d)) if s > d) || dst_m.len() == 0
+            }
+            (Ok(_), Err(_)) => true,
+            _ => false,
+        };
+        if should_copy {
+            match fs::copy(&src, &dst) {
+                Ok(_) => {
+                    harden_program_data_path(&dst);
+                    info!("Copied bundled {} to {}", name, dst.display());
+                }
+                Err(e) => warn!("Failed copying bundled {}: {}", name, e),
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MihomoConfigLoadState {
     Loaded,
@@ -11802,31 +11830,13 @@ impl MihomoManager {
         }
         harden_program_data_dir(&self.home_dir);
 
-        let Some(bundled_geoip) = default_bundled_geoip_path() else {
+        let Some(bundled_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        else {
             return;
         };
-        if !bundled_geoip.is_file() {
-            return;
-        }
-        let dst_geoip = self.home_dir.join("geoip.metadb");
-        let should_copy = match (fs::metadata(&bundled_geoip), fs::metadata(&dst_geoip)) {
-            (Ok(src_m), Ok(dst_m)) => {
-                let src_mod = src_m.modified().ok();
-                let dst_mod = dst_m.modified().ok();
-                matches!((src_mod, dst_mod), (Some(s), Some(d)) if s > d) || dst_m.len() == 0
-            }
-            (Ok(_), Err(_)) => true,
-            _ => false,
-        };
-        if should_copy {
-            match fs::copy(&bundled_geoip, &dst_geoip) {
-                Ok(_) => {
-                    harden_program_data_path(&dst_geoip);
-                    info!("Copied bundled geoip.metadb to {}", dst_geoip.display());
-                }
-                Err(e) => warn!("Failed copying bundled geoip.metadb: {}", e),
-            }
-        }
+        copy_bundled_geo_assets_from_dir(&bundled_dir, &self.home_dir);
     }
 
     pub async fn sync_bundled_alias_on_startup(&self) -> Result<bool> {
@@ -30590,6 +30600,90 @@ rules:
         assert!(validate_geo_asset_file("geosite.dat", &good_dat, 2048).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_bundled_geo_assets_copies_missing_and_preserves_newer_files() {
+        let root = std::env::temp_dir().join(format!(
+            "antlane-bundled-geo-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let bundled_dir = root.join("bundled");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&bundled_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+
+        // Scenario 1: copy all 3 bundled files into an empty home dir.
+        fs::write(bundled_dir.join("geoip.metadb"), b"bundled-metadb").unwrap();
+        fs::write(bundled_dir.join("geoip.dat"), b"bundled-geoip-dat").unwrap();
+        fs::write(bundled_dir.join("geosite.dat"), b"bundled-geosite-dat").unwrap();
+
+        copy_bundled_geo_assets_from_dir(&bundled_dir, &home_dir);
+
+        assert_eq!(
+            fs::read(home_dir.join("geoip.metadb")).unwrap(),
+            b"bundled-metadb"
+        );
+        assert_eq!(
+            fs::read(home_dir.join("geoip.dat")).unwrap(),
+            b"bundled-geoip-dat"
+        );
+        assert_eq!(
+            fs::read(home_dir.join("geosite.dat")).unwrap(),
+            b"bundled-geosite-dat"
+        );
+
+        // Scenario 2: preserve newer existing file, replace 0-byte file, and copy missing file.
+        let newer_home = root.join("home_newer");
+        fs::create_dir_all(&newer_home).unwrap();
+        fs::write(newer_home.join("geoip.metadb"), b"user-updated-metadb").unwrap();
+        // Force bundled file to be strictly older than user file.
+        let older_time = std::time::SystemTime::now() - Duration::from_secs(120);
+        fs::File::options()
+            .write(true)
+            .open(bundled_dir.join("geoip.metadb"))
+            .unwrap()
+            .set_modified(older_time)
+            .unwrap();
+        fs::write(newer_home.join("geoip.dat"), b"").unwrap(); // 0-byte placeholder
+        // geosite.dat missing from newer_home
+
+        copy_bundled_geo_assets_from_dir(&bundled_dir, &newer_home);
+
+        assert_eq!(
+            fs::read(newer_home.join("geoip.metadb")).unwrap(),
+            b"user-updated-metadb"
+        );
+        assert_eq!(
+            fs::read(newer_home.join("geoip.dat")).unwrap(),
+            b"bundled-geoip-dat"
+        );
+        assert_eq!(
+            fs::read(newer_home.join("geosite.dat")).unwrap(),
+            b"bundled-geosite-dat"
+        );
+
+        // Scenario 3: gracefully skips missing bundled files.
+        let partial_bundled = root.join("partial_bundled");
+        let partial_home = root.join("partial_home");
+        fs::create_dir_all(&partial_bundled).unwrap();
+        fs::create_dir_all(&partial_home).unwrap();
+        fs::write(partial_bundled.join("geosite.dat"), b"only-geosite").unwrap();
+
+        copy_bundled_geo_assets_from_dir(&partial_bundled, &partial_home);
+
+        assert!(!partial_home.join("geoip.metadb").exists());
+        assert!(!partial_home.join("geoip.dat").exists());
+        assert_eq!(
+            fs::read(partial_home.join("geosite.dat")).unwrap(),
+            b"only-geosite"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

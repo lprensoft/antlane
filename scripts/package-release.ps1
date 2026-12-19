@@ -1,7 +1,8 @@
 param(
     [string]$Tag,
     [switch]$SkipInstaller,
-    [switch]$RequireInstaller
+    [switch]$RequireInstaller,
+    [switch]$SkipGeoUpdate
 )
 
 $ErrorActionPreference = "Stop"
@@ -310,6 +311,53 @@ function Assert-NoForbiddenRuntimeDllImports {
     }
 }
 
+function New-UtcZipArchiveFromDirectory {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$DestinationPath
+    )
+
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+    if (Test-Path -LiteralPath $DestinationPath) {
+        Remove-Item -LiteralPath $DestinationPath -Force
+    }
+
+    $zip = [System.IO.Compression.ZipFile]::Open(
+        $DestinationPath,
+        [System.IO.Compression.ZipArchiveMode]::Create
+    )
+    try {
+        $files = Get-ChildItem -LiteralPath $SourceDir -File | Sort-Object Name
+        foreach ($file in $files) {
+            $entry = $zip.CreateEntry(
+                $file.Name,
+                [System.IO.Compression.CompressionLevel]::Optimal
+            )
+            # ZIP DOS timestamps carry no timezone offset; record UTC explicitly
+            # so src-tauri/src/updater.rs restores exact UTC mtimes on extraction.
+            $entry.LastWriteTime = New-Object System.DateTimeOffset(
+                $file.LastWriteTimeUtc,
+                [TimeSpan]::Zero
+            )
+            $inStream = [System.IO.File]::OpenRead($file.FullName)
+            try {
+                $outStream = $entry.Open()
+                try {
+                    $inStream.CopyTo($outStream)
+                } finally {
+                    $outStream.Dispose()
+                }
+            } finally {
+                $inStream.Dispose()
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
 $RootDir = Split-Path -Parent $PSScriptRoot
 Push-Location $RootDir
 try {
@@ -342,6 +390,14 @@ try {
     $setupPath = Join-Path $distDir "$bundleName-setup.exe"
     $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
 
+    if (-not $SkipGeoUpdate) {
+        $fetchMihomoScript = Join-Path $PSScriptRoot "fetch-mihomo.ps1"
+        if (Test-Path -LiteralPath $fetchMihomoScript) {
+            Write-Host "Checking and updating latest Geo rule databases..."
+            & $fetchMihomoScript -GeoOnly
+        }
+    }
+
     Clear-DistDirectory -DistDir $distDir
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
@@ -352,6 +408,8 @@ try {
         "runtime\windivert\x64\WinDivert64.sys",
         "runtime\mihomo\x64\mihomo.exe",
         "runtime\mihomo\x64\geoip.metadb",
+        "runtime\mihomo\x64\geoip.dat",
+        "runtime\mihomo\x64\geosite.dat",
         "LICENSE",
         "README.md",
         "README.zh-TW.md",
@@ -381,8 +439,8 @@ try {
         (Join-Path $stageDir "mihomo.exe")
     )
 
-    Write-Host "Creating portable ZIP archive: $zipPath"
-    Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
+    Write-Host "Creating portable ZIP archive (UTC timestamps): $zipPath"
+    New-UtcZipArchiveFromDirectory -SourceDir $stageDir -DestinationPath $zipPath
 
     $builtInstaller = $false
     if (-not $SkipInstaller) {
@@ -452,7 +510,9 @@ try {
         "runtime\windivert\x64\WinDivert.dll",
         "runtime\windivert\x64\WinDivert64.sys",
         "runtime\mihomo\x64\mihomo.exe",
-        "runtime\mihomo\x64\geoip.metadb"
+        "runtime\mihomo\x64\geoip.metadb",
+        "runtime\mihomo\x64\geoip.dat",
+        "runtime\mihomo\x64\geosite.dat"
     )) {
         $hashTargets.Add((Join-Path $RootDir $relBin))
     }

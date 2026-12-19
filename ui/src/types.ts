@@ -724,6 +724,23 @@ export interface ResolvedRuleTarget {
   source: ResolvedRuleSource;
 }
 
+export type LiveLaneOutboundKind = "proxy" | "direct" | "block" | "unknown";
+
+export interface LiveAppLane {
+  id: string;
+  rule_key: string;
+  rule_name: string;
+  app_name: string;
+  exe_path: string;
+  mihomo_target?: string | null;
+  kill_switch: boolean;
+  active_connections: number;
+  upload_bytes: number;
+  download_bytes: number;
+  outbound?: string | null;
+  outbound_kind?: LiveLaneOutboundKind | null;
+}
+
 export interface EngineStatus {
   service_running: boolean;
   engine_enabled: boolean;
@@ -738,9 +755,11 @@ export interface EngineStatus {
   active_tracked_pids: number;
   active_connections?: number | null;
   active_apps?: number | null;
+  live_apps?: LiveAppLane[];
   rules_count?: number | null;
   enabled_rules_count?: number | null;
   kill_switch_rules_count?: number | null;
+  builtin_proxy_kill_switch_rules_count?: number | null;
   total_connections?: number | null;
   total_proxied?: number | null;
   total_blocked?: number | null;
@@ -766,6 +785,7 @@ export interface MinimalEngineStatus {
   windivert_loaded: boolean;
   wfp_active: boolean;
   persistent_kill_switch_rules: number;
+  builtin_proxy_kill_switch_rules_count?: number;
   mihomo_enabled: boolean;
   mihomo_running: boolean;
   mihomo_mode: MihomoMode;

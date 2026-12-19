@@ -978,30 +978,32 @@ export function ProxiesPage({
                         ) : (
                           <Badge tone="neutral">{t("proxies.coreStoppedBadge")}</Badge>
                         )}
-                        <Button
-                          size="sm"
-                          iconOnly
+                        <button
+                          type="button"
+                          className="rule-icon-btn"
                           disabled={serviceOffline || isTestingRow}
                           title={t("proxies.rowTestTitle")}
+                          aria-label={t("proxies.rowTestTitle")}
                           onClick={() => void handleTestRowProxy(p)}
                         >
-                          <ZapIcon />
-                        </Button>
-                        <Button
-                          size="sm"
-                          iconOnly
+                          <ZapIcon width={15} height={15} />
+                        </button>
+                        <button
+                          type="button"
+                          className="rule-icon-btn"
                           disabled={mutateLocked}
                           title={mutateLockTip ?? t("proxies.editTitle")}
+                          aria-label={t("proxies.editTitle")}
                           onClick={() => handleEditProxy(p)}
                         >
-                          <EditIcon />
-                        </Button>
-                        <Button
-                          variant="danger"
-                          size="sm"
-                          iconOnly
+                          <EditIcon width={15} height={15} />
+                        </button>
+                        <button
+                          type="button"
+                          className="rule-icon-btn is-danger"
                           disabled={mutateLocked}
                           title={mutateLockTip ?? t("proxies.deleteTitle")}
+                          aria-label={t("proxies.deleteTitle")}
                           onClick={async () => {
                             onError(null);
                             try {
@@ -1025,8 +1027,8 @@ export function ProxiesPage({
                             }
                           }}
                         >
-                          <TrashIcon />
-                        </Button>
+                          <TrashIcon width={15} height={15} />
+                        </button>
                       </>
                     }
                   />

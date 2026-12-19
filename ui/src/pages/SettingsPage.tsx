@@ -1458,7 +1458,7 @@ export function SettingsPage({
           description={t("settings.unlockDesc")}
           control={
             <Button
-              variant="danger"
+              variant="warn"
               size="sm"
               disabled={unlockPending}
               onClick={() => setShowUnlockConfirm(true)}
@@ -2047,50 +2047,57 @@ export function SettingsPage({
             />
           }
         />
-        {(geoAssets.length > 0
-          ? geoAssets
-          : [
-              { name: "geoip.metadb", exists: false, size_bytes: 0, modified_ms: null },
-              { name: "geoip.dat", exists: false, size_bytes: 0, modified_ms: null },
-              { name: "geosite.dat", exists: false, size_bytes: 0, modified_ms: null },
-            ]
-        ).map((asset) => {
-          const sizeLabel = asset.exists
-            ? `${(asset.size_bytes / (1024 * 1024)).toFixed(2)} MB`
-            : t("settings.geoMissing");
-          const dateLabel =
-            asset.exists && asset.modified_ms
-              ? new Date(asset.modified_ms).toLocaleDateString(locale)
-              : "";
-          const busy = updatingGeoName === asset.name;
-          return (
-            <SettingRow
-              key={asset.name}
-              icon={<FileIcon />}
-              iconTone={asset.exists ? "accent" : "neutral"}
-              title={asset.name}
-              description={
-                dateLabel ? `${sizeLabel} · ${dateLabel}` : sizeLabel
-              }
-              control={
-                <Button
-                  size="sm"
-                  disabled={userUnavailable || Boolean(updatingGeoName)}
-                  onClick={() => void handleUpdateGeoAsset(asset.name)}
-                >
-                  <DownloadIcon />
-                  <span>
-                    {busy
-                      ? t("settings.geoUpdatingBtn")
-                      : asset.exists
-                        ? t("settings.geoUpdateBtn")
-                        : t("settings.geoDownloadBtn")}
-                  </span>
-                </Button>
-              }
-            />
-          );
-        })}
+        <div className="geo-assets-grid">
+          {(geoAssets.length > 0
+            ? geoAssets
+            : [
+                { name: "geoip.metadb", exists: false, size_bytes: 0, modified_ms: null },
+                { name: "geoip.dat", exists: false, size_bytes: 0, modified_ms: null },
+                { name: "geosite.dat", exists: false, size_bytes: 0, modified_ms: null },
+              ]
+          ).map((asset) => {
+            const sizeLabel = asset.exists
+              ? `${(asset.size_bytes / (1024 * 1024)).toFixed(2)} MB`
+              : t("settings.geoMissing");
+            const dateLabel =
+              asset.exists && asset.modified_ms
+                ? new Date(asset.modified_ms).toLocaleDateString(locale)
+                : "";
+            const metaText = dateLabel ? `${sizeLabel} · ${dateLabel}` : sizeLabel;
+            const busy = updatingGeoName === asset.name;
+            return (
+              <div key={asset.name} className="geo-asset-cell">
+                <div className="geo-asset-head">
+                  <div className="geo-asset-name-wrap">
+                    <span className={`geo-asset-icon ${asset.exists ? "is-ready" : ""}`}>
+                      <FileIcon width={14} height={14} />
+                    </span>
+                    <span className="geo-asset-name mono" title={asset.name}>
+                      {asset.name}
+                    </span>
+                  </div>
+                  <Button
+                    size="sm"
+                    disabled={userUnavailable || Boolean(updatingGeoName)}
+                    onClick={() => void handleUpdateGeoAsset(asset.name)}
+                  >
+                    <DownloadIcon width={13} height={13} />
+                    <span>
+                      {busy
+                        ? t("settings.geoUpdatingBtn")
+                        : asset.exists
+                          ? t("settings.geoUpdateBtn")
+                          : t("settings.geoDownloadBtn")}
+                    </span>
+                  </Button>
+                </div>
+                <div className="geo-asset-meta" title={metaText}>
+                  {metaText}
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </SettingGroup>
 
       <SettingGroup title={t("settings.diagGroup")}>
@@ -2213,29 +2220,6 @@ export function SettingsPage({
             ))}
           </div>
         )}
-        <SettingRow
-          icon={<CpuIcon />}
-          iconTone="info"
-          title={t("settings.statsTitle")}
-          description={
-            status?.diagnostics
-              ? t("settings.statsDesc", {
-                  pids: status.active_tracked_pids,
-                  jobs: status.diagnostics.active_jobs,
-                  nat: status.diagnostics.nat_entries,
-                  proxied: status.diagnostics.total_proxied,
-                  blocked: status.diagnostics.total_blocked,
-                })
-              : !serviceOffline && isElevated === false
-                ? t("settings.statsAdminOnly")
-                : t("settings.statsOffline")
-          }
-          control={
-            <span className="badge neutral mono selectable">
-              {status?.diagnostics ? `Port ${status.diagnostics.relay_port}` : "-"}
-            </span>
-          }
-        />
       </SettingGroup>
 
       <SettingGroup title={t("settings.backupGroup")}>

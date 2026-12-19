@@ -759,6 +759,42 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Convert a ZIP entry DOS timestamp (treated as UTC) to `SystemTime`.
+fn zip_datetime_to_system_time(dt: zip::DateTime) -> Option<SystemTime> {
+    let year = i64::from(dt.year());
+    let month = i64::from(dt.month());
+    let day = i64::from(dt.day());
+    let hour = i64::from(dt.hour());
+    let minute = i64::from(dt.minute());
+    let second = i64::from(dt.second());
+    if !(1980..=2107).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add((hour as u64) * 3_600)?
+        .checked_add((minute as u64) * 60)?
+        .checked_add(second as u64)?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
 fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let mut file =
         File::open(path).map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
@@ -872,6 +908,7 @@ fn extract_and_verify_zip_with_requirements(
             ));
         }
 
+        let entry_mtime = entry.last_modified().and_then(zip_datetime_to_system_time);
         let remaining_budget = MAX_UNCOMPRESSED_TOTAL_BYTES.saturating_sub(total_uncompressed);
         let entry_cap = MAX_UNCOMPRESSED_FILE_BYTES.min(remaining_budget);
         let out_path = stage_dir.join(canonical_name);
@@ -889,6 +926,9 @@ fn extract_and_verify_zip_with_requirements(
         out_file
             .flush()
             .map_err(|e| format!("Failed flushing {}: {e}", out_path.display()))?;
+        if let Some(mtime) = entry_mtime {
+            let _ = out_file.set_modified(mtime);
+        }
         drop(out_file);
 
         let actual_hash = sha256_file_hex(&out_path)?;
@@ -1824,6 +1864,65 @@ mod tests {
     }
 
     #[test]
+    fn extract_and_verify_zip_preserves_archive_mtime_for_geo_assets() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "antlane_ui_upd_mtime_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let stage = root.join("stage");
+        fs::create_dir_all(&root).unwrap();
+
+        let gui_bytes = b"gui-binary-data";
+        let svc_bytes = b"svc-binary-data";
+        let geo_bytes = b"geoip-dat-bytes";
+        let archived_dt = zip::DateTime::from_date_and_time(2025, 12, 15, 12, 30, 0).unwrap();
+        let expected_mtime = zip_datetime_to_system_time(archived_dt).unwrap();
+
+        let zip_path = root.join("geo.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let default_opts = zip::write::SimpleFileOptions::default();
+            let geo_opts = default_opts.last_modified_time(archived_dt);
+            zw.start_file("antlane.exe", default_opts).unwrap();
+            zw.write_all(gui_bytes).unwrap();
+            zw.start_file("antlane-service.exe", default_opts).unwrap();
+            zw.write_all(svc_bytes).unwrap();
+            zw.start_file("geoip.dat", geo_opts).unwrap();
+            zw.write_all(geo_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let mut sums = HashMap::new();
+        sums.insert(
+            "antlane.exe".to_string(),
+            bytes_to_hex(&Sha256::digest(gui_bytes)),
+        );
+        sums.insert(
+            "antlane-service.exe".to_string(),
+            bytes_to_hex(&Sha256::digest(svc_bytes)),
+        );
+        sums.insert(
+            "geoip.dat".to_string(),
+            bytes_to_hex(&Sha256::digest(geo_bytes)),
+        );
+
+        extract_and_verify_zip(&zip_path, &stage, &sums).unwrap();
+        let extracted_mtime = fs::metadata(stage.join("geoip.dat"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(extracted_mtime, expected_mtime);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn extract_and_verify_zip_validates_hashes_duplicates_and_zip_slip() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2067,9 +2166,11 @@ mod tests {
             active_tracked_pids: 0,
             active_connections: None,
             active_apps: None,
+            live_apps: vec![],
             rules_count: None,
             enabled_rules_count: None,
             kill_switch_rules_count: None,
+            builtin_proxy_kill_switch_rules_count: None,
             total_connections: None,
             total_proxied: None,
             total_blocked: None,

@@ -1,12 +1,13 @@
 use crate::engine::{harden_program_data_dir, harden_program_data_path};
 use crate::mihomo::MihomoConnectionsSnapshot;
 use antlane_common::{
-    parse_custom_proxy_mihomo_name, AppConfig, MihomoMode, MihomoProxiesSnapshot,
-    ProxyServerConfig, TrafficAppStat, TrafficBucketPoint, TrafficBucketWindow, TrafficProxyStat,
-    TrafficRuleStat, TrafficStatsSnapshot, DEFAULT_POLICY_RULE_ID, KS_AUTO_GROUP_PREFIX,
-    MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_LISTENER_NAME, TRAFFIC_APP_RULES_SUMMARY_KEY,
-    TRAFFIC_DEFAULT_POLICY_KEY, TRAFFIC_MIXED_PORT_KEY, TRAFFIC_RUN_SESSION_KEY,
-    TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_WSL_PROXY_KEY,
+    parse_custom_proxy_mihomo_name, AppConfig, LiveAppLane, LiveLaneOutboundKind, MihomoMode,
+    MihomoProxiesSnapshot, ProxyServerConfig, TrafficAppStat, TrafficBucketPoint,
+    TrafficBucketWindow, TrafficProxyStat, TrafficRuleStat, TrafficStatsSnapshot,
+    DEFAULT_POLICY_RULE_ID, KS_AUTO_GROUP_PREFIX, MIXED_PORT_LISTENER_NAME,
+    SYSTEM_UPDATER_LISTENER_NAME, TRAFFIC_APP_RULES_SUMMARY_KEY, TRAFFIC_DEFAULT_POLICY_KEY,
+    TRAFFIC_MIXED_PORT_KEY, TRAFFIC_RUN_SESSION_KEY, TRAFFIC_SYSTEM_UPDATER_KEY,
+    TRAFFIC_WSL_PROXY_KEY,
 };
 use anyhow::{bail, Result};
 use dashmap::DashMap;
@@ -145,6 +146,70 @@ enum FlowOutbound {
     Excluded,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FlowLiveOutbound {
+    Proxy(String),
+    Direct,
+    Block,
+    Unknown,
+}
+
+impl FlowLiveOutbound {
+    fn kind(&self) -> LiveLaneOutboundKind {
+        match self {
+            Self::Proxy(_) => LiveLaneOutboundKind::Proxy,
+            Self::Direct => LiveLaneOutboundKind::Direct,
+            Self::Block => LiveLaneOutboundKind::Block,
+            Self::Unknown => LiveLaneOutboundKind::Unknown,
+        }
+    }
+
+    fn proxy_name(&self) -> Option<String> {
+        match self {
+            Self::Proxy(name) if !name.is_empty() => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Block => 3,
+            Self::Proxy(_) => 2,
+            Self::Direct => 1,
+            Self::Unknown => 0,
+        }
+    }
+}
+
+fn should_replace_live_outbound(
+    current: Option<(u64, &FlowLiveOutbound)>,
+    candidate_bytes: u64,
+    candidate: &FlowLiveOutbound,
+) -> bool {
+    let Some((cur_bytes, cur)) = current else {
+        return true;
+    };
+    let cur_known = !matches!(cur, FlowLiveOutbound::Unknown);
+    let cand_known = !matches!(candidate, FlowLiveOutbound::Unknown);
+    if cand_known != cur_known {
+        return cand_known;
+    }
+    if candidate_bytes != cur_bytes {
+        return candidate_bytes > cur_bytes;
+    }
+    let cand_rank = candidate.rank();
+    let cur_rank = cur.rank();
+    if cand_rank != cur_rank {
+        return cand_rank > cur_rank;
+    }
+    match (candidate, cur) {
+        (FlowLiveOutbound::Proxy(cand_name), FlowLiveOutbound::Proxy(cur_name)) => {
+            cand_name < cur_name
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct RoutingContext {
     mihomo_mode: MihomoMode,
@@ -213,6 +278,12 @@ struct MixedLiveSnapshotState {
     /// successful Mihomo `/connections` poll (including `DIRECT`, independent of proxy-only
     /// `active_mixed_conns` byte accounting).
     count: usize,
+    /// WSL Mixed Port subset for the Dashboard lane map (regular Mixed Port is excluded).
+    wsl_count: usize,
+    wsl_upload_bytes: u64,
+    wsl_download_bytes: u64,
+    wsl_outbound: Option<String>,
+    wsl_outbound_kind: Option<LiveLaneOutboundKind>,
     last_success_at: Option<Instant>,
     failing_since: Option<Instant>,
 }
@@ -256,13 +327,14 @@ pub struct TrafficStatsCollector {
     storage_path: Option<PathBuf>,
     buckets: Mutex<BTreeMap<i64, HourBucket>>,
     active_flows: DashMap<(FlowProto, u16), Arc<ActiveRelayFlow>>,
-    live_flows: DashMap<u64, Arc<str>>,
+    live_flows: DashMap<u64, Arc<ActiveRelayFlow>>,
     active_mixed_conns: Mutex<HashMap<String, MixedConnTracker>>,
     mixed_live_state: Mutex<MixedLiveSnapshotState>,
     active_udp_conns: Mutex<HashMap<String, MixedConnTracker>>,
     routing_context: RwLock<RoutingContext>,
     next_flow_id: AtomicU64,
     clear_epoch: AtomicU64,
+    live_outbounds: RwLock<HashMap<u64, FlowLiveOutbound>>,
     dirty: AtomicBool,
     persist_lock: Mutex<()>,
 }
@@ -280,6 +352,7 @@ impl TrafficStatsCollector {
             routing_context: RwLock::new(RoutingContext::default()),
             next_flow_id: AtomicU64::new(1),
             clear_epoch: AtomicU64::new(0),
+            live_outbounds: RwLock::new(HashMap::new()),
             dirty: AtomicBool::new(false),
             persist_lock: Mutex::new(()),
         })
@@ -341,6 +414,7 @@ impl TrafficStatsCollector {
             routing_context: RwLock::new(RoutingContext::default()),
             next_flow_id: AtomicU64::new(1),
             clear_epoch: AtomicU64::new(0),
+            live_outbounds: RwLock::new(HashMap::new()),
             dirty: AtomicBool::new(false),
             persist_lock: Mutex::new(()),
         })
@@ -417,8 +491,7 @@ impl TrafficStatsCollector {
             outbound: RwLock::new(None),
             commit_lock: Mutex::new(()),
         });
-        self.live_flows
-            .insert(flow_id, Arc::from(flow.app_key.as_str()));
+        self.live_flows.insert(flow_id, Arc::clone(&flow));
         if let Some(port) = local_port.filter(|&p| p > 0) {
             self.active_flows.insert((proto, port), Arc::clone(&flow));
         }
@@ -452,26 +525,17 @@ impl TrafficStatsCollector {
 
     pub(crate) fn live_counts_at(&self, now: Instant) -> (Option<usize>, usize) {
         let mut active_relay_conns = 0usize;
-        let mut apps: HashSet<Arc<str>> = HashSet::new();
+        let mut apps: HashSet<String> = HashSet::new();
         for entry in self.live_flows.iter() {
             active_relay_conns += 1;
-            let app_key = entry.value();
+            let app_key = entry.value().app_key.as_str();
             if !app_key.is_empty() {
-                apps.insert(Arc::clone(app_key));
+                apps.insert(app_key.to_string());
             }
         }
         let mixed_count = {
             let state = self.mixed_live_state.lock().unwrap();
-            let stale = if state.count > 0 {
-                state
-                    .last_success_at
-                    .map(|ts| now.saturating_duration_since(ts) >= MIXED_LIVE_SNAPSHOT_STALE_AFTER)
-                    .unwrap_or(true)
-            } else if let Some(failing_since) = state.failing_since {
-                now.saturating_duration_since(failing_since) >= MIXED_LIVE_SNAPSHOT_STALE_AFTER
-            } else {
-                false
-            };
+            let stale = Self::is_mixed_state_stale(&state, now);
             if stale {
                 None
             } else {
@@ -479,6 +543,179 @@ impl TrafficStatsCollector {
             }
         };
         (mixed_count.map(|m| active_relay_conns + m), apps.len())
+    }
+
+    fn is_mixed_state_stale(state: &MixedLiveSnapshotState, now: Instant) -> bool {
+        if state.count > 0 {
+            state
+                .last_success_at
+                .map(|ts| now.saturating_duration_since(ts) >= MIXED_LIVE_SNAPSHOT_STALE_AFTER)
+                .unwrap_or(true)
+        } else if let Some(failing_since) = state.failing_since {
+            now.saturating_duration_since(failing_since) >= MIXED_LIVE_SNAPSHOT_STALE_AFTER
+        } else {
+            false
+        }
+    }
+
+    /// Aggregates active transparent-proxy flows (grouped by rule, or per-app for default-policy
+    /// and CLI-run sentinels) plus fresh WSL mixed-port connections (excluding regular Mixed Port).
+    pub fn live_app_lanes(&self) -> Vec<LiveAppLane> {
+        self.live_app_lanes_at(Instant::now())
+    }
+
+    pub(crate) fn live_app_lanes_at(&self, now: Instant) -> Vec<LiveAppLane> {
+        let live_snap_stale = {
+            let state = self.mixed_live_state.lock().unwrap();
+            state.last_success_at.is_some_and(|ts| {
+                now.saturating_duration_since(ts) >= MIXED_LIVE_SNAPSHOT_STALE_AFTER
+            })
+        };
+        let live_outbounds = self.live_outbounds.read().unwrap();
+        let mut lanes: HashMap<String, (LiveAppLane, Option<(u64, FlowLiveOutbound)>)> =
+            HashMap::new();
+        for entry in self.live_flows.iter() {
+            let flow = entry.value();
+            let id = if flow.rule_key == TRAFFIC_DEFAULT_POLICY_KEY
+                || flow.rule_key == TRAFFIC_RUN_SESSION_KEY
+            {
+                if !flow.app_key.is_empty() {
+                    format!("{}:{}", flow.rule_key, flow.app_key)
+                } else {
+                    flow.rule_key.clone()
+                }
+            } else {
+                flow.rule_key.clone()
+            };
+            let up = flow.counters.up.load(Ordering::Relaxed);
+            let down = flow.counters.down.load(Ordering::Relaxed);
+            let flow_bytes = up.saturating_add(down);
+            let live_out = if live_snap_stale {
+                FlowLiveOutbound::Unknown
+            } else {
+                live_outbounds
+                    .get(&flow.flow_id)
+                    .cloned()
+                    .unwrap_or(FlowLiveOutbound::Unknown)
+            };
+
+            let (lane, best_out) = lanes.entry(id.clone()).or_insert_with(|| {
+                (
+                    LiveAppLane {
+                        id,
+                        rule_key: flow.rule_key.clone(),
+                        rule_name: flow.rule_name.clone(),
+                        app_name: flow.app_name.clone(),
+                        exe_path: flow.exe_path.clone(),
+                        mihomo_target: flow.mihomo_target.clone(),
+                        kill_switch: flow.kill_switch,
+                        active_connections: 0,
+                        upload_bytes: 0,
+                        download_bytes: 0,
+                        outbound: None,
+                        outbound_kind: None,
+                    },
+                    None,
+                )
+            });
+            lane.active_connections += 1;
+            lane.upload_bytes = lane.upload_bytes.saturating_add(up);
+            lane.download_bytes = lane.download_bytes.saturating_add(down);
+            lane.kill_switch |= flow.kill_switch;
+            if lane.exe_path.is_empty() && !flow.exe_path.is_empty() {
+                lane.exe_path = flow.exe_path.clone();
+            }
+            if lane.app_name.is_empty() && !flow.app_name.is_empty() {
+                lane.app_name = flow.app_name.clone();
+            }
+            if lane.mihomo_target.is_none() && flow.mihomo_target.is_some() {
+                lane.mihomo_target = flow.mihomo_target.clone();
+            }
+            if should_replace_live_outbound(
+                best_out.as_ref().map(|(b, v)| (*b, v)),
+                flow_bytes,
+                &live_out,
+            ) {
+                *best_out = Some((flow_bytes, live_out));
+            }
+        }
+        drop(live_outbounds);
+
+        {
+            let state = self.mixed_live_state.lock().unwrap();
+            if !Self::is_mixed_state_stale(&state, now) && state.wsl_count > 0 {
+                let (lane, best_out) = lanes
+                    .entry(TRAFFIC_WSL_PROXY_KEY.to_string())
+                    .or_insert_with(|| {
+                        (
+                            LiveAppLane {
+                                id: TRAFFIC_WSL_PROXY_KEY.to_string(),
+                                rule_key: TRAFFIC_WSL_PROXY_KEY.to_string(),
+                                rule_name: TRAFFIC_WSL_PROXY_KEY.to_string(),
+                                app_name: "WSL 2".to_string(),
+                                exe_path: String::new(),
+                                mihomo_target: None,
+                                kill_switch: false,
+                                active_connections: 0,
+                                upload_bytes: 0,
+                                download_bytes: 0,
+                                outbound: None,
+                                outbound_kind: None,
+                            },
+                            None,
+                        )
+                    });
+                lane.active_connections += state.wsl_count;
+                lane.upload_bytes = lane.upload_bytes.saturating_add(state.wsl_upload_bytes);
+                lane.download_bytes = lane.download_bytes.saturating_add(state.wsl_download_bytes);
+                let wsl_live = match (state.wsl_outbound_kind, state.wsl_outbound.as_deref()) {
+                    (Some(LiveLaneOutboundKind::Block), _) => FlowLiveOutbound::Block,
+                    (Some(LiveLaneOutboundKind::Direct), _) => FlowLiveOutbound::Direct,
+                    (Some(LiveLaneOutboundKind::Proxy), Some(name)) if !name.is_empty() => {
+                        FlowLiveOutbound::Proxy(name.to_string())
+                    }
+                    (None, Some(name)) if !name.is_empty() => {
+                        FlowLiveOutbound::Proxy(name.to_string())
+                    }
+                    _ => FlowLiveOutbound::Unknown,
+                };
+                let wsl_bytes = state
+                    .wsl_upload_bytes
+                    .saturating_add(state.wsl_download_bytes);
+                if should_replace_live_outbound(
+                    best_out.as_ref().map(|(b, v)| (*b, v)),
+                    wsl_bytes,
+                    &wsl_live,
+                ) {
+                    *best_out = Some((wsl_bytes, wsl_live));
+                }
+            }
+        }
+
+        let mut list: Vec<LiveAppLane> = lanes
+            .into_values()
+            .map(|(mut lane, best_out)| {
+                if let Some((_, winner)) = best_out {
+                    lane.outbound_kind = Some(winner.kind());
+                    lane.outbound = winner.proxy_name();
+                } else {
+                    lane.outbound_kind = Some(LiveLaneOutboundKind::Unknown);
+                    lane.outbound = None;
+                }
+                lane
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            b.active_connections
+                .cmp(&a.active_connections)
+                .then_with(|| {
+                    b.upload_bytes
+                        .saturating_add(b.download_bytes)
+                        .cmp(&a.upload_bytes.saturating_add(a.download_bytes))
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        list
     }
 
     pub fn record_mihomo_poll_failure(&self, mixed_listener_active: bool) {
@@ -502,6 +739,7 @@ impl TrafficStatsCollector {
     }
 
     pub fn clear_mihomo_tracked_conns(&self) {
+        self.live_outbounds.write().unwrap().clear();
         self.active_mixed_conns.lock().unwrap().clear();
         self.active_udp_conns.lock().unwrap().clear();
         *self.mixed_live_state.lock().unwrap() = MixedLiveSnapshotState::default();
@@ -536,9 +774,16 @@ impl TrafficStatsCollector {
         now: Instant,
     ) {
         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
+        let mut next_live_outbounds: HashMap<u64, FlowLiveOutbound> = HashMap::new();
         let proxies_snap = self.routing_context.read().unwrap().proxies_snap.clone();
         let mut seen_mixed_ids = HashSet::new();
         let mut seen_udp_ids = HashSet::new();
+        let mut wsl_seen_count = 0usize;
+        let mut wsl_up = 0u64;
+        let mut wsl_down = 0u64;
+        let mut wsl_live_best: Option<(u64, FlowLiveOutbound)> = None;
+        let mut udp_flow_best: HashMap<u64, (Arc<ActiveRelayFlow>, u64, FlowLiveOutbound)> =
+            HashMap::new();
         let mut pending_deltas: Vec<(String, String, String, String, String, String, u64, u64, u64)> =
             Vec::new();
 
@@ -549,6 +794,24 @@ impl TrafficStatsCollector {
                 .starts_with(antlane_common::WSL_MIXED_LISTENER_PREFIX);
             if conn.metadata.inbound_name == MIXED_PORT_LISTENER_NAME || is_wsl {
                 seen_mixed_ids.insert(conn.id.clone());
+                if is_wsl {
+                    wsl_seen_count += 1;
+                    wsl_up = wsl_up.saturating_add(conn.upload);
+                    wsl_down = wsl_down.saturating_add(conn.download);
+                    let live_out = classify_mihomo_chain_live_outbound(
+                        &conn.chains,
+                        proxies_snap.as_deref(),
+                        custom_proxies,
+                    );
+                    let conn_bytes = conn.upload.saturating_add(conn.download);
+                    if should_replace_live_outbound(
+                        wsl_live_best.as_ref().map(|(b, v)| (*b, v)),
+                        conn_bytes,
+                        &live_out,
+                    ) {
+                        wsl_live_best = Some((conn_bytes, live_out));
+                    }
+                }
                 let Some(proxy_name) = classify_mihomo_chains(
                     &conn.chains,
                     proxies_snap.as_deref(),
@@ -620,6 +883,28 @@ impl TrafficStatsCollector {
                 if proto == Some(FlowProto::Udp) {
                     flow.udp_seen_by_mihomo.store(true, Ordering::Release);
                     seen_udp_ids.insert(conn.id.clone());
+                    let live_out = classify_mihomo_chain_live_outbound(
+                        &conn.chains,
+                        proxies_snap.as_deref(),
+                        custom_proxies,
+                    );
+                    let conn_bytes = conn.upload.saturating_add(conn.download);
+                    match udp_flow_best.get_mut(&flow.flow_id) {
+                        Some((_, cur_bytes, cur_out)) => {
+                            if should_replace_live_outbound(
+                                Some((*cur_bytes, cur_out)),
+                                conn_bytes,
+                                &live_out,
+                            ) {
+                                *cur_bytes = conn_bytes;
+                                *cur_out = live_out;
+                            }
+                        }
+                        None => {
+                            udp_flow_best
+                                .insert(flow.flow_id, (Arc::clone(&flow), conn_bytes, live_out));
+                        }
+                    }
                     let Some(proxy_name) = classify_mihomo_chains(
                         &conn.chains,
                         proxies_snap.as_deref(),
@@ -667,7 +952,13 @@ impl TrafficStatsCollector {
                     proxies_snap.as_deref(),
                     custom_proxies,
                 );
+                let live_out = classify_mihomo_chain_live_outbound(
+                    &conn.chains,
+                    proxies_snap.as_deref(),
+                    custom_proxies,
+                );
                 let _guard = flow.commit_lock.lock().unwrap();
+                next_live_outbounds.insert(flow.flow_id, live_out);
                 match classified {
                     Some(proxy_name) => {
                         let proxy_ref = proxy_name.as_ref();
@@ -727,6 +1018,10 @@ impl TrafficStatsCollector {
             }
         }
 
+        for (flow_id, (_, _, live_out)) in udp_flow_best {
+            next_live_outbounds.insert(flow_id, live_out);
+        }
+        *self.live_outbounds.write().unwrap() = next_live_outbounds;
         {
             let mut mixed_guard = self.active_mixed_conns.lock().unwrap();
             mixed_guard.retain(|id, _| seen_mixed_ids.contains(id));
@@ -734,6 +1029,19 @@ impl TrafficStatsCollector {
         {
             let mut live_mixed = self.mixed_live_state.lock().unwrap();
             live_mixed.count = seen_mixed_ids.len();
+            live_mixed.wsl_count = wsl_seen_count;
+            live_mixed.wsl_upload_bytes = wsl_up;
+            live_mixed.wsl_download_bytes = wsl_down;
+            match wsl_live_best {
+                Some((_, best)) => {
+                    live_mixed.wsl_outbound_kind = Some(best.kind());
+                    live_mixed.wsl_outbound = best.proxy_name();
+                }
+                None => {
+                    live_mixed.wsl_outbound_kind = None;
+                    live_mixed.wsl_outbound = None;
+                }
+            }
             live_mixed.last_success_at = Some(now);
             live_mixed.failing_since = None;
         }
@@ -1508,6 +1816,46 @@ fn classify_mihomo_chains_borrowed<'a>(
         return Some(Cow::Borrowed(name));
     }
     Some(Cow::Borrowed(leaf))
+}
+
+fn classify_mihomo_chain_live_outbound(
+    chains: &[String],
+    proxies_snap: Option<&MihomoProxiesSnapshot>,
+    custom_proxies: &[ProxyServerConfig],
+) -> FlowLiveOutbound {
+    if chains.is_empty() {
+        return FlowLiveOutbound::Unknown;
+    }
+    for hop in chains {
+        let trimmed = hop.trim();
+        if trimmed.eq_ignore_ascii_case("REJECT") || trimmed.eq_ignore_ascii_case("REJECT-DROP") {
+            return FlowLiveOutbound::Block;
+        }
+        if let Some(node) = proxies_snap.and_then(|snap| snap.nodes.get(trimmed)) {
+            if is_reject_proxy_type(&node.proxy_type) {
+                return FlowLiveOutbound::Block;
+            }
+        }
+    }
+    if let Some(proxy_name) = classify_mihomo_chains_borrowed(chains, proxies_snap, custom_proxies)
+    {
+        return FlowLiveOutbound::Proxy(proxy_name.into_owned());
+    }
+    for hop in chains {
+        let trimmed = hop.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_virtual_non_proxy_outbound(trimmed) {
+            return FlowLiveOutbound::Direct;
+        }
+        if let Some(node) = proxies_snap.and_then(|snap| snap.nodes.get(trimmed)) {
+            if is_virtual_non_proxy_type(&node.proxy_type) {
+                return FlowLiveOutbound::Direct;
+            }
+        }
+    }
+    FlowLiveOutbound::Unknown
 }
 
 pub fn classify_mihomo_chains(
@@ -3232,5 +3580,475 @@ mod tests {
         assert_eq!(win_app.download_bytes, 80);
         assert_eq!(win_app.connections, 1);
         assert_eq!(collector.live_counts(), (Some(2), 0));
+    }
+
+    #[test]
+    fn live_app_lanes_groups_rules_separates_default_policy_and_merges_wsl_only() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let now = Instant::now();
+
+        // Two flows (parent + child) under the same explicit AppRule collapse into one lane.
+        let r_parent = collector.register_flow(
+            FlowProto::Tcp,
+            Some(60001),
+            "rule-app-1".to_string(),
+            "Claude Code".to_string(),
+            r"c:\claude.exe".to_string(),
+            "claude.exe".to_string(),
+            r"C:\claude.exe".to_string(),
+            Some("SG-01".to_string()),
+            true,
+        );
+        r_parent.add_up(100);
+        r_parent.add_down(500);
+        let r_child = collector.register_flow(
+            FlowProto::Udp,
+            Some(60002),
+            "rule-app-1".to_string(),
+            "Claude Code".to_string(),
+            r"c:\node.exe".to_string(),
+            "node.exe".to_string(),
+            r"C:\node.exe".to_string(),
+            Some("SG-01".to_string()),
+            true,
+        );
+        r_child.add_up(50);
+        r_child.add_down(200);
+
+        // Two distinct apps under default policy stay separate lanes.
+        let d_a = collector.register_flow(
+            FlowProto::Tcp,
+            Some(60003),
+            TRAFFIC_DEFAULT_POLICY_KEY.to_string(),
+            TRAFFIC_DEFAULT_POLICY_KEY.to_string(),
+            r"c:\alpha.exe".to_string(),
+            "alpha.exe".to_string(),
+            r"C:\alpha.exe".to_string(),
+            None,
+            false,
+        );
+        d_a.add_down(30);
+        let d_b = collector.register_flow(
+            FlowProto::Tcp,
+            Some(60004),
+            TRAFFIC_DEFAULT_POLICY_KEY.to_string(),
+            TRAFFIC_DEFAULT_POLICY_KEY.to_string(),
+            r"c:\beta.exe".to_string(),
+            "beta.exe".to_string(),
+            r"C:\beta.exe".to_string(),
+            None,
+            false,
+        );
+        d_b.add_down(10);
+
+        // Transparent WSL flow + WSL mixed-port conn merge; regular Mixed Port is excluded.
+        let wsl_tcp = collector.register_flow(
+            FlowProto::Tcp,
+            Some(60005),
+            TRAFFIC_WSL_PROXY_KEY.to_string(),
+            "WSL 代理".to_string(),
+            TRAFFIC_WSL_PROXY_KEY.to_string(),
+            "WSL 2".to_string(),
+            String::new(),
+            None,
+            false,
+        );
+        wsl_tcp.add_up(25);
+        wsl_tcp.add_down(75);
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn(
+                    "wsl-mixed-1",
+                    "tcp",
+                    61001,
+                    "antlane-wsl-mixed-lo",
+                    vec!["JP-01", "Proxy"],
+                    100,
+                    300,
+                ),
+                make_conn(
+                    "regular-mixed-1",
+                    "tcp",
+                    61002,
+                    MIXED_PORT_LISTENER_NAME,
+                    vec!["US-01", "Proxy"],
+                    999,
+                    999,
+                ),
+            ],
+        };
+        collector.reconcile_at_hour_with_now(&snap, &[], hour, now);
+
+        let lanes = collector.live_app_lanes_at(now);
+        assert_eq!(lanes.len(), 4);
+        assert!(
+            !lanes.iter().any(|l| l.rule_key == TRAFFIC_MIXED_PORT_KEY),
+            "regular Mixed Port must be excluded from live_app_lanes"
+        );
+
+        let app_lane = lanes
+            .iter()
+            .find(|l| l.rule_key == "rule-app-1")
+            .expect("explicit app rule lane");
+        assert_eq!(app_lane.active_connections, 2);
+        assert_eq!(app_lane.upload_bytes, 150);
+        assert_eq!(app_lane.download_bytes, 700);
+        assert!(app_lane.kill_switch);
+        assert_eq!(app_lane.mihomo_target.as_deref(), Some("SG-01"));
+
+        let wsl_lane = lanes
+            .iter()
+            .find(|l| l.rule_key == TRAFFIC_WSL_PROXY_KEY)
+            .expect("merged WSL lane");
+        assert_eq!(wsl_lane.active_connections, 2);
+        assert_eq!(wsl_lane.upload_bytes, 125);
+        assert_eq!(wsl_lane.download_bytes, 375);
+        assert_eq!(wsl_lane.outbound.as_deref(), Some("JP-01"));
+
+        assert!(lanes
+            .iter()
+            .any(|l| l.id == format!("{}:{}", TRAFFIC_DEFAULT_POLICY_KEY, r"c:\alpha.exe")));
+        assert!(lanes
+            .iter()
+            .any(|l| l.id == format!("{}:{}", TRAFFIC_DEFAULT_POLICY_KEY, r"c:\beta.exe")));
+
+        // Dropping flow guards removes them cleanly; stale mixed snapshot drops WSL mixed-port part.
+        drop(r_parent);
+        drop(r_child);
+        drop(d_a);
+        drop(d_b);
+        drop(wsl_tcp);
+        assert_eq!(
+            collector
+                .live_app_lanes_at(now)
+                .iter()
+                .map(|l| (l.rule_key.as_str(), l.active_connections))
+                .collect::<Vec<_>>(),
+            vec![(TRAFFIC_WSL_PROXY_KEY, 1)]
+        );
+        assert!(collector
+            .live_app_lanes_at(now + MIXED_LIVE_SNAPSHOT_STALE_AFTER + Duration::from_secs(1))
+            .is_empty());
+    }
+
+    #[test]
+    fn live_app_lanes_picks_deterministic_heaviest_outbound() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let now = Instant::now();
+
+        let light = collector.register_flow(
+            FlowProto::Tcp,
+            Some(62001),
+            "rule-multi".to_string(),
+            "Multi".to_string(),
+            r"c:\multi.exe".to_string(),
+            "multi.exe".to_string(),
+            r"C:\multi.exe".to_string(),
+            None,
+            false,
+        );
+        light.add_up(40);
+        light.add_down(60);
+
+        let heavy = collector.register_flow(
+            FlowProto::Tcp,
+            Some(62002),
+            "rule-multi".to_string(),
+            "Multi".to_string(),
+            r"c:\multi.exe".to_string(),
+            "multi.exe".to_string(),
+            r"C:\multi.exe".to_string(),
+            None,
+            false,
+        );
+        heavy.add_up(200);
+        heavy.add_down(300);
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn("c-light", "tcp", 62001, "tproxy", vec!["US-01", "Proxy"], 40, 60),
+                make_conn("c-heavy", "tcp", 62002, "tproxy", vec!["JP-01", "Proxy"], 200, 300),
+                make_conn("w-light", "tcp", 63001, "antlane-wsl-mixed-lo", vec!["US-01", "Proxy"], 10, 10),
+                make_conn("w-heavy", "tcp", 63002, "antlane-wsl-mixed-lo", vec!["SG-01", "Proxy"], 90, 90),
+            ],
+        };
+        collector.reconcile_at_hour_with_now(&snap, &[], hour, now);
+
+        let lanes = collector.live_app_lanes_at(now);
+        assert_eq!(
+            lanes.iter().find(|l| l.rule_key == "rule-multi").and_then(|l| l.outbound.as_deref()),
+            Some("JP-01")
+        );
+        assert_eq!(
+            lanes.iter().find(|l| l.rule_key == TRAFFIC_WSL_PROXY_KEY).and_then(|l| l.outbound.as_deref()),
+            Some("SG-01")
+        );
+
+        // Equal-byte tie breaks deterministically to lexicographically smaller outbound name.
+        light.add_up(400);
+        let tie_snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn("c-us", "tcp", 62001, "tproxy", vec!["US-01", "Proxy"], 440, 60),
+                make_conn("c-hk", "tcp", 62002, "tproxy", vec!["HK-01", "Proxy"], 200, 300),
+                make_conn("w-us", "tcp", 63001, "antlane-wsl-mixed-lo", vec!["US-01", "Proxy"], 50, 50),
+                make_conn("w-hk", "tcp", 63002, "antlane-wsl-mixed-lo", vec!["HK-01", "Proxy"], 50, 50),
+            ],
+        };
+        collector.reconcile_at_hour_with_now(&tie_snap, &[], hour, now);
+
+        let tie_lanes = collector.live_app_lanes_at(now);
+        assert_eq!(
+            tie_lanes.iter().find(|l| l.rule_key == "rule-multi").and_then(|l| l.outbound.as_deref()),
+            Some("HK-01")
+        );
+        assert_eq!(
+            tie_lanes.iter().find(|l| l.rule_key == TRAFFIC_WSL_PROXY_KEY).and_then(|l| l.outbound.as_deref()),
+            Some("HK-01")
+        );
+    }
+
+    #[test]
+    fn live_app_lanes_track_actual_direct_block_proxy_across_tcp_udp_and_wsl() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let now = Instant::now();
+
+        let tcp_direct = collector.register_flow(
+            FlowProto::Tcp,
+            Some(64001),
+            "rule-tcp-direct".to_string(),
+            "TcpDirect".to_string(),
+            r"c:\tcp-direct.exe".to_string(),
+            "tcp-direct.exe".to_string(),
+            r"C:\tcp-direct.exe".to_string(),
+            None,
+            false,
+        );
+        tcp_direct.add_up(100);
+        tcp_direct.add_down(200);
+
+        let tcp_block = collector.register_flow(
+            FlowProto::Tcp,
+            Some(64002),
+            "rule-tcp-block".to_string(),
+            "TcpBlock".to_string(),
+            r"c:\tcp-block.exe".to_string(),
+            "tcp-block.exe".to_string(),
+            r"C:\tcp-block.exe".to_string(),
+            None,
+            false,
+        );
+        tcp_block.add_up(50);
+
+        let udp_direct = collector.register_flow(
+            FlowProto::Udp,
+            Some(64003),
+            "rule-udp-direct".to_string(),
+            "UdpDirect".to_string(),
+            r"c:\udp-direct.exe".to_string(),
+            "udp-direct.exe".to_string(),
+            r"C:\udp-direct.exe".to_string(),
+            None,
+            false,
+        );
+        udp_direct.add_up(80);
+
+        let udp_proxy = collector.register_flow(
+            FlowProto::Udp,
+            Some(64004),
+            "rule-udp-proxy".to_string(),
+            "UdpProxy".to_string(),
+            r"c:\udp-proxy.exe".to_string(),
+            "udp-proxy.exe".to_string(),
+            r"C:\udp-proxy.exe".to_string(),
+            None,
+            false,
+        );
+        udp_proxy.add_up(30);
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn("t-dir", "tcp", 64001, "tproxy", vec!["DIRECT"], 100, 200),
+                make_conn("t-blk", "tcp", 64002, "tproxy", vec!["REJECT"], 50, 0),
+                make_conn("u-dir", "udp", 64003, "tproxy", vec!["DIRECT"], 80, 0),
+                make_conn("u-prx", "udp", 64004, "tproxy", vec!["HK-01", "Proxy"], 30, 90),
+                make_conn("w-dir", "tcp", 64005, "antlane-wsl-mixed-lo", vec!["DIRECT"], 70, 30),
+            ],
+        };
+        collector.reconcile_at_hour_with_now(&snap, &[], hour, now);
+
+        let lanes = collector.live_app_lanes_at(now);
+        let find_lane = |key: &str| lanes.iter().find(|l| l.rule_key == key).unwrap();
+
+        assert_eq!(find_lane("rule-tcp-direct").outbound_kind, Some(LiveLaneOutboundKind::Direct));
+        assert_eq!(find_lane("rule-tcp-direct").outbound, None);
+
+        assert_eq!(find_lane("rule-tcp-block").outbound_kind, Some(LiveLaneOutboundKind::Block));
+        assert_eq!(find_lane("rule-tcp-block").outbound, None);
+
+        assert_eq!(find_lane("rule-udp-direct").outbound_kind, Some(LiveLaneOutboundKind::Direct));
+        assert_eq!(find_lane("rule-udp-direct").outbound, None);
+
+        assert_eq!(find_lane("rule-udp-proxy").outbound_kind, Some(LiveLaneOutboundKind::Proxy));
+        assert_eq!(find_lane("rule-udp-proxy").outbound.as_deref(), Some("HK-01"));
+
+        assert_eq!(find_lane(TRAFFIC_WSL_PROXY_KEY).outbound_kind, Some(LiveLaneOutboundKind::Direct));
+        assert_eq!(find_lane(TRAFFIC_WSL_PROXY_KEY).outbound, None);
+
+        // Proxy-only traffic stats MUST exclude DIRECT / REJECT / WSL DIRECT.
+        let stats = collector
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: hour,
+                    end_hour_epoch: hour + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(stats.total_upload_bytes, 30);
+        assert_eq!(stats.total_download_bytes, 90);
+        assert_eq!(stats.rules.len(), 1);
+        assert_eq!(stats.rules[0].rule_key, "rule-udp-proxy");
+    }
+
+    #[test]
+    fn live_app_lanes_clears_stale_udp_outbound_on_empty_snapshot_and_clear() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let now = Instant::now();
+
+        let udp = collector.register_flow(
+            FlowProto::Udp,
+            Some(64100),
+            "rule-udp-stale".to_string(),
+            "UdpStale".to_string(),
+            r"c:\udp-stale.exe".to_string(),
+            "udp-stale.exe".to_string(),
+            r"C:\udp-stale.exe".to_string(),
+            None,
+            false,
+        );
+        udp.add_up(120);
+
+        // 1. Snapshot reports DIRECT.
+        let direct_snap = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "u-dir",
+                "udp",
+                64100,
+                "tproxy",
+                vec!["DIRECT"],
+                120,
+                0,
+            )],
+        };
+        collector.reconcile_at_hour_with_now(&direct_snap, &[], hour, now);
+        let lanes = collector.live_app_lanes_at(now);
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].outbound_kind, Some(LiveLaneOutboundKind::Direct));
+        assert_eq!(lanes[0].outbound, None);
+
+        // 2. Empty snapshot expires UDP live outbound immediately to Unknown.
+        let empty_snap = MihomoConnectionsSnapshot {
+            connections: vec![],
+        };
+        collector.reconcile_at_hour_with_now(&empty_snap, &[], hour, now);
+        let lanes = collector.live_app_lanes_at(now);
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].outbound_kind, Some(LiveLaneOutboundKind::Unknown));
+        assert_eq!(lanes[0].outbound, None);
+
+        // 3. Snapshot reports Proxy("HK-01").
+        let proxy_snap = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "u-prx",
+                "udp",
+                64100,
+                "tproxy",
+                vec!["HK-01", "Proxy"],
+                120,
+                40,
+            )],
+        };
+        collector.reconcile_at_hour_with_now(&proxy_snap, &[], hour, now);
+        let lanes = collector.live_app_lanes_at(now);
+        assert_eq!(lanes[0].outbound_kind, Some(LiveLaneOutboundKind::Proxy));
+        assert_eq!(lanes[0].outbound.as_deref(), Some("HK-01"));
+
+        // 4. clear_mihomo_tracked_conns immediately expires live outbound to Unknown
+        //    (without resurrecting flow.outbound).
+        collector.clear_mihomo_tracked_conns();
+        let lanes = collector.live_app_lanes_at(now);
+        assert_eq!(lanes[0].outbound_kind, Some(LiveLaneOutboundKind::Unknown));
+        assert_eq!(lanes[0].outbound, None);
+
+        // 5. Advancing past MIXED_LIVE_SNAPSHOT_STALE_AFTER expires DIRECT to Unknown.
+        collector.reconcile_at_hour_with_now(&direct_snap, &[], hour, now);
+        let fresh = collector.live_app_lanes_at(now);
+        assert_eq!(fresh[0].outbound_kind, Some(LiveLaneOutboundKind::Direct));
+        let stale = collector.live_app_lanes_at(
+            now + MIXED_LIVE_SNAPSHOT_STALE_AFTER + Duration::from_secs(1),
+        );
+        assert_eq!(stale[0].outbound_kind, Some(LiveLaneOutboundKind::Unknown));
+        assert_eq!(stale[0].outbound, None);
+    }
+
+    #[test]
+    fn live_app_lanes_has_no_unknown_gap_during_concurrent_reconcile() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let now = Instant::now();
+
+        let udp = collector.register_flow(
+            FlowProto::Udp,
+            Some(64101),
+            "rule-udp-race".to_string(),
+            "UdpRace".to_string(),
+            r"c:\udp-race.exe".to_string(),
+            "udp-race.exe".to_string(),
+            r"C:\udp-race.exe".to_string(),
+            None,
+            false,
+        );
+        udp.add_up(64);
+
+        let direct_snap = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "u-dir-race",
+                "udp",
+                64101,
+                "tproxy",
+                vec!["DIRECT"],
+                64,
+                0,
+            )],
+        };
+        collector.reconcile_at_hour_with_now(&direct_snap, &[], hour, now);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_w = Arc::clone(&done);
+        let col_w = Arc::clone(&collector);
+        let writer = std::thread::spawn(move || {
+            for _ in 0..400 {
+                col_w.reconcile_at_hour_with_now(&direct_snap, &[], hour, now);
+            }
+            done_w.store(true, Ordering::Release);
+        });
+
+        let mut reads = 0usize;
+        while !done.load(Ordering::Acquire) || reads < 200 {
+            let lanes = collector.live_app_lanes_at(now);
+            assert_eq!(lanes.len(), 1);
+            assert_eq!(
+                lanes[0].outbound_kind,
+                Some(LiveLaneOutboundKind::Direct),
+                "unexpected transient non-Direct outbound at read #{reads}"
+            );
+            reads += 1;
+        }
+        writer.join().unwrap();
     }
 }

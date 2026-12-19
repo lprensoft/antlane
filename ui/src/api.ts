@@ -345,6 +345,12 @@ export const api = {
   uninstallServiceElevated: () =>
     invoke<WindowsServiceState>("uninstall_service_elevated"),
   setWindowTheme: (mode: ThemeMode) => invoke<ResolvedTheme>("set_window_theme", { mode }),
+  isWindowMicaActive: () => invoke<boolean>("is_window_mica_active"),
+  windowStartDragging: () => invoke<void>("window_start_dragging"),
+  windowMinimize: () => invoke<void>("window_minimize"),
+  windowToggleMaximize: () => invoke<boolean>("window_toggle_maximize"),
+  windowClose: () => invoke<void>("window_close"),
+  isWindowMaximized: () => invoke<boolean>("is_window_maximized"),
   setAppLocale: (locale: Locale) => invoke<void>("set_app_locale", { locale }),
   setActiveViewState: (viewState: RelaunchViewState) =>
     invoke<void>("set_active_view_state", { viewState }),

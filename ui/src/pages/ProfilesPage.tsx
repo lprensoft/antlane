@@ -580,7 +580,7 @@ export function ProfilesPage({
                     </Button>
                   )}
                   <Button
-                    variant="danger"
+                    variant="warn"
                     size="sm"
                     disabled={serviceOffline || anyBusy}
                     onClick={() => setPendingDelete(p)}

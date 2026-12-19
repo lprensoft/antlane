@@ -689,6 +689,7 @@ export function TrafficStatsPage({
             ariaLabel={t("traffic.proxyOnlyNotice")}
           />
           <Button
+            variant="warn"
             size="sm"
             iconOnly
             disabled={serviceOffline || isElevated !== true}
@@ -954,18 +955,17 @@ export function TrafficStatsPage({
               value={activeTab}
               onChange={onTabChange}
               ariaLabel={t("traffic.tabsAria")}
-              options={
-                isElevated === false
-                  ? [
-                      { value: "rules", label: t("traffic.tabRules") },
-                      { value: "proxies", label: t("traffic.tabProxies") },
-                    ]
-                  : [
-                      { value: "rules", label: t("traffic.tabRules") },
-                      { value: "proxies", label: t("traffic.tabProxies") },
-                      { value: "apps", label: t("traffic.tabApps") },
-                    ]
-              }
+              options={[
+                { value: "rules", label: t("traffic.tabRules") },
+                { value: "proxies", label: t("traffic.tabProxies") },
+                {
+                  value: "apps",
+                  label: t("traffic.tabApps"),
+                  disabled: isElevated === false,
+                  title:
+                    isElevated === false ? t("traffic.appsAdminOnlyTip") : undefined,
+                },
+              ]}
             />
           </div>
 

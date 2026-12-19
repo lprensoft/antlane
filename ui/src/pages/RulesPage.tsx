@@ -16,7 +16,6 @@ import {
 } from "../ruleFormHelpers";
 import {
   looksInspectableRuleTargetPath,
-  needsStrictFileResolution,
   stripOuterQuotesIfLocalFilePath,
   type RuleMutationCoordinator,
 } from "../ruleMutationCoordinator";
@@ -52,6 +51,7 @@ import {
   FileIcon,
   FolderIcon,
   InfoIcon,
+  LockIcon,
   PlusIcon,
   RefreshIcon,
   RouteIcon,
@@ -59,6 +59,7 @@ import {
   SettingsIcon,
   ShieldIcon,
   TrashIcon,
+  UnlockIcon,
   ZapIcon,
 } from "../components/Icons";
 import { RuleAppIcon } from "../components/RuleAppIcon";
@@ -72,7 +73,6 @@ import {
   PageHeader,
   SearchInput,
   SegmentedControl,
-  SettingGroup,
   SettingRow,
   SubTabBar,
   ToggleSwitch,
@@ -189,6 +189,32 @@ interface RulesPageProps {
   pendingRuleOps: Record<string, boolean>;
   onScrollTop: () => void;
   onError: (msg: string | null) => void;
+}
+
+type BlockProtectionState =
+  | "dynamic_process_name"
+  | "disabled"
+  | "wfp_unsynced"
+  | "wfp_persistent"
+  | "service_fallback";
+
+function resolveBlockProtectionState(
+  rule: AppRule,
+  status: EngineStatus | null,
+): BlockProtectionState {
+  if (rule.match_mode === "process_name") {
+    return "dynamic_process_name";
+  }
+  if (!rule.enabled) {
+    return "disabled";
+  }
+  if (Boolean(status?.wfp_error)) {
+    return "wfp_unsynced";
+  }
+  if (Boolean(status?.wfp_active) && (status?.persistent_kill_switch_rules ?? 0) > 0) {
+    return "wfp_persistent";
+  }
+  return "service_fallback";
 }
 
 export function RulesPage({
@@ -1388,12 +1414,34 @@ export function RulesPage({
     });
   };
 
+  const totalRulesCount = status?.rules_count ?? rules.length;
+  const enabledRulesCount =
+    status?.enabled_rules_count ?? rules.filter((r) => r.enabled).length;
+  const hasTrackedPids = Boolean(status && (status.diagnostics || status.user_scoped));
+  const rulesHeaderSubtitle = hasTrackedPids
+    ? t("rules.headerSummary", {
+        total: totalRulesCount,
+        enabled: enabledRulesCount,
+        pids: status?.active_tracked_pids ?? 0,
+      })
+    : t("rules.headerSummaryNoPid", {
+        total: totalRulesCount,
+        enabled: enabledRulesCount,
+      });
+
+  const directBypassRestricted =
+    isElevated === false || Boolean(status?.user_scoped);
+  const showDirectBypassPanel =
+    directBypassExpanded && !directBypassRestricted;
+
   return (
     <>
       <PageHeader
         title={t("rules.title")}
+        subtitle={rulesHeaderSubtitle}
         actions={
           <Button
+            size="sm"
             variant="primary"
             disabled={adminUnavailable || ruleSaving}
             onClick={() => {
@@ -1943,7 +1991,9 @@ export function RulesPage({
                     title={t("rules.killSwitchTitle")}
                     description={
                       actionType === "block"
-                        ? t("rules.killSwitchBlockAlwaysTip")
+                        ? matchMode === "process_name"
+                          ? t("rules.blockViaServiceTip")
+                          : t("rules.killSwitchBlockAlwaysTip")
                         : t("rules.killSwitchDesc")
                     }
                     control={
@@ -2113,18 +2163,7 @@ export function RulesPage({
         );
       })()}
 
-      <SettingGroup
-        title={t("rules.listTitle", {
-          count: status?.rules_count ?? rules.length,
-        })}
-        action={
-          status && (status.diagnostics || status.user_scoped) ? (
-            <Badge tone="neutral">
-              {t("rules.trackedPids", { count: status.active_tracked_pids })}
-            </Badge>
-          ) : undefined
-        }
-      >
+      <div className="setting-card rules-list-card">
         {rules.length === 0 ? (
           !serviceOffline && isElevated === false ? (
             <>
@@ -2222,13 +2261,12 @@ export function RulesPage({
             <table className="rules-table">
               <thead>
                 <tr>
-                  <th className="col-enabled">{t("rules.colEnabled")}</th>
                   <th className="col-app">{t("rules.colApp")}</th>
                   <th className="col-type">{t("rules.colType")}</th>
-                  <th className="col-action">{t("rules.colAction")}</th>
-                  <th className="col-proxy">{t("rules.colProxy")}</th>
+                  <th className="col-outbound">{t("rules.colOutbound")}</th>
                   <th className="col-kill-switch">{t("rules.colKillSwitch")}</th>
-                  <th className="col-actions">{t("rules.colActions")}</th>
+                  <th className="col-enabled">{t("rules.colEnabled")}</th>
+                  <th className="col-actions" aria-label={t("rules.colActions")} />
                 </tr>
               </thead>
               <tbody>
@@ -2272,11 +2310,26 @@ export function RulesPage({
                     adminUnavailable ||
                     isPending ||
                     r.action.type !== "proxy";
-                  const killSwitchTitle =
+                  const blockProtection =
                     r.action.type === "block"
-                      ? r.enabled
-                        ? t("rules.killSwitchBlockAlwaysTip")
-                        : t("rules.killSwitchRuleDisabledTip")
+                      ? resolveBlockProtectionState(r, status)
+                      : null;
+                  const blockUnsyncedTitle = status?.wfp_error
+                    ? `${t("rules.killSwitchBlockUnsyncedTip")} (${status.wfp_error})`
+                    : t("rules.killSwitchBlockUnsyncedTip");
+                  const killSwitchTitle =
+                    blockProtection !== null
+                      ? blockProtection === "disabled"
+                        ? t("rules.killSwitchRuleDisabledTip")
+                        : blockProtection === "dynamic_process_name"
+                          ? r.enabled
+                            ? t("rules.blockViaServiceTip")
+                            : t("rules.killSwitchRuleDisabledTip")
+                          : blockProtection === "wfp_unsynced"
+                            ? blockUnsyncedTitle
+                            : blockProtection === "wfp_persistent"
+                              ? t("rules.killSwitchBlockAlwaysTip")
+                              : t("rules.blockViaWfpInactiveTip")
                       : r.action.type === "direct"
                         ? t("rules.killSwitchDirectNA")
                         : !r.enabled
@@ -2290,19 +2343,9 @@ export function RulesPage({
                   return (
                     <tr
                       key={r.id}
+                      data-lane={r.action.type}
                       className={`rule-row ${r.enabled ? "" : "is-disabled"}`}
                     >
-                      <td className="col-enabled">
-                        <div className="rule-switch-cell">
-                          <ToggleSwitch
-                            size="sm"
-                            checked={r.enabled}
-                            disabled={adminUnavailable || isPending}
-                            onChange={() => handleToggleRule(r)}
-                            ariaLabel={t("rules.enableAria", { name: r.name })}
-                          />
-                        </div>
-                      </td>
                       <td className="col-app">
                         <div className="rule-app-cell">
                           <RuleAppIcon
@@ -2324,29 +2367,50 @@ export function RulesPage({
                         </div>
                       </td>
                       <td className="col-type">
-                        <div className="rule-type-cell">
-                          <Badge tone="info" className="rule-type-badge">
+                        <div className="rule-meta-cell">
+                          <span className="rule-meta-primary">
                             {t(`mode.${r.match_mode}`)}
-                          </Badge>
-                          <span className="rule-type-sub">
+                          </span>
+                          <span className="rule-meta-sub">
                             {r.include_children
                               ? t("rules.withChildren")
                               : t("rules.selfOnly")}
                           </span>
                         </div>
                       </td>
-                      <td className="col-action">
-                        <div className="rule-action-cell">
-                          <span className={`rule-action-dot ${r.action.type}`} />
-                          <span>{actionShortLabel}</span>
-                        </div>
-                      </td>
-                      <td className="col-proxy">
+                      <td className="col-outbound">
                         {(() => {
                           if (r.action.type !== "proxy") {
                             return (
-                              <div className="rule-proxy-cell-wrap">
-                                <span className="rule-proxy-cell is-muted">—</span>
+                              <div className="rule-meta-cell">
+                                <span className="rule-meta-primary rule-outbound-inline">
+                                  <span className={`rule-action-dot ${r.action.type}`} />
+                                  <span>{actionShortLabel}</span>
+                                </span>
+                                {blockProtection !== null && (() => {
+                                  const label =
+                                    blockProtection === "wfp_unsynced"
+                                      ? t("rules.blockViaWfpUnsynced")
+                                      : blockProtection === "wfp_persistent" ||
+                                          blockProtection === "disabled"
+                                        ? t("rules.blockViaWfp")
+                                        : t("rules.blockViaService");
+                                  const tip =
+                                    blockProtection === "dynamic_process_name"
+                                      ? t("rules.blockViaServiceTip")
+                                      : blockProtection === "disabled"
+                                        ? t("rules.killSwitchRuleDisabledTip")
+                                        : blockProtection === "wfp_unsynced"
+                                          ? blockUnsyncedTitle
+                                          : blockProtection === "wfp_persistent"
+                                            ? t("rules.killSwitchBlockAlwaysTip")
+                                            : t("rules.blockViaWfpInactiveTip");
+                                  return (
+                                    <span className="rule-meta-sub" title={tip}>
+                                      {label}
+                                    </span>
+                                  );
+                                })()}
                               </div>
                             );
                           }
@@ -2366,15 +2430,15 @@ export function RulesPage({
                               (item) => item.rule_id === r.id,
                             );
                           return (
-                            <div className="rule-proxy-cell-wrap">
+                            <div className="rule-meta-cell">
                               <span
-                                className="rule-proxy-cell"
+                                className="rule-meta-primary"
                                 title={targetTitle}
                               >
                                 {proxyLabel}
                               </span>
                               <div className="rule-proxy-sub-row">
-                                <span className="rule-proxy-sub" title={boundTarget}>
+                                <span className="rule-meta-sub" title={boundTarget}>
                                   {boundTarget}
                                 </span>
                                 {r.allow_quic && (
@@ -2428,17 +2492,24 @@ export function RulesPage({
                         })()}
                       </td>
                       <td className="col-kill-switch">
-                        <div className="rule-switch-cell">
-                          <ToggleSwitch
-                            size="sm"
-                            checked={killSwitchChecked}
-                            disabled={killSwitchDisabled}
-                            onChange={() => handleToggleKillSwitch(r)}
-                            ariaLabel={t("rules.killSwitchToggleAria", {
+                        <div className="rule-kill-switch-cell">
+                          <button
+                            type="button"
+                            className={`rule-lock-btn ${killSwitchChecked ? "is-on" : ""} ${r.action.type === "block" ? "is-block" : ""}`}
+                            aria-pressed={killSwitchChecked}
+                            aria-label={t("rules.killSwitchToggleAria", {
                               name: r.name,
                             })}
                             title={killSwitchTitle}
-                          />
+                            disabled={killSwitchDisabled}
+                            onClick={() => handleToggleKillSwitch(r)}
+                          >
+                            {killSwitchChecked ? (
+                              <LockIcon width={15} height={15} />
+                            ) : (
+                              <UnlockIcon width={15} height={15} />
+                            )}
+                          </button>
                           {status?.wfp_error &&
                             r.enabled &&
                             r.match_mode !== "process_name" &&
@@ -2447,6 +2518,17 @@ export function RulesPage({
                                 {t("rules.wfpUnsynced")}
                               </Badge>
                             )}
+                        </div>
+                      </td>
+                      <td className="col-enabled">
+                        <div className="rule-switch-cell">
+                          <ToggleSwitch
+                            size="sm"
+                            checked={r.enabled}
+                            disabled={adminUnavailable || isPending}
+                            onChange={() => handleToggleRule(r)}
+                            ariaLabel={t("rules.enableAria", { name: r.name })}
+                          />
                         </div>
                       </td>
                       <td className="col-actions">
@@ -2459,7 +2541,7 @@ export function RulesPage({
                             aria-label={t("rules.editTitle")}
                             onClick={() => handleEditRule(r)}
                           >
-                            <SettingsIcon />
+                            <EditIcon width={15} height={15} />
                           </button>
                           <button
                             type="button"
@@ -2469,7 +2551,7 @@ export function RulesPage({
                             aria-label={t("rules.deleteTitle")}
                             onClick={() => void handleDeleteRule(r.id)}
                           >
-                            <TrashIcon />
+                            <TrashIcon width={15} height={15} />
                           </button>
                         </div>
                       </td>
@@ -2480,24 +2562,23 @@ export function RulesPage({
             </table>
           </div>
         )}
-      </SettingGroup>
+      </div>
 
-      <div ref={wslGroupRef} className="wsl-anchor">
-        <SettingGroup
-          title={t("rules.wslGroupTitle")}
-          action={
-            <>
-              <Badge tone={wslStatus?.detected_network_mode === "mirrored" ? "info" : "neutral"}>
-                {wslNetworkBadge}
-              </Badge>
-              <Badge tone={wslEffectiveTone}>{wslEffectiveLabel}</Badge>
-            </>
-          }
-        >
+      <div className="rules-section-label">{t("rules.otherChannelsSection")}</div>
+      <div className="setting-card rules-other-card">
+        <div ref={wslGroupRef} className="wsl-anchor rules-other-item">
           <SettingRow
             icon={<CpuIcon />}
             iconTone={savedWslConfig.enabled ? "accent" : "neutral"}
-            title={t("rules.wslTitle")}
+            title={
+              <span className="rules-other-row-title">
+                <span>{t("rules.wslTitle")}</span>
+                <Badge tone={wslStatus?.detected_network_mode === "mirrored" ? "info" : "neutral"}>
+                  {wslNetworkBadge}
+                </Badge>
+                <Badge tone={wslEffectiveTone}>{wslEffectiveLabel}</Badge>
+              </span>
+            }
             description={
               <>
                 <div>{wslDescription}</div>
@@ -2575,59 +2656,69 @@ export function RulesPage({
               {wslError}
             </div>
           )}
-        </SettingGroup>
-      </div>
+        </div>
 
-      {isElevated !== false && !status?.user_scoped && (
-        <div ref={directBypassGroupRef} className="direct-bypass-anchor">
-          <SettingGroup
-            title={t("rules.directBypassGroupTitle")}
-            action={
-              <>
-                <Badge tone={savedLanTargetsCount > 0 ? "info" : "neutral"}>
-                  {t("rules.directBypassLanCountBadge", {
-                    count: savedLanTargetsCount,
-                  })}
-                </Badge>
-                <Badge tone={savedAllowDuringKs ? "warn" : "accent"}>
-                  {savedAllowDuringKs
-                    ? t("rules.directBypassModePracticalBadge")
-                    : t("rules.directBypassModeStrictBadge")}
-                </Badge>
-              </>
-            }
-          >
-            <SettingRow
-              highlighted={directBypassHighlight}
-              icon={<RouteIcon />}
-              iconTone={
-                savedLanTargetsCount > 0 || savedAllowDuringKs
+        <div ref={directBypassGroupRef} className="direct-bypass-anchor rules-other-item">
+          <SettingRow
+            highlighted={directBypassHighlight}
+            icon={<RouteIcon />}
+            iconTone={
+              directBypassRestricted
+                ? "neutral"
+                : savedLanTargetsCount > 0 || savedAllowDuringKs
                   ? "info"
                   : "neutral"
-              }
-              title={t("rules.directBypassSummaryTitle")}
-              description={t("rules.directBypassSummaryDesc")}
-              control={
-                <Button
-                  size="sm"
-                  disabled={adminUnavailable}
-                  onClick={() => setDirectBypassExpanded((v) => !v)}
-                >
-                  <span>
-                    {directBypassExpanded
-                      ? t("rules.directBypassCollapseBtn")
-                      : t("rules.directBypassExpandBtn")}
-                  </span>
-                  <ChevronDownIcon
-                    width={14}
-                    height={14}
-                    className={`direct-bypass-chevron ${directBypassExpanded ? "is-open" : ""}`}
-                  />
-                </Button>
-              }
-            />
+            }
+            title={
+              <span className="rules-other-row-title">
+                <span>{t("rules.directBypassGroupTitle")}</span>
+                {directBypassRestricted ? (
+                  <Badge tone="neutral">
+                    {t("rules.directBypassAdminOnlyBadge")}
+                  </Badge>
+                ) : (
+                  <>
+                    <Badge tone={savedLanTargetsCount > 0 ? "info" : "neutral"}>
+                      {t("rules.directBypassLanCountBadge", {
+                        count: savedLanTargetsCount,
+                      })}
+                    </Badge>
+                    <Badge tone={savedAllowDuringKs ? "warn" : "accent"}>
+                      {savedAllowDuringKs
+                        ? t("rules.directBypassModePracticalBadge")
+                        : t("rules.directBypassModeStrictBadge")}
+                    </Badge>
+                  </>
+                )}
+              </span>
+            }
+            description={t("rules.directBypassSummaryDesc")}
+            control={
+              <Button
+                size="sm"
+                disabled={adminUnavailable || directBypassRestricted}
+                title={
+                  directBypassRestricted
+                    ? t("rules.directBypassAdminOnlyTip")
+                    : undefined
+                }
+                onClick={() => setDirectBypassExpanded((v) => !v)}
+              >
+                <span>
+                  {showDirectBypassPanel
+                    ? t("rules.directBypassCollapseBtn")
+                    : t("rules.directBypassExpandBtn")}
+                </span>
+                <ChevronDownIcon
+                  width={14}
+                  height={14}
+                  className={`direct-bypass-chevron ${showDirectBypassPanel ? "is-open" : ""}`}
+                />
+              </Button>
+            }
+          />
 
-            {directBypassExpanded && (
+          {showDirectBypassPanel && (
               <div className="direct-bypass-panel">
                 <div className="direct-bypass-field">
                   <div className="direct-bypass-field-head">
@@ -2799,9 +2890,8 @@ export function RulesPage({
                 </div>
               </div>
             )}
-          </SettingGroup>
         </div>
-      )}
+      </div>
 
       <Modal
         open={wslConfigOpen}

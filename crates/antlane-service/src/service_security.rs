@@ -33,6 +33,8 @@ const INSTALLER_TARGET_FILES: &[&str] = &[
     "WinDivert64.sys",
     "mihomo.exe",
     "geoip.metadb",
+    "geoip.dat",
+    "geosite.dat",
     "uninstall.exe",
     "LICENSE",
     "README.md",

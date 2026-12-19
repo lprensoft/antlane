@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
@@ -10,7 +10,6 @@ import {
 import { GlobeIcon, InfoIcon, ShieldIcon, TrashIcon } from "../components/Icons";
 import { CompactProcessIcon, RuleAppIcon } from "../components/RuleAppIcon";
 import {
-  Badge,
   Banner,
   Button,
   CustomSelect,
@@ -273,6 +272,66 @@ export function ConnectionsPage({
   const [eventMatchMode, setEventMatchMode] = useState<SearchMatchMode>("include");
   const [decisionFilter, setDecisionFilter] = useState<DecisionFilter>("all");
   const [selectedLogRow, setSelectedLogRow] = useState<CompactConnectionRow | null>(null);
+  const seenIdsRef = useRef<Set<number> | null>(null);
+  const [freshUntil, setFreshUntil] = useState<Map<number, number>>(() => new Map());
+
+  useEffect(() => {
+    if (events.length === 0) return;
+    if (seenIdsRef.current === null) {
+      seenIdsRef.current = new Set(events.map((ev) => ev.id));
+      return;
+    }
+    const added: number[] = [];
+    for (const ev of events) {
+      if (!seenIdsRef.current.has(ev.id)) {
+        seenIdsRef.current.add(ev.id);
+        added.push(ev.id);
+      }
+    }
+    if (seenIdsRef.current.size > 2000) {
+      seenIdsRef.current = new Set(events.map((ev) => ev.id));
+    }
+    if (added.length === 0) return;
+    const now = Date.now();
+    const expiry = now + 1500;
+    setFreshUntil((prev) => {
+      const next = new Map<number, number>();
+      for (const [id, exp] of prev) {
+        if (exp > now) next.set(id, exp);
+      }
+      for (const id of added) {
+        next.set(id, expiry);
+      }
+      return next;
+    });
+  }, [events]);
+
+  useEffect(() => {
+    if (freshUntil.size === 0) return;
+    let earliest = Infinity;
+    for (const exp of freshUntil.values()) {
+      if (exp < earliest) earliest = exp;
+    }
+    if (!Number.isFinite(earliest)) return;
+    const delay = Math.max(50, earliest - Date.now());
+    const timer = window.setTimeout(() => {
+      const now = Date.now();
+      setFreshUntil((prev) => {
+        let changed = false;
+        const next = new Map<number, number>();
+        for (const [id, exp] of prev) {
+          if (exp > now) {
+            next.set(id, exp);
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [freshUntil]);
+
   const setListEl = useCallback(
     (el: HTMLDivElement | null) => {
       onScrollContainerChange?.(el);
@@ -386,17 +445,41 @@ export function ConnectionsPage({
       })()
     : null;
 
+  const headerSubtitle = status?.diagnostics
+    ? t("conn.diagSummary", {
+        relay: status.diagnostics.relay_port,
+        nat: status.diagnostics.nat_entries.toLocaleString("en-US"),
+        jobs: status.diagnostics.active_jobs.toLocaleString("en-US"),
+        proxied: status.diagnostics.total_proxied.toLocaleString("en-US"),
+        blocked: status.diagnostics.total_blocked.toLocaleString("en-US"),
+      })
+    : status?.user_scoped && status.total_connections != null
+      ? t("conn.userDiagSummary", {
+          total: status.total_connections.toLocaleString("en-US"),
+          proxied: (status.total_proxied ?? 0).toLocaleString("en-US"),
+          blocked: (status.total_blocked ?? 0).toLocaleString("en-US"),
+        })
+      : undefined;
+
   return (
     <>
       <PageHeader
         title={t("conn.title")}
+        subtitle={
+          headerSubtitle ? (
+            <span className="conn-stat-line">{headerSubtitle}</span>
+          ) : undefined
+        }
         actions={
           <Button
+            size="sm"
             disabled={serviceOffline || isElevated !== true}
             onClick={async () => {
               onError(null);
               try {
                 await api.clearEvents();
+                seenIdsRef.current = new Set();
+                setFreshUntil(new Map());
                 onClearEvents();
                 setSelectedLogRow(null);
               } catch (err) {
@@ -432,41 +515,6 @@ export function ConnectionsPage({
         />
       )}
 
-      {status?.diagnostics ? (
-        <div className="diag-strip">
-          <Badge tone="neutral" mono>
-            Relay :{status.diagnostics.relay_port}
-          </Badge>
-          <Badge tone="neutral" mono>
-            NAT={status.diagnostics.nat_entries}
-          </Badge>
-          <Badge tone="neutral" mono>
-            Jobs={status.diagnostics.active_jobs}
-          </Badge>
-          <Badge tone="info" mono>
-            Proxied={status.diagnostics.total_proxied}
-          </Badge>
-          <Badge tone="danger" mono>
-            Blocked={status.diagnostics.total_blocked}
-          </Badge>
-        </div>
-      ) : (
-        status?.user_scoped &&
-        status.total_connections != null && (
-          <div className="diag-strip">
-            <Badge tone="neutral" mono>
-              {t("conn.summaryTotalBadge", { count: status.total_connections })}
-            </Badge>
-            <Badge tone="info" mono>
-              {t("conn.summaryProxiedBadge", { count: status.total_proxied ?? 0 })}
-            </Badge>
-            <Badge tone="danger" mono>
-              {t("conn.summaryBlockedBadge", { count: status.total_blocked ?? 0 })}
-            </Badge>
-          </div>
-        )
-      )}
-
       <div className="toolbar">
         <div className="conn-search-group">
           <CustomSelect<SearchMatchMode>
@@ -498,13 +546,13 @@ export function ConnectionsPage({
             options={[
               { value: "all", label: t("conn.filterAll") },
               { value: "proxy", label: t("conn.filterProxy") },
-              { value: "block", label: t("conn.filterBlock") },
               { value: "direct", label: t("conn.filterDirect") },
+              { value: "block", label: t("conn.filterBlock") },
             ]}
           />
 
-          <div className="conn-recording-toggle">
-            <span className={`status-dot ${recordingLogs ? "ok" : "warn"}`} />
+          <div className={`conn-recording-toggle ${recordingLogs ? "is-recording" : ""}`}>
+            <span className="conn-recording-dot" aria-hidden="true" />
             <span className="conn-recording-label">
               {recordingLogs ? t("conn.recording") : t("conn.paused")}
             </span>
@@ -538,13 +586,8 @@ export function ConnectionsPage({
               const decision = resolveDecisionDisplay(ev.decision, t);
               const rawError = ev.error?.trim() ?? "";
               const note = rawError ? formatEventNote(rawError, t) : null;
-              const protoUpper = ev.protocol.toUpperCase();
-              const protoClass =
-                protoUpper === "TCP"
-                  ? "is-tcp"
-                  : protoUpper === "UDP"
-                    ? "is-udp"
-                    : "is-other";
+              const isDnsProxy = ev.decision.trim().toLowerCase() === "dns_proxy";
+              const protoDisplay = isDnsProxy ? "DNS" : ev.protocol.toUpperCase();
               const hasDistinctRoot = Boolean(
                 !isVirtualEvent &&
                   ev.root_process_name &&
@@ -559,12 +602,16 @@ export function ConnectionsPage({
                 (hasDistinctRoot ? ruleIcon?.exePath : undefined) ??
                 ev.process_path;
               const iconPackageFamily = ruleIcon?.packageFamily;
-              const isDnsProxy = ev.decision.trim().toLowerCase() === "dns_proxy";
-              const portLabel = ev.dst_port > 0 ? `:${ev.dst_port}` : "";
-              const ipLabel = ev.dst_ip ? `${ev.dst_ip}${portLabel}` : "-";
+              const showPort = ev.dst_port > 0 && !(isDnsProxy && ev.dst_port === 53);
+              const portLabel = showPort ? `:${ev.dst_port}` : "";
+              const targetHostText = ev.domain_sni
+                ? ev.domain_sni
+                : ev.dst_ip || "-";
               const targetDisplay = ev.domain_sni
                 ? `${ev.domain_sni}${portLabel}`
-                : ipLabel;
+                : ev.dst_ip
+                  ? `${ev.dst_ip}${portLabel}`
+                  : "-";
               const targetTitle = isDnsProxy
                 ? ev.domain_sni
                   ? t("conn.dnsProxyTargetTip", {
@@ -586,12 +633,14 @@ export function ConnectionsPage({
                   : hasDistinctRoot
                   ? `${ev.root_process_name} · ${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`
                   : `${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`;
+              const lane = decision.filterGroup ?? "neutral";
 
               return (
                 <div
                   key={ev.id}
                   role="listitem"
-                  className="conn-log-row"
+                  data-lane={lane}
+                  className={`conn-log-row ${freshUntil.has(ev.id) ? "is-new" : ""}`}
                   onDoubleClick={(e) => {
                     if (
                       (e.target as HTMLElement).closest(
@@ -607,9 +656,7 @@ export function ConnectionsPage({
                   <span className="conn-log-time mono">
                     {formatLogTime(ev.timestamp_ms, locale)}
                   </span>
-                  <span className={`conn-proto-pill mono ${protoClass}`}>
-                    {protoUpper}
-                  </span>
+                  <span className="conn-proto mono">{protoDisplay}</span>
                   <span className="conn-log-app" title={processTitle}>
                     {isMixedEvent ? (
                       <>
@@ -656,24 +703,28 @@ export function ConnectionsPage({
                     <span
                       className={`conn-target-host ${ev.domain_sni ? "" : "is-ip"}`}
                     >
-                      {targetDisplay}
+                      {targetHostText}
+                      {showPort && (
+                        <span className="conn-target-port">:{ev.dst_port}</span>
+                      )}
                     </span>
                     {row.count > 1 && (
-                      <span className="conn-repeat-badge mono">×{row.count}</span>
+                      <span className="conn-repeat-count mono">×{row.count}</span>
                     )}
                   </span>
                   <span className="conn-log-meta">
-                    <span
-                      className={`badge decision-badge conn-decision-pill ${decision.badgeClass}`}
-                      title={decision.tooltip}
-                    >
-                      {decision.label}
-                    </span>
                     {ev.rule_name && (
-                      <span className="conn-rule-pill" title={ev.rule_name}>
+                      <span className="conn-rule-text" title={ev.rule_name}>
                         {ev.rule_name}
                       </span>
                     )}
+                    <span
+                      className={`conn-action-cell is-${lane}`}
+                      title={decision.tooltip}
+                    >
+                      <span className="conn-action-dot" aria-hidden="true" />
+                      <span>{decision.label}</span>
+                    </span>
                     <button
                       type="button"
                       className={`conn-info-btn ${

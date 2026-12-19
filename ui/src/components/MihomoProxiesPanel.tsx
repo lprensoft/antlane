@@ -510,28 +510,35 @@ export function MihomoProxiesPanel({
                                 {info?.proxy_type ?? "Proxy"}
                               </span>
                               {info?.udp && !isVirtual && (
-                                <span className="proxy-node-udp mono">UDP</span>
+                                <>
+                                  <span className="proxy-node-tag-sep" aria-hidden="true">·</span>
+                                  <span className="proxy-node-udp mono">UDP</span>
+                                </>
                               )}
                             </div>
-                            {!isVirtual && (
-                              <button
-                                type="button"
-                                className={`proxy-node-delay mono ${tone}`}
-                                disabled={isTestingNode}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleTestNode(memberName);
-                                }}
-                              >
-                                {isTestingNode
-                                  ? "..."
-                                  : isTimeout
-                                    ? t("mihomoProxies.timeoutLabel")
-                                    : delay && delay > 0
-                                      ? `${delay} ms`
-                                      : t("mihomoProxies.untestedLabel")}
-                              </button>
-                            )}
+                            {!isVirtual && (() => {
+                              const showNumericDelay =
+                                isTestingNode || (!isTimeout && Boolean(delay && delay > 0));
+                              return (
+                                <button
+                                  type="button"
+                                  className={`proxy-node-delay ${showNumericDelay ? "mono " : ""}${tone}`.trim()}
+                                  disabled={isTestingNode}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleTestNode(memberName);
+                                  }}
+                                >
+                                  {isTestingNode
+                                    ? "..."
+                                    : isTimeout
+                                      ? t("mihomoProxies.timeoutLabel")
+                                      : delay && delay > 0
+                                        ? `${delay} ms`
+                                        : t("mihomoProxies.untestedLabel")}
+                                </button>
+                              );
+                            })()}
                           </div>
                         </div>
                       );

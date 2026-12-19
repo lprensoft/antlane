@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { AlertIcon, RefreshIcon, ShieldIcon } from "./components/Icons";
 import { Sidebar, type NavPage } from "./components/Sidebar";
+import { TitleBar } from "./components/TitleBar";
 import { Badge, Banner, Button } from "./components/ui";
 import { UpdateModal } from "./components/UpdateModal";
 import { useI18n } from "./i18n";
@@ -58,6 +59,11 @@ import {
 import { useTheme } from "./theme";
 import { getWinDivertErrorHintKey } from "./windivertHints";
 import {
+  hasBuiltinCoreKillSwitchProtection,
+  resolveProtectState,
+} from "./protectState";
+import {
+  BUILTIN_MIHOMO_PROXY_ID,
   type AiServiceProbeResult,
   type AppRule,
   type AutomationStatusSnapshot,
@@ -196,8 +202,35 @@ function resolveSubTabKeyForView(
 
 export default function App() {
   const [page, setPage] = useState<NavPage>("dashboard");
+  const [isWindowMaximized, setIsWindowMaximized] = useState(false);
   const { themeMode, setThemeMode } = useTheme();
   const { locale, setLocale, t } = useI18n();
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    api
+      .isWindowMaximized()
+      .then((val) => {
+        if (!cancelled) setIsWindowMaximized(Boolean(val));
+      })
+      .catch(() => {});
+    listen<boolean>("window-maximized-changed", (ev) => {
+      setIsWindowMaximized(Boolean(ev.payload));
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   const workspaceRef = useRef<HTMLElement | null>(null);
   const workspaceInnerRef = useRef<HTMLDivElement | null>(null);
@@ -259,7 +292,6 @@ export default function App() {
     useState<PresetRegistrySnapshot | null>(null);
   const [automationSnapshot, setAutomationSnapshot] =
     useState<AutomationStatusSnapshot | null>(null);
-  const [automationPending, setAutomationPending] = useState(false);
   const [pendingRuleOps, setPendingRuleOps] = useState<Record<string, boolean>>({});
   const [lastUpdateError, setLastUpdateError] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState<string>("");
@@ -1894,27 +1926,6 @@ export default function App() {
     }
   };
 
-  const handleToggleAutomation = async (enabled: boolean) => {
-    if (automationPending || serviceOffline || adminUnavailable) return;
-    setErrorMsg(null);
-    setAutomationPending(true);
-    try {
-      const current =
-        automationSnapshot ?? (await api.getAutomationStatus());
-      const updated = await api.saveAutomationConfig({
-        ...current.config,
-        enabled,
-      });
-      setAutomationSnapshot(updated);
-      await refreshStatus(true);
-    } catch (e) {
-      handleMutationError(e);
-      await refreshAutomationSnapshot();
-    } finally {
-      setAutomationPending(false);
-    }
-  };
-
   const handleRefreshAllPresetDomain = async () => {
     invalidateExitIpCache();
     await Promise.all([
@@ -2330,6 +2341,26 @@ export default function App() {
   const isWindowsServiceInstalled =
     windowsServiceState !== null && windowsServiceState !== "not_installed";
 
+  const hasKillSwitchProtection = hasBuiltinCoreKillSwitchProtection(
+    status,
+    minimalStatus,
+  );
+
+  const protectState = resolveProtectState({
+    serviceOffline,
+    isStartingService,
+    engineEnabled: status
+      ? status.config.engine_enabled
+      : Boolean(minimalStatus?.engine_enabled),
+    driverLoaded: status
+      ? status.windivert_loaded
+      : (minimalStatus?.windivert_loaded ?? true),
+    coreEnabled: status?.mihomo?.enabled ?? minimalStatus?.mihomo_enabled ?? false,
+    coreRunning: status?.mihomo?.running ?? minimalStatus?.mihomo_running ?? false,
+    coreHealthy: status?.upstream_health?.[BUILTIN_MIHOMO_PROXY_ID]?.healthy,
+    hasKillSwitchProtection,
+  });
+
   const isFillHeightPage =
     page === "logs" ||
     page === "connections" ||
@@ -2602,17 +2633,28 @@ export default function App() {
   }, []);
 
   return (
-    <div className="app-layout">
-      <Sidebar
-        page={page}
-        onSelectPage={setPage}
+    <div className="app-layout" data-protect={protectState}>
+      <TitleBar
         appVersion={appVersion}
-        status={status}
-        minimalStatus={minimalStatus}
-        isElevated={isElevated}
-        serviceOffline={serviceOffline}
-        isStartingService={isStartingService}
-        proxiesCount={proxies.length}
+        protectState={protectState}
+        isMaximized={isWindowMaximized}
+        onStartDragging={() => void api.windowStartDragging().catch(() => {})}
+        onMinimize={() => void api.windowMinimize().catch(() => {})}
+        onToggleMaximize={() =>
+          void api
+            .windowToggleMaximize()
+            .then((next) => setIsWindowMaximized(Boolean(next)))
+            .catch(() => {})
+        }
+        onClose={() => void api.windowClose().catch(() => {})}
+        t={t}
+      />
+      <div className="app-body">
+        <Sidebar
+          page={page}
+          onSelectPage={setPage}
+          isElevated={isElevated}
+          proxiesCount={proxies.length}
         rulesCount={status?.rules_count ?? rules.length}
         routingRulesCount={mihomoRules ? mihomoRules.length : null}
         customRulesCount={status?.mihomo?.config.custom_rules?.length ?? 0}
@@ -2972,24 +3014,14 @@ export default function App() {
                 serviceOffline={serviceOffline}
                 adminUnavailable={adminUnavailable}
                 isStartingService={isStartingService}
+                isElevated={isElevated}
+                relaunchingAdmin={relaunchingAdmin}
+                onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
+                protectState={protectState}
                 profiles={mihomoProfiles}
                 proxiesSnapshot={mihomoProxiesSnap}
                 trafficHistory={trafficHistory}
                 mihomoPending={mihomoPending}
-                automationPending={automationPending}
-                automationSummary={
-                  status?.automation ??
-                  (automationSnapshot
-                    ? {
-                        enabled: automationSnapshot.config.enabled,
-                        wlan_state:
-                          automationSnapshot.runtime.wlan_state ?? null,
-                        current_ssids: automationSnapshot.runtime.current_ssids,
-                        last_error:
-                          automationSnapshot.runtime.last_error ?? null,
-                      }
-                    : null)
-                }
                 locale={locale}
                 exitIpInfo={exitIpInfo}
                 exitIpLoading={exitIpLoading || waitingMihomoSnap}
@@ -3000,7 +3032,6 @@ export default function App() {
                 t={t}
                 onToggleEngine={() => void handleToggleEngine()}
                 onStartDaemon={() => void handleStartDaemon()}
-                onToggleAutomation={(next) => void handleToggleAutomation(next)}
                 onSaveMihomoPatch={(patch) =>
                   void saveMihomoConfigPatch(patch)
                 }
@@ -3298,6 +3329,7 @@ export default function App() {
           )}
         </div>
       </main>
+      </div>
 
       <UpdateModal
         open={showUpdateModal}

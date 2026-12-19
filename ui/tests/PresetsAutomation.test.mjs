@@ -59,9 +59,16 @@ before(async () => {
           getStatusPresetToken,
         } from "./src/presetConflict.ts";
         export { Sidebar } from "./src/components/Sidebar.tsx";
-        export { DashboardPage } from "./src/pages/DashboardPage.tsx";
+        export { TitleBar } from "./src/components/TitleBar.tsx";
+        export { DashboardPage, orderLanesForDisplay } from "./src/pages/DashboardPage.tsx";
+        export {
+          hasBuiltinCoreKillSwitchProtection,
+          resolveProtectState,
+        } from "./src/protectState.ts";
         export { PresetsPage } from "./src/pages/PresetsPage.tsx";
         export { AutomationPage } from "./src/pages/AutomationPage.tsx";
+        export { RulesPage } from "./src/pages/RulesPage.tsx";
+        export { TrafficStatsPage } from "./src/pages/TrafficStatsPage.tsx";
         export { DEFAULT_PRESET_ID } from "./src/types.ts";
       `,
       resolveDir: uiRoot,
@@ -215,6 +222,17 @@ describe("i18n terminology and new keys across all 4 locales", () => {
   const newKeys = [
     "sidebar.navPresets",
     "sidebar.navAutomation",
+    "titlebar.stateOk",
+    "titlebar.stateLocked",
+    "titlebar.stateCoreDown",
+    "titlebar.stateDegraded",
+    "titlebar.statePaused",
+    "titlebar.stateStarting",
+    "titlebar.stateOffline",
+    "titlebar.minimize",
+    "titlebar.maximize",
+    "titlebar.restore",
+    "titlebar.close",
     "presetConflict.bannerWithName",
     "presetConflict.bannerGeneric",
     "presetConflict.refreshBtn",
@@ -230,7 +248,25 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "dash.defaultPolicyDirectBadge",
     "dash.defaultPolicyProxyBadge",
     "dash.defaultPolicyBlockBadge",
+    "dash.laneNoActiveDescNoRules",
+    "rules.colOutbound",
+    "rules.headerSummary",
+    "rules.headerSummaryNoPid",
+    "rules.otherChannelsSection",
+    "rules.blockViaWfp",
+    "rules.blockViaService",
+    "rules.blockViaServiceTip",
+    "rules.directBypassAdminOnlyBadge",
+    "rules.directBypassAdminOnlyTip",
+    "conn.diagSummary",
+    "conn.userDiagSummary",
     "presets.title",
+    "presets.headerSummary",
+    "presets.headerSummaryNoActive",
+    "presets.colName",
+    "presets.colPolicy",
+    "presets.colProfileRouting",
+    "presets.colStatus",
     "presets.newBtn",
     "presets.badgeMissingProfile",
     "presets.ipv6WarnHint",
@@ -242,6 +278,8 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "automation.fallbackKeep",
     "automation.fallbackDefault",
     "traffic.defaultPolicyLabel",
+    "traffic.appsAdminOnlyTip",
+    "dash.heroCoreDownNoKsDesc",
   ];
 
   it("provides non-empty translations for all new keys in zh-CN, zh-TW, en, ru", () => {
@@ -399,16 +437,12 @@ describe("api.ts preset/automation wrappers and concurrency tokens", () => {
 describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", () => {
   const t = (k, p) => mod.translate("zh-CN", k, p);
 
-  it("Sidebar renders 6 items under Config with presets badge and clean automation item", () => {
+  it("Sidebar renders 6 items under Config with presets badge, clean automation item, and two-line privilege switcher", () => {
     const html = renderToStaticMarkup(
       React.createElement(mod.Sidebar, {
         page: "presets",
         onSelectPage: () => {},
-        appVersion: "0.9.0",
-        status: makeStatus(),
         isElevated: true,
-        serviceOffline: false,
-        isStartingService: false,
         proxiesCount: 10,
         rulesCount: 5,
         routingRulesCount: 100,
@@ -430,6 +464,9 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(html.includes(">4<"));
     assert.ok(html.includes("自动化"));
     assert.ok(!html.includes("订阅配置"));
+    assert.ok(!html.includes("sidebar-service-status"));
+    assert.ok(html.includes("sidebar-priv-label"));
+    assert.ok(html.includes("sidebar-priv-sub"));
     // Automation button must have no .nav-count or .nav-update-dot inside it
     const autoBtnMatch =
       /<button[^>]*>(?:(?!<\/button>)[\s\S])*?自动化(?:(?!<\/button>)[\s\S])*?<\/button>/.exec(
@@ -441,9 +478,52 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     // Automation nav uses ZapIcon rather than WifiIcon
     assert.ok(autoBtnMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
     assert.ok(!autoBtnMatch[0].includes("M5 12.55a11 11 0 0 1 14.08 0"));
+    // Brand and service/protection status live in the merged TitleBar
+    assert.ok(!html.includes("sidebar-brand"));
+    assert.ok(!html.includes("sidebar-service-status"));
+    assert.ok(!html.includes("status-dot is-state"));
+    assert.ok(!html.includes("后台服务运行中"));
   });
 
-  it("DashboardPage renders status pill in PageHeader, no banner when normal, and symmetrical top-row cards", () => {
+  it("TitleBar renders brand, version, protection state chip, and window controls", () => {
+    const okHtml = renderToStaticMarkup(
+      React.createElement(mod.TitleBar, {
+        appVersion: "1.0.1",
+        protectState: "ok",
+        isMaximized: false,
+        onStartDragging: () => {},
+        onMinimize: () => {},
+        onToggleMaximize: () => {},
+        onClose: () => {},
+        t,
+      }),
+    );
+    assert.ok(okHtml.includes("Antlane"));
+    assert.ok(okHtml.includes("v1.0.1"));
+    assert.ok(okHtml.includes("titlebar-brand-text"));
+    assert.ok(okHtml.includes("status-dot is-state is-live"));
+    assert.ok(okHtml.includes("正在保护"));
+    assert.ok(okHtml.includes('aria-label="最小化"'));
+    assert.ok(okHtml.includes('aria-label="最大化"'));
+    assert.ok(okHtml.includes('aria-label="关闭"'));
+
+    const lockedMaxHtml = renderToStaticMarkup(
+      React.createElement(mod.TitleBar, {
+        appVersion: "1.0.1",
+        protectState: "locked",
+        isMaximized: true,
+        onStartDragging: () => {},
+        onMinimize: () => {},
+        onToggleMaximize: () => {},
+        onClose: () => {},
+        t,
+      }),
+    );
+    assert.ok(lockedMaxHtml.includes("网络锁已接管"));
+    assert.ok(lockedMaxHtml.includes('aria-label="还原"'));
+  });
+
+  it("DashboardPage renders state hero, lane map, metrics strip and divider-row cards", () => {
     const normalHtml = renderToStaticMarkup(
       React.createElement(mod.DashboardPage, {
         status: makeStatus({
@@ -458,6 +538,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: false,
         adminUnavailable: false,
         isStartingService: false,
+        protectState: "ok",
         profiles: [],
         proxiesSnapshot: null,
         trafficHistory: [],
@@ -472,30 +553,32 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         t,
         onToggleEngine: () => {},
         onStartDaemon: () => {},
-        onToggleAutomation: () => {},
         onSaveMihomoPatch: () => {},
         onSetMihomoMode: () => {},
         onNavigate: () => {},
       }),
     );
 
-    assert.ok(normalHtml.includes("dash-status-pill is-ok"));
+    const metricValue = (html, label, value) =>
+      html.includes(
+        `${label}</span><span class="dash-metric-value"><span class="dash-metric-num">${value}</span></span>`,
+      );
+
+    assert.ok(normalHtml.includes("dash-hero is-ok"));
     assert.ok(normalHtml.includes("代理已启用"));
-    assert.ok(!normalHtml.includes("dash-hero"));
+    assert.ok(!normalHtml.includes("dash-status-pill"));
     assert.ok(!normalHtml.includes('class="banner'));
+    assert.ok(normalHtml.includes("实时通道"));
+    assert.ok(normalHtml.includes("lane-map is-ok"));
     assert.ok(normalHtml.includes("Work"));
     assert.ok(normalHtml.includes("默认: 代理"));
-    assert.ok(normalHtml.includes("Office-5G"));
+    assert.ok(!normalHtml.includes("Wi-Fi · Office-5G"));
+    assert.ok(!normalHtml.includes(t("dash.automationCardTitle")));
     assert.ok(normalHtml.includes("当前订阅"));
-    assert.ok(normalHtml.includes("活动连接"));
-    assert.ok(normalHtml.includes("活动应用"));
     // Dashboard live counts must reflect active_connections (6) and active_apps (2), not total_proxied (80) or active_tracked_pids (3)
-    assert.ok(normalHtml.includes('class="dash-live-num is-blue mono">6</div>'));
-    assert.ok(normalHtml.includes('class="dash-live-num is-purple mono">2</div>'));
-    // Automation card uses ZapIcon
-    const autoCardMatch =
-      /dash-tile-icon is-teal[\s\S]*?自动化/.exec(normalHtml);
-    assert.ok(autoCardMatch && autoCardMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
+    assert.ok(metricValue(normalHtml, "活动连接", 6));
+    assert.ok(metricValue(normalHtml, "活动应用", 2));
+    assert.ok(!normalHtml.includes("网络锁覆盖"));
 
     // Standard-user mode also renders active_connections / active_apps, while offline falls back to "-"
     const userScopedHtml = renderToStaticMarkup(
@@ -510,6 +593,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: false,
         adminUnavailable: true,
         isStartingService: false,
+        protectState: "ok",
         profiles: [],
         proxiesSnapshot: null,
         trafficHistory: [],
@@ -524,7 +608,6 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         t: (k, p) => mod.translate("en", k, p),
         onToggleEngine: () => {},
         onStartDaemon: () => {},
-        onToggleAutomation: () => {},
         onSaveMihomoPatch: () => {},
         onSetMihomoMode: () => {},
         onNavigate: () => {},
@@ -532,8 +615,8 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     );
     assert.ok(userScopedHtml.includes("Active Connections"));
     assert.ok(userScopedHtml.includes("Active Apps"));
-    assert.ok(userScopedHtml.includes('class="dash-live-num is-blue mono">4</div>'));
-    assert.ok(userScopedHtml.includes('class="dash-live-num is-purple mono">1</div>'));
+    assert.ok(metricValue(userScopedHtml, "Active Connections", 4));
+    assert.ok(metricValue(userScopedHtml, "Active Apps", 1));
 
     const offlineHtml = renderToStaticMarkup(
       React.createElement(mod.DashboardPage, {
@@ -541,6 +624,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: true,
         adminUnavailable: false,
         isStartingService: false,
+        protectState: "offline",
         profiles: [],
         proxiesSnapshot: null,
         trafficHistory: [],
@@ -555,14 +639,14 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         t,
         onToggleEngine: () => {},
         onStartDaemon: () => {},
-        onToggleAutomation: () => {},
         onSaveMihomoPatch: () => {},
         onSetMihomoMode: () => {},
         onNavigate: () => {},
       }),
     );
-    assert.ok(offlineHtml.includes('class="dash-live-num is-blue mono">-</div>'));
-    assert.ok(offlineHtml.includes('class="dash-live-num is-purple mono">-</div>'));
+    assert.ok(metricValue(offlineHtml, "活动连接", "-"));
+    assert.ok(metricValue(offlineHtml, "活动应用", "-"));
+    assert.ok(offlineHtml.includes("dash-hero is-offline"));
 
     // Stale Mihomo poll (active_connections: null) shows "-" for connections while keeping active_apps (2)
     const staleMixedHtml = renderToStaticMarkup(
@@ -575,6 +659,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: false,
         adminUnavailable: true,
         isStartingService: false,
+        protectState: "ok",
         profiles: [],
         proxiesSnapshot: null,
         trafficHistory: [],
@@ -589,14 +674,13 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         t,
         onToggleEngine: () => {},
         onStartDaemon: () => {},
-        onToggleAutomation: () => {},
         onSaveMihomoPatch: () => {},
         onSetMihomoMode: () => {},
         onNavigate: () => {},
       }),
     );
-    assert.ok(staleMixedHtml.includes('class="dash-live-num is-blue mono">-</div>'));
-    assert.ok(staleMixedHtml.includes('class="dash-live-num is-purple mono">2</div>'));
+    assert.ok(metricValue(staleMixedHtml, "活动连接", "-"));
+    assert.ok(metricValue(staleMixedHtml, "活动应用", 2));
 
     // Legacy service omitting active_connections/active_apps shows "-" for both even in standard-user mode
     const legacyUserHtml = renderToStaticMarkup(
@@ -609,6 +693,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: false,
         adminUnavailable: true,
         isStartingService: false,
+        protectState: "ok",
         profiles: [],
         proxiesSnapshot: null,
         trafficHistory: [],
@@ -623,18 +708,19 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         t,
         onToggleEngine: () => {},
         onStartDaemon: () => {},
-        onToggleAutomation: () => {},
         onSaveMihomoPatch: () => {},
         onSetMihomoMode: () => {},
         onNavigate: () => {},
       }),
     );
-    assert.ok(legacyUserHtml.includes('class="dash-live-num is-blue mono">-</div>'));
-    assert.ok(legacyUserHtml.includes('class="dash-live-num is-purple mono">-</div>'));
+    assert.ok(metricValue(legacyUserHtml, "活动连接", "-"));
+    assert.ok(metricValue(legacyUserHtml, "活动应用", "-"));
 
     const pausedHtml = renderToStaticMarkup(
       React.createElement(mod.DashboardPage, {
         status: makeStatus({
+          rules_count: 0,
+          enabled_rules_count: 0,
           config: {
             engine_enabled: false,
             default_proxy_id: null,
@@ -647,6 +733,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: false,
         adminUnavailable: false,
         isStartingService: false,
+        protectState: "paused",
         profiles: [],
         proxiesSnapshot: null,
         trafficHistory: [],
@@ -661,16 +748,267 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         t,
         onToggleEngine: () => {},
         onStartDaemon: () => {},
-        onToggleAutomation: () => {},
         onSaveMihomoPatch: () => {},
         onSetMihomoMode: () => {},
         onNavigate: () => {},
       }),
     );
 
-    assert.ok(pausedHtml.includes("dash-status-pill is-warn"));
-    assert.ok(pausedHtml.includes('class="banner'));
+    // Paused state is carried by the hero itself; no duplicate banner.
+    assert.ok(pausedHtml.includes("dash-hero is-paused"));
+    assert.ok(!pausedHtml.includes('class="banner'));
     assert.ok(pausedHtml.includes("代理已暂停"));
+    assert.ok(pausedHtml.includes("还没有启用的应用规则"));
+    // Hero action button uses compact height (is-sm) to align with the adjacent SegmentedControl
+    const heroMatch = /<section class="dash-hero[\s\S]*?<\/section>/.exec(pausedHtml);
+    assert.ok(heroMatch);
+    assert.ok(heroMatch[0].includes("btn is-primary is-sm"));
+
+    // Paused state suppresses stale status.live_apps so stopped engine never displays active lanes
+    const pausedWithStaleLiveHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          enabled_rules_count: 1,
+          active_apps: 1,
+          live_apps: [
+            {
+              id: "r-stale",
+              rule_key: "r-stale",
+              rule_name: "StaleApp",
+              app_name: "stale.exe",
+              exe_path: "C:\\stale.exe",
+              kill_switch: false,
+              active_connections: 2,
+              upload_bytes: 10,
+              download_bytes: 20,
+              outbound: "SG-01",
+            },
+          ],
+          config: {
+            engine_enabled: false,
+            default_proxy_id: null,
+            proxies: [],
+            rules: [],
+            block_ipv6_on_proxy: true,
+            scan_app_dir_for_kill_switch: true,
+          },
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        isElevated: true,
+        protectState: "paused",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(!pausedWithStaleLiveHtml.includes("StaleApp"));
+
+    // WSL-only setup with 0 app rules shows rule-free waiting copy rather than "已启用 0 条规则"
+    const wslOnlyEmptyHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          rules_count: 0,
+          enabled_rules_count: 0,
+          active_apps: 0,
+          live_apps: [],
+          config: {
+            engine_enabled: true,
+            default_proxy_id: null,
+            proxies: [],
+            rules: [],
+            block_ipv6_on_proxy: true,
+            scan_app_dir_for_kill_switch: true,
+            wsl_proxy: { enabled: true },
+          },
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        isElevated: true,
+        protectState: "ok",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(wslOnlyEmptyHtml.includes("受控流量发起连接后实时显示"));
+    assert.ok(!wslOnlyEmptyHtml.includes("已启用 0 条规则"));
+
+    // Active app lane rendering in admin mode
+    const activeLanesHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          enabled_rules_count: 2,
+          active_apps: 1,
+          live_apps: [
+            {
+              id: "r1",
+              rule_key: "r1",
+              rule_name: "Claude Code",
+              app_name: "claude.exe",
+              exe_path: "C:\\Program Files\\Claude\\claude.exe",
+              mihomo_target: "SG-01",
+              kill_switch: true,
+              active_connections: 3,
+              upload_bytes: 1024,
+              download_bytes: 2048,
+              outbound: "SG-01",
+            },
+          ],
+          config: {
+            engine_enabled: true,
+            default_proxy_id: null,
+            proxies: [],
+            rules: [
+              {
+                id: "r1",
+                name: "Claude Code",
+                enabled: true,
+                match_mode: "executable_path",
+                pattern: "C:\\Program Files\\Claude\\claude.exe",
+                include_children: true,
+                kill_switch: true,
+                action: { type: "proxy", proxy_id: "00000000-0000-4000-8000-6d69686f6d6f" },
+                mihomo_target: "SG-01",
+              },
+            ],
+            block_ipv6_on_proxy: true,
+            scan_app_dir_for_kill_switch: true,
+          },
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        isElevated: true,
+        protectState: "ok",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(activeLanesHtml.includes("Claude Code"));
+    assert.ok(activeLanesHtml.includes("3 条连接"));
+    assert.ok(!activeLanesHtml.includes("当前没有活动应用"));
+
+    // Admin mode with enabled rules but no live apps shows quiet idle state (not "no rules")
+    const idleLanesHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          enabled_rules_count: 3,
+          active_apps: 0,
+          live_apps: [],
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        isElevated: true,
+        protectState: "ok",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(idleLanesHtml.includes("当前没有活动应用"));
+    assert.ok(!idleLanesHtml.includes("还没有启用的应用规则"));
+
+    // Standard-user mode shows elevation prompt with button and hides "new rule" button
+    const standardUserHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          user_scoped: true,
+          enabled_rules_count: 4,
+          active_apps: 2,
+          live_apps: [],
+        }),
+        serviceOffline: false,
+        adminUnavailable: true,
+        isStartingService: false,
+        isElevated: false,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        protectState: "ok",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(standardUserHtml.includes("需管理员权限查看"));
+    assert.ok(standardUserHtml.includes("4 条规则生效 · 2 个活动应用"));
+    assert.ok(standardUserHtml.includes(t("banner.relaunchAdminBtn")));
+    assert.ok(!standardUserHtml.includes("还没有启用的应用规则"));
+    assert.ok(!standardUserHtml.includes(t("rules.newRule")));
   });
 
   it("PresetsPage renders missing-subscription blocker and enforces standard-user switch authorization", () => {
@@ -722,6 +1060,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(stdHtml.includes("订阅缺失"));
     assert.ok(stdHtml.includes("默认: 代理"));
     assert.ok(stdHtml.includes("默认: 阻止"));
+    assert.ok(stdHtml.includes("preset-row is-active"));
     // Work has allow_standard_user_switch=true and valid refs -> 启用 button should NOT be disabled
     const workActivateMatch = /Work[\s\S]*?<button[^>]*>启用<\/button>/.exec(stdHtml);
     assert.ok(workActivateMatch);
@@ -824,5 +1163,468 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
 
     const refreshBtn = allButtons.find((b) => b.includes("刷新"));
     assert.ok(refreshBtn && !refreshBtn.includes("disabled"), `expected enabled refresh button: ${refreshBtn}`);
+  });
+
+  it("RulesPage and TrafficStatsPage keep restricted features visible read-only in standard-user mode", () => {
+    const rulesHtml = renderToStaticMarkup(
+      React.createElement(mod.RulesPage, {
+        status: makeStatus({
+          user_scoped: true,
+          enabled_rules_count: 2,
+          rules_count: 3,
+          active_tracked_pids: 12,
+        }),
+        serviceOffline: false,
+        adminUnavailable: true,
+        isElevated: false,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        mihomoProxiesSnap: null,
+        openNewRuleSignal: 0,
+        onConsumeOpenNewRule: () => {},
+        t,
+        onRefreshStatus: async () => {},
+        ruleCoordinator: {
+          isPending: () => false,
+          saveFormRule: async () => ({}),
+          updateRuleRealtime: async () => {},
+          deleteRule: async () => {},
+        },
+        pendingRuleOps: {},
+        onScrollTop: () => {},
+        onError: () => {},
+      }),
+    );
+
+    assert.ok(rulesHtml.includes("直连旁路策略"));
+    assert.ok(rulesHtml.includes("仅管理员可查看"));
+    assert.ok(!rulesHtml.includes("内网目标:"));
+    assert.ok(!rulesHtml.includes("严格模式"));
+    assert.ok(!rulesHtml.includes("direct-bypass-panel"));
+    const expandBtn =
+      rulesHtml.match(/<button[^>]*>[\s\S]*?展开配置[\s\S]*?<\/button>/)?.[0] ?? "";
+    assert.ok(expandBtn.includes("disabled"), `expected disabled expand button: ${expandBtn}`);
+
+    const trafficHtml = renderToStaticMarkup(
+      React.createElement(mod.TrafficStatsPage, {
+        status: makeStatus({ user_scoped: true }),
+        serviceOffline: false,
+        serviceActuallyOffline: false,
+        isElevated: false,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        range: "today",
+        onRangeChange: () => {},
+        activeTab: "rules",
+        onTabChange: () => {},
+        locale: "zh-CN",
+        t,
+        onError: () => {},
+      }),
+    );
+
+    assert.ok(trafficHtml.includes(">规则<"));
+    assert.ok(trafficHtml.includes(">代理<"));
+    const appsBtn =
+      trafficHtml.match(/<button[^>]*>应用<\/button>/)?.[0] ?? "";
+    assert.ok(appsBtn.includes("disabled"), `expected disabled Apps tab button: ${appsBtn}`);
+    assert.ok(appsBtn.includes("按应用统计仅在管理员模式下可用"));
+  });
+
+  it("distinguishes core_down without Kill Switch from locked with Kill Switch", () => {
+    const base = {
+      serviceOffline: false,
+      isStartingService: false,
+      engineEnabled: true,
+      driverLoaded: true,
+      coreEnabled: true,
+      coreRunning: false,
+    };
+    assert.equal(
+      mod.resolveProtectState({ ...base, hasKillSwitchProtection: false }),
+      "core_down",
+    );
+    assert.equal(
+      mod.resolveProtectState({ ...base, hasKillSwitchProtection: true }),
+      "locked",
+    );
+
+    const coreDownBar = renderToStaticMarkup(
+      React.createElement(mod.TitleBar, {
+        appVersion: "1.0.1",
+        protectState: "core_down",
+        isMaximized: false,
+        onStartDragging: () => {},
+        onMinimize: () => {},
+        onToggleMaximize: () => {},
+        onClose: () => {},
+        t,
+      }),
+    );
+    assert.ok(coreDownBar.includes("内核不可用"));
+    assert.ok(!coreDownBar.includes("网络锁已接管"));
+
+    const coreDownDash = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          persistent_kill_switch_rules: 0,
+          mihomo: {
+            enabled: true,
+            running: false,
+            config: { enabled: true, mode: "rule", mixed_port_enabled: false, mixed_port: 7890 },
+          },
+          config: { engine_enabled: true, proxies: [], rules: [] },
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        isElevated: true,
+        protectState: "core_down",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(coreDownDash.includes("当前未启用网络锁保护"));
+    assert.ok(!coreDownDash.includes("网络锁接管"));
+  });
+
+  it("DashboardPage prioritizes Kill Switch blocks, real outbound_kind, and avoids duplicate lanes", () => {
+    const builtinId = "00000000-0000-4000-8000-6d69686f6d6f";
+    const ksRule = {
+      id: "rule-ks",
+      name: "StrictApp",
+      enabled: true,
+      match_mode: "executable_path",
+      pattern: "C:\\StrictApp.exe",
+      include_children: false,
+      kill_switch: true,
+      action: { type: "proxy", proxy_id: builtinId },
+      mihomo_target: "BadTarget",
+    };
+    const directRule = {
+      id: "rule-real-dir",
+      name: "RealDirectApp",
+      enabled: true,
+      match_mode: "executable_path",
+      pattern: "C:\\RealDirectApp.exe",
+      include_children: false,
+      kill_switch: false,
+      action: { type: "proxy", proxy_id: builtinId },
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          mihomo: {
+            enabled: true,
+            running: true,
+            config: { enabled: true, mode: "direct", mixed_port_enabled: false, mixed_port: 7890 },
+            direct_blocked_rules: [
+              { rule_id: "rule-ks", reason: "direct_mode", target: "BadTarget", detail: "" },
+            ],
+          },
+          config: { engine_enabled: true, proxies: [], rules: [ksRule, directRule] },
+          live_apps: [
+            {
+              id: "rule-ks",
+              rule_key: "rule-ks",
+              rule_name: "StrictApp",
+              app_name: "StrictApp",
+              exe_path: "C:\\StrictApp.exe",
+              kill_switch: true,
+              active_connections: 1,
+              upload_bytes: 0,
+              download_bytes: 0,
+              outbound: null,
+              outbound_kind: "block",
+            },
+            {
+              id: "rule-real-dir",
+              rule_key: "rule-real-dir",
+              rule_name: "RealDirectApp",
+              app_name: "RealDirectApp",
+              exe_path: "C:\\RealDirectApp.exe",
+              kill_switch: false,
+              active_connections: 1,
+              upload_bytes: 100,
+              download_bytes: 200,
+              outbound: null,
+              outbound_kind: "direct",
+            },
+          ],
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        isElevated: true,
+        protectState: "locked",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+
+    // StrictApp must render on block lane and appear only once (no duplicate ks:rule-ks row).
+    assert.equal((html.match(/class="lane-node-name"[^>]*>StrictApp</g) ?? []).length, 1);
+    assert.ok(/class="lane-node is-block[\s\S]*?>StrictApp</.test(html));
+    // RealDirectApp reports outbound_kind: "direct" -> direct lane.
+    assert.ok(/class="lane-node is-direct[\s\S]*?>RealDirectApp</.test(html));
+  });
+
+  it("RulesPage unifies WFP block protection labels and tooltips across outbound and kill switch columns", () => {
+    for (const localeKey of ["zh-CN", "zh-TW", "en", "ru"]) {
+      const dict = mod.dictionaries?.[localeKey];
+      if (dict) {
+        for (const k of [
+          "rules.blockViaWfpUnsynced",
+          "rules.blockViaWfpInactiveTip",
+          "rules.killSwitchBlockUnsyncedTip",
+        ]) {
+          assert.ok(dict[k] && dict[k].trim().length > 0, `missing ${localeKey}:${k}`);
+        }
+      }
+    }
+
+    const renderRules = (statusOverrides, rules) =>
+      renderToStaticMarkup(
+        React.createElement(mod.RulesPage, {
+          status: makeStatus({
+            ...statusOverrides,
+            config: {
+              engine_enabled: true,
+              proxies: [],
+              rules,
+            },
+          }),
+          serviceOffline: false,
+          adminUnavailable: false,
+          isElevated: true,
+          relaunchingAdmin: false,
+          onRelaunchAsAdmin: () => {},
+          mihomoProxiesSnap: null,
+          openNewRuleSignal: 0,
+          onConsumeOpenNewRule: () => {},
+          t,
+          onRefreshStatus: async () => {},
+          ruleCoordinator: {
+            isPending: () => false,
+            saveFormRule: async () => ({}),
+            updateRuleRealtime: async () => {},
+            deleteRule: async () => {},
+          },
+          pendingRuleOps: {},
+          onScrollTop: () => {},
+          onError: () => {},
+        }),
+      );
+
+    const rules = [
+      {
+        id: "b-proc",
+        name: "ProcBlock",
+        enabled: true,
+        match_mode: "process_name",
+        pattern: "foo.exe",
+        include_children: false,
+        kill_switch: true,
+        action: { type: "block" },
+      },
+      {
+        id: "b-exe",
+        name: "ExeBlock",
+        enabled: true,
+        match_mode: "executable_path",
+        pattern: "C:\\bar.exe",
+        include_children: false,
+        kill_switch: true,
+        action: { type: "block" },
+      },
+    ];
+
+    const syncedHtml = renderRules(
+      { wfp_active: true, persistent_kill_switch_rules: 1, wfp_error: null },
+      rules,
+    );
+    const procRow = syncedHtml.match(/ProcBlock[\s\S]*?<\/tr>/)?.[0] ?? "";
+    const exeRow = syncedHtml.match(/ExeBlock[\s\S]*?<\/tr>/)?.[0] ?? "";
+    assert.ok(procRow.includes("服务动态拦截"));
+    assert.ok(procRow.includes("进程名匹配规则无法写入持久化 WFP，仅在后台服务运行时动态拦截"));
+    assert.ok(!procRow.includes("WFP 持久拦截"));
+    assert.ok(!procRow.includes("拦截规则始终由 WFP 内核阻断"));
+    assert.ok(exeRow.includes("WFP 持久拦截"));
+    assert.ok(exeRow.includes("拦截规则始终由 WFP 内核阻断"));
+
+    const unsyncedHtml = renderRules(
+      { wfp_active: false, persistent_kill_switch_rules: 0, wfp_error: "sync boom" },
+      rules,
+    );
+    const unsyncedExeRow = unsyncedHtml.match(/ExeBlock[\s\S]*?<\/tr>/)?.[0] ?? "";
+    assert.ok(unsyncedExeRow.includes("WFP 同步失败"));
+    assert.ok(!unsyncedExeRow.includes("WFP 持久拦截"));
+    assert.ok(!unsyncedExeRow.includes("拦截规则始终由 WFP 内核阻断"));
+  });
+
+  it("hasBuiltinCoreKillSwitchProtection matches across admin, standard-user, and minimal status", () => {
+    const procBlockRule = {
+      id: "r-block",
+      name: "ProcBlock",
+      enabled: true,
+      match_mode: "process_name",
+      pattern: "blocked.exe",
+      include_children: false,
+      kill_switch: true,
+      action: { type: "block" },
+    };
+    const coreDownBase = {
+      serviceOffline: false,
+      isStartingService: false,
+      engineEnabled: true,
+      driverLoaded: true,
+      coreEnabled: true,
+      coreRunning: false,
+    };
+
+    const adminBlockOnly = makeStatus({
+      user_scoped: false,
+      persistent_kill_switch_rules: 1,
+      kill_switch_rules_count: 1,
+      builtin_proxy_kill_switch_rules_count: 0,
+      config: { engine_enabled: true, proxies: [], rules: [procBlockRule] },
+    });
+    const userBlockOnly = makeStatus({
+      user_scoped: true,
+      persistent_kill_switch_rules: 1,
+      kill_switch_rules_count: 1,
+      builtin_proxy_kill_switch_rules_count: 0,
+      config: { engine_enabled: true, proxies: [], rules: [] },
+    });
+    const minimalBlockOnly = {
+      persistent_kill_switch_rules: 1,
+      builtin_proxy_kill_switch_rules_count: 0,
+    };
+
+    for (const s of [adminBlockOnly, userBlockOnly]) {
+      const hasKs = mod.hasBuiltinCoreKillSwitchProtection(s, null);
+      assert.equal(hasKs, false);
+      assert.equal(
+        mod.resolveProtectState({ ...coreDownBase, hasKillSwitchProtection: hasKs }),
+        "core_down",
+      );
+    }
+    assert.equal(
+      mod.hasBuiltinCoreKillSwitchProtection(null, minimalBlockOnly),
+      false,
+    );
+
+    const adminWithProxyKs = makeStatus({
+      user_scoped: false,
+      builtin_proxy_kill_switch_rules_count: 1,
+    });
+    const userWithProxyKs = makeStatus({
+      user_scoped: true,
+      builtin_proxy_kill_switch_rules_count: 1,
+    });
+    const minimalWithProxyKs = {
+      persistent_kill_switch_rules: 1,
+      builtin_proxy_kill_switch_rules_count: 1,
+    };
+    assert.equal(mod.hasBuiltinCoreKillSwitchProtection(adminWithProxyKs, null), true);
+    assert.equal(mod.hasBuiltinCoreKillSwitchProtection(userWithProxyKs, null), true);
+    assert.equal(mod.hasBuiltinCoreKillSwitchProtection(null, minimalWithProxyKs), true);
+  });
+
+  it("orderLanesForDisplay evicts idle held lanes before active lanes", () => {
+    // 1 active + 5 idle -> 1 active + 4 idle visible, 0 active overflow
+    const mostlyIdle = [
+      { id: "idle-1", idle: true },
+      { id: "idle-2", idle: true },
+      { id: "idle-3", idle: true },
+      { id: "idle-4", idle: true },
+      { id: "idle-5", idle: true },
+      { id: "active-6", idle: false },
+    ];
+    const r1 = mod.orderLanesForDisplay(mostlyIdle, 5);
+    assert.deepEqual(
+      r1.visible.map((l) => l.id),
+      ["active-6", "idle-1", "idle-2", "idle-3", "idle-4"],
+    );
+    assert.equal(r1.overflow, 0);
+
+    // 5 active + 1 idle -> all 5 active visible, idle evicted, 0 overflow
+    const fiveActiveOneIdle = [
+      { id: "idle-1", idle: true },
+      { id: "a1", idle: false },
+      { id: "a2", idle: false },
+      { id: "a3", idle: false },
+      { id: "a4", idle: false },
+      { id: "a5", idle: false },
+    ];
+    const r2 = mod.orderLanesForDisplay(fiveActiveOneIdle, 5);
+    assert.deepEqual(
+      r2.visible.map((l) => l.id),
+      ["a1", "a2", "a3", "a4", "a5"],
+    );
+    assert.equal(r2.overflow, 0);
+
+    // 6 active + 2 idle -> 4 active visible, overflow counts only active (2)
+    const sixActiveTwoIdle = [
+      { id: "idle-1", idle: true },
+      { id: "idle-2", idle: true },
+      { id: "a1", idle: false },
+      { id: "a2", idle: false },
+      { id: "a3", idle: false },
+      { id: "a4", idle: false },
+      { id: "a5", idle: false },
+      { id: "a6", idle: false },
+    ];
+    const r3 = mod.orderLanesForDisplay(sixActiveTwoIdle, 5);
+    assert.deepEqual(
+      r3.visible.map((l) => l.id),
+      ["a1", "a2", "a3", "a4"],
+    );
+    assert.equal(r3.overflow, 2);
+
+    // 2 active + 2 idle -> all 4 visible in active-first order, 0 overflow
+    const twoTwo = [
+      { id: "idle-1", idle: true },
+      { id: "a1", idle: false },
+      { id: "idle-2", idle: true },
+      { id: "a2", idle: false },
+    ];
+    const r4 = mod.orderLanesForDisplay(twoTwo, 5);
+    assert.deepEqual(
+      r4.visible.map((l) => l.id),
+      ["a1", "a2", "idle-1", "idle-2"],
+    );
+    assert.equal(r4.overflow, 0);
   });
 });

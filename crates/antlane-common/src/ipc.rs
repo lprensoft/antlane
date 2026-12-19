@@ -544,6 +544,42 @@ pub struct WslRuntimeStatus {
     pub last_error: Option<String>,
 }
 
+/// Actual outbound classification for a live dashboard lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveLaneOutboundKind {
+    Proxy,
+    Direct,
+    Block,
+    Unknown,
+}
+
+/// Aggregated live lane snapshot for the admin Dashboard lane map.
+/// Deliberately omitted from `UserEngineStatus` so standard users cannot inspect
+/// controlled application rules, paths, or active app identities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveAppLane {
+    pub id: String,
+    pub rule_key: String,
+    pub rule_name: String,
+    pub app_name: String,
+    #[serde(default)]
+    pub exe_path: String,
+    #[serde(default)]
+    pub mihomo_target: Option<String>,
+    #[serde(default)]
+    pub kill_switch: bool,
+    pub active_connections: usize,
+    #[serde(default)]
+    pub upload_bytes: u64,
+    #[serde(default)]
+    pub download_bytes: u64,
+    #[serde(default)]
+    pub outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_kind: Option<LiveLaneOutboundKind>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub service_running: bool,
@@ -566,11 +602,15 @@ pub struct EngineStatus {
     #[serde(default)]
     pub active_apps: Option<usize>,
     #[serde(default)]
+    pub live_apps: Vec<LiveAppLane>,
+    #[serde(default)]
     pub rules_count: Option<usize>,
     #[serde(default)]
     pub enabled_rules_count: Option<usize>,
     #[serde(default)]
     pub kill_switch_rules_count: Option<usize>,
+    #[serde(default)]
+    pub builtin_proxy_kill_switch_rules_count: Option<usize>,
     #[serde(default)]
     pub total_connections: Option<u64>,
     #[serde(default)]
@@ -735,6 +775,8 @@ pub struct UserEngineStatus {
     #[serde(default)]
     pub kill_switch_rules_count: usize,
     #[serde(default)]
+    pub builtin_proxy_kill_switch_rules_count: usize,
+    #[serde(default)]
     pub active_tracked_pids: usize,
     #[serde(default)]
     pub active_connections: Option<usize>,
@@ -798,6 +840,7 @@ impl Default for UserEngineStatus {
             rules_count: 0,
             enabled_rules_count: 0,
             kill_switch_rules_count: 0,
+            builtin_proxy_kill_switch_rules_count: 0,
             active_tracked_pids: 0,
             active_connections: None,
             active_apps: None,
@@ -878,9 +921,11 @@ impl EngineStatus {
             active_tracked_pids: u.active_tracked_pids,
             active_connections: u.active_connections,
             active_apps: u.active_apps,
+            live_apps: Vec::new(),
             rules_count: Some(u.rules_count),
             enabled_rules_count: Some(u.enabled_rules_count),
             kill_switch_rules_count: Some(u.kill_switch_rules_count),
+            builtin_proxy_kill_switch_rules_count: Some(u.builtin_proxy_kill_switch_rules_count),
             total_connections: Some(u.total_connections),
             total_proxied: Some(u.total_proxied),
             total_blocked: Some(u.total_blocked),
@@ -1001,6 +1046,8 @@ pub struct MinimalEngineStatus {
     pub windivert_loaded: bool,
     pub wfp_active: bool,
     pub persistent_kill_switch_rules: usize,
+    #[serde(default)]
+    pub builtin_proxy_kill_switch_rules_count: usize,
     pub mihomo_enabled: bool,
     pub mihomo_running: bool,
     pub mihomo_mode: MihomoMode,
@@ -1025,6 +1072,7 @@ impl Default for MinimalEngineStatus {
             windivert_loaded: false,
             wfp_active: false,
             persistent_kill_switch_rules: 0,
+            builtin_proxy_kill_switch_rules_count: 0,
             mihomo_enabled: false,
             mihomo_running: false,
             mihomo_mode: MihomoMode::default(),

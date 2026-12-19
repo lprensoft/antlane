@@ -467,10 +467,23 @@ export function PresetsPage({
       ),
   );
 
+  const activePresetName =
+    presets.find((p) => p.id === activePresetId || p.is_active)?.name ?? null;
+
   return (
     <>
       <PageHeader
         title={t("presets.title")}
+        subtitle={
+          presets.length > 0
+            ? activePresetName
+              ? t("presets.headerSummary", {
+                  count: presets.length,
+                  active: activePresetName,
+                })
+              : t("presets.headerSummaryNoActive", { count: presets.length })
+            : undefined
+        }
         actions={
           <Button
             variant="primary"
@@ -531,74 +544,127 @@ export function PresetsPage({
           description={t("presets.emptyDesc")}
         />
       ) : (
-        <div className="profiles-grid">
-          {presets.map((preset) => {
-            const isActive = preset.id === activePresetId || preset.is_active;
-            const anyBusy = busyId !== null;
-            const hasMissingRefs =
-              !preset.profile_valid ||
-              !preset.template_valid ||
-              !preset.proxies_valid;
-            const standardBlocked =
-              isElevated === false && !preset.allow_standard_user_switch;
-            const activateDisabled =
-              serviceOffline || anyBusy || hasMissingRefs || standardBlocked;
-            const activateTitle = hasMissingRefs
-              ? t("presets.cannotActivateMissing")
-              : standardBlocked
-                ? t("presets.standardUserNoSwitchTip")
-                : undefined;
+        <div className="table-card">
+          <div className="presets-list">
+            <div className="presets-table-head">
+              <span>{t("presets.colName")}</span>
+              <span>{t("presets.colPolicy")}</span>
+              <span>{t("presets.colProfileRouting")}</span>
+              <span className="preset-head-status">{t("presets.colStatus")}</span>
+              <span aria-hidden="true" />
+            </div>
 
-            const policyBadge =
-              preset.default_app_policy.type === "proxy"
-                ? { tone: "info" as const, label: t("dash.defaultPolicyProxyBadge") }
-                : preset.default_app_policy.type === "block"
-                  ? { tone: "danger" as const, label: t("dash.defaultPolicyBlockBadge") }
-                  : { tone: "accent" as const, label: t("dash.defaultPolicyDirectBadge") };
-
-            const deleteDisabled =
-              serviceOffline ||
-              adminUnavailable ||
-              anyBusy ||
-              preset.is_builtin ||
-              isActive;
-            const deleteTitle = preset.is_builtin
-              ? t("presets.deleteBuiltinTip")
-              : isActive
-                ? t("presets.deleteActiveTip")
-                : adminUnavailable && isElevated === false
+            {presets.map((preset) => {
+              const isActive = preset.id === activePresetId || preset.is_active;
+              const anyBusy = busyId !== null;
+              const hasMissingRefs =
+                !preset.profile_valid ||
+                !preset.template_valid ||
+                !preset.proxies_valid;
+              const standardBlocked =
+                isElevated === false && !preset.allow_standard_user_switch;
+              const activateDisabled =
+                serviceOffline || anyBusy || hasMissingRefs || standardBlocked;
+              const activateTitle = hasMissingRefs
+                ? t("presets.cannotActivateMissing")
+                : standardBlocked
                   ? t("presets.standardUserNoSwitchTip")
                   : undefined;
 
-            return (
-              <div
-                key={preset.id}
-                className={`profile-card ${isActive ? "is-active" : ""}`}
-              >
-                <div className="profile-card-head">
-                  <div className="profile-card-title-group">
+              const policyLane =
+                preset.default_app_policy.type === "proxy"
+                  ? "proxy"
+                  : preset.default_app_policy.type === "block"
+                    ? "block"
+                    : "direct";
+              const policyLabel =
+                preset.default_app_policy.type === "proxy"
+                  ? t("dash.defaultPolicyProxyBadge")
+                  : preset.default_app_policy.type === "block"
+                    ? t("dash.defaultPolicyBlockBadge")
+                    : t("dash.defaultPolicyDirectBadge");
+              const proxyTargetLabel =
+                preset.default_app_policy.type === "proxy"
+                  ? preset.default_app_policy.mihomo_target ||
+                    t("presets.proxyTargetAuto")
+                  : null;
+
+              const deleteDisabled =
+                serviceOffline ||
+                adminUnavailable ||
+                anyBusy ||
+                preset.is_builtin ||
+                isActive;
+              const deleteTitle = preset.is_builtin
+                ? t("presets.deleteBuiltinTip")
+                : isActive
+                  ? t("presets.deleteActiveTip")
+                  : adminUnavailable && isElevated === false
+                    ? t("presets.standardUserNoSwitchTip")
+                    : t("presets.deleteBtn");
+
+              const editDuplicateDisabled =
+                serviceOffline || adminUnavailable || anyBusy;
+              const editDuplicateTitle = (labelKey: TranslationKey) =>
+                adminUnavailable && isElevated === false
+                  ? t("presets.standardUserNoSwitchTip")
+                  : t(labelKey);
+
+              const profileLabel = preset.active_profile_id
+                ? preset.active_profile_name || preset.active_profile_id
+                : t("presets.noProfileOption");
+              const templateLabel = resolveTemplateLabelById(
+                preset.active_routing_template_id,
+                preset.active_routing_template_name,
+              );
+
+              const metaItems: string[] = [
+                t("presets.metaRules", { count: preset.rules_count }),
+                t("presets.metaMode", {
+                  mode: formatModeLabel(preset.mihomo_mode),
+                }),
+              ];
+              if (preset.group_selections_count > 0) {
+                metaItems.push(
+                  t("presets.metaSelections", {
+                    count: preset.group_selections_count,
+                  }),
+                );
+              } else if (
+                preset.group_selections_state ===
+                "legacy_migrated_pending_capture"
+              ) {
+                metaItems.push(t("presets.metaSelectionsPending"));
+              }
+
+              const metaText = metaItems.join(" · ");
+
+              return (
+                <div
+                  key={preset.id}
+                  className={`preset-row ${isActive ? "is-active" : ""}`}
+                >
+                  <div className="preset-col-name">
                     <span
-                      className={`profile-type-icon ${
-                        preset.is_builtin ? "is-local" : "is-remote"
-                      }`}
+                      className={`preset-row-icon ${isActive ? "is-active" : ""}`}
                     >
                       <SlidersIcon width={15} height={15} />
                     </span>
-                    <div className="profile-card-titles">
-                      <div className="profile-card-name" title={preset.name}>
-                        {preset.name}
-                      </div>
-                      <div className="profile-card-badges">
-                        {isActive && (
-                          <Badge tone="accent">
-                            <CheckCircleIcon width={12} height={12} />
-                            <span>{t("presets.badgeActive")}</span>
+                    <div className="preset-name-body">
+                      <div className="preset-name-line">
+                        <span className="preset-row-title" title={preset.name}>
+                          {preset.name}
+                        </span>
+                        {preset.is_builtin && (
+                          <Badge tone="neutral">
+                            {t("presets.badgeBuiltin")}
                           </Badge>
                         )}
-                        {preset.is_builtin && (
-                          <Badge tone="neutral">{t("presets.badgeBuiltin")}</Badge>
+                        {preset.allow_standard_user_switch && (
+                          <Badge tone="info">
+                            {t("presets.badgeStandardAllowed")}
+                          </Badge>
                         )}
-                        <Badge tone={policyBadge.tone}>{policyBadge.label}</Badge>
                         {!preset.profile_valid && (
                           <Badge tone="danger">
                             {t("presets.badgeMissingProfile")}
@@ -614,123 +680,119 @@ export function PresetsPage({
                             {t("presets.badgeMissingProxy")}
                           </Badge>
                         )}
-                        {preset.allow_standard_user_switch && (
-                          <Badge tone="info">
-                            {t("presets.badgeStandardAllowed")}
-                          </Badge>
-                        )}
                       </div>
+                      <span className="preset-row-sub" title={metaText}>
+                        {metaText}
+                      </span>
+                      {preset.reference_errors.length > 0 ? (
+                        <div className="preset-row-error selectable">
+                          {preset.reference_errors.join(" · ")}
+                        </div>
+                      ) : standardBlocked && !isActive ? (
+                        <div className="preset-row-hint">
+                          {t("presets.standardUserNoSwitchTip")}
+                        </div>
+                      ) : null}
                     </div>
                   </div>
 
-                  {!isActive && (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={activateDisabled}
-                      title={activateTitle}
-                      onClick={() => void handleActivate(preset)}
+                  <div className="preset-col-policy">
+                    <span className="preset-policy-line">
+                      <span className={`preset-policy-dot is-${policyLane}`} />
+                      <span className="preset-cell-primary">{policyLabel}</span>
+                    </span>
+                    {proxyTargetLabel && (
+                      <span
+                        className="preset-cell-sub"
+                        title={proxyTargetLabel}
+                      >
+                        {proxyTargetLabel}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="preset-col-routing">
+                    <span
+                      className={`preset-cell-primary ${
+                        !preset.profile_valid
+                          ? "is-danger"
+                          : !preset.active_profile_id
+                            ? "is-muted"
+                            : ""
+                      }`}
+                      title={profileLabel}
                     >
-                      {busyId === preset.id
-                        ? t("presets.activatingBtn")
-                        : t("presets.activateBtn")}
-                    </Button>
-                  )}
-                </div>
-
-                <div className="profile-meta-row">
-                  <span className="profile-meta-item">
-                    {t("presets.metaRules", { count: preset.rules_count })}
-                  </span>
-                  <span className="profile-meta-item">
-                    {preset.active_profile_id
-                      ? t("presets.metaProfile", {
-                          name:
-                            preset.active_profile_name ||
-                            preset.active_profile_id,
-                        })
-                      : t("presets.metaNoProfile")}
-                  </span>
-                  <span className="profile-meta-item">
-                    {t("presets.metaTemplate", {
-                      name: resolveTemplateLabelById(
-                        preset.active_routing_template_id,
-                        preset.active_routing_template_name,
-                      ),
-                    })}
-                  </span>
-                  <span className="profile-meta-item">
-                    {t("presets.metaMode", {
-                      mode: formatModeLabel(preset.mihomo_mode),
-                    })}
-                  </span>
-                  {preset.group_selections_count > 0 ? (
-                    <span className="profile-meta-item">
-                      {t("presets.metaSelections", {
-                        count: preset.group_selections_count,
-                      })}
+                      {profileLabel}
                     </span>
-                  ) : preset.group_selections_state ===
-                    "legacy_migrated_pending_capture" ? (
-                    <span className="profile-meta-item">
-                      {t("presets.metaSelectionsPending")}
+                    <span
+                      className={`preset-cell-sub ${
+                        !preset.template_valid ? "is-danger" : ""
+                      }`}
+                      title={templateLabel}
+                    >
+                      {templateLabel}
                     </span>
-                  ) : null}
-                </div>
-
-                {preset.reference_errors.length > 0 && (
-                  <div className="inline-hint danger selectable">
-                    {preset.reference_errors.join(" · ")}
                   </div>
-                )}
 
-                {standardBlocked && !isActive && (
-                  <div className="inline-hint">
-                    {t("presets.standardUserNoSwitchTip")}
+                  <div className="preset-col-status">
+                    {isActive ? (
+                      <span className="preset-active-indicator">
+                        <span className="preset-active-dot" />
+                        <span>{t("presets.badgeActive")}</span>
+                      </span>
+                    ) : (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={activateDisabled}
+                        title={activateTitle}
+                        onClick={() => void handleActivate(preset)}
+                      >
+                        {busyId === preset.id
+                          ? t("presets.activatingBtn")
+                          : t("presets.activateBtn")}
+                      </Button>
+                    )}
                   </div>
-                )}
 
-                <div className="profile-card-actions">
-                  <Button
-                    size="sm"
-                    disabled={serviceOffline || adminUnavailable || anyBusy}
-                    title={
-                      adminUnavailable && isElevated === false
-                        ? t("presets.standardUserNoSwitchTip")
-                        : undefined
-                    }
-                    onClick={() => openEditModal(preset)}
-                  >
-                    <EditIcon />
-                    <span>{t("presets.editBtn")}</span>
-                  </Button>
-                  <Button
-                    size="sm"
-                    disabled={serviceOffline || adminUnavailable || anyBusy}
-                    title={
-                      adminUnavailable && isElevated === false
-                        ? t("presets.standardUserNoSwitchTip")
-                        : undefined
-                    }
-                    onClick={() => openDuplicateModal(preset)}
-                  >
-                    <CopyIcon />
-                    <span>{t("presets.duplicateBtn")}</span>
-                  </Button>
-                  <Button
-                    variant="danger"
-                    size="sm"
-                    disabled={deleteDisabled}
-                    title={deleteTitle}
-                    onClick={() => setPendingDelete(preset)}
-                  >
-                    <TrashIcon />
-                    <span>{t("presets.deleteBtn")}</span>
-                  </Button>
+                  <div className="preset-col-actions">
+                    <div className="rule-actions-cell">
+                      <button
+                        type="button"
+                        className="rule-icon-btn"
+                        disabled={editDuplicateDisabled}
+                        title={editDuplicateTitle("presets.editBtn")}
+                        aria-label={t("presets.editBtn")}
+                        onClick={() => openEditModal(preset)}
+                      >
+                        <EditIcon width={15} height={15} />
+                      </button>
+                      <button
+                        type="button"
+                        className="rule-icon-btn"
+                        disabled={editDuplicateDisabled}
+                        title={editDuplicateTitle("presets.duplicateBtn")}
+                        aria-label={t("presets.duplicateBtn")}
+                        onClick={() => openDuplicateModal(preset)}
+                      >
+                        <CopyIcon width={15} height={15} />
+                      </button>
+                      <button
+                        type="button"
+                        className="rule-icon-btn is-danger"
+                        disabled={deleteDisabled}
+                        title={deleteTitle}
+                        aria-label={t("presets.deleteBtn")}
+                        onClick={() => setPendingDelete(preset)}
+                      >
+                        <TrashIcon width={15} height={15} />
+                      </button>
+                    </div>
+                  </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -777,7 +839,6 @@ export function PresetsPage({
                       {t("presets.createModeLabel")}
                     </label>
                     <SegmentedControl<CreateMethod>
-                      size="sm"
                       value={createMethod}
                       onChange={handleCreateMethodChange}
                       options={[
@@ -807,7 +868,6 @@ export function PresetsPage({
                   {t("presets.defaultPolicyLabel")}
                 </label>
                 <SegmentedControl<DefaultPolicyKind>
-                  size="sm"
                   value={policyType}
                   onChange={setPolicyType}
                   options={[
@@ -888,7 +948,6 @@ export function PresetsPage({
               <div className="field span-2">
                 <label className="field-label">{t("presets.modeLabel")}</label>
                 <SegmentedControl<MihomoMode>
-                  size="sm"
                   value={mihomoModeInput}
                   onChange={setMihomoModeInput}
                   options={[

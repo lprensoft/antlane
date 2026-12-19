@@ -1,9 +1,5 @@
 import type { TranslationKey } from "../i18n";
-import type {
-  EngineStatus,
-  MihomoProxiesSnapshot,
-  MinimalEngineStatus,
-} from "../types";
+import type { MihomoProxiesSnapshot } from "../types";
 import { countRealMihomoNodes } from "../pages/DashboardPage";
 import {
   ActivityIcon,
@@ -43,12 +39,7 @@ function formatNavCount(count: number): string {
 interface SidebarProps {
   page: NavPage;
   onSelectPage: (page: NavPage) => void;
-  appVersion: string;
-  status: EngineStatus | null;
-  minimalStatus?: MinimalEngineStatus | null;
   isElevated?: boolean | null;
-  serviceOffline: boolean;
-  isStartingService: boolean;
   proxiesCount: number;
   rulesCount: number;
   routingRulesCount: number | null;
@@ -67,12 +58,7 @@ interface SidebarProps {
 export function Sidebar({
   page,
   onSelectPage,
-  appVersion,
-  status,
-  minimalStatus,
   isElevated,
-  serviceOffline,
-  isStartingService,
   proxiesCount,
   rulesCount,
   routingRulesCount,
@@ -87,35 +73,6 @@ export function Sidebar({
   onRelaunchAsStandardUser,
   t,
 }: SidebarProps) {
-  const isReadOnlyOnline =
-    isElevated === false &&
-    !serviceOffline &&
-    status === null &&
-    Boolean(minimalStatus);
-  const effectiveEngineEnabled = isReadOnlyOnline
-    ? Boolean(minimalStatus?.engine_enabled)
-    : Boolean(status?.config.engine_enabled);
-
-  const statusDotClass = serviceOffline
-    ? isStartingService
-      ? "warn"
-      : "err"
-    : effectiveEngineEnabled
-      ? "ok"
-      : "warn";
-
-  const statusSummaryText = serviceOffline
-    ? isStartingService
-      ? t("sidebar.statusStarting")
-      : t("sidebar.statusOffline")
-    : isReadOnlyOnline
-      ? effectiveEngineEnabled
-        ? t("sidebar.statusRunningReadOnly")
-        : t("sidebar.statusPausedReadOnly")
-      : effectiveEngineEnabled
-        ? t("sidebar.statusRunning")
-        : t("sidebar.statusPaused");
-
   const modeLabel = isElevated
     ? t("sidebar.modeAdmin")
     : t("sidebar.modeStandard");
@@ -133,27 +90,6 @@ export function Sidebar({
 
   return (
     <aside className="sidebar">
-      <div className="sidebar-brand">
-        <div className="brand-badge">
-          <img
-            src="/app-icon.png"
-            alt="Antlane"
-            className="brand-badge-img"
-            draggable={false}
-          />
-        </div>
-        <div className="brand-meta">
-          <div className="brand-title-row">
-            <div className="brand-title">Antlane</div>
-            {appVersion && <span className="brand-version">v{appVersion}</span>}
-          </div>
-          <div className="brand-subtitle">
-            <span className={`status-dot ${statusDotClass}`} />
-            <span>{statusSummaryText}</span>
-          </div>
-        </div>
-      </div>
-
       <nav className="sidebar-nav" aria-label={t("sidebar.navAria")}>
         <div>
           <div className="nav-list">
@@ -317,9 +253,9 @@ export function Sidebar({
           >
             <span className="sidebar-priv-badge" aria-hidden="true">
               {isElevated ? (
-                <ShieldIcon width={14} height={14} />
+                <ShieldIcon width={16} height={16} />
               ) : (
-                <LockIcon width={14} height={14} />
+                <LockIcon width={16} height={16} />
               )}
             </span>
             <span className="sidebar-priv-text">

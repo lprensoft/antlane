@@ -598,6 +598,7 @@ export function SystemLogsPage({
         actions={
           <>
             <Button
+              size="sm"
               disabled={refreshing}
               onClick={() => void handleManualRefresh()}
             >
@@ -605,17 +606,20 @@ export function SystemLogsPage({
               <span>{t("logs.refreshBtn")}</span>
             </Button>
             <Button
+              size="sm"
               variant={copiedNotice ? "primary" : "default"}
               onClick={() => void handleCopyForIssue()}
             >
               {copiedNotice ? <CheckCircleIcon /> : <CopyIcon />}
               <span>{copiedNotice ? t("logs.copiedBtn") : t("logs.copyBtn")}</span>
             </Button>
-            <Button onClick={() => void handleExportLogs()}>
+            <Button size="sm" onClick={() => void handleExportLogs()}>
               <UploadIcon />
               <span>{t("logs.exportBtn")}</span>
             </Button>
             <Button
+              size="sm"
+              variant="warn"
               disabled={activeSubTab === "mihomo" && serviceOffline}
               onClick={() => void handleClearView()}
             >
@@ -751,8 +755,8 @@ export function SystemLogsPage({
             </Button>
           )}
 
-          <div className="conn-recording-toggle">
-            <span className={`status-dot ${liveUpdates ? "ok" : "warn"}`} />
+          <div className={`conn-recording-toggle ${liveUpdates ? "is-recording" : ""}`}>
+            <span className="conn-recording-dot is-live-accent" />
             <span className="conn-recording-label">
               {liveUpdates ? t("logs.liveOn") : t("logs.livePaused")}
             </span>
@@ -786,7 +790,7 @@ export function SystemLogsPage({
             />
           ) : (
             displayEntries.map((entry) => (
-              <div key={entry.key} className="syslog-row">
+              <div key={entry.key} className={`syslog-row is-level-${entry.level}`}>
                 <span className="syslog-time mono">
                   {entry.timeDisplay || "--:--:--"}
                 </span>

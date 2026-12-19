@@ -33,10 +33,10 @@ export function ShieldIcon(props: IconProps) {
 export function RulesIcon(props: IconProps) {
   return (
     <IconBase {...props}>
-      <rect x="4" y="4" width="7" height="7" rx="1.5" />
-      <rect x="13" y="4" width="7" height="7" rx="1.5" />
-      <rect x="4" y="13" width="7" height="7" rx="1.5" />
-      <path d="M13 16.5h7M16.5 13v7" />
+      <rect x="3" y="3" width="7" height="7" rx="1.2" />
+      <rect x="14" y="3" width="7" height="7" rx="1.2" />
+      <rect x="3" y="14" width="7" height="7" rx="1.2" />
+      <path d="M14 17.5h7M17.5 14v7" />
     </IconBase>
   );
 }
@@ -257,9 +257,8 @@ export function InfoIcon(props: IconProps) {
 export function DashboardIcon(props: IconProps) {
   return (
     <IconBase {...props}>
-      <circle cx="12" cy="12" r="9" />
-      <path d="M12 12l4-3" />
-      <path d="M8.5 16h7" />
+      <path d="m12 14 4-4" />
+      <path d="M3.34 19a10 10 0 1 1 17.32 0" />
     </IconBase>
   );
 }
@@ -354,9 +353,8 @@ export function AlertCircleIcon(props: IconProps) {
 export function TerminalIcon(props: IconProps) {
   return (
     <IconBase {...props}>
-      <rect x="3" y="4" width="18" height="16" rx="2" />
-      <path d="M7 9l3 3-3 3" />
-      <path d="M13 15h4" />
+      <path d="m4 17 6-6-6-6" />
+      <path d="M12 19h8" />
     </IconBase>
   );
 }
@@ -421,10 +419,8 @@ export function HelpCircleIcon(props: IconProps) {
 export function BarChartIcon(props: IconProps) {
   return (
     <IconBase {...props}>
-      <path d="M4 19h16" />
-      <rect x="6" y="11" width="3" height="5" rx="0.8" />
-      <rect x="10.5" y="6" width="3" height="10" rx="0.8" />
-      <rect x="15" y="9" width="3" height="7" rx="0.8" />
+      <path d="M3 3v18h18" />
+      <path d="M8 17V9M13 17V5M18 17v-6" />
     </IconBase>
   );
 }
