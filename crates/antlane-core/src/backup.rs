@@ -1545,11 +1545,18 @@ fn validate_and_normalize_default_app_policy(
     Ok(())
 }
 
+fn push_unique_skipped_item(skipped_items: &mut Vec<String>, entry: String) {
+    if !skipped_items.contains(&entry) {
+        skipped_items.push(entry);
+    }
+}
+
 fn validate_and_normalize_rules(
     raw_rules: Vec<AppRule>,
     valid_proxy_ids: &HashSet<Uuid>,
     skipped_proxy_ids: &HashSet<Uuid>,
     active_mihomo_exe: Option<&Path>,
+    preset_name: Option<&str>,
     skipped_items: &mut Vec<String>,
     missing_local_paths: &mut Vec<String>,
 ) -> Result<Vec<AppRule>> {
@@ -1579,11 +1586,6 @@ fn validate_and_normalize_rules(
         if rule.pattern.is_empty() {
             bail!("备份中存在路径或进程名为空的规则（ID: {}）", rule.id);
         }
-        if matches!(rule.match_mode, antlane_common::MatchMode::ProcessName)
-            && (rule.pattern.contains('\\') || rule.pattern.contains('/'))
-        {
-            bail!("进程名规则「{}」不能包含路径分隔符", rule.pattern);
-        }
         if matches!(
             rule.match_mode,
             antlane_common::MatchMode::ExecutablePath | antlane_common::MatchMode::ProcessName
@@ -1594,11 +1596,23 @@ fn validate_and_normalize_rules(
             } else {
                 rule.name.as_str()
             };
-            skipped_items.push(format!(
-                "应用规则「{}」(脚本包装器目标 {} 不再支持，已跳过；请改用原生 .exe 或 antlane run --fail-closed)",
-                display_name, rule.pattern
-            ));
+            let entry = match preset_name {
+                Some(pn) => format!(
+                    "预设「{}」应用规则「{}」(脚本包装器目标 {} 不再支持，已跳过；请改用原生 .exe 或 antlane run --fail-closed)",
+                    pn, display_name, rule.pattern
+                ),
+                None => format!(
+                    "应用规则「{}」(脚本包装器目标 {} 不再支持，已跳过；请改用原生 .exe 或 antlane run --fail-closed)",
+                    display_name, rule.pattern
+                ),
+            };
+            push_unique_skipped_item(skipped_items, entry);
             continue;
+        }
+        if matches!(rule.match_mode, antlane_common::MatchMode::ProcessName)
+            && (rule.pattern.contains('\\') || rule.pattern.contains('/'))
+        {
+            bail!("进程名规则「{}」不能包含路径分隔符", rule.pattern);
         }
         validate_rule_target(rule.match_mode, &rule.pattern, active_mihomo_exe)?;
         if rule.name.is_empty() {
@@ -1642,10 +1656,17 @@ fn validate_and_normalize_rules(
                         };
                         if !valid_proxy_ids.contains(&custom_id) {
                             if skipped_proxy_ids.contains(&custom_id) {
-                                skipped_items.push(format!(
-                                    "应用规则「{}」(所引用的独立代理因版本不兼容被跳过)",
-                                    rule.name
-                                ));
+                                let entry = match preset_name {
+                                    Some(pn) => format!(
+                                        "预设「{}」应用规则「{}」(所引用的独立代理因版本不兼容被跳过)",
+                                        pn, rule.name
+                                    ),
+                                    None => format!(
+                                        "应用规则「{}」(所引用的独立代理因版本不兼容被跳过)",
+                                        rule.name
+                                    ),
+                                };
+                                push_unique_skipped_item(skipped_items, entry);
                                 continue;
                             }
                             bail!(
@@ -2074,16 +2095,27 @@ pub fn prepare_backup_import(
     let valid_proxy_ids: HashSet<Uuid> = app_config.proxies.iter().map(|p| p.id).collect();
 
     // 3. Migrate legacy v0.1 direct-proxy rules, then validate every AppRule and DefaultAppPolicy.
+    // For v3 backups containing `presets`, `app_config.rules` is a projection of the active preset
+    // and will be overwritten after preset validation; collect its skipped entries separately so
+    // active-preset skipped rules are not reported twice.
     let _ = migrate_legacy_external_proxy_rules(&mut app_config);
     let mut raw_rules = Vec::new();
     std::mem::swap(&mut raw_rules, &mut app_config.rules);
+    let mut discarded_projection_skipped = Vec::new();
+    let mut discarded_projection_missing = Vec::new();
+    let (top_skipped, top_missing) = if presets_raw.is_some() {
+        (&mut discarded_projection_skipped, &mut discarded_projection_missing)
+    } else {
+        (&mut skipped_items, &mut missing_local_paths)
+    };
     app_config.rules = validate_and_normalize_rules(
         raw_rules,
         &valid_proxy_ids,
         &skipped_proxy_ids,
         active_mihomo_exe,
-        &mut skipped_items,
-        &mut missing_local_paths,
+        None,
+        top_skipped,
+        top_missing,
     )?;
     validate_and_normalize_default_app_policy(
         &mut app_config.default_app_policy,
@@ -2415,6 +2447,7 @@ pub fn prepare_backup_import(
                 &valid_proxy_ids,
                 &skipped_proxy_ids,
                 active_mihomo_exe,
+                Some(&preset.name),
                 &mut skipped_items,
                 &mut missing_local_paths,
             )?;
@@ -4738,6 +4771,20 @@ mod tests {
             pattern: "claude.ps1".to_string(),
             ..valid_rule.clone()
         };
+        let legacy_path_proc_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "LegacyPathProcCmd".to_string(),
+            match_mode: MatchMode::ProcessName,
+            pattern: r"C:\Tools\cli.cmd".to_string(),
+            ..valid_rule.clone()
+        };
+        let legacy_quoted_proc_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "LegacyQuotedProcCmd".to_string(),
+            match_mode: MatchMode::ProcessName,
+            pattern: "\"cli.cmd\"".to_string(),
+            ..valid_rule.clone()
+        };
         let second_preset_id = Uuid::new_v4();
         let second_valid_rule = AppRule {
             id: Uuid::new_v4(),
@@ -4753,7 +4800,13 @@ mod tests {
         };
 
         let mut app = AppConfig::default();
-        app.rules = vec![valid_rule.clone(), legacy_cmd_rule, legacy_ps1_proc_rule];
+        app.rules = vec![
+            valid_rule.clone(),
+            legacy_cmd_rule,
+            legacy_ps1_proc_rule,
+            legacy_path_proc_rule,
+            legacy_quoted_proc_rule,
+        ];
         let mihomo = MihomoConfig::default();
         let presets = PresetRegistry {
             active_preset_id: DEFAULT_PRESET_ID,
@@ -4819,25 +4872,86 @@ mod tests {
             .unwrap();
         assert_eq!(work_preset.rules.len(), 1);
         assert_eq!(work_preset.rules[0].name, "CodexNative");
-        assert!(
-            prepared.preview.skipped_items.len() >= 3,
-            "expected all legacy script rules recorded in skipped_items, got: {:?}",
+        assert_eq!(
+            prepared.preview.skipped_items.len(),
+            5,
+            "expected exact 5 unique skipped items (no double-counting active preset), got: {:?}",
             prepared.preview.skipped_items
         );
-        assert!(prepared
-            .preview
-            .skipped_items
-            .iter()
-            .any(|s| s.contains("LegacyCodexCmd")));
-        assert!(prepared
-            .preview
-            .skipped_items
-            .iter()
-            .any(|s| s.contains("LegacyClaudePs1")));
-        assert!(prepared
-            .preview
-            .skipped_items
-            .iter()
-            .any(|s| s.contains("LegacyCliJs")));
+        let unique_skipped: HashSet<&String> = prepared.preview.skipped_items.iter().collect();
+        assert_eq!(
+            unique_skipped.len(),
+            prepared.preview.skipped_items.len(),
+            "skipped_items must not contain duplicate entries: {:?}",
+            prepared.preview.skipped_items
+        );
+        for expected in [
+            "LegacyCodexCmd",
+            "LegacyClaudePs1",
+            "LegacyPathProcCmd",
+            "LegacyQuotedProcCmd",
+            "LegacyCliJs",
+        ] {
+            assert!(
+                prepared
+                    .preview
+                    .skipped_items
+                    .iter()
+                    .any(|s| s.contains(expected)),
+                "missing skipped item for {expected}: {:?}",
+                prepared.preview.skipped_items
+            );
+        }
+
+        // Single-rule v3 backup with one cli.cmd must produce exactly 1 skipped entry.
+        let single_legacy = AppRule {
+            id: Uuid::new_v4(),
+            name: "SingleCliCmd".to_string(),
+            match_mode: MatchMode::ProcessName,
+            pattern: "cli.cmd".to_string(),
+            ..valid_rule
+        };
+        let mut single_app = AppConfig::default();
+        single_app.rules = vec![single_legacy];
+        let single_presets = PresetRegistry {
+            active_preset_id: DEFAULT_PRESET_ID,
+            revision: 1,
+            presets: vec![ConfigPreset {
+                id: DEFAULT_PRESET_ID,
+                name: "Default".to_string(),
+                default_app_policy: single_app.default_app_policy.clone(),
+                rules: single_app.rules.clone(),
+                active_profile_id: None,
+                active_routing_template_id: None,
+                mihomo_mode: mihomo.mode,
+                group_selections: HashMap::new(),
+                group_selections_state: GroupSelectionsState::FreshBlank,
+                allow_standard_user_switch: false,
+                pending_selection_caller_elevated: None,
+                pending_unverified_groups: Vec::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            }],
+        };
+        let single_json = build_backup_json_v3(
+            &single_app,
+            &mihomo,
+            None,
+            None,
+            Some(&single_presets),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let single_prepared = prepare_backup_import(&single_json, None, 19081, &[], None).unwrap();
+        assert_eq!(single_prepared.app_config.rules.len(), 0);
+        assert_eq!(
+            single_prepared.preview.skipped_items.len(),
+            1,
+            "single cli.cmd v3 backup must produce exactly 1 skipped entry, got: {:?}",
+            single_prepared.preview.skipped_items
+        );
     }
 }

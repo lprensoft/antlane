@@ -10914,10 +10914,16 @@ pub(crate) fn validate_run_target_process(
 }
 
 pub(crate) fn is_script_wrapper_target(pattern: &str) -> bool {
-    let lower = pattern.trim().to_ascii_lowercase();
+    let mut s = pattern.trim();
+    while s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s = s[1..s.len() - 1].trim();
+    }
+    let lower = s.to_ascii_lowercase();
     let ext = Path::new(&lower)
         .extension()
-        .and_then(|s| s.to_str())
+        .and_then(|e| e.to_str())
         .unwrap_or("");
     matches!(ext, "cmd" | "bat" | "ps1" | "js" | "mjs" | "cjs" | "vbs" | "wsf")
 }
@@ -10961,6 +10967,12 @@ pub(crate) fn validate_rule_target(
     }
     match mode {
         MatchMode::ExecutablePath => {
+            if is_script_wrapper_target(norm_pattern) {
+                return Err(anyhow!(
+                    "不能直接将脚本包装器 '{}' 作为应用规则目标：Windows 内核与 WFP 仅按实际 .exe 映像匹配。建议优先使用原生独立 .exe、从「运行中进程」选中真正联网的 .exe，或改用 `antlane run --fail-closed <命令>` 启动。",
+                    norm_pattern
+                ));
+            }
             if !crate::wfp::is_absolute_win_path(target_path)
                 || crate::wfp::has_parent_traversal(target_path)
             {
@@ -10978,12 +10990,6 @@ pub(crate) fn validate_rule_target(
             {
                 return Err(anyhow!(
                     "不能直接将快捷方式或安装包 '{}' 作为可执行文件路径规则，请先解析为实际 .exe 路径或改用 package_family 模式",
-                    norm_pattern
-                ));
-            }
-            if is_script_wrapper_target(norm_pattern) {
-                return Err(anyhow!(
-                    "不能直接将脚本包装器 '{}' 作为应用规则目标：Windows 内核与 WFP 仅按实际 .exe 映像匹配。建议优先使用原生独立 .exe、从「运行中进程」选中真正联网的 .exe，或改用 `antlane run --fail-closed <命令>` 启动。",
                     norm_pattern
                 ));
             }
@@ -12728,7 +12734,13 @@ mod tests {
             );
         }
 
-        for proc_script in ["codex.cmd", "claude.ps1", "cli.js"] {
+        for proc_script in [
+            "codex.cmd",
+            "claude.ps1",
+            "cli.js",
+            "\"cli.cmd\"",
+            "'claude.ps1'",
+        ] {
             let err = validate_rule_target(MatchMode::ProcessName, proc_script, None)
                 .unwrap_err()
                 .to_string();
@@ -12737,6 +12749,14 @@ mod tests {
                 "expected antlane run guidance for ProcessName {proc_script}, got: {err}"
             );
         }
+        let quoted_exe_script = validate_rule_target(
+            MatchMode::ExecutablePath,
+            r#""C:\Users\alice\AppData\Roaming\npm\codex.cmd""#,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(quoted_exe_script.contains("antlane run --fail-closed"));
     }
 
     #[test]

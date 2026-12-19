@@ -2915,11 +2915,17 @@ fn has_shared_cli_bin_fs_markers(dir: &Path) -> bool {
         .map(|s| s.to_ascii_lowercase());
     match dir_name_lower.as_deref() {
         Some("bin") => {
-            if dir.join("choco.exe").is_file() {
+            if dir.join("choco.exe").is_file()
+                || dir.join("deno.exe").is_file()
+                || (dir.join("bun.exe").is_file() && dir.join("bunx.exe").is_file())
+            {
                 return true;
             }
             if let Some(parent) = dir.parent() {
-                if parent.join(".crates2.json").is_file() || parent.join(".crates.toml").is_file() {
+                if parent.join(".crates2.json").is_file()
+                    || parent.join(".crates.toml").is_file()
+                    || parent.join("pkg").join("mod").is_dir()
+                {
                     return true;
                 }
             }
@@ -2928,6 +2934,9 @@ fn has_shared_cli_bin_fs_markers(dir: &Path) -> bool {
             if dir.join("scoop.ps1").is_file()
                 || dir.join("scoop.cmd").is_file()
                 || dir.join("scoop.shim").is_file()
+                || dir.join("pyenv.bat").is_file()
+                || dir.join("pyenv.cmd").is_file()
+                || dir.join("mise.exe").is_file()
             {
                 return true;
             }
@@ -4838,6 +4847,52 @@ mod tests {
             .collect();
         assert!(got_npm_dir.contains(&normalize_win_path(&top_exe)));
         assert!(!got_npm_dir.contains(&normalize_win_path(&deep_exe)));
+
+        // 5. Custom-drive GOPATH\bin (pkg\mod marker) and BUN_INSTALL\bin (bun.exe + bunx.exe)
+        let go_root = root.join("custom-go");
+        let go_bin = go_root.join("bin");
+        std::fs::create_dir_all(go_root.join("pkg").join("mod")).unwrap();
+        std::fs::create_dir_all(&go_bin).unwrap();
+        let go_tool_a = go_bin.join("tool_a.exe");
+        let go_tool_b = go_bin.join("tool_b.exe");
+        std::fs::write(&go_tool_a, b"").unwrap();
+        std::fs::write(&go_tool_b, b"").unwrap();
+
+        let mut cfg_go = AppConfig::default();
+        cfg_go.scan_app_dir_for_kill_switch = true;
+        cfg_go
+            .rules
+            .push(make_rule(MatchMode::ExecutablePath, go_tool_a.clone()));
+        let got_go: HashSet<String> = collect_kill_switch_targets(&cfg_go)
+            .executables
+            .iter()
+            .map(|p| normalize_win_path(p))
+            .collect();
+        assert!(got_go.contains(&normalize_win_path(&go_tool_a)));
+        assert!(!got_go.contains(&normalize_win_path(&go_tool_b)));
+
+        let bun_bin = root.join("custom-bun").join("bin");
+        std::fs::create_dir_all(&bun_bin).unwrap();
+        let bun_exe = bun_bin.join("bun.exe");
+        let bunx_exe = bun_bin.join("bunx.exe");
+        let bun_cli = bun_bin.join("mycli.exe");
+        std::fs::write(&bun_exe, b"").unwrap();
+        std::fs::write(&bunx_exe, b"").unwrap();
+        std::fs::write(&bun_cli, b"").unwrap();
+
+        let mut cfg_bun = AppConfig::default();
+        cfg_bun.scan_app_dir_for_kill_switch = true;
+        cfg_bun
+            .rules
+            .push(make_rule(MatchMode::ExecutablePath, bun_cli.clone()));
+        let got_bun: HashSet<String> = collect_kill_switch_targets(&cfg_bun)
+            .executables
+            .iter()
+            .map(|p| normalize_win_path(p))
+            .collect();
+        assert!(got_bun.contains(&normalize_win_path(&bun_cli)));
+        assert!(!got_bun.contains(&normalize_win_path(&bun_exe)));
+        assert!(!got_bun.contains(&normalize_win_path(&bunx_exe)));
 
         let _ = std::fs::remove_dir_all(&root);
     }

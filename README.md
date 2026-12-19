@@ -265,7 +265,7 @@ antlane run -p MyProxy -- -custom-tool.exe --help
 
 > [!TIP]
 > **CLI 工具（如 Claude Code、Codex）使用建议**：
-> - 如需配置持久化应用规则 + WFP 离线网络锁，优先使用**原生独立 `.exe` 安装**（Antlane 会自动跳过 `%USERPROFILE%\.local\bin`、`.cargo\bin`、`scoop\shims` 等共享 CLI 目录的同级 `.exe` 扫描，避免误伤其他工具）。
+> - 如需配置持久化应用规则 + WFP 离线网络锁，优先使用**原生独立 `.exe` 安装**。出于 `LocalSystem` 服务的信任边界与开机一致性考虑，Antlane 仅对 Windows 默认共享 CLI 目录（如 `%USERPROFILE%\.local\bin`、`.cargo\bin`、`%LOCALAPPDATA%\Volta\bin`、`scoop\shims` 等）、管理员配置的系统级 `HKLM` 环境变量路径以及可识别的包管理器目录特征（Cargo / Scoop / Volta / Chocolatey / npm / pnpm / Go / Bun / Deno）自动跳过同级 `.exe` 扫描；若自定义多工具混放目录不在上述范围内，建议将其单独放置、关闭同级目录扫描，或改用 `antlane run --fail-closed <命令>`。
 > - 对于通过 **npm / 脚本包装器**（`.cmd` → `node.exe` → `node_modules`）安装或存在多层子进程跳转的 CLI 工具，建议使用 `antlane run --fail-closed <命令>` 启动：整棵子进程树隔离继承代理并绑定内核 `KILL_ON_JOB_CLOSE` 防泄漏作业，无需锁定全局共享的 `node.exe`。
 
 ### 2. 使用 `antlane preset` 快速查看与切换配置方案

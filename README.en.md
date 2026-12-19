@@ -265,7 +265,7 @@ antlane run -p MyProxy -- -custom-tool.exe --help
 
 > [!TIP]
 > **Tips for CLI tools (e.g., Claude Code, Codex)**:
-> - When using persistent App Rules with WFP Kill Switch, prefer **native standalone `.exe` installs** (Antlane automatically skips sibling `.exe` scanning in shared CLI bin folders such as `%USERPROFILE%\.local\bin`, `.cargo\bin`, and `scoop\shims` to avoid locking unrelated tools).
+> - When using persistent App Rules with WFP Kill Switch, prefer **native standalone `.exe` installs**. For `LocalSystem` trust-boundary and boot-time consistency, Antlane skips sibling `.exe` scanning only for default Windows shared CLI directories (e.g., `%USERPROFILE%\.local\bin`, `.cargo\bin`, `%LOCALAPPDATA%\Volta\bin`, `scoop\shims`), administrator-configured machine `HKLM` environment paths, and recognized package-manager markers (Cargo / Scoop / Volta / Chocolatey / npm / pnpm / Go / Bun / Deno). If you place multiple unrelated CLIs in a custom folder outside those, isolate the `.exe`, disable sibling scanning, or launch via `antlane run --fail-closed <command>`.
 > - For **npm / script-wrapped** CLIs (`.cmd` → `node.exe` → `node_modules`) or multi-hop child processes, launch via `antlane run --fail-closed <command>` for isolated process-tree proxying and kernel `KILL_ON_JOB_CLOSE` fail-closed protection without locking global `node.exe`.
 
 ### 2. Quick Preset Inspection & Switching (`antlane preset`)
