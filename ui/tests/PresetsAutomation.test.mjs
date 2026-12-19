@@ -465,8 +465,9 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     // Automation nav uses ZapIcon rather than WifiIcon
     assert.ok(autoBtnMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
     assert.ok(!autoBtnMatch[0].includes("M5 12.55a11 11 0 0 1 14.08 0"));
-    // Service status dot follows the shared protection state and pulses while live
-    assert.ok(html.includes("status-dot is-state is-live"));
+    // Service status dot follows the shared protection state without pulse animation
+    assert.ok(html.includes("status-dot is-state"));
+    assert.ok(!html.includes("status-dot is-state is-live"));
     // Brand moved to merged TitleBar; service status lives in sidebar footer
     assert.ok(!html.includes("sidebar-brand"));
     assert.ok(html.includes("sidebar-service-status"));
@@ -488,6 +489,8 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     );
     assert.ok(okHtml.includes("Antlane"));
     assert.ok(okHtml.includes("v1.0.1"));
+    assert.ok(okHtml.includes("titlebar-brand-text"));
+    assert.ok(okHtml.includes("status-dot is-state is-live"));
     assert.ok(okHtml.includes("正在保护"));
     assert.ok(okHtml.includes('aria-label="最小化"'));
     assert.ok(okHtml.includes('aria-label="最大化"'));

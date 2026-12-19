@@ -1,5 +1,5 @@
 import type { TranslationKey } from "../i18n";
-import { isProtectStateLive, type ProtectState } from "../protectState";
+import type { ProtectState } from "../protectState";
 import type {
   EngineStatus,
   MihomoProxiesSnapshot,
@@ -279,11 +279,7 @@ export function Sidebar({
 
       <div className="sidebar-footer">
         <div className="sidebar-service-status">
-          <span
-            className={`status-dot is-state ${
-              isProtectStateLive(protectState) ? "is-live" : ""
-            }`}
-          />
+          <span className="status-dot is-state" />
           <span>{statusSummaryText}</span>
         </div>
         {isElevated !== null && (
@@ -297,17 +293,16 @@ export function Sidebar({
           >
             <span className="sidebar-priv-badge" aria-hidden="true">
               {isElevated ? (
-                <ShieldIcon width={16} height={16} />
+                <ShieldIcon width={13} height={13} />
               ) : (
-                <LockIcon width={16} height={16} />
+                <LockIcon width={13} height={13} />
               )}
             </span>
             <span className="sidebar-priv-text">
-              <span className="sidebar-priv-label">{modeLabel}</span>
-              <span className="sidebar-priv-sub">{actionLabel}</span>
+              {modeLabel} · {actionLabel}
             </span>
             <span className="sidebar-priv-switch" aria-hidden="true">
-              <ArrowLeftRightIcon width={13} height={13} />
+              <ArrowLeftRightIcon width={12} height={12} />
             </span>
           </button>
         )}

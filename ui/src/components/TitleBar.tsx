@@ -57,10 +57,12 @@ export function TitleBar({
           className="titlebar-logo"
           draggable={false}
         />
-        <span className="titlebar-name">Antlane</span>
-        {appVersion && (
-          <span className="titlebar-version mono">v{appVersion}</span>
-        )}
+        <span className="titlebar-brand-text">
+          <span className="titlebar-name">Antlane</span>
+          {appVersion && (
+            <span className="titlebar-version mono">v{appVersion}</span>
+          )}
+        </span>
         <div className="titlebar-spacer" />
         <div className={`titlebar-state is-${protectState}`}>
           <span className={`status-dot is-state ${live ? "is-live" : ""}`} />

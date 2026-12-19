@@ -288,9 +288,18 @@ textarea,
   object-fit: contain;
 }
 
+.titlebar-brand-text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  line-height: 1;
+  min-width: 0;
+}
+
 .titlebar-name {
   font-size: 12.5px;
   font-weight: 600;
+  line-height: 1;
   color: var(--text);
   letter-spacing: -0.01em;
   white-space: nowrap;
@@ -298,6 +307,7 @@ textarea,
 
 .titlebar-version {
   font-size: 11.5px;
+  line-height: 1;
   color: var(--muted);
   white-space: nowrap;
 }
@@ -320,6 +330,11 @@ textarea,
   background: color-mix(in srgb, var(--state-color) 12%, transparent);
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.titlebar-state .status-dot {
+  width: 6px;
+  height: 6px;
 }
 
 .titlebar-state.is-paused,
@@ -380,11 +395,16 @@ textarea,
 .sidebar-service-status {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 4px 10px 6px;
+  gap: 7px;
+  padding: 3px 10px;
   font-size: 11.5px;
   color: var(--muted);
   min-width: 0;
+}
+
+.sidebar-service-status .status-dot {
+  width: 6px;
+  height: 6px;
 }
 
 .sidebar-service-status > span:last-child {
@@ -420,15 +440,12 @@ textarea,
 }
 
 .status-dot.is-live {
-  animation: stateRing 2.4s ease-out infinite;
+  animation: statePulse 2s ease-in-out infinite;
 }
 
-@keyframes stateRing {
-  0% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--state-color) 50%, transparent);
-  }
-  100% {
-    box-shadow: 0 0 0 6px transparent;
+@keyframes statePulse {
+  50% {
+    opacity: 0.35;
   }
 }
 
@@ -559,6 +576,9 @@ textarea,
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--divider);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   flex-shrink: 0;
 }
 
@@ -566,19 +586,21 @@ textarea,
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 7px 10px;
+  gap: 6px;
+  padding: 4px 10px;
   border: none;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
-  color: var(--text-secondary);
+  font-size: 11.5px;
+  color: var(--muted);
   text-align: left;
   cursor: pointer;
-  transition: background-color 0.14s ease, opacity 0.14s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
 }
 
 .sidebar-priv-trigger:not(:disabled):hover {
   background: var(--nav-hover-bg);
+  color: var(--text);
 }
 
 .sidebar-priv-trigger:focus-visible {
@@ -605,32 +627,10 @@ textarea,
 .sidebar-priv-text {
   flex: 1;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.sidebar-priv-label {
-  font-size: 12px;
-  font-weight: 600;
   line-height: 1.35;
-  color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.sidebar-priv-sub {
-  font-size: 11.5px;
-  line-height: 1.35;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  transition: color 0.14s ease;
-}
-
-.sidebar-priv-trigger:not(:disabled):hover .sidebar-priv-sub {
-  color: var(--accent);
 }
 
 .sidebar-priv-switch {
@@ -638,13 +638,14 @@ textarea,
   align-items: center;
   flex-shrink: 0;
   color: var(--muted);
-  opacity: 0;
-  transition: opacity 0.14s ease;
+  opacity: 0.65;
+  transition: opacity 0.14s ease, color 0.14s ease;
 }
 
 .sidebar-priv-trigger:not(:disabled):hover .sidebar-priv-switch,
 .sidebar-priv-trigger:focus-visible .sidebar-priv-switch {
   opacity: 1;
+  color: var(--text);
 }
 
 /* Right Functional Workspace: inset pane with a rounded top-left corner and an
