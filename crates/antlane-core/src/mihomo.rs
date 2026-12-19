@@ -82,7 +82,10 @@ const MAX_CONTROLLER_RULES_COUNT: usize = 100_000;
 pub const MAX_LOCAL_YAML_BYTES: usize = 6 * 1024 * 1024;
 const MAX_GEO_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TELEMETRY_LINE_BYTES: usize = 16 * 1024;
-const DNS_AUTO_GROUP_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+const DNS_AUTO_GROUP_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
+const HEALTH_SOCKS_REPROBE_INTERVAL: Duration = Duration::from_secs(60);
+const DEFAULT_MIHOMO_GOGC: &str = "50";
+const DEFAULT_MIHOMO_GOMEMLIMIT: &str = "256MiB";
 
 const GEO_ASSET_SOURCES: &[(&str, &str)] = &[
     (
@@ -3419,6 +3422,205 @@ fn determine_dns_outbound_strategy(
     DnsOutboundStrategy::DirectOnly
 }
 
+#[derive(Debug, Default)]
+struct SocksHealthProbeCache {
+    epoch: u64,
+    next_seq: u64,
+    last_committed_seq: u64,
+    last_published_ver: (u64, u64),
+    last_ok: Option<(u32, u16, Instant, Option<u64>)>,
+}
+
+impl SocksHealthProbeCache {
+    fn begin_probe(&mut self) -> (u64, u64) {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        (self.epoch, self.next_seq)
+    }
+
+    fn is_current(&self, expected_epoch: u64, seq: u64) -> bool {
+        self.epoch == expected_epoch && seq > self.last_committed_seq
+    }
+
+    fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.last_ok = None;
+    }
+
+    fn claim_sync_unhealthy_token(&mut self) -> (u64, u64) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.last_committed_seq = self.next_seq;
+        self.last_ok = None;
+        (self.epoch, self.next_seq)
+    }
+
+    fn commit_cache_hit_if_current(
+        &mut self,
+        expected_epoch: u64,
+        seq: u64,
+        pid: u32,
+        port: u16,
+        now: Instant,
+    ) -> Option<(Option<u64>, (u64, u64))> {
+        if !self.is_current(expected_epoch, seq) {
+            return None;
+        }
+        let latency_ms = cached_socks_health_probe_latency(self.last_ok, pid, port, now)?;
+        self.last_committed_seq = seq;
+        Some((latency_ms, (self.epoch, seq)))
+    }
+
+    fn commit_ok_if_current(
+        &mut self,
+        expected_epoch: u64,
+        seq: u64,
+        pid: u32,
+        port: u16,
+        now: Instant,
+        latency_ms: Option<u64>,
+    ) -> Option<(u64, u64)> {
+        if !self.is_current(expected_epoch, seq) || pid == 0 {
+            return None;
+        }
+        self.last_committed_seq = seq;
+        self.last_ok = Some((pid, port, now, latency_ms));
+        Some((self.epoch, seq))
+    }
+
+    fn commit_err_if_current(&mut self, expected_epoch: u64, seq: u64) -> Option<(u64, u64)> {
+        if !self.is_current(expected_epoch, seq) {
+            return None;
+        }
+        self.last_committed_seq = seq;
+        self.last_ok = None;
+        Some((self.epoch, seq))
+    }
+
+    fn try_claim_publish(&mut self, token: (u64, u64)) -> bool {
+        if token.0 == self.epoch
+            && token.1 == self.last_committed_seq
+            && token > self.last_published_ver
+        {
+            self.last_published_ver = token;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MihomoHealthProbeOutcome {
+    pub status: ProxyHealthStatus,
+    pub publish_token: Option<(u64, u64)>,
+}
+
+impl MihomoHealthProbeOutcome {
+    pub fn is_fresh(&self) -> bool {
+        self.publish_token.is_some()
+    }
+}
+
+fn cached_socks_health_probe_latency(
+    last_ok: Option<(u32, u16, Instant, Option<u64>)>,
+    cur_pid: u32,
+    cur_port: u16,
+    now: Instant,
+) -> Option<Option<u64>> {
+    if cur_pid == 0 {
+        return None;
+    }
+    match last_ok {
+        Some((pid, port, ts, latency_ms))
+            if pid == cur_pid
+                && port == cur_port
+                && now.saturating_duration_since(ts) < HEALTH_SOCKS_REPROBE_INTERVAL =>
+        {
+            Some(latency_ms)
+        }
+        _ => None,
+    }
+}
+
+fn default_mihomo_memory_env_overrides(
+    existing_gogc: Option<&std::ffi::OsStr>,
+    existing_gomemlimit: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, &'static str)> {
+    let mut overrides = Vec::new();
+    if existing_gogc.is_none() {
+        overrides.push(("GOGC", DEFAULT_MIHOMO_GOGC));
+    }
+    if existing_gomemlimit.is_none() {
+        overrides.push(("GOMEMLIMIT", DEFAULT_MIHOMO_GOMEMLIMIT));
+    }
+    overrides
+}
+
+fn apply_mihomo_memory_env(cmd: &mut Command) {
+    let existing_gogc = std::env::var_os("GOGC");
+    let existing_gomemlimit = std::env::var_os("GOMEMLIMIT");
+    for (k, v) in
+        default_mihomo_memory_env_overrides(existing_gogc.as_deref(), existing_gomemlimit.as_deref())
+    {
+        cmd.env(k, v);
+    }
+}
+
+fn rule_line_requires_process_lookup(line: &str) -> bool {
+    let upper = line.to_ascii_uppercase();
+    upper.contains("PROCESS-NAME") || upper.contains("PROCESS-PATH")
+}
+
+fn should_disable_find_process_mode(root: &Mapping, cfg: &MihomoConfig) -> bool {
+    if !cfg.mixed_port_enabled {
+        return true;
+    }
+    if mapping_get_ci(root, "find-process-mode").is_some() {
+        return false;
+    }
+    if let Some(Value::Mapping(rp_map)) = mapping_get_ci(root, "rule-providers") {
+        let has_classical = rp_map.values().any(|v| {
+            v.as_mapping()
+                .and_then(|m| mapping_get_ci(m, "behavior"))
+                .and_then(Value::as_str)
+                .is_some_and(|b| b.trim().eq_ignore_ascii_case("classical"))
+        });
+        if has_classical {
+            return false;
+        }
+    }
+    if let Some(Value::Sequence(rules)) = mapping_get_ci(root, "rules") {
+        if rules
+            .iter()
+            .filter_map(Value::as_str)
+            .any(rule_line_requires_process_lookup)
+        {
+            return false;
+        }
+    }
+    if let Some(Value::Mapping(subrules)) = mapping_get_ci(root, "sub-rules") {
+        for seq_val in subrules.values() {
+            if let Some(seq) = seq_val.as_sequence() {
+                if seq
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(rule_line_requires_process_lookup)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    if cfg
+        .custom_rules
+        .iter()
+        .any(|r| rule_line_requires_process_lookup(r))
+    {
+        return false;
+    }
+    true
+}
+
 fn build_hardened_dns_mapping(
     cfg: &MihomoConfig,
     block_ipv6_on_proxy: bool,
@@ -3566,6 +3768,7 @@ fn parse_and_harden_profile_mapping(
                     || s.eq_ignore_ascii_case("mode")
                     || s.eq_ignore_ascii_case("log-level")
                     || s.eq_ignore_ascii_case("unified-delay")
+                    || s.eq_ignore_ascii_case("geodata-loader")
                     || s.eq_ignore_ascii_case("ipv6")
                     || s.eq_ignore_ascii_case("profile")
             })
@@ -3647,6 +3850,10 @@ fn parse_and_harden_profile_mapping(
     root.insert(
         Value::String("mode".into()),
         Value::String(mode_as_str(cfg.mode).into()),
+    );
+    root.insert(
+        Value::String("geodata-loader".into()),
+        Value::String("memconservative".into()),
     );
     root.insert(Value::String("allow-lan".into()), Value::Bool(false));
     root.insert(
@@ -6838,6 +7045,15 @@ fn build_runtime_yaml_inner(
     }
 
     prepend_rules(root, prepended_rules);
+    if should_disable_find_process_mode(root, cfg) {
+        if let Some(existing_key) = mapping_find_key_ci(root, "find-process-mode") {
+            root.remove(&existing_key);
+        }
+        root.insert(
+            Value::String("find-process-mode".into()),
+            Value::String("off".into()),
+        );
+    }
     root.insert(Value::String("listeners".into()), Value::Sequence(listeners));
 
     let has_auto_selector_groups = root_has_auto_selector_groups(root);
@@ -7423,6 +7639,236 @@ pub async fn fetch_controller_connections(
     )
     .await?;
     parse_connections_response(status, &body)
+}
+
+const MAX_KEEPALIVE_HEADER_LINES: usize = 64;
+const MAX_KEEPALIVE_HEADER_LINE_BYTES: usize = 16 * 1024;
+const CONNECTIONS_POLL_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn controller_http_get_keepalive_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+    port: u16,
+    secret: &str,
+    path: &str,
+    read_timeout: Duration,
+    max_resp_bytes: usize,
+) -> Result<(u16, Vec<u8>, bool)> {
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {secret}\r\nConnection: keep-alive\r\n\r\n"
+    );
+    let inner = reader.get_mut();
+    inner.write_all(req.as_bytes()).await?;
+    inner.flush().await?;
+
+    tokio::time::timeout(read_timeout, async {
+        let mut line = String::new();
+        let status_n =
+            read_bounded_line(reader, &mut line, MAX_KEEPALIVE_HEADER_LINE_BYTES).await?;
+        if status_n == 0 {
+            bail!("mihomo 控制接口返回空响应（连接已关闭）");
+        }
+        let status_line = line.trim_end_matches(['\r', '\n']);
+        let status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| anyhow!("无法解析 HTTP 状态行: {status_line}"))?;
+
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        let mut server_requested_close = status_line.starts_with("HTTP/1.0 ");
+        let mut headers_done = false;
+
+        for _ in 0..MAX_KEEPALIVE_HEADER_LINES {
+            let n = read_bounded_line(reader, &mut line, MAX_KEEPALIVE_HEADER_LINE_BYTES).await?;
+            if n == 0 {
+                bail!("mihomo 控制接口响应头意外中断");
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                headers_done = true;
+                break;
+            }
+            if let Some((name, value)) = trimmed.split_once(':') {
+                let name = name.trim();
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    let parsed = value
+                        .parse::<usize>()
+                        .map_err(|_| anyhow!("无效 Content-Length 响应头: {value}"))?;
+                    content_length = Some(parsed);
+                } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                    if value.to_ascii_lowercase().contains("chunked") {
+                        is_chunked = true;
+                    }
+                } else if name.eq_ignore_ascii_case("connection")
+                    && value
+                        .split(',')
+                        .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+                {
+                    server_requested_close = true;
+                }
+            }
+        }
+        if !headers_done {
+            bail!("mihomo 控制接口响应头过多");
+        }
+
+        let body = if is_chunked {
+            let mut out = Vec::new();
+            loop {
+                let n =
+                    read_bounded_line(reader, &mut line, MAX_KEEPALIVE_HEADER_LINE_BYTES).await?;
+                if n == 0 {
+                    bail!("mihomo chunked 响应意外结束");
+                }
+                let size_hex = line
+                    .trim_end_matches(['\r', '\n'])
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let chunk_len = usize::from_str_radix(size_hex, 16)
+                    .map_err(|_| anyhow!("无效 chunk 长度: {size_hex}"))?;
+                if chunk_len == 0 {
+                    // Drain optional trailer lines through terminating blank line.
+                    let mut trailers_done = false;
+                    for _ in 0..MAX_KEEPALIVE_HEADER_LINES {
+                        let tn =
+                            read_bounded_line(reader, &mut line, MAX_KEEPALIVE_HEADER_LINE_BYTES)
+                                .await?;
+                        if tn == 0 {
+                            server_requested_close = true;
+                            trailers_done = true;
+                            break;
+                        }
+                        if line.trim_end_matches(['\r', '\n']).is_empty() {
+                            trailers_done = true;
+                            break;
+                        }
+                    }
+                    if !trailers_done {
+                        bail!("mihomo chunked trailer 过多");
+                    }
+                    break;
+                }
+                let new_len = out.len().saturating_add(chunk_len);
+                if new_len > max_resp_bytes {
+                    return Err(anyhow::Error::new(ControllerResponseTooLargeError {
+                        max_resp_bytes,
+                    }));
+                }
+                let start = out.len();
+                out.resize(new_len, 0);
+                reader.read_exact(&mut out[start..new_len]).await?;
+                let mut crlf = [0u8; 2];
+                reader.read_exact(&mut crlf).await?;
+                if &crlf != b"\r\n" {
+                    bail!("mihomo chunked 响应缺少 CRLF 分隔符");
+                }
+            }
+            out
+        } else if let Some(len) = content_length {
+            if len > max_resp_bytes {
+                return Err(anyhow::Error::new(ControllerResponseTooLargeError {
+                    max_resp_bytes,
+                }));
+            }
+            let mut out = vec![0u8; len];
+            if len > 0 {
+                reader.read_exact(&mut out).await?;
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(2048);
+            let mut limited = reader.take((max_resp_bytes as u64) + 1);
+            limited.read_to_end(&mut out).await?;
+            if out.len() > max_resp_bytes {
+                return Err(anyhow::Error::new(ControllerResponseTooLargeError {
+                    max_resp_bytes,
+                }));
+            }
+            server_requested_close = true;
+            out
+        };
+
+        Ok((status_code, body, server_requested_close))
+    })
+    .await
+    .map_err(|_| anyhow::Error::new(ControllerResponseTimeoutError))?
+}
+
+pub struct PersistentControllerConnectionsClient {
+    conn: Option<(u16, String, BufReader<TcpStream>)>,
+}
+
+impl Default for PersistentControllerConnectionsClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PersistentControllerConnectionsClient {
+    pub fn new() -> Self {
+        Self { conn: None }
+    }
+
+    pub fn reset(&mut self) {
+        self.conn = None;
+    }
+
+    pub async fn fetch(&mut self, port: u16, secret: &str) -> Result<MihomoConnectionsSnapshot> {
+        #[cfg(test)]
+        if mock_controller_registry()
+            .lock()
+            .unwrap()
+            .contains_key(&port)
+        {
+            return fetch_controller_connections(port, secret).await;
+        }
+
+        if let Some((cached_port, cached_secret, mut reader)) = self.conn.take() {
+            if cached_port == port && cached_secret == secret {
+                if let Ok((status, body, server_close)) = controller_http_get_keepalive_on_stream(
+                    &mut reader,
+                    port,
+                    secret,
+                    "/connections",
+                    CONNECTIONS_POLL_TIMEOUT,
+                    MAX_CONTROLLER_CONNECTIONS_RESP_BYTES,
+                )
+                .await
+                {
+                    if !server_close {
+                        self.conn = Some((cached_port, cached_secret, reader));
+                    }
+                    return parse_connections_response(status, &body);
+                }
+                // Reused socket was closed or errored; drop it and reconnect once below.
+            }
+        }
+
+        let addr = format!("127.0.0.1:{port}");
+        let stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
+            .await
+            .map_err(|_| anyhow!("连接 mihomo 控制接口超时 ({addr})"))?
+            .with_context(|| format!("无法连接 mihomo 控制接口 ({addr})"))?;
+        let _ = stream.set_nodelay(true);
+        let mut reader = BufReader::new(stream);
+        let (status, body, server_close) = controller_http_get_keepalive_on_stream(
+            &mut reader,
+            port,
+            secret,
+            "/connections",
+            CONNECTIONS_POLL_TIMEOUT,
+            MAX_CONTROLLER_CONNECTIONS_RESP_BYTES,
+        )
+        .await?;
+        if !server_close {
+            self.conn = Some((port, secret.to_string(), reader));
+        }
+        parse_connections_response(status, &body)
+    }
 }
 
 fn parse_connections_response(status: u16, body: &[u8]) -> Result<MihomoConnectionsSnapshot> {
@@ -10210,6 +10656,7 @@ pub struct MihomoManager {
     last_error: RwLock<Option<String>>,
     logs: Arc<Mutex<MihomoLogSink>>,
     reload_grace_until: Mutex<Option<Instant>>,
+    socks_health_probe_cache: Mutex<SocksHealthProbeCache>,
     consecutive_failures: Mutex<u32>,
     next_restart_at: Mutex<Option<Instant>>,
     rule_bindings: RwLock<Vec<RuleTargetBinding>>,
@@ -10683,6 +11130,7 @@ impl MihomoManager {
             last_error: RwLock::new(initial_last_error),
             logs: Arc::new(Mutex::new(MihomoLogSink::new(mihomo_log_path))),
             reload_grace_until: Mutex::new(None),
+            socks_health_probe_cache: Mutex::new(SocksHealthProbeCache::default()),
             consecutive_failures: Mutex::new(0),
             next_restart_at: Mutex::new(None),
             rule_bindings: RwLock::new(Vec::new()),
@@ -10891,6 +11339,36 @@ impl MihomoManager {
         if let Some(mut rt) = self.runtime.lock().await.take() {
             let _ = rt.child.kill().await;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_published_health_probe_endpoints_for_test(
+        &self,
+        pid: u32,
+        ctrl_port: u16,
+        ctrl_secret: &str,
+        socks_port: u16,
+    ) {
+        {
+            let mut cfg = self.config.write().unwrap();
+            cfg.enabled = true;
+            cfg.mode = MihomoMode::Rule;
+        }
+        self.published_pid.store(pid, Ordering::SeqCst);
+        *self.published_controller.write().unwrap() = Some((ctrl_port, ctrl_secret.to_string()));
+        *self.published_proxy.write().unwrap() = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Built-in mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: socks_port,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        });
     }
 
     pub fn effective_builtin_mihomo_source_path(&self) -> Option<PathBuf> {
@@ -12331,6 +12809,7 @@ impl MihomoManager {
         *self.published_version.write().unwrap() = None;
         *self.published_ports.write().unwrap() = (None, None, None);
         *self.published_telemetry.write().unwrap() = MihomoTelemetry::default();
+        self.invalidate_socks_health_probe_cache();
         self.invalidate_cached_proxies_snapshot();
     }
 
@@ -13592,6 +14071,7 @@ impl MihomoManager {
         *self.applied_dns_config.write().unwrap() = Some((cfg.dns.clone(), block_ipv6_on_proxy));
         *self.last_applied_mode.write().unwrap() = Some(cfg.mode);
         *self.last_applied_unified_delay.write().unwrap() = Some(cfg.unified_delay);
+        self.invalidate_socks_health_probe_cache();
         self.invalidate_cached_proxies_snapshot();
         self.runtime_config_generation.fetch_add(1, Ordering::AcqRel);
         *self.last_error.write().unwrap() = None;
@@ -13963,6 +14443,7 @@ impl MihomoManager {
 
         let job = create_kill_on_close_job()?;
         let mut cmd = Command::new(&binary_path);
+        apply_mihomo_memory_env(&mut cmd);
         cmd.arg("-d")
             .arg(&self.home_dir)
             .arg("-f")
@@ -20298,7 +20779,34 @@ impl MihomoManager {
         report
     }
 
+    pub fn invalidate_socks_health_probe_cache(&self) {
+        self.socks_health_probe_cache.lock().unwrap().invalidate();
+    }
+
+    pub fn try_claim_health_publish(&self, token: (u64, u64)) -> bool {
+        self.socks_health_probe_cache
+            .lock()
+            .unwrap()
+            .try_claim_publish(token)
+    }
+
     pub async fn probe_health(&self) -> ProxyHealthStatus {
+        self.probe_health_outcome().await.status
+    }
+
+    /// Probes controller and internal SOCKS5 health using a shared cache epoch across both
+    /// controller and SOCKS5 steps. Returns `(status, fresh)` where `fresh == false` means a
+    /// concurrent invalidation or newer probe superseded this probe.
+    pub async fn probe_health_with_freshness(&self) -> (ProxyHealthStatus, bool) {
+        let outcome = self.probe_health_outcome().await;
+        let fresh = outcome.is_fresh();
+        (outcome.status, fresh)
+    }
+
+    /// Probes controller and internal SOCKS5 health with monotonic `(epoch, seq)` total ordering.
+    /// Callers publishing into runtime health state MUST hold their state write lock and verify
+    /// `try_claim_health_publish(token)` returns `true`.
+    pub async fn probe_health_outcome(&self) -> MihomoHealthProbeOutcome {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -20306,12 +20814,20 @@ impl MihomoManager {
 
         let cfg = self.config.read().unwrap().clone();
         if !cfg.enabled {
-            return ProxyHealthStatus {
-                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-                healthy: false,
-                latency_ms: None,
-                last_checked_ms: now_ms,
-                last_error: Some("内置 mihomo 未启用".into()),
+            let token = self
+                .socks_health_probe_cache
+                .lock()
+                .unwrap()
+                .claim_sync_unhealthy_token();
+            return MihomoHealthProbeOutcome {
+                status: ProxyHealthStatus {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    healthy: false,
+                    latency_ms: None,
+                    last_checked_ms: now_ms,
+                    last_error: Some("内置 mihomo 未启用".into()),
+                },
+                publish_token: Some(token),
             };
         }
 
@@ -20324,41 +20840,120 @@ impl MihomoManager {
                 .unwrap()
                 .clone()
                 .unwrap_or_else(|| "内置 mihomo 未运行".into());
-            return ProxyHealthStatus {
-                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-                healthy: false,
-                latency_ms: None,
-                last_checked_ms: now_ms,
-                last_error: Some(err),
+            let token = self
+                .socks_health_probe_cache
+                .lock()
+                .unwrap()
+                .claim_sync_unhealthy_token();
+            return MihomoHealthProbeOutcome {
+                status: ProxyHealthStatus {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    healthy: false,
+                    latency_ms: None,
+                    last_checked_ms: now_ms,
+                    last_error: Some(err),
+                },
+                publish_token: Some(token),
             };
         };
 
-        let ctrl_ok = fetch_controller_version(ctrl_port, &ctrl_secret).await;
-        let socks_probe = crate::proxy_client::probe_proxy(&proxy).await;
+        let cur_pid = self.published_pid.load(Ordering::Acquire);
+        let (probe_epoch, probe_seq) = self.socks_health_probe_cache.lock().unwrap().begin_probe();
 
-        match (ctrl_ok, socks_probe.healthy) {
-            (Ok(ver), true) => {
-                *self.published_version.write().unwrap() = Some(ver);
-                socks_probe
+        let ctrl_ok = fetch_controller_version(ctrl_port, &ctrl_secret).await;
+        let ver = match ctrl_ok {
+            Ok(v) => v,
+            Err(e) => {
+                let publish_token = self
+                    .socks_health_probe_cache
+                    .lock()
+                    .unwrap()
+                    .commit_err_if_current(probe_epoch, probe_seq);
+                return MihomoHealthProbeOutcome {
+                    status: ProxyHealthStatus {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                        healthy: false,
+                        latency_ms: None,
+                        last_checked_ms: now_ms,
+                        last_error: Some(e.to_string()),
+                    },
+                    publish_token,
+                };
             }
-            (Err(e), _) => ProxyHealthStatus {
-                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-                healthy: false,
-                latency_ms: None,
-                last_checked_ms: now_ms,
-                last_error: Some(e.to_string()),
-            },
-            (_, false) => ProxyHealthStatus {
-                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-                healthy: false,
-                latency_ms: None,
-                last_checked_ms: now_ms,
-                last_error: Some(
-                    socks_probe
-                        .last_error
-                        .unwrap_or_else(|| "内部 SOCKS5 通道探活失败".into()),
-                ),
-            },
+        };
+
+        let now = Instant::now();
+        let cached_opt = {
+            let mut guard = self.socks_health_probe_cache.lock().unwrap();
+            if !guard.is_current(probe_epoch, probe_seq) {
+                return MihomoHealthProbeOutcome {
+                    status: ProxyHealthStatus {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                        healthy: false,
+                        latency_ms: None,
+                        last_checked_ms: now_ms,
+                        last_error: Some("探活结果已过期".into()),
+                    },
+                    publish_token: None,
+                };
+            }
+            guard.commit_cache_hit_if_current(probe_epoch, probe_seq, cur_pid, proxy.port, now)
+        };
+        if let Some((cached_latency_ms, token)) = cached_opt {
+            *self.published_version.write().unwrap() = Some(ver);
+            return MihomoHealthProbeOutcome {
+                status: ProxyHealthStatus {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    healthy: true,
+                    latency_ms: cached_latency_ms,
+                    last_checked_ms: now_ms,
+                    last_error: None,
+                },
+                publish_token: Some(token),
+            };
+        }
+
+        let socks_probe = crate::proxy_client::probe_proxy(&proxy).await;
+        if socks_probe.healthy {
+            let publish_token = self
+                .socks_health_probe_cache
+                .lock()
+                .unwrap()
+                .commit_ok_if_current(
+                    probe_epoch,
+                    probe_seq,
+                    cur_pid,
+                    proxy.port,
+                    Instant::now(),
+                    socks_probe.latency_ms,
+                );
+            if publish_token.is_some() {
+                *self.published_version.write().unwrap() = Some(ver);
+            }
+            MihomoHealthProbeOutcome {
+                status: socks_probe,
+                publish_token,
+            }
+        } else {
+            let publish_token = self
+                .socks_health_probe_cache
+                .lock()
+                .unwrap()
+                .commit_err_if_current(probe_epoch, probe_seq);
+            MihomoHealthProbeOutcome {
+                status: ProxyHealthStatus {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    healthy: false,
+                    latency_ms: None,
+                    last_checked_ms: now_ms,
+                    last_error: Some(
+                        socks_probe
+                            .last_error
+                            .unwrap_or_else(|| "内部 SOCKS5 通道探活失败".into()),
+                    ),
+                },
+                publish_token,
+            }
         }
     }
 
@@ -67190,5 +67785,1019 @@ rules:
         mgr.detach_mock_runtime_for_test().await;
         drop(mock);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mihomo_memory_env_overrides_respect_existing_values() {
+        assert_eq!(
+            default_mihomo_memory_env_overrides(None, None),
+            vec![("GOGC", "50"), ("GOMEMLIMIT", "256MiB")]
+        );
+        assert_eq!(
+            default_mihomo_memory_env_overrides(Some(std::ffi::OsStr::new("80")), None),
+            vec![("GOMEMLIMIT", "256MiB")]
+        );
+        assert_eq!(
+            default_mihomo_memory_env_overrides(None, Some(std::ffi::OsStr::new("512MiB"))),
+            vec![("GOGC", "50")]
+        );
+        assert!(default_mihomo_memory_env_overrides(
+            Some(std::ffi::OsStr::new("80")),
+            Some(std::ffi::OsStr::new("512MiB")),
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn runtime_yaml_sets_memconservative_and_disables_redundant_find_process_mode() {
+        let mut cfg = MihomoConfig::default();
+        cfg.mixed_port_enabled = false;
+        let yaml_no_mixed = build_runtime_yaml_with_geo_assets(
+            Some("proxies: []\nproxy-groups: []\nfind-process-mode: always\nrules:\n  - MATCH,DIRECT\n"),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let parsed_no_mixed: Value = serde_yaml::from_str(&yaml_no_mixed.yaml).unwrap();
+        assert_eq!(
+            parsed_no_mixed.get("geodata-loader").and_then(Value::as_str),
+            Some("memconservative")
+        );
+        assert_eq!(
+            parsed_no_mixed.get("find-process-mode").and_then(Value::as_str),
+            Some("off")
+        );
+
+        let mut cfg_mixed = MihomoConfig::default();
+        cfg_mixed.mixed_port_enabled = true;
+        cfg_mixed.mixed_port = 7897;
+        let yaml_mixed_simple = build_runtime_yaml_with_geo_assets(
+            Some("proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n"),
+            &cfg_mixed,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let parsed_mixed_simple: Value = serde_yaml::from_str(&yaml_mixed_simple.yaml).unwrap();
+        assert_eq!(
+            parsed_mixed_simple.get("find-process-mode").and_then(Value::as_str),
+            Some("off")
+        );
+
+        let yaml_mixed_proc = build_runtime_yaml_with_geo_assets(
+            Some("proxies: []\nproxy-groups: []\nrules:\n  - PROCESS-NAME,curl.exe,DIRECT\n  - MATCH,DIRECT\n"),
+            &cfg_mixed,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let parsed_mixed_proc: Value = serde_yaml::from_str(&yaml_mixed_proc.yaml).unwrap();
+        assert!(parsed_mixed_proc.get("find-process-mode").is_none());
+
+        let yaml_mixed_classical = build_runtime_yaml_with_geo_assets(
+            Some("proxies: []\nproxy-groups: []\nrule-providers:\n  Foo: { type: http, behavior: classical, format: text, url: 'https://example.com/a.list' }\nrules:\n  - MATCH,DIRECT\n"),
+            &cfg_mixed,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let parsed_mixed_classical: Value = serde_yaml::from_str(&yaml_mixed_classical.yaml).unwrap();
+        assert!(parsed_mixed_classical.get("find-process-mode").is_none());
+    }
+
+    #[test]
+    fn runtime_yaml_ignores_untrusted_subscription_rule_providers_for_dns_and_updater() {
+        let profile = r#"
+proxies:
+  - { name: P1, type: ss, server: 198.51.100.1, port: 8388, cipher: aes-128-gcm, password: pass }
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [P1]
+rule-providers:
+  GeoSite-CN: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: Proxy, url: "https://example.com/cn.mrs" }
+  GeoSite-Private: { type: http, behavior: domain, format: mrs, interval: 86400, proxy: Proxy, url: "https://example.com/private.mrs" }
+  GeoIP-CN: { type: http, behavior: ipcidr, format: mrs, interval: 86400, proxy: Proxy, url: "https://example.com/geoip-cn.mrs" }
+rules:
+  - RULE-SET,GeoSite-CN,DIRECT
+  - MATCH,Proxy
+"#;
+        let mut cfg = MihomoConfig::default();
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        let updater = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some("Proxy".into()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: true,
+        };
+
+        // Case 1: local Geo DBs present -> strictly uses trusted local geosite/geoip, never subscription rule-set
+        let built_with_geo = build_runtime_yaml_with_selections_and_updater(
+            Some(profile),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::default(),
+            true,
+            true,
+            &updater,
+            None,
+        )
+        .unwrap();
+        let parsed_with_geo: Value = serde_yaml::from_str(&built_with_geo.yaml).unwrap();
+        let policy_with_geo = parsed_with_geo
+            .get("dns")
+            .and_then(|d| d.get("nameserver-policy"))
+            .and_then(Value::as_mapping)
+            .unwrap();
+        assert!(!policy_with_geo.contains_key(Value::String("rule-set:GeoSite-CN,GeoSite-Private".into())));
+        assert!(policy_with_geo.contains_key(Value::String("geosite:cn,private".into())));
+        assert!(!policy_with_geo.contains_key(Value::String("+.cn".into())));
+
+        let rules_with_geo: Vec<&str> = parsed_with_geo
+            .get("rules")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(rules_with_geo
+            .iter()
+            .any(|r| r.contains("(IN-NAME,antlane-sys-updater),(GEOSITE,cn)")));
+        assert!(rules_with_geo
+            .iter()
+            .any(|r| r.contains("(IN-NAME,antlane-sys-updater),(GEOIP,CN)")));
+        assert!(!rules_with_geo
+            .iter()
+            .any(|r| r.contains("(IN-NAME,antlane-sys-updater),(RULE-SET,")));
+
+        // Case 2: local Geo DBs absent -> falls back to +.cn for DNS and emits neither CN rule for updater
+        let built_without_geo = build_runtime_yaml_with_selections_and_updater(
+            Some(profile),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::default(),
+            false,
+            false,
+            &updater,
+            None,
+        )
+        .unwrap();
+        let parsed_without_geo: Value = serde_yaml::from_str(&built_without_geo.yaml).unwrap();
+        let policy_without_geo = parsed_without_geo
+            .get("dns")
+            .and_then(|d| d.get("nameserver-policy"))
+            .and_then(Value::as_mapping)
+            .unwrap();
+        assert!(!policy_without_geo.contains_key(Value::String("rule-set:GeoSite-CN,GeoSite-Private".into())));
+        assert!(!policy_without_geo.contains_key(Value::String("geosite:cn,private".into())));
+        assert!(policy_without_geo.contains_key(Value::String("+.cn".into())));
+
+        let rules_without_geo: Vec<&str> = parsed_without_geo
+            .get("rules")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!rules_without_geo
+            .iter()
+            .any(|r| r.contains("(IN-NAME,antlane-sys-updater),(RULE-SET,")));
+        assert!(!rules_without_geo
+            .iter()
+            .any(|r| r.contains("(IN-NAME,antlane-sys-updater),(GEOSITE,cn)")));
+        assert!(!rules_without_geo
+            .iter()
+            .any(|r| r.contains("(IN-NAME,antlane-sys-updater),(GEOIP,CN)")));
+    }
+
+    #[test]
+    fn socks_health_probe_throttle_decisions() {
+        let t0 = Instant::now();
+        assert_eq!(cached_socks_health_probe_latency(None, 123, 19080, t0), None);
+        assert_eq!(
+            cached_socks_health_probe_latency(Some((123, 19080, t0, Some(12))), 0, 19080, t0),
+            None
+        );
+        assert_eq!(
+            cached_socks_health_probe_latency(
+                Some((123, 19080, t0, Some(12))),
+                123,
+                19080,
+                t0 + Duration::from_secs(59),
+            ),
+            Some(Some(12))
+        );
+        assert_eq!(
+            cached_socks_health_probe_latency(
+                Some((123, 19080, t0, Some(12))),
+                123,
+                19080,
+                t0 + Duration::from_secs(60),
+            ),
+            None
+        );
+        assert_eq!(
+            cached_socks_health_probe_latency(
+                Some((123, 19080, t0, Some(12))),
+                124,
+                19080,
+                t0 + Duration::from_secs(5),
+            ),
+            None
+        );
+        assert_eq!(
+            cached_socks_health_probe_latency(
+                Some((123, 19080, t0, Some(12))),
+                123,
+                19081,
+                t0 + Duration::from_secs(5),
+            ),
+            None
+        );
+
+        let dir = std::env::temp_dir().join(format!("antlane-socks-cache-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let (initial_epoch, initial_seq) = {
+            let mut guard = mgr.socks_health_probe_cache.lock().unwrap();
+            let (ep, seq) = guard.begin_probe();
+            assert!(guard
+                .commit_ok_if_current(ep, seq, 123, 19080, t0, Some(17))
+                .is_some());
+            (ep, seq)
+        };
+        assert_eq!(
+            cached_socks_health_probe_latency(
+                mgr.socks_health_probe_cache.lock().unwrap().last_ok,
+                123,
+                19080,
+                t0 + Duration::from_secs(1),
+            ),
+            Some(Some(17))
+        );
+        mgr.invalidate_socks_health_probe_cache();
+        {
+            let mut guard = mgr.socks_health_probe_cache.lock().unwrap();
+            assert_eq!(guard.last_ok, None);
+            assert!(guard
+                .commit_ok_if_current(initial_epoch, initial_seq, 123, 19080, t0, Some(9))
+                .is_none());
+            assert_eq!(guard.last_ok, None);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn socks_health_probe_invalidation_during_inflight_prevents_stale_cache_write() {
+        let dir = std::env::temp_dir().join(format!("antlane-socks-race-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let mock_ctrl = MockControllerServerGuard::spawn(|mut stream| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let body = br#"{"version":"v1.19.35"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+            });
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let accepted_srv = Arc::clone(&accepted);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let socks_srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 4];
+            let _ = sock.read(&mut req).await;
+            accepted_srv.notify_one();
+            let _ = release_rx.await;
+            // Reply SOCKS5 no-auth success so the in-flight probe itself finishes healthy.
+            let _ = sock.write_all(&[0x05, 0x00]).await;
+            let _ = sock.flush().await;
+            drop(sock);
+            drop(listener);
+        });
+
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.enabled = true;
+        }
+        mgr.published_pid.store(4242, Ordering::SeqCst);
+        *mgr.published_controller.write().unwrap() = Some((mock_ctrl.port, "secret".into()));
+        *mgr.published_proxy.write().unwrap() = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Built-in mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: socks_port,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        });
+
+        let mgr_probe = Arc::clone(&mgr);
+        let probe_task = tokio::spawn(async move { mgr_probe.probe_health().await });
+
+        // Wait until the first probe is actively connected to the SOCKS5 listener,
+        // then invalidate (simulating a hot-reload finishing mid-probe).
+        accepted.notified().await;
+        mgr.invalidate_socks_health_probe_cache();
+        let _ = release_tx.send(());
+
+        let first = probe_task.await.unwrap();
+        assert!(first.healthy, "in-flight probe itself received valid SOCKS5 reply");
+        assert!(
+            mgr.socks_health_probe_cache.lock().unwrap().last_ok.is_none(),
+            "stale in-flight probe must not repopulate invalidated cache"
+        );
+        socks_srv.await.unwrap();
+
+        // With the SOCKS5 listener closed, the next probe must run live and detect unhealthy.
+        let second = mgr.probe_health().await;
+        assert!(
+            !second.healthy,
+            "subsequent probe after mid-flight invalidation must not return cached healthy"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn socks_health_probe_stale_failure_does_not_clear_newer_valid_cache() {
+        let dir = std::env::temp_dir().join(format!("antlane-socks-stale-fail-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let mock_ctrl = MockControllerServerGuard::spawn(|mut stream| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let body = br#"{"version":"v1.19.35"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+            });
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let accepted_a = Arc::new(tokio::sync::Notify::new());
+        let accepted_a_srv = Arc::clone(&accepted_a);
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let socks_srv = tokio::spawn(async move {
+            // Connection 1 (Probe A): accept, pause until invalidated & Probe B succeeds, then drop without reply (failure).
+            let (mut sock_a, _) = listener.accept().await.unwrap();
+            let mut req_a = [0u8; 4];
+            let _ = sock_a.read(&mut req_a).await;
+            accepted_a_srv.notify_one();
+
+            // Connection 2 (Probe B): reply SOCKS5 no-auth success immediately.
+            let (mut sock_b, _) = listener.accept().await.unwrap();
+            let mut req_b = [0u8; 4];
+            let _ = sock_b.read(&mut req_b).await;
+            let _ = sock_b.write_all(&[0x05, 0x00]).await;
+            let _ = sock_b.flush().await;
+            drop(sock_b);
+
+            let _ = release_a_rx.await;
+            drop(sock_a);
+            drop(listener);
+        });
+
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.enabled = true;
+        }
+        mgr.published_pid.store(5151, Ordering::SeqCst);
+        *mgr.published_controller.write().unwrap() = Some((mock_ctrl.port, "secret".into()));
+        *mgr.published_proxy.write().unwrap() = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Built-in mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: socks_port,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        });
+
+        // 1. Probe A starts and pauses mid-handshake.
+        let mgr_a = Arc::clone(&mgr);
+        let probe_a_task = tokio::spawn(async move { mgr_a.probe_health_with_freshness().await });
+        accepted_a.notified().await;
+
+        // 2. Cache invalidation occurs (e.g. hot-reload finishes) bumping epoch.
+        mgr.invalidate_socks_health_probe_cache();
+
+        // 3. Probe B succeeds and writes a valid cache entry under the new epoch.
+        let (status_b, fresh_b) = mgr.probe_health_with_freshness().await;
+        assert!(status_b.healthy);
+        assert!(fresh_b);
+        let cached_after_b = mgr.socks_health_probe_cache.lock().unwrap().last_ok;
+        assert!(cached_after_b.is_some());
+
+        // 4. Probe A finishes with failure; it must report fresh=false and NOT clear Probe B's cache.
+        let _ = release_a_tx.send(());
+        let (status_a, fresh_a) = probe_a_task.await.unwrap();
+        assert!(!status_a.healthy);
+        assert!(!fresh_a);
+        assert_eq!(
+            mgr.socks_health_probe_cache.lock().unwrap().last_ok,
+            cached_after_b,
+            "stale Probe A failure must not clear Probe B's newer valid cache"
+        );
+
+        socks_srv.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn socks_health_probe_stale_controller_failure_does_not_clear_newer_valid_cache() {
+        let dir = std::env::temp_dir().join(format!("antlane-ctrl-stale-fail-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+
+        let ctrl_entered = Arc::new(tokio::sync::Notify::new());
+        let ctrl_entered_srv = Arc::clone(&ctrl_entered);
+        let release_ctrl = Arc::new(tokio::sync::Notify::new());
+        let release_ctrl_srv = Arc::clone(&release_ctrl);
+        let call_count = Arc::new(AtomicU32::new(0));
+        let call_count_srv = Arc::clone(&call_count);
+
+        let mock_ctrl = MockControllerServerGuard::spawn(move |mut stream| {
+            let n = call_count_srv.fetch_add(1, Ordering::SeqCst);
+            let entered = Arc::clone(&ctrl_entered_srv);
+            let release = Arc::clone(&release_ctrl_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                if n == 0 {
+                    entered.notify_one();
+                    release.notified().await;
+                    let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                } else {
+                    let body = br#"{"version":"v1.19.35"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                }
+                let _ = stream.flush().await;
+            });
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let socks_srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 4];
+            let _ = sock.read(&mut req).await;
+            let _ = sock.write_all(&[0x05, 0x00]).await;
+            let _ = sock.flush().await;
+        });
+
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.enabled = true;
+        }
+        mgr.published_pid.store(6161, Ordering::SeqCst);
+        *mgr.published_controller.write().unwrap() = Some((mock_ctrl.port, "secret".into()));
+        *mgr.published_proxy.write().unwrap() = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Built-in mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: socks_port,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        });
+
+        // Probe A stalls inside /version request.
+        let mgr_a = Arc::clone(&mgr);
+        let probe_a = tokio::spawn(async move { mgr_a.probe_health_with_freshness().await });
+        ctrl_entered.notified().await;
+
+        // Hot-reload invalidates cache and Probe B succeeds cleanly.
+        mgr.invalidate_socks_health_probe_cache();
+        let (status_b, fresh_b) = mgr.probe_health_with_freshness().await;
+        assert!(status_b.healthy);
+        assert!(fresh_b);
+        let cached_after_b = mgr.socks_health_probe_cache.lock().unwrap().last_ok;
+        assert!(cached_after_b.is_some());
+
+        // Release Probe A's /version 500 error: must be stale and leave Probe B's cache intact.
+        release_ctrl.notify_one();
+        let (status_a, fresh_a) = probe_a.await.unwrap();
+        assert!(!status_a.healthy);
+        assert!(!fresh_a);
+        assert_eq!(
+            mgr.socks_health_probe_cache.lock().unwrap().last_ok,
+            cached_after_b,
+            "stale controller error must not clear newer valid cache"
+        );
+
+        socks_srv.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn socks_health_probe_same_epoch_concurrent_stale_failure_does_not_clear_newer_result() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-socks-same-epoch-fail-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let mock_ctrl = MockControllerServerGuard::spawn(|mut stream| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let body = br#"{"version":"v1.19.35"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+            });
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let accepted_a = Arc::new(tokio::sync::Notify::new());
+        let accepted_a_srv = Arc::clone(&accepted_a);
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let socks_srv = tokio::spawn(async move {
+            // Connection 1 (Probe A): accept and pause; will close (fail) after Probe B succeeds.
+            let (mut sock_a, _) = listener.accept().await.unwrap();
+            let mut req_a = [0u8; 4];
+            let _ = sock_a.read(&mut req_a).await;
+            accepted_a_srv.notify_one();
+
+            // Connection 2 (Probe B): reply SOCKS5 no-auth success immediately.
+            let (mut sock_b, _) = listener.accept().await.unwrap();
+            let mut req_b = [0u8; 4];
+            let _ = sock_b.read(&mut req_b).await;
+            let _ = sock_b.write_all(&[0x05, 0x00]).await;
+            let _ = sock_b.flush().await;
+            drop(sock_b);
+
+            let _ = release_a_rx.await;
+            drop(sock_a);
+            drop(listener);
+        });
+
+        mgr.set_published_health_probe_endpoints_for_test(7171, mock_ctrl.port, "secret", socks_port);
+
+        // Start Probe A and let it block in SOCKS5 handshake.
+        let mgr_a = Arc::clone(&mgr);
+        let probe_a_task = tokio::spawn(async move { mgr_a.probe_health_outcome().await });
+        accepted_a.notified().await;
+
+        // Without calling invalidate (same epoch!), run Probe B and let it succeed.
+        let outcome_b = mgr.probe_health_outcome().await;
+        assert!(outcome_b.status.healthy);
+        let token_b = outcome_b
+            .publish_token
+            .expect("Probe B must be fresh and publishable");
+        assert!(mgr.try_claim_health_publish(token_b));
+        let cached_after_b = mgr.socks_health_probe_cache.lock().unwrap().last_ok;
+        assert!(cached_after_b.is_some());
+
+        // Release Probe A so it fails; same-epoch seq guard must mark it stale and preserve Probe B's cache.
+        let _ = release_a_tx.send(());
+        let outcome_a = probe_a_task.await.unwrap();
+        assert!(!outcome_a.status.healthy);
+        assert!(
+            outcome_a.publish_token.is_none(),
+            "stale same-epoch failure must not receive publish token"
+        );
+        assert_eq!(
+            mgr.socks_health_probe_cache.lock().unwrap().last_ok,
+            cached_after_b,
+            "stale same-epoch failure must not clear newer valid cache"
+        );
+
+        socks_srv.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn socks_health_probe_same_epoch_concurrent_stale_success_does_not_poison_newer_failure_and_publish_order() {
+        // Direct unit check for out-of-order publish token rejection.
+        let mut cache = SocksHealthProbeCache::default();
+        let (ep_a, seq_a) = cache.begin_probe();
+        let (ep_b, seq_b) = cache.begin_probe();
+        let tok_a = cache
+            .commit_ok_if_current(ep_a, seq_a, 100, 1080, Instant::now(), Some(5))
+            .expect("first commit should succeed");
+        let tok_b = cache
+            .commit_err_if_current(ep_b, seq_b)
+            .expect("newer seq should supersede earlier commit");
+        assert!(
+            !cache.try_claim_publish(tok_a),
+            "older publish token must be rejected after newer commit"
+        );
+        assert!(
+            cache.try_claim_publish(tok_b),
+            "latest publish token must succeed once"
+        );
+        assert!(
+            !cache.try_claim_publish(tok_b),
+            "replayed publish token must be rejected"
+        );
+
+        // Reverse same-epoch concurrency race: Probe A succeeds late after Probe B failed.
+        let dir =
+            std::env::temp_dir().join(format!("antlane-socks-same-epoch-ok-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let mock_ctrl = MockControllerServerGuard::spawn(|mut stream| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let body = br#"{"version":"v1.19.35"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+            });
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let accepted_a = Arc::new(tokio::sync::Notify::new());
+        let accepted_a_srv = Arc::clone(&accepted_a);
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let socks_srv = tokio::spawn(async move {
+            // Connection 1 (Probe A): accept, pause, then reply SOCKS5 no-auth success.
+            let (mut sock_a, _) = listener.accept().await.unwrap();
+            let mut req_a = [0u8; 4];
+            let _ = sock_a.read(&mut req_a).await;
+            accepted_a_srv.notify_one();
+
+            // Connection 2 (Probe B): drop immediately (failure).
+            let (mut sock_b, _) = listener.accept().await.unwrap();
+            let mut req_b = [0u8; 4];
+            let _ = sock_b.read(&mut req_b).await;
+            drop(sock_b);
+
+            let _ = release_a_rx.await;
+            let _ = sock_a.write_all(&[0x05, 0x00]).await;
+            let _ = sock_a.flush().await;
+            drop(sock_a);
+            drop(listener);
+        });
+
+        mgr.set_published_health_probe_endpoints_for_test(7272, mock_ctrl.port, "secret", socks_port);
+
+        let mgr_a = Arc::clone(&mgr);
+        let probe_a_task = tokio::spawn(async move { mgr_a.probe_health_outcome().await });
+        accepted_a.notified().await;
+
+        // Same epoch Probe B fails immediately and publishes.
+        let outcome_b = mgr.probe_health_outcome().await;
+        assert!(!outcome_b.status.healthy);
+        let token_b = outcome_b
+            .publish_token
+            .expect("Probe B failure must be fresh and publishable");
+        assert!(mgr.try_claim_health_publish(token_b));
+        assert!(mgr.socks_health_probe_cache.lock().unwrap().last_ok.is_none());
+
+        // Release Probe A so it succeeds; must be rejected as stale and must not poison cache.
+        let _ = release_a_tx.send(());
+        let outcome_a = probe_a_task.await.unwrap();
+        assert!(outcome_a.status.healthy);
+        assert!(
+            outcome_a.publish_token.is_none(),
+            "stale same-epoch success must not receive publish token"
+        );
+        assert!(
+            mgr.socks_health_probe_cache.lock().unwrap().last_ok.is_none(),
+            "stale same-epoch success must not poison cache after newer failure"
+        );
+
+        socks_srv.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn socks_health_probe_earlier_failure_does_not_invalidate_newer_inflight_success() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-socks-early-fail-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let mock_ctrl = MockControllerServerGuard::spawn(|mut stream| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let body = br#"{"version":"v1.19.35"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+            });
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let accepted_a = Arc::new(tokio::sync::Notify::new());
+        let accepted_a_srv = Arc::clone(&accepted_a);
+        let accepted_b = Arc::new(tokio::sync::Notify::new());
+        let accepted_b_srv = Arc::clone(&accepted_b);
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_b_tx, release_b_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let socks_srv = tokio::spawn(async move {
+            // Conn 1 (Probe A, earlier seq): accept, pause, then close (fail).
+            let (mut sock_a, _) = listener.accept().await.unwrap();
+            let mut req_a = [0u8; 4];
+            let _ = sock_a.read(&mut req_a).await;
+            accepted_a_srv.notify_one();
+
+            // Conn 2 (Probe B, newer seq): accept, pause, then reply SOCKS5 no-auth success.
+            let (mut sock_b, _) = listener.accept().await.unwrap();
+            let mut req_b = [0u8; 4];
+            let _ = sock_b.read(&mut req_b).await;
+            accepted_b_srv.notify_one();
+
+            let _ = release_a_rx.await;
+            drop(sock_a);
+
+            let _ = release_b_rx.await;
+            let _ = sock_b.write_all(&[0x05, 0x00]).await;
+            let _ = sock_b.flush().await;
+            drop(sock_b);
+            drop(listener);
+        });
+
+        mgr.set_published_health_probe_endpoints_for_test(7373, mock_ctrl.port, "secret", socks_port);
+
+        // Start Probe A first and wait until it is in SOCKS5 handshake so seq A < seq B.
+        let mgr_a = Arc::clone(&mgr);
+        let probe_a_task = tokio::spawn(async move { mgr_a.probe_health_outcome().await });
+        accepted_a.notified().await;
+
+        // Start Probe B while A is still in flight and wait until B is also accepted.
+        let mgr_b = Arc::clone(&mgr);
+        let probe_b_task = tokio::spawn(async move { mgr_b.probe_health_outcome().await });
+        accepted_b.notified().await;
+
+        // Release Probe A first so it fails; must commit cleanly without bumping epoch.
+        let _ = release_a_tx.send(());
+        let outcome_a = probe_a_task.await.unwrap();
+        assert!(!outcome_a.status.healthy);
+        let tok_a = outcome_a
+            .publish_token
+            .expect("earlier failure should commit and be publishable");
+        assert!(mgr.try_claim_health_publish(tok_a));
+        assert!(mgr.socks_health_probe_cache.lock().unwrap().last_ok.is_none());
+
+        // Release Probe B so it succeeds; ordinary failure from A must NOT have invalidated B.
+        let _ = release_b_tx.send(());
+        let outcome_b = probe_b_task.await.unwrap();
+        assert!(outcome_b.status.healthy);
+        let tok_b = outcome_b
+            .publish_token
+            .expect("newer in-flight success must remain publishable after earlier ordinary failure");
+        assert!(mgr.try_claim_health_publish(tok_b));
+        assert!(
+            mgr.socks_health_probe_cache.lock().unwrap().last_ok.is_some(),
+            "newer in-flight success must populate valid cache"
+        );
+
+        socks_srv.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn controller_keepalive_reuses_stream_for_content_length_and_chunked() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = vec![0u8; 512];
+            // 1. Content-Length keep-alive
+            let _ = server_io.read(&mut req_buf).await.unwrap();
+            let b1 = br#"{"connections":[]}"#;
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                b1.len()
+            );
+            server_io.write_all(r1.as_bytes()).await.unwrap();
+            server_io.write_all(b1).await.unwrap();
+            server_io.flush().await.unwrap();
+
+            // 2. Second Content-Length keep-alive on same stream
+            let _ = server_io.read(&mut req_buf).await.unwrap();
+            let b2 = br#"{"connections":[{"id":"a"}]}"#;
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                b2.len()
+            );
+            server_io.write_all(r2.as_bytes()).await.unwrap();
+            server_io.write_all(b2).await.unwrap();
+            server_io.flush().await.unwrap();
+
+            // 3. Chunked keep-alive
+            let _ = server_io.read(&mut req_buf).await.unwrap();
+            server_io
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            server_io.flush().await.unwrap();
+
+            // 4. Chunked with Connection: close
+            let _ = server_io.read(&mut req_buf).await.unwrap();
+            server_io
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            server_io.flush().await.unwrap();
+        });
+
+        let mut reader = BufReader::new(client_io);
+        let (s1, b1, close1) = controller_http_get_keepalive_on_stream(
+            &mut reader,
+            19090,
+            "sec",
+            "/connections",
+            Duration::from_secs(2),
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s1, 200);
+        assert_eq!(b1, br#"{"connections":[]}"#);
+        assert!(!close1);
+
+        let (s2, b2, close2) = controller_http_get_keepalive_on_stream(
+            &mut reader,
+            19090,
+            "sec",
+            "/connections",
+            Duration::from_secs(2),
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s2, 200);
+        assert_eq!(b2, br#"{"connections":[{"id":"a"}]}"#);
+        assert!(!close2);
+
+        let (s3, b3, close3) = controller_http_get_keepalive_on_stream(
+            &mut reader,
+            19090,
+            "sec",
+            "/connections",
+            Duration::from_secs(2),
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s3, 200);
+        assert_eq!(b3, br#"{"a":1}"#);
+        assert!(!close3);
+
+        let (s4, b4, close4) = controller_http_get_keepalive_on_stream(
+            &mut reader,
+            19090,
+            "sec",
+            "/connections",
+            Duration::from_secs(2),
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s4, 200);
+        assert_eq!(b4, br#"{}"#);
+        assert!(close4);
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn controller_keepalive_rejects_oversized_content_length_and_chunked() {
+        // Content-Length > max_resp_bytes
+        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let srv = tokio::spawn(async move {
+            let mut req = vec![0u8; 256];
+            let _ = server_io.read(&mut req).await.unwrap();
+            server_io
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2048\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let mut reader = BufReader::new(client_io);
+        let err = controller_http_get_keepalive_on_stream(
+            &mut reader,
+            19090,
+            "sec",
+            "/connections",
+            Duration::from_secs(2),
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(is_controller_response_too_large(&err));
+        srv.await.unwrap();
+
+        // Chunked > max_resp_bytes
+        let (client_io2, mut server_io2) = tokio::io::duplex(1024);
+        let srv2 = tokio::spawn(async move {
+            let mut req = vec![0u8; 256];
+            let _ = server_io2.read(&mut req).await.unwrap();
+            server_io2
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let mut reader2 = BufReader::new(client_io2);
+        let err2 = controller_http_get_keepalive_on_stream(
+            &mut reader2,
+            19090,
+            "sec",
+            "/connections",
+            Duration::from_secs(2),
+            8,
+        )
+        .await
+        .unwrap_err();
+        assert!(is_controller_response_too_large(&err2));
+        srv2.await.unwrap();
     }
 }

@@ -4,12 +4,12 @@ use crate::interceptor::{
 };
 use crate::mihomo::{
     capture_mihomo_pre_import_disk_snapshot, close_all_controller_connections,
-    fetch_controller_connections, is_direct_like_outbound, is_loopback_host_str,
+    is_direct_like_outbound, is_loopback_host_str,
     is_valid_rule_target_input, resolve_system_updater_fallback_proxy_id,
     restore_mihomo_pre_import_disk_snapshot, KillSwitchRulePolicy, MihomoBackupRestoreError,
-    MihomoConnectionsSnapshot, MihomoManager, MihomoPreImportDiskSnapshot,
-    PresetMihomoSwitchOutcome, PresetMihomoSwitchPlan, PresetRuntimeSwitchError,
-    RuleTargetBinding, SelectProxyOutcome, SystemUpdaterRuntimeRoute,
+    MihomoConnectionsSnapshot, MihomoHealthProbeOutcome, MihomoManager, MihomoPreImportDiskSnapshot,
+    PersistentControllerConnectionsClient, PresetMihomoSwitchOutcome, PresetMihomoSwitchPlan,
+    PresetRuntimeSwitchError, RuleTargetBinding, SelectProxyOutcome, SystemUpdaterRuntimeRoute,
 };
 pub use crate::mihomo::validate_standard_user_mihomo_config_change;
 use crate::mihomo_profiles::now_unix_ms;
@@ -476,6 +476,7 @@ pub struct AntlaneEngine {
     mihomo_policy_resync: Mutex<MihomoPolicyResyncState>,
     mihomo_core_update_progress: Arc<RwLock<MihomoCoreUpdateProgress>>,
     mihomo_core_update_running: Arc<AtomicBool>,
+    last_seen_mihomo_connect_errors: AtomicU64,
     presets: RwLock<PresetRegistry>,
     automation_summary: RwLock<AutomationRuntimeSummary>,
     emergency_unlock_in_progress: AtomicBool,
@@ -1187,12 +1188,13 @@ impl AntlaneEngine {
             );
         }
         if !config_load_failed && (mihomo.config().enabled || config_references_builtin_mihomo(&config)) {
-            let mihomo_health = mihomo.probe_health().await;
-            state
-                .health
-                .write()
-                .unwrap()
-                .insert(BUILTIN_MIHOMO_PROXY_ID, mihomo_health);
+            let outcome = mihomo.probe_health_outcome().await;
+            if let Some(token) = outcome.publish_token {
+                let mut guard = state.health.write().unwrap();
+                if mihomo.try_claim_health_publish(token) {
+                    guard.insert(BUILTIN_MIHOMO_PROXY_ID, outcome.status);
+                }
+            }
         }
 
         let mut initial_wfp_applied_gateways = WfpAppliedGatewayState::Unsynced;
@@ -1272,6 +1274,7 @@ impl AntlaneEngine {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             presets: RwLock::new(startup_presets.presets),
             automation_summary: RwLock::new(startup_presets.automation_summary),
             emergency_unlock_in_progress: AtomicBool::new(false),
@@ -1431,6 +1434,7 @@ impl AntlaneEngine {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             presets: RwLock::new(startup_presets.presets),
             automation_summary: RwLock::new(startup_presets.automation_summary),
             emergency_unlock_in_progress: AtomicBool::new(false),
@@ -1674,6 +1678,7 @@ impl AntlaneEngine {
             let mut last_proxy_seed_tick: Option<u64> = None;
             let mut last_conn_err_log_tick: Option<u64> = None;
             let mut cached_custom_proxies = Arc::new(Vec::<ProxyServerConfig>::new());
+            let mut conn_client = PersistentControllerConnectionsClient::new();
             loop {
                 ticker.tick().await;
                 ticks = ticks.wrapping_add(1);
@@ -1717,13 +1722,15 @@ impl AntlaneEngine {
                     if !mixed_listener_active {
                         eng5.traffic_stats.clear_mixed_poll_failure_if_idle();
                     }
-                    if should_poll_mihomo_connections(
+                    if should_poll_mihomo_connections_on_tick(
+                        ticks,
                         eng5.traffic_stats.has_active_flows(),
                         mixed_port_enabled,
                         wsl_mixed_port_active,
                         eng5.traffic_stats.has_active_mixed_conns(),
+                        || eng5.traffic_stats.has_unconfirmed_active_flows(),
                     ) {
-                        match fetch_controller_connections(port, &secret).await {
+                        match conn_client.fetch(port, &secret).await {
                             Ok(snap) => {
                                 last_conn_err_log_tick = None;
                                 eng5.traffic_stats
@@ -1748,6 +1755,7 @@ impl AntlaneEngine {
                         }
                     }
                 } else {
+                    conn_client.reset();
                     eng5.traffic_stats.clear_mihomo_tracked_conns();
                 }
 
@@ -1891,6 +1899,87 @@ impl AntlaneEngine {
         }
     }
 
+    fn maybe_invalidate_mihomo_socks_cache_on_connect_errors(&self) {
+        let cur = self
+            .state
+            .counters
+            .mihomo_proxy_connect_errors
+            .load(Ordering::Acquire);
+        let prev = self
+            .last_seen_mihomo_connect_errors
+            .swap(cur, Ordering::AcqRel);
+        if cur != prev {
+            self.mihomo.invalidate_socks_health_probe_cache();
+        }
+    }
+
+    async fn try_publish_mihomo_health_outcome(
+        &self,
+        outcome: MihomoHealthProbeOutcome,
+        apply_reload_grace: bool,
+        replace_all_entries: bool,
+    ) -> Option<ProxyHealthStatus> {
+        let token = outcome.publish_token?;
+        let mut mh = outcome.status;
+        let mut changed = false;
+
+        {
+            let mut guard = self.state.health.write().unwrap();
+            if !self.mihomo.try_claim_health_publish(token) {
+                return None;
+            }
+            if apply_reload_grace && !mh.healthy && self.mihomo.is_in_reload_grace() {
+                let was_healthy = guard
+                    .get(&BUILTIN_MIHOMO_PROXY_ID)
+                    .map(|h| h.healthy)
+                    .unwrap_or(false);
+                if was_healthy {
+                    mh.healthy = true;
+                    mh.last_error = None;
+                }
+            }
+            if replace_all_entries {
+                let mut next_health = HashMap::new();
+                next_health.insert(BUILTIN_MIHOMO_PROXY_ID, mh.clone());
+                for (id, new_st) in &next_health {
+                    if guard.get(id).map(|old| old.healthy) != Some(new_st.healthy) {
+                        changed = true;
+                    }
+                }
+                for id in guard.keys() {
+                    if !next_health.contains_key(id) {
+                        changed = true;
+                    }
+                }
+                *guard = next_health;
+            } else {
+                let prev_healthy = guard
+                    .get(&BUILTIN_MIHOMO_PROXY_ID)
+                    .map(|old| old.healthy);
+                if prev_healthy != Some(mh.healthy) {
+                    changed = true;
+                }
+                guard.insert(BUILTIN_MIHOMO_PROXY_ID, mh.clone());
+            }
+        }
+
+        self.sync_dns_state();
+
+        if changed {
+            self.state.clear_caches();
+            let _ = self.sync_wfp_state().await;
+            return self
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .cloned();
+        }
+
+        Some(mh)
+    }
+
     async fn check_all_proxies_and_sync_wfp(&self) {
         let has_builtin_rule = {
             let cfg = self.state.config.read().unwrap();
@@ -1901,47 +1990,11 @@ impl AntlaneEngine {
             self.sync_dns_state();
             return;
         }
-        let mut changed = false;
-        let mut next_health = HashMap::new();
-
-        let mut mh = self.mihomo.probe_health().await;
-        if !mh.healthy && self.mihomo.is_in_reload_grace() {
-            let was_healthy = self
-                .state
-                .health
-                .read()
-                .unwrap()
-                .get(&BUILTIN_MIHOMO_PROXY_ID)
-                .map(|h| h.healthy)
-                .unwrap_or(false);
-            if was_healthy {
-                mh.healthy = true;
-                mh.last_error = None;
-            }
-        }
-        next_health.insert(BUILTIN_MIHOMO_PROXY_ID, mh);
-
-        {
-            let mut guard = self.state.health.write().unwrap();
-            for (id, new_st) in &next_health {
-                if guard.get(id).map(|old| old.healthy) != Some(new_st.healthy) {
-                    changed = true;
-                }
-            }
-            for id in guard.keys() {
-                if !next_health.contains_key(id) {
-                    changed = true;
-                }
-            }
-            *guard = next_health;
-        }
-
-        self.sync_dns_state();
-
-        if changed {
-            self.state.clear_caches();
-            let _ = self.sync_wfp_state().await;
-        }
+        self.maybe_invalidate_mihomo_socks_cache_on_connect_errors();
+        let outcome = self.mihomo.probe_health_outcome().await;
+        let _ = self
+            .try_publish_mihomo_health_outcome(outcome, true, true)
+            .await;
     }
 
     fn should_skip_system_resume(&self) -> bool {
@@ -4556,14 +4609,22 @@ impl AntlaneEngine {
             .get(&BUILTIN_MIHOMO_PROXY_ID)
             .is_some_and(|h| h.healthy);
         if !already_healthy {
-            let probed = self.mihomo.probe_health().await;
-            let healthy = probed.healthy;
-            let err = probed.last_error.clone();
-            self.state
-                .health
-                .write()
-                .unwrap()
-                .insert(BUILTIN_MIHOMO_PROXY_ID, probed);
+            const MAX_RUN_READY_PROBE_ATTEMPTS: usize = 3;
+            let mut resolved = None;
+            for _ in 0..MAX_RUN_READY_PROBE_ATTEMPTS {
+                self.maybe_invalidate_mihomo_socks_cache_on_connect_errors();
+                let outcome = self.mihomo.probe_health_outcome().await;
+                if let Some(published) = self
+                    .try_publish_mihomo_health_outcome(outcome, false, false)
+                    .await
+                {
+                    resolved = Some((published.healthy, published.last_error));
+                    break;
+                }
+            }
+            let Some((healthy, err)) = resolved else {
+                return Err(anyhow!("Antlane 内置内核健康状态正在刷新，请稍后重试"));
+            };
             if !healthy {
                 return Err(anyhow!(
                     "Antlane 内置内核健康检查未通过：{}",
@@ -10744,6 +10805,34 @@ fn should_poll_mihomo_connections(
     has_active_flows || mixed_port_enabled || wsl_mixed_port_active || has_active_mixed_conns
 }
 
+fn should_poll_mihomo_connections_on_tick<F>(
+    ticks: u64,
+    has_active_flows: bool,
+    mixed_port_enabled: bool,
+    wsl_mixed_port_active: bool,
+    has_active_mixed_conns: bool,
+    has_unconfirmed_active_flows: F,
+) -> bool
+where
+    F: FnOnce() -> bool,
+{
+    if !should_poll_mihomo_connections(
+        has_active_flows,
+        mixed_port_enabled,
+        wsl_mixed_port_active,
+        has_active_mixed_conns,
+    ) {
+        return false;
+    }
+    if mixed_port_enabled || wsl_mixed_port_active || has_active_mixed_conns {
+        return true;
+    }
+    if ticks % 2 == 1 {
+        return true;
+    }
+    has_unconfirmed_active_flows()
+}
+
 fn wsl_firewall_cache_matches(
     previous: &Option<(String, u16, Vec<String>)>,
     desired: &Option<(String, u16, Vec<String>)>,
@@ -12544,6 +12633,7 @@ mod tests {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -14015,6 +14105,7 @@ mod tests {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -14311,6 +14402,7 @@ mod tests {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -14554,6 +14646,7 @@ mod tests {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -14685,6 +14778,7 @@ mod tests {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 42,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -14835,6 +14929,7 @@ mod tests {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -15082,6 +15177,7 @@ mod tests {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 999,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -15416,6 +15512,7 @@ rules:
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -15552,6 +15649,7 @@ rules:
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -15791,6 +15889,7 @@ rules:
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -17338,6 +17437,31 @@ rules:
         assert!(!should_poll_mihomo_connections(
             false, false, false, false
         ));
+    }
+
+    #[test]
+    fn mihomo_connections_poll_cadence_keeps_1s_for_mixed_and_2s_for_transparent_only() {
+        let never_called = || -> bool {
+            panic!("has_unconfirmed_active_flows must be short-circuited");
+        };
+        // Mixed Port enabled -> every tick (1s), no flow scan
+        assert!(should_poll_mihomo_connections_on_tick(1, false, true, false, false, never_called));
+        assert!(should_poll_mihomo_connections_on_tick(2, false, true, false, false, never_called));
+        // WSL Mixed Port active -> every tick (1s), no flow scan
+        assert!(should_poll_mihomo_connections_on_tick(1, false, false, true, false, never_called));
+        assert!(should_poll_mihomo_connections_on_tick(2, false, false, true, false, never_called));
+        // Active tracked mixed connections -> every tick (1s), no flow scan
+        assert!(should_poll_mihomo_connections_on_tick(1, false, false, false, true, never_called));
+        assert!(should_poll_mihomo_connections_on_tick(2, false, false, false, true, never_called));
+        // Odd transparent-only tick -> polls without scanning
+        assert!(should_poll_mihomo_connections_on_tick(1, true, false, false, false, never_called));
+        assert!(should_poll_mihomo_connections_on_tick(3, true, false, false, false, never_called));
+        // Even transparent-only tick -> scans to decide
+        assert!(should_poll_mihomo_connections_on_tick(2, true, false, false, false, || true));
+        assert!(!should_poll_mihomo_connections_on_tick(2, true, false, false, false, || false));
+        // Idle -> never poll, no flow scan
+        assert!(!should_poll_mihomo_connections_on_tick(1, false, false, false, false, never_called));
+        assert!(!should_poll_mihomo_connections_on_tick(2, false, false, false, false, never_called));
     }
 
     #[test]
@@ -26074,6 +26198,389 @@ rules:
             Some(vec![gw_c])
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn spawn_mock_controller_version_server() -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    let body = br#"{"version":"v1.19.35"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn ensure_run_ready_reprobes_instead_of_trusting_stale_healthy_result() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-run-ready-stale-ok-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(dir.join("config.json")));
+        engine.state.config.write().unwrap().engine_enabled = true;
+        engine.windivert_loaded.store(true, Ordering::SeqCst);
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let (ctrl_port, ctrl_task) = spawn_mock_controller_version_server().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let accepted_a = Arc::new(tokio::sync::Notify::new());
+        let accepted_a_srv = Arc::clone(&accepted_a);
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let socks_srv = tokio::spawn(async move {
+            // Conn 1 (ensure_run_ready's first probe A): pause, then reply SOCKS5 ok (becomes stale).
+            let (mut sock_a, _) = listener.accept().await.unwrap();
+            let mut req_a = [0u8; 4];
+            let _ = sock_a.read(&mut req_a).await;
+            accepted_a_srv.notify_one();
+
+            // Conn 2 (intervening check_all_proxies_and_sync_wfp): close immediately (unhealthy).
+            let (mut sock_b, _) = listener.accept().await.unwrap();
+            let mut req_b = [0u8; 4];
+            let _ = sock_b.read(&mut req_b).await;
+            drop(sock_b);
+
+            let _ = release_a_rx.await;
+            let _ = sock_a.write_all(&[0x05, 0x00]).await;
+            let _ = sock_a.flush().await;
+            drop(sock_a);
+
+            // Conn 3 (ensure_run_ready's retry probe C): close immediately (unhealthy).
+            let (mut sock_c, _) = listener.accept().await.unwrap();
+            let mut req_c = [0u8; 4];
+            let _ = sock_c.read(&mut req_c).await;
+            drop(sock_c);
+            drop(listener);
+        });
+
+        engine
+            .mihomo
+            .set_published_health_probe_endpoints_for_test(8181, ctrl_port, "secret", socks_port);
+
+        let engine_run = Arc::clone(&engine);
+        let run_task = tokio::spawn(async move { engine_run.ensure_run_ready().await });
+        accepted_a.notified().await;
+
+        // While Probe A is blocked, invalidate cache and publish current unhealthy state via Conn 2.
+        engine.mihomo.invalidate_socks_health_probe_cache();
+        engine.check_all_proxies_and_sync_wfp().await;
+        assert_eq!(
+            engine
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy),
+            Some(false)
+        );
+
+        // Release Probe A (healthy, but stale) -> ensure_run_ready must retry and fail on Conn 3.
+        let _ = release_a_tx.send(());
+        let res = run_task.await.unwrap();
+        assert!(
+            res.is_err(),
+            "ensure_run_ready must not allow startup based on stale healthy probe: {res:?}"
+        );
+        assert_eq!(
+            engine
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy),
+            Some(false)
+        );
+
+        socks_srv.await.unwrap();
+        ctrl_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_run_ready_reprobes_instead_of_rejecting_on_stale_unhealthy_result() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-run-ready-stale-fail-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(dir.join("config.json")));
+        engine.state.config.write().unwrap().engine_enabled = true;
+        engine.windivert_loaded.store(true, Ordering::SeqCst);
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let (ctrl_port, ctrl_task) = spawn_mock_controller_version_server().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let accepted_a = Arc::new(tokio::sync::Notify::new());
+        let accepted_a_srv = Arc::clone(&accepted_a);
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let socks_srv = tokio::spawn(async move {
+            // Conn 1 (ensure_run_ready's first probe A): pause, then close (fails, becomes stale).
+            let (mut sock_a, _) = listener.accept().await.unwrap();
+            let mut req_a = [0u8; 4];
+            let _ = sock_a.read(&mut req_a).await;
+            accepted_a_srv.notify_one();
+
+            // Conn 2 (intervening same-epoch check_all_proxies_and_sync_wfp): reply SOCKS5 ok.
+            let (mut sock_b, _) = listener.accept().await.unwrap();
+            let mut req_b = [0u8; 4];
+            let _ = sock_b.read(&mut req_b).await;
+            let _ = sock_b.write_all(&[0x05, 0x00]).await;
+            let _ = sock_b.flush().await;
+            drop(sock_b);
+
+            let _ = release_a_rx.await;
+            drop(sock_a);
+            drop(listener);
+        });
+
+        engine
+            .mihomo
+            .set_published_health_probe_endpoints_for_test(8282, ctrl_port, "secret", socks_port);
+
+        let engine_run = Arc::clone(&engine);
+        let run_task = tokio::spawn(async move { engine_run.ensure_run_ready().await });
+        accepted_a.notified().await;
+
+        // Same-epoch check succeeds and populates valid cache + healthy runtime state.
+        engine.check_all_proxies_and_sync_wfp().await;
+        assert_eq!(
+            engine
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy),
+            Some(true)
+        );
+
+        // Release Probe A (unhealthy, stale) -> ensure_run_ready must retry (hitting valid cache) and return Ok(Rule).
+        let _ = release_a_tx.send(());
+        let res = run_task.await.unwrap();
+        assert_eq!(res.unwrap(), MihomoMode::Rule);
+        assert_eq!(
+            engine
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy),
+            Some(true)
+        );
+
+        socks_srv.await.unwrap();
+        ctrl_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_run_ready_recovery_syncs_dns_and_wfp_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-run-ready-sync-wfp-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(dir.join("config.json")));
+        engine.state.config.write().unwrap().engine_enabled = true;
+        engine.windivert_loaded.store(true, Ordering::SeqCst);
+
+        // Seed unhealthy runtime and DNS state.
+        engine.state.health.write().unwrap().insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: false,
+                latency_ms: None,
+                last_checked_ms: 1,
+                last_error: Some("initial unhealthy".into()),
+            },
+        );
+        engine.state.dns_state.write().unwrap().mihomo_healthy = false;
+
+        // Configure mock WFP backend to record invocation without adding fields.
+        engine.set_mock_wfp_sync_error_for_test(Some("wfp-sync-invoked-marker".into()));
+        assert!(engine.wfp_error.read().unwrap().is_none());
+
+        let (ctrl_port, ctrl_task) = spawn_mock_controller_version_server().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let socks_srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 4];
+            let _ = sock.read(&mut req).await;
+            let _ = sock.write_all(&[0x05, 0x00]).await;
+            let _ = sock.flush().await;
+            drop(sock);
+            drop(listener);
+        });
+
+        engine
+            .mihomo
+            .set_published_health_probe_endpoints_for_test(8383, ctrl_port, "secret", socks_port);
+
+        let res = engine.ensure_run_ready().await;
+        assert_eq!(res.unwrap(), MihomoMode::Rule);
+        assert_eq!(
+            engine
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy),
+            Some(true)
+        );
+        assert!(
+            engine.state.dns_state.read().unwrap().mihomo_healthy,
+            "ensure_run_ready recovery must sync DNS mihomo_healthy state"
+        );
+        assert_eq!(
+            engine.wfp_error.read().unwrap().as_deref(),
+            Some("wfp-sync-invoked-marker"),
+            "ensure_run_ready recovery must trigger WFP sync on unhealthy -> healthy transition"
+        );
+
+        socks_srv.await.unwrap();
+        ctrl_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_run_ready_rejects_when_health_flips_unhealthy_during_wfp_sync() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-run-ready-wfp-flip-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(dir.join("config.json")));
+        engine.state.config.write().unwrap().engine_enabled = true;
+        engine.windivert_loaded.store(true, Ordering::SeqCst);
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        engine.state.health.write().unwrap().insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: false,
+                latency_ms: None,
+                last_checked_ms: 1,
+                last_error: Some("initial unhealthy".into()),
+            },
+        );
+
+        let (ctrl_port, ctrl_task) = spawn_mock_controller_version_server().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let socks_srv = tokio::spawn(async move {
+            // Conn 1 (CLI probe): reply SOCKS5 ok so CLI publishes healthy and hits WFP lock.
+            let (mut sock_a, _) = listener.accept().await.unwrap();
+            let mut req_a = [0u8; 4];
+            let _ = sock_a.read(&mut req_a).await;
+            let _ = sock_a.write_all(&[0x05, 0x00]).await;
+            let _ = sock_a.flush().await;
+            drop(sock_a);
+
+            // Conn 2 (background probe during WFP wait): close immediately (unhealthy).
+            let (mut sock_b, _) = listener.accept().await.unwrap();
+            let mut req_b = [0u8; 4];
+            let _ = sock_b.read(&mut req_b).await;
+            drop(sock_b);
+            drop(listener);
+        });
+
+        engine
+            .mihomo
+            .set_published_health_probe_endpoints_for_test(8484, ctrl_port, "secret", socks_port);
+
+        // Hold WFP lock before CLI starts so CLI blocks inside sync_wfp_state().
+        let wfp_lock = engine.wfp.lock().await;
+        let engine_cli = Arc::clone(&engine);
+        let cli_task = tokio::spawn(async move { engine_cli.ensure_run_ready().await });
+
+        // Wait until CLI has published healthy=true and proceeded to wait on WFP lock.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let is_healthy = engine
+                    .state
+                    .health
+                    .read()
+                    .unwrap()
+                    .get(&BUILTIN_MIHOMO_PROXY_ID)
+                    .is_some_and(|h| h.healthy);
+                if is_healthy {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("CLI probe should publish healthy before waiting on WFP lock");
+
+        // While CLI waits on WFP lock, a newer background probe fails and publishes unhealthy.
+        engine.mihomo.invalidate_socks_health_probe_cache();
+        let bg_outcome = engine.mihomo.probe_health_outcome().await;
+        assert!(!bg_outcome.status.healthy);
+        let bg_token = bg_outcome
+            .publish_token
+            .expect("background failure should be publishable");
+        {
+            let mut guard = engine.state.health.write().unwrap();
+            assert!(engine.mihomo.try_claim_health_publish(bg_token));
+            guard.insert(BUILTIN_MIHOMO_PROXY_ID, bg_outcome.status);
+        }
+
+        // Release WFP lock; CLI must re-read latest state.health (false) and reject startup.
+        drop(wfp_lock);
+        let res = cli_task.await.unwrap();
+        assert!(
+            res.is_err(),
+            "ensure_run_ready must reject when health flipped unhealthy during WFP sync: {res:?}"
+        );
+        assert_eq!(
+            engine
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy),
+            Some(false)
+        );
+
+        socks_srv.await.unwrap();
+        ctrl_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
