@@ -1,3 +1,5 @@
+import { BUILTIN_MIHOMO_PROXY_ID, type EngineStatus, type MinimalEngineStatus } from "./types";
+
 /**
  * Overall protection posture shown by the app shell (ambient accent, sidebar
  * indicator) and the dashboard hero / lane map.
@@ -51,6 +53,36 @@ export function resolveProtectState(input: ProtectStateInput): ProtectState {
     return input.hasKillSwitchProtection ? "locked" : "core_down";
   }
   return "ok";
+}
+
+/**
+ * Unified check for whether any enabled built-in Mihomo proxy rule has Kill Switch
+ * enabled, using the backend-provided count across admin, standard-user, and minimal
+ * status payloads (with a backwards-compatible fallback for older admin services).
+ */
+export function hasBuiltinCoreKillSwitchProtection(
+  status: EngineStatus | null,
+  minimalStatus: MinimalEngineStatus | null,
+): boolean {
+  if (status) {
+    if (
+      status.builtin_proxy_kill_switch_rules_count !== undefined &&
+      status.builtin_proxy_kill_switch_rules_count !== null
+    ) {
+      return status.builtin_proxy_kill_switch_rules_count > 0;
+    }
+    if (!status.user_scoped) {
+      return status.config.rules.some(
+        (r) =>
+          r.enabled &&
+          r.kill_switch &&
+          r.action.type === "proxy" &&
+          r.action.proxy_id === BUILTIN_MIHOMO_PROXY_ID,
+      );
+    }
+    return false;
+  }
+  return (minimalStatus?.builtin_proxy_kill_switch_rules_count ?? 0) > 0;
 }
 
 /** Whether lanes should animate (traffic can actually flow through Antlane). */

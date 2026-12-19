@@ -61,7 +61,10 @@ before(async () => {
         export { Sidebar } from "./src/components/Sidebar.tsx";
         export { TitleBar } from "./src/components/TitleBar.tsx";
         export { DashboardPage, orderLanesForDisplay } from "./src/pages/DashboardPage.tsx";
-        export { resolveProtectState } from "./src/protectState.ts";
+        export {
+          hasBuiltinCoreKillSwitchProtection,
+          resolveProtectState,
+        } from "./src/protectState.ts";
         export { PresetsPage } from "./src/pages/PresetsPage.tsx";
         export { AutomationPage } from "./src/pages/AutomationPage.tsx";
         export { RulesPage } from "./src/pages/RulesPage.tsx";
@@ -1400,69 +1403,171 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(/class="lane-node is-direct[\s\S]*?>RealDirectApp</.test(html));
   });
 
-  it("RulesPage distinguishes persistent WFP block from dynamic process-name block", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(mod.RulesPage, {
-        status: makeStatus({
-          wfp_active: true,
-          config: {
-            engine_enabled: true,
-            proxies: [],
-            rules: [
-              {
-                id: "b-proc",
-                name: "ProcBlock",
-                enabled: true,
-                match_mode: "process_name",
-                pattern: "foo.exe",
-                include_children: false,
-                kill_switch: false,
-                action: { type: "block" },
-              },
-              {
-                id: "b-exe",
-                name: "ExeBlock",
-                enabled: true,
-                match_mode: "executable_path",
-                pattern: "C:\\bar.exe",
-                include_children: false,
-                kill_switch: false,
-                action: { type: "block" },
-              },
-            ],
-          },
-        }),
-        serviceOffline: false,
-        adminUnavailable: false,
-        isElevated: true,
-        relaunchingAdmin: false,
-        onRelaunchAsAdmin: () => {},
-        mihomoProxiesSnap: null,
-        openNewRuleSignal: 0,
-        onConsumeOpenNewRule: () => {},
-        t,
-        onRefreshStatus: async () => {},
-        ruleCoordinator: {
-          isPending: () => false,
-          saveFormRule: async () => ({}),
-          updateRuleRealtime: async () => {},
-          deleteRule: async () => {},
-        },
-        pendingRuleOps: {},
-        onScrollTop: () => {},
-        onError: () => {},
-      }),
-    );
+  it("RulesPage unifies WFP block protection labels and tooltips across outbound and kill switch columns", () => {
+    for (const localeKey of ["zh-CN", "zh-TW", "en", "ru"]) {
+      const dict = mod.dictionaries?.[localeKey];
+      if (dict) {
+        for (const k of [
+          "rules.blockViaWfpUnsynced",
+          "rules.blockViaWfpInactiveTip",
+          "rules.killSwitchBlockUnsyncedTip",
+        ]) {
+          assert.ok(dict[k] && dict[k].trim().length > 0, `missing ${localeKey}:${k}`);
+        }
+      }
+    }
 
-    const procRow = html.match(/ProcBlock[\s\S]*?<\/tr>/)?.[0] ?? "";
-    const exeRow = html.match(/ExeBlock[\s\S]*?<\/tr>/)?.[0] ?? "";
+    const renderRules = (statusOverrides, rules) =>
+      renderToStaticMarkup(
+        React.createElement(mod.RulesPage, {
+          status: makeStatus({
+            ...statusOverrides,
+            config: {
+              engine_enabled: true,
+              proxies: [],
+              rules,
+            },
+          }),
+          serviceOffline: false,
+          adminUnavailable: false,
+          isElevated: true,
+          relaunchingAdmin: false,
+          onRelaunchAsAdmin: () => {},
+          mihomoProxiesSnap: null,
+          openNewRuleSignal: 0,
+          onConsumeOpenNewRule: () => {},
+          t,
+          onRefreshStatus: async () => {},
+          ruleCoordinator: {
+            isPending: () => false,
+            saveFormRule: async () => ({}),
+            updateRuleRealtime: async () => {},
+            deleteRule: async () => {},
+          },
+          pendingRuleOps: {},
+          onScrollTop: () => {},
+          onError: () => {},
+        }),
+      );
+
+    const rules = [
+      {
+        id: "b-proc",
+        name: "ProcBlock",
+        enabled: true,
+        match_mode: "process_name",
+        pattern: "foo.exe",
+        include_children: false,
+        kill_switch: true,
+        action: { type: "block" },
+      },
+      {
+        id: "b-exe",
+        name: "ExeBlock",
+        enabled: true,
+        match_mode: "executable_path",
+        pattern: "C:\\bar.exe",
+        include_children: false,
+        kill_switch: true,
+        action: { type: "block" },
+      },
+    ];
+
+    const syncedHtml = renderRules(
+      { wfp_active: true, persistent_kill_switch_rules: 1, wfp_error: null },
+      rules,
+    );
+    const procRow = syncedHtml.match(/ProcBlock[\s\S]*?<\/tr>/)?.[0] ?? "";
+    const exeRow = syncedHtml.match(/ExeBlock[\s\S]*?<\/tr>/)?.[0] ?? "";
     assert.ok(procRow.includes("服务动态拦截"));
+    assert.ok(procRow.includes("进程名匹配规则无法写入持久化 WFP，仅在后台服务运行时动态拦截"));
     assert.ok(!procRow.includes("WFP 持久拦截"));
+    assert.ok(!procRow.includes("拦截规则始终由 WFP 内核阻断"));
     assert.ok(exeRow.includes("WFP 持久拦截"));
+    assert.ok(exeRow.includes("拦截规则始终由 WFP 内核阻断"));
+
+    const unsyncedHtml = renderRules(
+      { wfp_active: false, persistent_kill_switch_rules: 0, wfp_error: "sync boom" },
+      rules,
+    );
+    const unsyncedExeRow = unsyncedHtml.match(/ExeBlock[\s\S]*?<\/tr>/)?.[0] ?? "";
+    assert.ok(unsyncedExeRow.includes("WFP 同步失败"));
+    assert.ok(!unsyncedExeRow.includes("WFP 持久拦截"));
+    assert.ok(!unsyncedExeRow.includes("拦截规则始终由 WFP 内核阻断"));
   });
 
-  it("orderLanesForDisplay places active lanes ahead of idle held lanes before truncation", () => {
-    const lanes = [
+  it("hasBuiltinCoreKillSwitchProtection matches across admin, standard-user, and minimal status", () => {
+    const procBlockRule = {
+      id: "r-block",
+      name: "ProcBlock",
+      enabled: true,
+      match_mode: "process_name",
+      pattern: "blocked.exe",
+      include_children: false,
+      kill_switch: true,
+      action: { type: "block" },
+    };
+    const coreDownBase = {
+      serviceOffline: false,
+      isStartingService: false,
+      engineEnabled: true,
+      driverLoaded: true,
+      coreEnabled: true,
+      coreRunning: false,
+    };
+
+    const adminBlockOnly = makeStatus({
+      user_scoped: false,
+      persistent_kill_switch_rules: 1,
+      kill_switch_rules_count: 1,
+      builtin_proxy_kill_switch_rules_count: 0,
+      config: { engine_enabled: true, proxies: [], rules: [procBlockRule] },
+    });
+    const userBlockOnly = makeStatus({
+      user_scoped: true,
+      persistent_kill_switch_rules: 1,
+      kill_switch_rules_count: 1,
+      builtin_proxy_kill_switch_rules_count: 0,
+      config: { engine_enabled: true, proxies: [], rules: [] },
+    });
+    const minimalBlockOnly = {
+      persistent_kill_switch_rules: 1,
+      builtin_proxy_kill_switch_rules_count: 0,
+    };
+
+    for (const s of [adminBlockOnly, userBlockOnly]) {
+      const hasKs = mod.hasBuiltinCoreKillSwitchProtection(s, null);
+      assert.equal(hasKs, false);
+      assert.equal(
+        mod.resolveProtectState({ ...coreDownBase, hasKillSwitchProtection: hasKs }),
+        "core_down",
+      );
+    }
+    assert.equal(
+      mod.hasBuiltinCoreKillSwitchProtection(null, minimalBlockOnly),
+      false,
+    );
+
+    const adminWithProxyKs = makeStatus({
+      user_scoped: false,
+      builtin_proxy_kill_switch_rules_count: 1,
+    });
+    const userWithProxyKs = makeStatus({
+      user_scoped: true,
+      builtin_proxy_kill_switch_rules_count: 1,
+    });
+    const minimalWithProxyKs = {
+      persistent_kill_switch_rules: 1,
+      builtin_proxy_kill_switch_rules_count: 1,
+    };
+    assert.equal(mod.hasBuiltinCoreKillSwitchProtection(adminWithProxyKs, null), true);
+    assert.equal(mod.hasBuiltinCoreKillSwitchProtection(userWithProxyKs, null), true);
+    assert.equal(mod.hasBuiltinCoreKillSwitchProtection(null, minimalWithProxyKs), true);
+  });
+
+  it("orderLanesForDisplay evicts idle held lanes before active lanes", () => {
+    // 1 active + 5 idle -> 1 active + 4 idle visible, 0 active overflow
+    const mostlyIdle = [
       { id: "idle-1", idle: true },
       { id: "idle-2", idle: true },
       { id: "idle-3", idle: true },
@@ -1470,11 +1575,59 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       { id: "idle-5", idle: true },
       { id: "active-6", idle: false },
     ];
-    const { visible, overflow } = mod.orderLanesForDisplay(lanes, 5);
+    const r1 = mod.orderLanesForDisplay(mostlyIdle, 5);
     assert.deepEqual(
-      visible.map((l) => l.id),
-      ["active-6", "idle-1", "idle-2", "idle-3"],
+      r1.visible.map((l) => l.id),
+      ["active-6", "idle-1", "idle-2", "idle-3", "idle-4"],
     );
-    assert.equal(overflow, 2);
+    assert.equal(r1.overflow, 0);
+
+    // 5 active + 1 idle -> all 5 active visible, idle evicted, 0 overflow
+    const fiveActiveOneIdle = [
+      { id: "idle-1", idle: true },
+      { id: "a1", idle: false },
+      { id: "a2", idle: false },
+      { id: "a3", idle: false },
+      { id: "a4", idle: false },
+      { id: "a5", idle: false },
+    ];
+    const r2 = mod.orderLanesForDisplay(fiveActiveOneIdle, 5);
+    assert.deepEqual(
+      r2.visible.map((l) => l.id),
+      ["a1", "a2", "a3", "a4", "a5"],
+    );
+    assert.equal(r2.overflow, 0);
+
+    // 6 active + 2 idle -> 4 active visible, overflow counts only active (2)
+    const sixActiveTwoIdle = [
+      { id: "idle-1", idle: true },
+      { id: "idle-2", idle: true },
+      { id: "a1", idle: false },
+      { id: "a2", idle: false },
+      { id: "a3", idle: false },
+      { id: "a4", idle: false },
+      { id: "a5", idle: false },
+      { id: "a6", idle: false },
+    ];
+    const r3 = mod.orderLanesForDisplay(sixActiveTwoIdle, 5);
+    assert.deepEqual(
+      r3.visible.map((l) => l.id),
+      ["a1", "a2", "a3", "a4"],
+    );
+    assert.equal(r3.overflow, 2);
+
+    // 2 active + 2 idle -> all 4 visible in active-first order, 0 overflow
+    const twoTwo = [
+      { id: "idle-1", idle: true },
+      { id: "a1", idle: false },
+      { id: "idle-2", idle: true },
+      { id: "a2", idle: false },
+    ];
+    const r4 = mod.orderLanesForDisplay(twoTwo, 5);
+    assert.deepEqual(
+      r4.visible.map((l) => l.id),
+      ["a1", "a2", "idle-1", "idle-2"],
+    );
+    assert.equal(r4.overflow, 0);
   });
 });

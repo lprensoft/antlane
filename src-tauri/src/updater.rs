@@ -2071,6 +2071,7 @@ mod tests {
             rules_count: None,
             enabled_rules_count: None,
             kill_switch_rules_count: None,
+            builtin_proxy_kill_switch_rules_count: None,
             total_connections: None,
             total_proxied: None,
             total_blocked: None,

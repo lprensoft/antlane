@@ -568,9 +568,14 @@ export function orderLanesForDisplay<T extends { idle?: boolean }>(
       active.push(lane);
     }
   }
-  const ordered = active.length > 0 && idle.length > 0 ? [...active, ...idle] : lanes;
-  const visible = ordered.length > maxItems ? ordered.slice(0, maxItems - 1) : ordered;
-  return { visible, overflow: ordered.length - visible.length };
+  if (active.length > maxItems) {
+    const visible = active.slice(0, Math.max(0, maxItems - 1));
+    return { visible, overflow: active.length - visible.length };
+  }
+  const remaining = maxItems - active.length;
+  const visible =
+    remaining > 0 ? [...active, ...idle.slice(0, remaining)] : active;
+  return { visible, overflow: 0 };
 }
 
 function readStoredMaskExitIp(): boolean {
@@ -888,7 +893,7 @@ export function DashboardPage({
       if (enabledRulesCount > 0 || (activeAppsCount ?? 0) > 0) {
         targets.add(mihomoMode === "direct" ? "direct" : "proxy");
       }
-      if (protectState === "locked" && (status?.kill_switch_rules_count ?? 0) > 0) {
+      if (protectState === "locked") {
         targets.add("block");
       }
       return { visible: [] as LaneApp[], overflow: 0, targets };

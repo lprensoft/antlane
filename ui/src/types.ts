@@ -759,6 +759,7 @@ export interface EngineStatus {
   rules_count?: number | null;
   enabled_rules_count?: number | null;
   kill_switch_rules_count?: number | null;
+  builtin_proxy_kill_switch_rules_count?: number | null;
   total_connections?: number | null;
   total_proxied?: number | null;
   total_blocked?: number | null;
@@ -784,6 +785,7 @@ export interface MinimalEngineStatus {
   windivert_loaded: boolean;
   wfp_active: boolean;
   persistent_kill_switch_rules: number;
+  builtin_proxy_kill_switch_rules_count?: number;
   mihomo_enabled: boolean;
   mihomo_running: boolean;
   mihomo_mode: MihomoMode;

@@ -810,6 +810,20 @@ fn initialize_mihomo_startup_policies(mihomo: &MihomoManager, config: &AppConfig
     mihomo.set_initial_system_updater(config.system_updater.clone(), config.default_proxy_id);
 }
 
+fn count_builtin_proxy_kill_switch_rules(rules: &[AppRule]) -> usize {
+    rules
+        .iter()
+        .filter(|r| {
+            r.enabled
+                && r.kill_switch
+                && matches!(
+                    r.action,
+                    RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+                )
+        })
+        .count()
+}
+
 impl AntlaneEngine {
     pub fn default_config_path() -> PathBuf {
         if let Ok(program_data) = std::env::var("ProgramData") {
@@ -2759,6 +2773,8 @@ impl AntlaneEngine {
                 .filter(|r| r.enabled && r.kill_switch)
                 .count(),
         );
+        let builtin_proxy_kill_switch_rules_count =
+            Some(count_builtin_proxy_kill_switch_rules(&redacted_cfg.rules));
         let total_connections = self.state.counters.total_connections.load(Ordering::Relaxed);
         let total_proxied = self.state.counters.total_proxied.load(Ordering::Relaxed);
         let total_blocked = self.state.counters.total_blocked.load(Ordering::Relaxed);
@@ -2790,6 +2806,7 @@ impl AntlaneEngine {
             rules_count,
             enabled_rules_count,
             kill_switch_rules_count,
+            builtin_proxy_kill_switch_rules_count,
             total_connections: Some(total_connections),
             total_proxied: Some(total_proxied),
             total_blocked: Some(total_blocked),
@@ -2875,6 +2892,8 @@ impl AntlaneEngine {
             .iter()
             .filter(|r| r.enabled && r.kill_switch)
             .count();
+        let builtin_proxy_kill_switch_rules_count =
+            count_builtin_proxy_kill_switch_rules(&cfg_snapshot.rules);
         let default_proxy_id = cfg_snapshot.default_proxy_id;
         let wsl_proxy_enabled = cfg_snapshot.wsl_proxy.enabled;
         let wsl_proxy_mode = cfg_snapshot.wsl_proxy.mode;
@@ -2944,6 +2963,7 @@ impl AntlaneEngine {
             rules_count,
             enabled_rules_count,
             kill_switch_rules_count,
+            builtin_proxy_kill_switch_rules_count,
             active_tracked_pids: self.state.process_tree.tracked_count(),
             active_connections,
             active_apps: Some(active_apps),
@@ -3008,7 +3028,13 @@ impl AntlaneEngine {
     }
 
     pub async fn get_minimal_status(&self) -> MinimalEngineStatus {
-        let engine_enabled = self.state.config.read().unwrap().engine_enabled;
+        let (engine_enabled, builtin_proxy_kill_switch_rules_count) = {
+            let cfg = self.state.config.read().unwrap();
+            (
+                cfg.engine_enabled,
+                count_builtin_proxy_kill_switch_rules(&cfg.rules),
+            )
+        };
         let mihomo = self.mihomo.status().await;
         let (active_preset_id, active_preset_name, mihomo_mode, presets, presets_revision) = {
             let reg = self.presets.read().unwrap();
@@ -3043,6 +3069,7 @@ impl AntlaneEngine {
             windivert_loaded: self.is_windivert_loaded(),
             wfp_active: self.wfp_active.load(Ordering::Relaxed),
             persistent_kill_switch_rules: self.persistent_rules.load(Ordering::Relaxed),
+            builtin_proxy_kill_switch_rules_count,
             mihomo_enabled: mihomo.config.enabled,
             mihomo_running: mihomo.running,
             mihomo_mode,
@@ -15118,6 +15145,7 @@ mod tests {
         assert_eq!(mapped.rules_count, Some(1));
         assert_eq!(mapped.enabled_rules_count, Some(1));
         assert_eq!(mapped.kill_switch_rules_count, Some(1));
+        assert_eq!(mapped.builtin_proxy_kill_switch_rules_count, Some(0));
         assert_eq!(mapped.total_connections, Some(0));
         assert_eq!(mapped.total_proxied, Some(0));
         assert_eq!(mapped.total_blocked, Some(0));
@@ -15140,7 +15168,82 @@ mod tests {
             Some(PASSWORD_MASK)
         );
 
+        // Verify parity across admin, standard-user, and minimal status when adding
+        // a process_name block rule (kill_switch=true) vs a built-in proxy KS rule.
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.rules.push(AppRule {
+                id: Uuid::new_v4(),
+                name: "ProcBlock".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "blocked.exe".into(),
+                include_children: false,
+                kill_switch: true,
+                action: RuleAction::Block,
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+            });
+        }
+        assert_eq!(engine.get_status().await.builtin_proxy_kill_switch_rules_count, Some(0));
+        assert_eq!(engine.get_user_status().await.builtin_proxy_kill_switch_rules_count, 0);
+        assert_eq!(engine.get_minimal_status().await.builtin_proxy_kill_switch_rules_count, 0);
+
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.rules.push(AppRule {
+                id: Uuid::new_v4(),
+                name: "BuiltinProxyKS".into(),
+                enabled: true,
+                match_mode: MatchMode::ExecutablePath,
+                pattern: r"C:\app.exe".into(),
+                include_children: false,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+            });
+        }
+        assert_eq!(engine.get_status().await.builtin_proxy_kill_switch_rules_count, Some(1));
+        assert_eq!(engine.get_user_status().await.builtin_proxy_kill_switch_rules_count, 1);
+        assert_eq!(engine.get_minimal_status().await.builtin_proxy_kill_switch_rules_count, 1);
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_proxy_kill_switch_rules_count_excludes_block_direct_disabled_and_custom_proxies() {
+        let custom_id = Uuid::new_v4();
+        let make = |enabled: bool, ks: bool, mode: MatchMode, action: RuleAction| AppRule {
+            id: Uuid::new_v4(),
+            name: "R".into(),
+            enabled,
+            match_mode: mode,
+            pattern: "x.exe".into(),
+            include_children: false,
+            kill_switch: ks,
+            action,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        let rules = vec![
+            make(true, true, MatchMode::ProcessName, RuleAction::Block),
+            make(true, true, MatchMode::ExecutablePath, RuleAction::Block),
+            make(true, true, MatchMode::ExecutablePath, RuleAction::Direct),
+            make(true, true, MatchMode::ExecutablePath, RuleAction::Proxy { proxy_id: custom_id }),
+            make(false, true, MatchMode::ExecutablePath, RuleAction::Proxy { proxy_id: BUILTIN_MIHOMO_PROXY_ID }),
+            make(true, false, MatchMode::ExecutablePath, RuleAction::Proxy { proxy_id: BUILTIN_MIHOMO_PROXY_ID }),
+            make(true, true, MatchMode::ExecutablePath, RuleAction::Proxy { proxy_id: BUILTIN_MIHOMO_PROXY_ID }),
+        ];
+        assert_eq!(count_builtin_proxy_kill_switch_rules(&rules), 1);
     }
 
     #[test]

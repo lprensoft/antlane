@@ -262,7 +262,7 @@ struct ActiveRelayFlow {
     connection_counted: AtomicBool,
     udp_seen_by_mihomo: AtomicBool,
     outbound: RwLock<Option<FlowOutbound>>,
-    live_outbound: RwLock<Option<FlowLiveOutbound>>,
+    live_outbound: RwLock<Option<(u64, FlowLiveOutbound)>>,
     commit_lock: Mutex<()>,
 }
 
@@ -335,6 +335,7 @@ pub struct TrafficStatsCollector {
     routing_context: RwLock<RoutingContext>,
     next_flow_id: AtomicU64,
     clear_epoch: AtomicU64,
+    mihomo_live_gen: AtomicU64,
     dirty: AtomicBool,
     persist_lock: Mutex<()>,
 }
@@ -352,6 +353,7 @@ impl TrafficStatsCollector {
             routing_context: RwLock::new(RoutingContext::default()),
             next_flow_id: AtomicU64::new(1),
             clear_epoch: AtomicU64::new(0),
+            mihomo_live_gen: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
             persist_lock: Mutex::new(()),
         })
@@ -413,6 +415,7 @@ impl TrafficStatsCollector {
             routing_context: RwLock::new(RoutingContext::default()),
             next_flow_id: AtomicU64::new(1),
             clear_epoch: AtomicU64::new(0),
+            mihomo_live_gen: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
             persist_lock: Mutex::new(()),
         })
@@ -564,6 +567,13 @@ impl TrafficStatsCollector {
     }
 
     pub(crate) fn live_app_lanes_at(&self, now: Instant) -> Vec<LiveAppLane> {
+        let current_gen = self.mihomo_live_gen.load(Ordering::Acquire);
+        let live_snap_stale = {
+            let state = self.mixed_live_state.lock().unwrap();
+            state.last_success_at.is_some_and(|ts| {
+                now.saturating_duration_since(ts) >= MIXED_LIVE_SNAPSHOT_STALE_AFTER
+            })
+        };
         let mut lanes: HashMap<String, (LiveAppLane, Option<(u64, FlowLiveOutbound)>)> =
             HashMap::new();
         for entry in self.live_flows.iter() {
@@ -582,14 +592,13 @@ impl TrafficStatsCollector {
             let up = flow.counters.up.load(Ordering::Relaxed);
             let down = flow.counters.down.load(Ordering::Relaxed);
             let flow_bytes = up.saturating_add(down);
-            let live_out = match flow.live_outbound.read().unwrap().as_ref() {
-                Some(v) => v.clone(),
-                None => match flow.outbound.read().unwrap().as_ref() {
-                    Some(FlowOutbound::Proxy(name)) if !name.is_empty() => {
-                        FlowLiveOutbound::Proxy(name.clone())
-                    }
+            let live_out = if live_snap_stale {
+                FlowLiveOutbound::Unknown
+            } else {
+                match flow.live_outbound.read().unwrap().as_ref() {
+                    Some((flow_gen, v)) if *flow_gen == current_gen => v.clone(),
                     _ => FlowLiveOutbound::Unknown,
-                },
+                }
             };
 
             let (lane, best_out) = lanes.entry(id.clone()).or_insert_with(|| {
@@ -731,6 +740,7 @@ impl TrafficStatsCollector {
     }
 
     pub fn clear_mihomo_tracked_conns(&self) {
+        self.mihomo_live_gen.fetch_add(1, Ordering::AcqRel);
         self.active_mixed_conns.lock().unwrap().clear();
         self.active_udp_conns.lock().unwrap().clear();
         *self.mixed_live_state.lock().unwrap() = MixedLiveSnapshotState::default();
@@ -765,6 +775,7 @@ impl TrafficStatsCollector {
         now: Instant,
     ) {
         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
+        let snap_gen = self.mihomo_live_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let proxies_snap = self.routing_context.read().unwrap().proxies_snap.clone();
         let mut seen_mixed_ids = HashSet::new();
         let mut seen_udp_ids = HashSet::new();
@@ -950,8 +961,9 @@ impl TrafficStatsCollector {
                 let _guard = flow.commit_lock.lock().unwrap();
                 {
                     let mut live_guard = flow.live_outbound.write().unwrap();
-                    if live_guard.as_ref() != Some(&live_out) {
-                        *live_guard = Some(live_out);
+                    let next = (snap_gen, live_out);
+                    if live_guard.as_ref() != Some(&next) {
+                        *live_guard = Some(next);
                     }
                 }
                 match classified {
@@ -1015,8 +1027,9 @@ impl TrafficStatsCollector {
 
         for (_, (flow, _, live_out)) in udp_flow_best {
             let mut live_guard = flow.live_outbound.write().unwrap();
-            if live_guard.as_ref() != Some(&live_out) {
-                *live_guard = Some(live_out);
+            let next = (snap_gen, live_out);
+            if live_guard.as_ref() != Some(&next) {
+                *live_guard = Some(next);
             }
         }
         {
@@ -3909,5 +3922,87 @@ mod tests {
         assert_eq!(stats.total_download_bytes, 90);
         assert_eq!(stats.rules.len(), 1);
         assert_eq!(stats.rules[0].rule_key, "rule-udp-proxy");
+    }
+
+    #[test]
+    fn live_app_lanes_clears_stale_udp_outbound_on_empty_snapshot_and_clear() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let now = Instant::now();
+
+        let udp = collector.register_flow(
+            FlowProto::Udp,
+            Some(64100),
+            "rule-udp-stale".to_string(),
+            "UdpStale".to_string(),
+            r"c:\udp-stale.exe".to_string(),
+            "udp-stale.exe".to_string(),
+            r"C:\udp-stale.exe".to_string(),
+            None,
+            false,
+        );
+        udp.add_up(120);
+
+        // 1. Snapshot reports DIRECT.
+        let direct_snap = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "u-dir",
+                "udp",
+                64100,
+                "tproxy",
+                vec!["DIRECT"],
+                120,
+                0,
+            )],
+        };
+        collector.reconcile_at_hour_with_now(&direct_snap, &[], hour, now);
+        let lanes = collector.live_app_lanes_at(now);
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].outbound_kind, Some(LiveLaneOutboundKind::Direct));
+        assert_eq!(lanes[0].outbound, None);
+
+        // 2. Empty snapshot expires UDP live outbound immediately to Unknown.
+        let empty_snap = MihomoConnectionsSnapshot {
+            connections: vec![],
+        };
+        collector.reconcile_at_hour_with_now(&empty_snap, &[], hour, now);
+        let lanes = collector.live_app_lanes_at(now);
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].outbound_kind, Some(LiveLaneOutboundKind::Unknown));
+        assert_eq!(lanes[0].outbound, None);
+
+        // 3. Snapshot reports Proxy("HK-01").
+        let proxy_snap = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "u-prx",
+                "udp",
+                64100,
+                "tproxy",
+                vec!["HK-01", "Proxy"],
+                120,
+                40,
+            )],
+        };
+        collector.reconcile_at_hour_with_now(&proxy_snap, &[], hour, now);
+        let lanes = collector.live_app_lanes_at(now);
+        assert_eq!(lanes[0].outbound_kind, Some(LiveLaneOutboundKind::Proxy));
+        assert_eq!(lanes[0].outbound.as_deref(), Some("HK-01"));
+
+        // 4. clear_mihomo_tracked_conns immediately expires live outbound to Unknown
+        //    (without resurrecting flow.outbound).
+        collector.clear_mihomo_tracked_conns();
+        let lanes = collector.live_app_lanes_at(now);
+        assert_eq!(lanes[0].outbound_kind, Some(LiveLaneOutboundKind::Unknown));
+        assert_eq!(lanes[0].outbound, None);
+
+        // 5. Advancing past MIXED_LIVE_SNAPSHOT_STALE_AFTER expires DIRECT to Unknown.
+        collector.reconcile_at_hour_with_now(&direct_snap, &[], hour, now);
+        let fresh = collector.live_app_lanes_at(now);
+        assert_eq!(fresh[0].outbound_kind, Some(LiveLaneOutboundKind::Direct));
+        let stale = collector.live_app_lanes_at(
+            now + MIXED_LIVE_SNAPSHOT_STALE_AFTER + Duration::from_secs(1),
+        );
+        assert_eq!(stale[0].outbound_kind, Some(LiveLaneOutboundKind::Unknown));
+        assert_eq!(stale[0].outbound, None);
     }
 }

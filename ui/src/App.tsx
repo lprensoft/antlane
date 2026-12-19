@@ -58,7 +58,10 @@ import {
 } from "./scrollRestore";
 import { useTheme } from "./theme";
 import { getWinDivertErrorHintKey } from "./windivertHints";
-import { resolveProtectState } from "./protectState";
+import {
+  hasBuiltinCoreKillSwitchProtection,
+  resolveProtectState,
+} from "./protectState";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
   type AiServiceProbeResult,
@@ -2338,19 +2341,10 @@ export default function App() {
   const isWindowsServiceInstalled =
     windowsServiceState !== null && windowsServiceState !== "not_installed";
 
-  const hasKillSwitchProtection = status
-    ? status.user_scoped
-      ? (status.kill_switch_rules_count ?? 0) > 0 ||
-        status.persistent_kill_switch_rules > 0
-      : status.persistent_kill_switch_rules > 0 ||
-        status.config.rules.some(
-          (r) =>
-            r.enabled &&
-            r.kill_switch &&
-            r.action.type === "proxy" &&
-            r.action.proxy_id === BUILTIN_MIHOMO_PROXY_ID,
-        )
-    : (minimalStatus?.persistent_kill_switch_rules ?? 0) > 0;
+  const hasKillSwitchProtection = hasBuiltinCoreKillSwitchProtection(
+    status,
+    minimalStatus,
+  );
 
   const protectState = resolveProtectState({
     serviceOffline,

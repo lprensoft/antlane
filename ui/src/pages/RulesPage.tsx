@@ -191,6 +191,32 @@ interface RulesPageProps {
   onError: (msg: string | null) => void;
 }
 
+type BlockProtectionState =
+  | "dynamic_process_name"
+  | "disabled"
+  | "wfp_unsynced"
+  | "wfp_persistent"
+  | "service_fallback";
+
+function resolveBlockProtectionState(
+  rule: AppRule,
+  status: EngineStatus | null,
+): BlockProtectionState {
+  if (rule.match_mode === "process_name") {
+    return "dynamic_process_name";
+  }
+  if (!rule.enabled) {
+    return "disabled";
+  }
+  if (Boolean(status?.wfp_error)) {
+    return "wfp_unsynced";
+  }
+  if (Boolean(status?.wfp_active) && (status?.persistent_kill_switch_rules ?? 0) > 0) {
+    return "wfp_persistent";
+  }
+  return "service_fallback";
+}
+
 export function RulesPage({
   status,
   serviceOffline,
@@ -1965,7 +1991,9 @@ export function RulesPage({
                     title={t("rules.killSwitchTitle")}
                     description={
                       actionType === "block"
-                        ? t("rules.killSwitchBlockAlwaysTip")
+                        ? matchMode === "process_name"
+                          ? t("rules.blockViaServiceTip")
+                          : t("rules.killSwitchBlockAlwaysTip")
                         : t("rules.killSwitchDesc")
                     }
                     control={
@@ -2282,11 +2310,26 @@ export function RulesPage({
                     adminUnavailable ||
                     isPending ||
                     r.action.type !== "proxy";
-                  const killSwitchTitle =
+                  const blockProtection =
                     r.action.type === "block"
-                      ? r.enabled
-                        ? t("rules.killSwitchBlockAlwaysTip")
-                        : t("rules.killSwitchRuleDisabledTip")
+                      ? resolveBlockProtectionState(r, status)
+                      : null;
+                  const blockUnsyncedTitle = status?.wfp_error
+                    ? `${t("rules.killSwitchBlockUnsyncedTip")} (${status.wfp_error})`
+                    : t("rules.killSwitchBlockUnsyncedTip");
+                  const killSwitchTitle =
+                    blockProtection !== null
+                      ? blockProtection === "disabled"
+                        ? t("rules.killSwitchRuleDisabledTip")
+                        : blockProtection === "dynamic_process_name"
+                          ? r.enabled
+                            ? t("rules.blockViaServiceTip")
+                            : t("rules.killSwitchRuleDisabledTip")
+                          : blockProtection === "wfp_unsynced"
+                            ? blockUnsyncedTitle
+                            : blockProtection === "wfp_persistent"
+                              ? t("rules.killSwitchBlockAlwaysTip")
+                              : t("rules.blockViaWfpInactiveTip")
                       : r.action.type === "direct"
                         ? t("rules.killSwitchDirectNA")
                         : !r.enabled
@@ -2344,22 +2387,27 @@ export function RulesPage({
                                   <span className={`rule-action-dot ${r.action.type}`} />
                                   <span>{actionShortLabel}</span>
                                 </span>
-                                {r.action.type === "block" && (() => {
-                                  const isProcessName = r.match_mode === "process_name";
-                                  const usesPersistentWfp =
-                                    !isProcessName && Boolean(status?.wfp_active);
-                                  return (
-                                    <span
-                                      className="rule-meta-sub"
-                                      title={
-                                        isProcessName
-                                          ? t("rules.blockViaServiceTip")
-                                          : undefined
-                                      }
-                                    >
-                                      {usesPersistentWfp
+                                {blockProtection !== null && (() => {
+                                  const label =
+                                    blockProtection === "wfp_unsynced"
+                                      ? t("rules.blockViaWfpUnsynced")
+                                      : blockProtection === "wfp_persistent" ||
+                                          blockProtection === "disabled"
                                         ? t("rules.blockViaWfp")
-                                        : t("rules.blockViaService")}
+                                        : t("rules.blockViaService");
+                                  const tip =
+                                    blockProtection === "dynamic_process_name"
+                                      ? t("rules.blockViaServiceTip")
+                                      : blockProtection === "disabled"
+                                        ? t("rules.killSwitchRuleDisabledTip")
+                                        : blockProtection === "wfp_unsynced"
+                                          ? blockUnsyncedTitle
+                                          : blockProtection === "wfp_persistent"
+                                            ? t("rules.killSwitchBlockAlwaysTip")
+                                            : t("rules.blockViaWfpInactiveTip");
+                                  return (
+                                    <span className="rule-meta-sub" title={tip}>
+                                      {label}
                                     </span>
                                   );
                                 })()}

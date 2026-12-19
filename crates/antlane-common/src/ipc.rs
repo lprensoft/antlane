@@ -610,6 +610,8 @@ pub struct EngineStatus {
     #[serde(default)]
     pub kill_switch_rules_count: Option<usize>,
     #[serde(default)]
+    pub builtin_proxy_kill_switch_rules_count: Option<usize>,
+    #[serde(default)]
     pub total_connections: Option<u64>,
     #[serde(default)]
     pub total_proxied: Option<u64>,
@@ -773,6 +775,8 @@ pub struct UserEngineStatus {
     #[serde(default)]
     pub kill_switch_rules_count: usize,
     #[serde(default)]
+    pub builtin_proxy_kill_switch_rules_count: usize,
+    #[serde(default)]
     pub active_tracked_pids: usize,
     #[serde(default)]
     pub active_connections: Option<usize>,
@@ -836,6 +840,7 @@ impl Default for UserEngineStatus {
             rules_count: 0,
             enabled_rules_count: 0,
             kill_switch_rules_count: 0,
+            builtin_proxy_kill_switch_rules_count: 0,
             active_tracked_pids: 0,
             active_connections: None,
             active_apps: None,
@@ -920,6 +925,7 @@ impl EngineStatus {
             rules_count: Some(u.rules_count),
             enabled_rules_count: Some(u.enabled_rules_count),
             kill_switch_rules_count: Some(u.kill_switch_rules_count),
+            builtin_proxy_kill_switch_rules_count: Some(u.builtin_proxy_kill_switch_rules_count),
             total_connections: Some(u.total_connections),
             total_proxied: Some(u.total_proxied),
             total_blocked: Some(u.total_blocked),
@@ -1040,6 +1046,8 @@ pub struct MinimalEngineStatus {
     pub windivert_loaded: bool,
     pub wfp_active: bool,
     pub persistent_kill_switch_rules: usize,
+    #[serde(default)]
+    pub builtin_proxy_kill_switch_rules_count: usize,
     pub mihomo_enabled: bool,
     pub mihomo_running: bool,
     pub mihomo_mode: MihomoMode,
@@ -1064,6 +1072,7 @@ impl Default for MinimalEngineStatus {
             windivert_loaded: false,
             wfp_active: false,
             persistent_kill_switch_rules: 0,
+            builtin_proxy_kill_switch_rules_count: 0,
             mihomo_enabled: false,
             mihomo_running: false,
             mihomo_mode: MihomoMode::default(),
