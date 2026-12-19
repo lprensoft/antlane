@@ -1987,25 +1987,16 @@ fn collect_rule_executables_detailed<FRead>(
             }
             if config.scan_app_dir_for_kill_switch && rule.include_children {
                 if let Some(parent) = path.parent() {
-                    if is_unsafe_scan_dir(parent) {
-                        warn!(
-                            "Skipping sibling directory WFP scan for shared/system folder {}",
-                            parent.display()
-                        );
-                    } else if parent.is_dir() {
-                        let cap = out.len() + 64;
-                        scan_dir_exes_with(
-                            parent,
-                            cap,
-                            3,
-                            extra_protected_exe,
-                            out,
-                            seen,
-                            unreadable_dirs,
-                            seen_unreadable,
-                            read_dir_fn,
-                        );
-                    }
+                    maybe_scan_executable_siblings(
+                        parent,
+                        extra_protected_exe,
+                        out,
+                        seen,
+                        unreadable_dirs,
+                        seen_unreadable,
+                        read_dir_fn,
+                        is_unsafe_sibling_scan_dir,
+                    );
                 }
             }
         }
@@ -2425,6 +2416,161 @@ pub fn is_unsafe_scan_dir(dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Returns `true` for shared CLI shim / package-manager bin directories where unrelated
+/// executables live side-by-side (e.g., `%USERPROFILE%\.local\bin`, `.cargo\bin`, `npm`,
+/// `scoop\shims`). Used to skip sibling WFP Kill Switch scans without blocking explicit
+/// rules targeting a single executable inside those folders.
+pub fn is_shared_cli_bin_dir(dir: &Path) -> bool {
+    if is_shared_cli_bin_dir_lexical(dir) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        if is_shared_cli_bin_dir_lexical(&canon) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when scanning siblings of an `ExecutablePath` rule would risk locking
+/// unrelated system, shared-folder, or shared CLI bin executables into persistent WFP rules.
+pub fn is_unsafe_sibling_scan_dir(dir: &Path) -> bool {
+    is_unsafe_scan_dir(dir) || is_shared_cli_bin_dir(dir)
+}
+
+fn is_shared_cli_bin_dir_lexical(dir: &Path) -> bool {
+    let trimmed = normalize_win_path(dir);
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    if let Some((_, rest)) = trimmed.split_once(':') {
+        if let Some(user_rel) = rest.strip_prefix("\\users\\") {
+            let parts: Vec<&str> = user_rel.split('\\').filter(|p| !p.is_empty()).collect();
+            if parts.len() >= 2 {
+                let sub = parts[1..].join("\\");
+                if matches!(
+                    sub.as_str(),
+                    ".local\\bin"
+                        | ".cargo\\bin"
+                        | ".bun\\bin"
+                        | ".deno\\bin"
+                        | ".volta\\bin"
+                        | "go\\bin"
+                        | "scoop\\shims"
+                        | "appdata\\roaming\\npm"
+                        | "appdata\\local\\pnpm"
+                        | "appdata\\local\\yarn\\bin"
+                        | "appdata\\local\\microsoft\\winget\\links"
+                        | "appdata\\local\\microsoft\\windowsapps"
+                ) {
+                    return true;
+                }
+            }
+        }
+        if matches!(
+            rest,
+            "\\programdata\\chocolatey\\bin" | "\\programdata\\scoop\\shims" | "\\scoop\\shims"
+        ) {
+            return true;
+        }
+    }
+
+    let env_sub_checks: &[(&str, &[&str])] = &[
+        (
+            "USERPROFILE",
+            &[
+                r".local\bin",
+                r".cargo\bin",
+                r".bun\bin",
+                r".deno\bin",
+                r".volta\bin",
+                r"go\bin",
+                r"scoop\shims",
+            ],
+        ),
+        ("APPDATA", &["npm"]),
+        (
+            "LOCALAPPDATA",
+            &[
+                "pnpm",
+                r"yarn\bin",
+                r"microsoft\winget\links",
+                r"microsoft\windowsapps",
+            ],
+        ),
+        ("ProgramData", &[r"chocolatey\bin", r"scoop\shims"]),
+        ("CARGO_HOME", &["bin"]),
+        ("SCOOP", &["shims"]),
+        ("SCOOP_GLOBAL", &["shims"]),
+        ("GOPATH", &["bin"]),
+        ("BUN_INSTALL", &["bin"]),
+        ("DENO_INSTALL", &["bin"]),
+        ("VOLTA_HOME", &["bin"]),
+        ("ChocolateyInstall", &["bin"]),
+    ];
+
+    for (var, rels) in env_sub_checks {
+        if let Some(val) = std::env::var_os(var) {
+            let base = Path::new(&val);
+            if normalize_win_path(base).is_empty() {
+                continue;
+            }
+            for rel in *rels {
+                if trimmed == normalize_win_path(&base.join(rel)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    for var in ["NPM_CONFIG_PREFIX", "PNPM_HOME"] {
+        if let Some(val) = std::env::var_os(var) {
+            let norm = normalize_win_path(Path::new(&val));
+            if !norm.is_empty() && trimmed == norm {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_scan_executable_siblings<FRead, FUnsafe>(
+    parent: &Path,
+    extra_protected_exe: Option<&Path>,
+    out: &mut Vec<PathBuf>,
+    seen: &mut HashSet<String>,
+    unreadable_dirs: &mut Vec<(PathBuf, String)>,
+    seen_unreadable: &mut HashSet<String>,
+    read_dir_fn: &mut FRead,
+    is_unsafe_fn: FUnsafe,
+) where
+    FRead: FnMut(&Path) -> std::io::Result<Vec<std::io::Result<ScannedDirEntry>>>,
+    FUnsafe: Fn(&Path) -> bool,
+{
+    if is_unsafe_fn(parent) {
+        warn!(
+            "Skipping sibling directory WFP scan for shared/system folder {}",
+            parent.display()
+        );
+    } else if parent.is_dir() {
+        let cap = out.len() + 64;
+        scan_dir_exes_with(
+            parent,
+            cap,
+            3,
+            extra_protected_exe,
+            out,
+            seen,
+            unreadable_dirs,
+            seen_unreadable,
+            read_dir_fn,
+        );
+    }
 }
 
 fn is_unsafe_scan_dir_lexical(dir: &Path) -> bool {
@@ -3950,5 +4096,121 @@ mod tests {
         }));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_cli_bin_dirs_block_sibling_scan_without_blocking_dedicated_app_dirs() {
+        let shared_dirs = [
+            r"C:\Users\alice\.local\bin",
+            r"C:\Users\alice\.local\bin\",
+            r"\\?\C:\Users\alice\.local\bin",
+            r"C:\Users\alice\.local\foo\..\bin",
+            r"C:\Users\alice\.cargo\bin",
+            r"C:\Users\alice\.bun\bin",
+            r"C:\Users\alice\.deno\bin",
+            r"C:\Users\alice\.volta\bin",
+            r"C:\Users\alice\go\bin",
+            r"C:\Users\alice\scoop\shims",
+            r"C:\Users\alice\AppData\Roaming\npm",
+            r"C:\Users\alice\AppData\Local\pnpm",
+            r"C:\Users\alice\AppData\Local\yarn\bin",
+            r"C:\Users\alice\AppData\Local\Microsoft\WinGet\Links",
+            r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps",
+            r"C:\ProgramData\chocolatey\bin",
+            r"C:\ProgramData\scoop\shims",
+            r"D:\scoop\shims",
+        ];
+
+        for raw in shared_dirs {
+            let p = Path::new(raw);
+            assert!(
+                is_shared_cli_bin_dir(p),
+                "expected shared CLI bin dir for {raw}"
+            );
+            assert!(
+                is_unsafe_sibling_scan_dir(p),
+                "expected unsafe sibling scan dir for {raw}"
+            );
+            assert!(
+                !is_unsafe_scan_dir(p),
+                "is_unsafe_scan_dir must remain unchanged for backward compatibility on {raw}"
+            );
+        }
+
+        let dedicated_dirs = [
+            r"C:\Program Files\Cursor",
+            r"D:\Apps\Claude",
+            r"C:\Users\alice\AppData\Local\Programs\cursor",
+            r"C:\Users\alice\AppData\Roaming\npm\node_modules\@openai\codex\vendor\x86_64-pc-windows-msvc\codex",
+        ];
+
+        for raw in dedicated_dirs {
+            let p = Path::new(raw);
+            assert!(
+                !is_shared_cli_bin_dir(p),
+                "did not expect shared CLI bin dir for {raw}"
+            );
+            assert!(
+                !is_unsafe_sibling_scan_dir(p),
+                "did not expect unsafe sibling scan dir for {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn executable_path_sibling_scan_skips_shared_cli_bin_dir_but_scans_dedicated_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "antlane_wfp_shared_cli_scan_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target_exe = root.join("claude.exe");
+        let sibling_exe = root.join("uv.exe");
+        std::fs::write(&target_exe, b"").unwrap();
+        std::fs::write(&sibling_exe, b"").unwrap();
+
+        // When parent is flagged as unsafe sibling dir (e.g., shared CLI bin dir):
+        // only target itself is collected; sibling is skipped.
+        let mut out_shared = Vec::new();
+        let mut seen_shared = HashSet::new();
+        let mut unreadable_shared = Vec::new();
+        let mut seen_unreadable_shared = HashSet::new();
+        push_unique_exe(target_exe.clone(), &mut out_shared, &mut seen_shared);
+        maybe_scan_executable_siblings(
+            &root,
+            None,
+            &mut out_shared,
+            &mut seen_shared,
+            &mut unreadable_shared,
+            &mut seen_unreadable_shared,
+            &mut read_dir_entries_std,
+            |_| true,
+        );
+        assert_eq!(out_shared, vec![target_exe.clone()]);
+        assert!(unreadable_shared.is_empty());
+
+        // When parent is a normal dedicated app directory: sibling exe is also collected.
+        let mut out_app = Vec::new();
+        let mut seen_app = HashSet::new();
+        let mut unreadable_app = Vec::new();
+        let mut seen_unreadable_app = HashSet::new();
+        push_unique_exe(target_exe.clone(), &mut out_app, &mut seen_app);
+        maybe_scan_executable_siblings(
+            &root,
+            None,
+            &mut out_app,
+            &mut seen_app,
+            &mut unreadable_app,
+            &mut seen_unreadable_app,
+            &mut read_dir_entries_std,
+            |_| false,
+        );
+        assert!(out_app.contains(&target_exe));
+        assert!(out_app.contains(&sibling_exe));
+        assert!(unreadable_app.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -200,3 +200,73 @@ export function shouldAutofillRuleName(params: {
       (prevPkgPrefix && curName.toLowerCase() === prevPkgPrefix.toLowerCase()),
   );
 }
+
+export type CliTargetHintKind =
+  | "script_wrapper"
+  | "shared_runtime"
+  | "npm_package_target";
+
+const SHARED_RUNTIME_EXE_NAMES = new Set([
+  "node.exe",
+  "bun.exe",
+  "deno.exe",
+  "python.exe",
+  "pythonw.exe",
+  "py.exe",
+  "cmd.exe",
+  "powershell.exe",
+  "pwsh.exe",
+]);
+
+/**
+ * Detects CLI targets where persistent WFP rules are ineffective, overly broad,
+ * or fragile (script wrappers, shared runtimes/shells, or npm/node_modules paths).
+ */
+export function detectCliTargetHint(
+  matchMode: MatchMode,
+  pattern: string,
+): CliTargetHintKind | null {
+  if (matchMode === "package_family") {
+    return null;
+  }
+  let norm = pattern.trim();
+  if (
+    norm.length >= 2 &&
+    ((norm.startsWith('"') && norm.endsWith('"')) ||
+      (norm.startsWith("'") && norm.endsWith("'")))
+  ) {
+    norm = norm.slice(1, -1).trim();
+  }
+  norm = norm.replace(/\//g, "\\").toLowerCase().replace(/\\+$/, "");
+  if (!norm) {
+    return null;
+  }
+
+  const base = norm.split("\\").pop() ?? "";
+  if (matchMode === "executable_path" || matchMode === "process_name") {
+    if (/\.(?:cmd|bat|ps1|js|mjs|cjs|vbs|wsf)$/.test(base)) {
+      return "script_wrapper";
+    }
+    if (SHARED_RUNTIME_EXE_NAMES.has(base)) {
+      return "shared_runtime";
+    }
+  }
+
+  if (matchMode === "executable_path" || matchMode === "directory_prefix") {
+    if (
+      norm.includes("\\node_modules\\") ||
+      norm.endsWith("\\node_modules") ||
+      norm.includes("\\appdata\\roaming\\npm\\") ||
+      norm.endsWith("\\appdata\\roaming\\npm") ||
+      norm.includes("\\pnpm\\global\\") ||
+      norm.endsWith("\\pnpm\\global") ||
+      norm.includes("\\.pnpm\\") ||
+      norm.includes("\\yarn\\global\\") ||
+      norm.endsWith("\\yarn\\global")
+    ) {
+      return "npm_package_target";
+    }
+  }
+
+  return null;
+}

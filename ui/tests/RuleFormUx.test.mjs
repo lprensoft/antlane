@@ -19,6 +19,7 @@ let resolveHighlightedValue;
 let shouldIgnoreImeKeyEvent;
 let createTargetPickTracker;
 let shouldAutofillRuleName;
+let detectCliTargetHint;
 let translate;
 
 before(async () => {
@@ -34,6 +35,7 @@ before(async () => {
           shouldIgnoreImeKeyEvent,
           createTargetPickTracker,
           shouldAutofillRuleName,
+          detectCliTargetHint,
         } from "./src/ruleFormHelpers.ts";
         export { translate } from "./src/i18n.ts";
       `,
@@ -68,6 +70,7 @@ before(async () => {
   shouldIgnoreImeKeyEvent = mod.shouldIgnoreImeKeyEvent;
   createTargetPickTracker = mod.createTargetPickTracker;
   shouldAutofillRuleName = mod.shouldAutofillRuleName;
+  detectCliTargetHint = mod.detectCliTargetHint;
   translate = mod.translate;
 });
 
@@ -463,6 +466,9 @@ describe("rule form i18n keys across all 4 locales", () => {
     "rules.advNetTagLan",
     "rules.advNetQuicUnavailableBadge",
     "rules.advNetLanEmptyBadge",
+    "rules.cliScriptWrapperHint",
+    "rules.cliSharedRuntimeHint",
+    "rules.cliNpmPackageHint",
   ];
 
   it("provides non-empty translations for every new key in all 4 locales", () => {
@@ -490,5 +496,67 @@ describe("rule form i18n keys across all 4 locales", () => {
         `${locale} processNameHint should not contain stale term ${staleTerms[locale]}`,
       );
     }
+  });
+});
+
+describe("detectCliTargetHint", () => {
+  it("flags script wrappers in executable_path and process_name including quoted npm shims", () => {
+    assert.equal(
+      detectCliTargetHint(
+        "executable_path",
+        '"C:\\Users\\alice\\AppData\\Roaming\\npm\\codex.cmd"',
+      ),
+      "script_wrapper",
+    );
+    assert.equal(
+      detectCliTargetHint("executable_path", "C:\\Users\\alice\\AppData\\Roaming\\npm\\claude.ps1"),
+      "script_wrapper",
+    );
+    assert.equal(
+      detectCliTargetHint("process_name", "cli.js"),
+      "script_wrapper",
+    );
+  });
+
+  it("flags shared runtimes and shells in executable_path and process_name", () => {
+    for (const target of [
+      "C:\\Program Files\\nodejs\\node.exe",
+      "python.exe",
+      "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+      "C:\\Windows\\System32\\cmd.exe",
+    ]) {
+      const mode = target.includes("\\") ? "executable_path" : "process_name";
+      assert.equal(detectCliTargetHint(mode, target), "shared_runtime", target);
+    }
+  });
+
+  it("flags npm and node_modules targets for executable_path and directory_prefix", () => {
+    assert.equal(
+      detectCliTargetHint(
+        "executable_path",
+        "C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\vendor\\x86_64-pc-windows-msvc\\codex\\codex.exe",
+      ),
+      "npm_package_target",
+    );
+    assert.equal(
+      detectCliTargetHint("directory_prefix", "C:\\Users\\alice\\AppData\\Roaming\\npm\\"),
+      "npm_package_target",
+    );
+  });
+
+  it("returns null for native standalone CLIs, desktop apps, package_family, and empty input", () => {
+    assert.equal(
+      detectCliTargetHint("executable_path", "C:\\Users\\alice\\.local\\bin\\claude.exe"),
+      null,
+    );
+    assert.equal(
+      detectCliTargetHint("executable_path", "C:\\Program Files\\Cursor\\Cursor.exe"),
+      null,
+    );
+    assert.equal(
+      detectCliTargetHint("package_family", "claude_pzs8sxrjxfjjc"),
+      null,
+    );
+    assert.equal(detectCliTargetHint("executable_path", "   "), null);
   });
 });

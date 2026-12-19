@@ -11,6 +11,7 @@ import type { TranslationKey } from "../i18n";
 import {
   createTargetPickTracker,
   deriveTargetDisplayName,
+  detectCliTargetHint,
   shouldAutofillRuleName,
   type TargetPickTracker,
 } from "../ruleFormHelpers";
@@ -484,6 +485,11 @@ export function RulesPage({
       /^opensuse.*\.exe$/.test(base)
     );
   }, [pattern]);
+
+  const cliTargetHint = useMemo(
+    () => detectCliTargetHint(matchMode, pattern),
+    [matchMode, pattern],
+  );
 
   const closeWslModal = () => {
     setWslConfigOpen(false);
@@ -1903,6 +1909,23 @@ export function RulesPage({
                   <Button size="sm" onClick={handleJumpToWsl}>
                     {t("rules.wslAntiFootgunBtn")}
                   </Button>
+                </div>
+              )}
+
+              {!wslPatternHint && cliTargetHint && (
+                <div className="inline-hint warn wsl-inline-callout" style={{ marginTop: 8 }}>
+                  <span className="wsl-inline-callout-text">
+                    <InfoIcon width={14} height={14} />
+                    <span>
+                      {t(
+                        cliTargetHint === "script_wrapper"
+                          ? "rules.cliScriptWrapperHint"
+                          : cliTargetHint === "shared_runtime"
+                            ? "rules.cliSharedRuntimeHint"
+                            : "rules.cliNpmPackageHint",
+                      )}
+                    </span>
+                  </span>
                 </div>
               )}
             </section>

@@ -263,6 +263,11 @@ antlane run --fail-closed --wait-children cmd /c "git pull && npm install"
 antlane run -p MyProxy -- -custom-tool.exe --help
 ```
 
+> [!TIP]
+> **Tips for CLI tools (e.g., Claude Code, Codex)**:
+> - When using persistent App Rules with WFP Kill Switch, prefer **native standalone `.exe` installs** (Antlane automatically skips sibling `.exe` scanning in shared CLI bin folders such as `%USERPROFILE%\.local\bin`, `.cargo\bin`, and `scoop\shims` to avoid locking unrelated tools).
+> - For **npm / script-wrapped** CLIs (`.cmd` → `node.exe` → `node_modules`) or multi-hop child processes, launch via `antlane run --fail-closed <command>` for isolated process-tree proxying and kernel `KILL_ON_JOB_CLOSE` fail-closed protection without locking global `node.exe`.
+
 ### 2. Quick Preset Inspection & Switching (`antlane preset`)
 
 Using `antlane.com` (or `antlane.exe preset`), you can list and switch configuration presets from scripts or the terminal (standard users can only switch presets explicitly authorized by an administrator):

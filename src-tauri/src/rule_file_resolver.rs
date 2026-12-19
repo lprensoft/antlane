@@ -1120,6 +1120,9 @@ pub fn resolve_rule_target_file(raw_path: &str) -> Result<ResolvedRuleTarget, St
         "msix" | "msixbundle" | "appx" | "appxbundle" => {
             resolve_msix_package_file(&clean_path, &ext)
         }
+        "cmd" | "bat" | "ps1" | "js" | "mjs" | "cjs" | "vbs" | "wsf" => Err(
+            "不能直接将脚本包装器（.cmd/.bat/.ps1/.js 等）作为应用规则目标：Windows 内核与 WFP 仅按实际 .exe 映像匹配。建议优先使用原生独立 .exe、从「运行中进程」选中真正联网的 .exe，或改用 `antlane run --fail-closed <命令>` 启动。".into(),
+        ),
         _ => Err("不支持的文件类型，请选择 .exe、.lnk 或 .msix / .msixbundle 安装包。".into()),
     }
 }
@@ -1661,5 +1664,20 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn resolve_rule_target_file_explains_script_wrapper_limitation() {
+        for raw in [
+            r"C:\Users\alice\AppData\Roaming\npm\codex.cmd",
+            r"C:\Users\alice\AppData\Roaming\npm\claude.ps1",
+            r"C:\Users\alice\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js",
+        ] {
+            let err = resolve_rule_target_file(raw).unwrap_err();
+            assert!(
+                err.contains("antlane run --fail-closed"),
+                "expected antlane run guidance for {raw}, got: {err}"
+            );
+        }
     }
 }

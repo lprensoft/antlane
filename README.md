@@ -263,6 +263,11 @@ antlane run --fail-closed --wait-children cmd /c "git pull && npm install"
 antlane run -p MyProxy -- -custom-tool.exe --help
 ```
 
+> [!TIP]
+> **CLI 工具（如 Claude Code、Codex）使用建议**：
+> - 如需配置持久化应用规则 + WFP 离线网络锁，优先使用**原生独立 `.exe` 安装**（Antlane 会自动跳过 `%USERPROFILE%\.local\bin`、`.cargo\bin`、`scoop\shims` 等共享 CLI 目录的同级 `.exe` 扫描，避免误伤其他工具）。
+> - 对于通过 **npm / 脚本包装器**（`.cmd` → `node.exe` → `node_modules`）安装或存在多层子进程跳转的 CLI 工具，建议使用 `antlane run --fail-closed <命令>` 启动：整棵子进程树隔离继承代理并绑定内核 `KILL_ON_JOB_CLOSE` 防泄漏作业，无需锁定全局共享的 `node.exe`。
+
 ### 2. 使用 `antlane preset` 快速查看与切换配置方案
 
 通过 `antlane.com`（或 `antlane.exe preset`）可在命令行或脚本中查看和切换配置方案（普通用户仅可切换管理员已授权允许普通用户切换的方案）：
