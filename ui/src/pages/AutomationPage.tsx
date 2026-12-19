@@ -615,7 +615,6 @@ export function AutomationPage({
                   {connectedSsids.map((ssid) => (
                     <Button
                       key={ssid}
-                      size="sm"
                       disabled={saving}
                       onClick={() => setSsidInput(ssid)}
                     >

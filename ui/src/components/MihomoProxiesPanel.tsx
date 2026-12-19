@@ -510,7 +510,10 @@ export function MihomoProxiesPanel({
                                 {info?.proxy_type ?? "Proxy"}
                               </span>
                               {info?.udp && !isVirtual && (
-                                <span className="proxy-node-udp mono">UDP</span>
+                                <>
+                                  <span className="proxy-node-tag-sep" aria-hidden="true">·</span>
+                                  <span className="proxy-node-udp mono">UDP</span>
+                                </>
                               )}
                             </div>
                             {!isVirtual && (() => {
