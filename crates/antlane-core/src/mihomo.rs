@@ -3434,6 +3434,15 @@ impl SocksHealthProbeCache {
         self.last_ok = None;
     }
 
+    fn invalidate_if_epoch(&mut self, expected_epoch: u64) -> bool {
+        if self.epoch != expected_epoch {
+            return false;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        self.last_ok = None;
+        true
+    }
+
     fn commit_ok_if_epoch(
         &mut self,
         expected_epoch: u64,
@@ -20683,6 +20692,14 @@ impl MihomoManager {
     }
 
     pub async fn probe_health(&self) -> ProxyHealthStatus {
+        self.probe_health_with_freshness().await.0
+    }
+
+    /// Probes controller and internal SOCKS5 health using a shared cache epoch across both
+    /// controller and SOCKS5 steps. Returns `(status, fresh)` where `fresh == false` means a
+    /// concurrent invalidation superseded this probe; callers MUST NOT overwrite runtime health
+    /// state with stale results.
+    pub async fn probe_health_with_freshness(&self) -> (ProxyHealthStatus, bool) {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -20690,13 +20707,16 @@ impl MihomoManager {
 
         let cfg = self.config.read().unwrap().clone();
         if !cfg.enabled {
-            return ProxyHealthStatus {
-                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-                healthy: false,
-                latency_ms: None,
-                last_checked_ms: now_ms,
-                last_error: Some("内置 mihomo 未启用".into()),
-            };
+            return (
+                ProxyHealthStatus {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    healthy: false,
+                    latency_ms: None,
+                    last_checked_ms: now_ms,
+                    last_error: Some("内置 mihomo 未启用".into()),
+                },
+                true,
+            );
         }
 
         let proxy_opt = self.published_proxy.read().unwrap().clone();
@@ -20708,77 +20728,111 @@ impl MihomoManager {
                 .unwrap()
                 .clone()
                 .unwrap_or_else(|| "内置 mihomo 未运行".into());
-            return ProxyHealthStatus {
-                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-                healthy: false,
-                latency_ms: None,
-                last_checked_ms: now_ms,
-                last_error: Some(err),
-            };
+            return (
+                ProxyHealthStatus {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    healthy: false,
+                    latency_ms: None,
+                    last_checked_ms: now_ms,
+                    last_error: Some(err),
+                },
+                true,
+            );
         };
+
+        let cur_pid = self.published_pid.load(Ordering::Acquire);
+        let probe_epoch = self.socks_health_probe_cache.lock().unwrap().epoch;
 
         let ctrl_ok = fetch_controller_version(ctrl_port, &ctrl_secret).await;
         let ver = match ctrl_ok {
             Ok(v) => v,
             Err(e) => {
-                self.invalidate_socks_health_probe_cache();
-                return ProxyHealthStatus {
-                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-                    healthy: false,
-                    latency_ms: None,
-                    last_checked_ms: now_ms,
-                    last_error: Some(e.to_string()),
-                };
+                let fresh = self
+                    .socks_health_probe_cache
+                    .lock()
+                    .unwrap()
+                    .invalidate_if_epoch(probe_epoch);
+                return (
+                    ProxyHealthStatus {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                        healthy: false,
+                        latency_ms: None,
+                        last_checked_ms: now_ms,
+                        last_error: Some(e.to_string()),
+                    },
+                    fresh,
+                );
             }
         };
 
-        let cur_pid = self.published_pid.load(Ordering::Acquire);
         let now = Instant::now();
-        let (probe_epoch, cached_latency) = {
+        let cached_opt = {
             let guard = self.socks_health_probe_cache.lock().unwrap();
-            (
-                guard.epoch,
-                cached_socks_health_probe_latency(guard.last_ok, cur_pid, proxy.port, now),
-            )
+            if guard.epoch != probe_epoch {
+                return (
+                    ProxyHealthStatus {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                        healthy: false,
+                        latency_ms: None,
+                        last_checked_ms: now_ms,
+                        last_error: Some("探活结果已过期".into()),
+                    },
+                    false,
+                );
+            }
+            cached_socks_health_probe_latency(guard.last_ok, cur_pid, proxy.port, now)
         };
-        if let Some(cached_latency_ms) = cached_latency {
+        if let Some(cached_latency_ms) = cached_opt {
             *self.published_version.write().unwrap() = Some(ver);
-            return ProxyHealthStatus {
-                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-                healthy: true,
-                latency_ms: cached_latency_ms,
-                last_checked_ms: now_ms,
-                last_error: None,
-            };
+            return (
+                ProxyHealthStatus {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    healthy: true,
+                    latency_ms: cached_latency_ms,
+                    last_checked_ms: now_ms,
+                    last_error: None,
+                },
+                true,
+            );
         }
 
         let socks_probe = crate::proxy_client::probe_proxy(&proxy).await;
         if socks_probe.healthy {
-            {
-                let mut guard = self.socks_health_probe_cache.lock().unwrap();
-                guard.commit_ok_if_epoch(
+            let fresh = self
+                .socks_health_probe_cache
+                .lock()
+                .unwrap()
+                .commit_ok_if_epoch(
                     probe_epoch,
                     cur_pid,
                     proxy.port,
                     Instant::now(),
                     socks_probe.latency_ms,
                 );
+            if fresh {
+                *self.published_version.write().unwrap() = Some(ver);
             }
-            *self.published_version.write().unwrap() = Some(ver);
-            socks_probe
+            (socks_probe, fresh)
         } else {
-            self.invalidate_socks_health_probe_cache();
-            ProxyHealthStatus {
-                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-                healthy: false,
-                latency_ms: None,
-                last_checked_ms: now_ms,
-                last_error: Some(
-                    socks_probe
-                        .last_error
-                        .unwrap_or_else(|| "内部 SOCKS5 通道探活失败".into()),
-                ),
-            }
+            let fresh = self
+                .socks_health_probe_cache
+                .lock()
+                .unwrap()
+                .invalidate_if_epoch(probe_epoch);
+            (
+                ProxyHealthStatus {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    healthy: false,
+                    latency_ms: None,
+                    last_checked_ms: now_ms,
+                    last_error: Some(
+                        socks_probe
+                            .last_error
+                            .unwrap_or_else(|| "内部 SOCKS5 通道探活失败".into()),
+                    ),
+                },
+                fresh,
+            )
         }
     }
 
@@ -67992,6 +68046,197 @@ rules:
             !second.healthy,
             "subsequent probe after mid-flight invalidation must not return cached healthy"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn socks_health_probe_stale_failure_does_not_clear_newer_valid_cache() {
+        let dir = std::env::temp_dir().join(format!("antlane-socks-stale-fail-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let mock_ctrl = MockControllerServerGuard::spawn(|mut stream| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let body = br#"{"version":"v1.19.35"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+            });
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let accepted_a = Arc::new(tokio::sync::Notify::new());
+        let accepted_a_srv = Arc::clone(&accepted_a);
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let socks_srv = tokio::spawn(async move {
+            // Connection 1 (Probe A): accept, pause until invalidated & Probe B succeeds, then drop without reply (failure).
+            let (mut sock_a, _) = listener.accept().await.unwrap();
+            let mut req_a = [0u8; 4];
+            let _ = sock_a.read(&mut req_a).await;
+            accepted_a_srv.notify_one();
+
+            // Connection 2 (Probe B): reply SOCKS5 no-auth success immediately.
+            let (mut sock_b, _) = listener.accept().await.unwrap();
+            let mut req_b = [0u8; 4];
+            let _ = sock_b.read(&mut req_b).await;
+            let _ = sock_b.write_all(&[0x05, 0x00]).await;
+            let _ = sock_b.flush().await;
+            drop(sock_b);
+
+            let _ = release_a_rx.await;
+            drop(sock_a);
+            drop(listener);
+        });
+
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.enabled = true;
+        }
+        mgr.published_pid.store(5151, Ordering::SeqCst);
+        *mgr.published_controller.write().unwrap() = Some((mock_ctrl.port, "secret".into()));
+        *mgr.published_proxy.write().unwrap() = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Built-in mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: socks_port,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        });
+
+        // 1. Probe A starts and pauses mid-handshake.
+        let mgr_a = Arc::clone(&mgr);
+        let probe_a_task = tokio::spawn(async move { mgr_a.probe_health_with_freshness().await });
+        accepted_a.notified().await;
+
+        // 2. Cache invalidation occurs (e.g. hot-reload finishes) bumping epoch.
+        mgr.invalidate_socks_health_probe_cache();
+
+        // 3. Probe B succeeds and writes a valid cache entry under the new epoch.
+        let (status_b, fresh_b) = mgr.probe_health_with_freshness().await;
+        assert!(status_b.healthy);
+        assert!(fresh_b);
+        let cached_after_b = mgr.socks_health_probe_cache.lock().unwrap().last_ok;
+        assert!(cached_after_b.is_some());
+
+        // 4. Probe A finishes with failure; it must report fresh=false and NOT clear Probe B's cache.
+        let _ = release_a_tx.send(());
+        let (status_a, fresh_a) = probe_a_task.await.unwrap();
+        assert!(!status_a.healthy);
+        assert!(!fresh_a);
+        assert_eq!(
+            mgr.socks_health_probe_cache.lock().unwrap().last_ok,
+            cached_after_b,
+            "stale Probe A failure must not clear Probe B's newer valid cache"
+        );
+
+        socks_srv.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn socks_health_probe_stale_controller_failure_does_not_clear_newer_valid_cache() {
+        let dir = std::env::temp_dir().join(format!("antlane-ctrl-stale-fail-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+
+        let ctrl_entered = Arc::new(tokio::sync::Notify::new());
+        let ctrl_entered_srv = Arc::clone(&ctrl_entered);
+        let release_ctrl = Arc::new(tokio::sync::Notify::new());
+        let release_ctrl_srv = Arc::clone(&release_ctrl);
+        let call_count = Arc::new(AtomicU32::new(0));
+        let call_count_srv = Arc::clone(&call_count);
+
+        let mock_ctrl = MockControllerServerGuard::spawn(move |mut stream| {
+            let n = call_count_srv.fetch_add(1, Ordering::SeqCst);
+            let entered = Arc::clone(&ctrl_entered_srv);
+            let release = Arc::clone(&release_ctrl_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                if n == 0 {
+                    entered.notify_one();
+                    release.notified().await;
+                    let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                } else {
+                    let body = br#"{"version":"v1.19.35"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                }
+                let _ = stream.flush().await;
+            });
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let socks_srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 4];
+            let _ = sock.read(&mut req).await;
+            let _ = sock.write_all(&[0x05, 0x00]).await;
+            let _ = sock.flush().await;
+        });
+
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.enabled = true;
+        }
+        mgr.published_pid.store(6161, Ordering::SeqCst);
+        *mgr.published_controller.write().unwrap() = Some((mock_ctrl.port, "secret".into()));
+        *mgr.published_proxy.write().unwrap() = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Built-in mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: socks_port,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        });
+
+        // Probe A stalls inside /version request.
+        let mgr_a = Arc::clone(&mgr);
+        let probe_a = tokio::spawn(async move { mgr_a.probe_health_with_freshness().await });
+        ctrl_entered.notified().await;
+
+        // Hot-reload invalidates cache and Probe B succeeds cleanly.
+        mgr.invalidate_socks_health_probe_cache();
+        let (status_b, fresh_b) = mgr.probe_health_with_freshness().await;
+        assert!(status_b.healthy);
+        assert!(fresh_b);
+        let cached_after_b = mgr.socks_health_probe_cache.lock().unwrap().last_ok;
+        assert!(cached_after_b.is_some());
+
+        // Release Probe A's /version 500 error: must be stale and leave Probe B's cache intact.
+        release_ctrl.notify_one();
+        let (status_a, fresh_a) = probe_a.await.unwrap();
+        assert!(!status_a.healthy);
+        assert!(!fresh_a);
+        assert_eq!(
+            mgr.socks_health_probe_cache.lock().unwrap().last_ok,
+            cached_after_b,
+            "stale controller error must not clear newer valid cache"
+        );
+
+        socks_srv.await.unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
