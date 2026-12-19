@@ -3487,12 +3487,11 @@ impl SocksHealthProbeCache {
         Some((self.epoch, seq))
     }
 
-    fn invalidate_if_current(&mut self, expected_epoch: u64, seq: u64) -> Option<(u64, u64)> {
+    fn commit_err_if_current(&mut self, expected_epoch: u64, seq: u64) -> Option<(u64, u64)> {
         if !self.is_current(expected_epoch, seq) {
             return None;
         }
         self.last_committed_seq = seq;
-        self.epoch = self.epoch.wrapping_add(1);
         self.last_ok = None;
         Some((self.epoch, seq))
     }
@@ -20869,7 +20868,7 @@ impl MihomoManager {
                     .socks_health_probe_cache
                     .lock()
                     .unwrap()
-                    .invalidate_if_current(probe_epoch, probe_seq);
+                    .commit_err_if_current(probe_epoch, probe_seq);
                 return MihomoHealthProbeOutcome {
                     status: ProxyHealthStatus {
                         proxy_id: BUILTIN_MIHOMO_PROXY_ID,
@@ -20940,7 +20939,7 @@ impl MihomoManager {
                 .socks_health_probe_cache
                 .lock()
                 .unwrap()
-                .invalidate_if_current(probe_epoch, probe_seq);
+                .commit_err_if_current(probe_epoch, probe_seq);
             MihomoHealthProbeOutcome {
                 status: ProxyHealthStatus {
                     proxy_id: BUILTIN_MIHOMO_PROXY_ID,
@@ -68458,7 +68457,7 @@ rules:
             .commit_ok_if_current(ep_a, seq_a, 100, 1080, Instant::now(), Some(5))
             .expect("first commit should succeed");
         let tok_b = cache
-            .invalidate_if_current(ep_b, seq_b)
+            .commit_err_if_current(ep_b, seq_b)
             .expect("newer seq should supersede earlier commit");
         assert!(
             !cache.try_claim_publish(tok_a),
@@ -68545,6 +68544,98 @@ rules:
         assert!(
             mgr.socks_health_probe_cache.lock().unwrap().last_ok.is_none(),
             "stale same-epoch success must not poison cache after newer failure"
+        );
+
+        socks_srv.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn socks_health_probe_earlier_failure_does_not_invalidate_newer_inflight_success() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-socks-early-fail-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let mock_ctrl = MockControllerServerGuard::spawn(|mut stream| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let body = br#"{"version":"v1.19.35"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+            });
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let accepted_a = Arc::new(tokio::sync::Notify::new());
+        let accepted_a_srv = Arc::clone(&accepted_a);
+        let accepted_b = Arc::new(tokio::sync::Notify::new());
+        let accepted_b_srv = Arc::clone(&accepted_b);
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_b_tx, release_b_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let socks_srv = tokio::spawn(async move {
+            // Conn 1 (Probe A, earlier seq): accept, pause, then close (fail).
+            let (mut sock_a, _) = listener.accept().await.unwrap();
+            let mut req_a = [0u8; 4];
+            let _ = sock_a.read(&mut req_a).await;
+            accepted_a_srv.notify_one();
+
+            // Conn 2 (Probe B, newer seq): accept, pause, then reply SOCKS5 no-auth success.
+            let (mut sock_b, _) = listener.accept().await.unwrap();
+            let mut req_b = [0u8; 4];
+            let _ = sock_b.read(&mut req_b).await;
+            accepted_b_srv.notify_one();
+
+            let _ = release_a_rx.await;
+            drop(sock_a);
+
+            let _ = release_b_rx.await;
+            let _ = sock_b.write_all(&[0x05, 0x00]).await;
+            let _ = sock_b.flush().await;
+            drop(sock_b);
+            drop(listener);
+        });
+
+        mgr.set_published_health_probe_endpoints_for_test(7373, mock_ctrl.port, "secret", socks_port);
+
+        // Start Probe A first and wait until it is in SOCKS5 handshake so seq A < seq B.
+        let mgr_a = Arc::clone(&mgr);
+        let probe_a_task = tokio::spawn(async move { mgr_a.probe_health_outcome().await });
+        accepted_a.notified().await;
+
+        // Start Probe B while A is still in flight and wait until B is also accepted.
+        let mgr_b = Arc::clone(&mgr);
+        let probe_b_task = tokio::spawn(async move { mgr_b.probe_health_outcome().await });
+        accepted_b.notified().await;
+
+        // Release Probe A first so it fails; must commit cleanly without bumping epoch.
+        let _ = release_a_tx.send(());
+        let outcome_a = probe_a_task.await.unwrap();
+        assert!(!outcome_a.status.healthy);
+        let tok_a = outcome_a
+            .publish_token
+            .expect("earlier failure should commit and be publishable");
+        assert!(mgr.try_claim_health_publish(tok_a));
+        assert!(mgr.socks_health_probe_cache.lock().unwrap().last_ok.is_none());
+
+        // Release Probe B so it succeeds; ordinary failure from A must NOT have invalidated B.
+        let _ = release_b_tx.send(());
+        let outcome_b = probe_b_task.await.unwrap();
+        assert!(outcome_b.status.healthy);
+        let tok_b = outcome_b
+            .publish_token
+            .expect("newer in-flight success must remain publishable after earlier ordinary failure");
+        assert!(mgr.try_claim_health_publish(tok_b));
+        assert!(
+            mgr.socks_health_probe_cache.lock().unwrap().last_ok.is_some(),
+            "newer in-flight success must populate valid cache"
         );
 
         socks_srv.await.unwrap();

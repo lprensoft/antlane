@@ -7,7 +7,7 @@ use crate::mihomo::{
     is_direct_like_outbound, is_loopback_host_str,
     is_valid_rule_target_input, resolve_system_updater_fallback_proxy_id,
     restore_mihomo_pre_import_disk_snapshot, KillSwitchRulePolicy, MihomoBackupRestoreError,
-    MihomoConnectionsSnapshot, MihomoManager, MihomoPreImportDiskSnapshot,
+    MihomoConnectionsSnapshot, MihomoHealthProbeOutcome, MihomoManager, MihomoPreImportDiskSnapshot,
     PersistentControllerConnectionsClient, PresetMihomoSwitchOutcome, PresetMihomoSwitchPlan,
     PresetRuntimeSwitchError, RuleTargetBinding, SelectProxyOutcome, SystemUpdaterRuntimeRoute,
 };
@@ -1913,6 +1913,66 @@ impl AntlaneEngine {
         }
     }
 
+    async fn try_publish_mihomo_health_outcome(
+        &self,
+        outcome: MihomoHealthProbeOutcome,
+        apply_reload_grace: bool,
+        replace_all_entries: bool,
+    ) -> Option<ProxyHealthStatus> {
+        let token = outcome.publish_token?;
+        let mut mh = outcome.status;
+        let mut changed = false;
+
+        {
+            let mut guard = self.state.health.write().unwrap();
+            if !self.mihomo.try_claim_health_publish(token) {
+                return None;
+            }
+            if apply_reload_grace && !mh.healthy && self.mihomo.is_in_reload_grace() {
+                let was_healthy = guard
+                    .get(&BUILTIN_MIHOMO_PROXY_ID)
+                    .map(|h| h.healthy)
+                    .unwrap_or(false);
+                if was_healthy {
+                    mh.healthy = true;
+                    mh.last_error = None;
+                }
+            }
+            if replace_all_entries {
+                let mut next_health = HashMap::new();
+                next_health.insert(BUILTIN_MIHOMO_PROXY_ID, mh.clone());
+                for (id, new_st) in &next_health {
+                    if guard.get(id).map(|old| old.healthy) != Some(new_st.healthy) {
+                        changed = true;
+                    }
+                }
+                for id in guard.keys() {
+                    if !next_health.contains_key(id) {
+                        changed = true;
+                    }
+                }
+                *guard = next_health;
+            } else {
+                let prev_healthy = guard
+                    .get(&BUILTIN_MIHOMO_PROXY_ID)
+                    .map(|old| old.healthy);
+                if prev_healthy != Some(mh.healthy) {
+                    changed = true;
+                }
+                guard.insert(BUILTIN_MIHOMO_PROXY_ID, mh.clone());
+            }
+        }
+
+        self.sync_dns_state();
+
+        if changed {
+            self.state.clear_caches();
+            let _ = self.sync_wfp_state().await;
+        }
+
+        Some(mh)
+    }
+
     async fn check_all_proxies_and_sync_wfp(&self) {
         let has_builtin_rule = {
             let cfg = self.state.config.read().unwrap();
@@ -1923,52 +1983,11 @@ impl AntlaneEngine {
             self.sync_dns_state();
             return;
         }
-        let mut changed = false;
-        let mut next_health = HashMap::new();
-
         self.maybe_invalidate_mihomo_socks_cache_on_connect_errors();
         let outcome = self.mihomo.probe_health_outcome().await;
-        let Some(publish_token) = outcome.publish_token else {
-            return;
-        };
-        let mut mh = outcome.status;
-
-        {
-            let mut guard = self.state.health.write().unwrap();
-            if !self.mihomo.try_claim_health_publish(publish_token) {
-                return;
-            }
-            if !mh.healthy && self.mihomo.is_in_reload_grace() {
-                let was_healthy = guard
-                    .get(&BUILTIN_MIHOMO_PROXY_ID)
-                    .map(|h| h.healthy)
-                    .unwrap_or(false);
-                if was_healthy {
-                    mh.healthy = true;
-                    mh.last_error = None;
-                }
-            }
-            next_health.insert(BUILTIN_MIHOMO_PROXY_ID, mh);
-
-            for (id, new_st) in &next_health {
-                if guard.get(id).map(|old| old.healthy) != Some(new_st.healthy) {
-                    changed = true;
-                }
-            }
-            for id in guard.keys() {
-                if !next_health.contains_key(id) {
-                    changed = true;
-                }
-            }
-            *guard = next_health;
-        }
-
-        self.sync_dns_state();
-
-        if changed {
-            self.state.clear_caches();
-            let _ = self.sync_wfp_state().await;
-        }
+        let _ = self
+            .try_publish_mihomo_health_outcome(outcome, true, true)
+            .await;
     }
 
     fn should_skip_system_resume(&self) -> bool {
@@ -4588,15 +4607,12 @@ impl AntlaneEngine {
             for _ in 0..MAX_RUN_READY_PROBE_ATTEMPTS {
                 self.maybe_invalidate_mihomo_socks_cache_on_connect_errors();
                 let outcome = self.mihomo.probe_health_outcome().await;
-                if let Some(token) = outcome.publish_token {
-                    let mut guard = self.state.health.write().unwrap();
-                    if self.mihomo.try_claim_health_publish(token) {
-                        let healthy = outcome.status.healthy;
-                        let err = outcome.status.last_error.clone();
-                        guard.insert(BUILTIN_MIHOMO_PROXY_ID, outcome.status);
-                        resolved = Some((healthy, err));
-                        break;
-                    }
+                if let Some(published) = self
+                    .try_publish_mihomo_health_outcome(outcome, false, false)
+                    .await
+                {
+                    resolved = Some((published.healthy, published.last_error));
+                    break;
                 }
             }
             let Some((healthy, err)) = resolved else {
@@ -26371,6 +26387,80 @@ rules:
                 .get(&BUILTIN_MIHOMO_PROXY_ID)
                 .map(|h| h.healthy),
             Some(true)
+        );
+
+        socks_srv.await.unwrap();
+        ctrl_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_run_ready_recovery_syncs_dns_and_wfp_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-engine-run-ready-sync-wfp-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(dir.join("config.json")));
+        engine.state.config.write().unwrap().engine_enabled = true;
+        engine.windivert_loaded.store(true, Ordering::SeqCst);
+
+        // Seed unhealthy runtime and DNS state.
+        engine.state.health.write().unwrap().insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: false,
+                latency_ms: None,
+                last_checked_ms: 1,
+                last_error: Some("initial unhealthy".into()),
+            },
+        );
+        engine.state.dns_state.write().unwrap().mihomo_healthy = false;
+
+        // Configure mock WFP backend to record invocation without adding fields.
+        engine.set_mock_wfp_sync_error_for_test(Some("wfp-sync-invoked-marker".into()));
+        assert!(engine.wfp_error.read().unwrap().is_none());
+
+        let (ctrl_port, ctrl_task) = spawn_mock_controller_version_server().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = listener.local_addr().unwrap().port();
+        let socks_srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 4];
+            let _ = sock.read(&mut req).await;
+            let _ = sock.write_all(&[0x05, 0x00]).await;
+            let _ = sock.flush().await;
+            drop(sock);
+            drop(listener);
+        });
+
+        engine
+            .mihomo
+            .set_published_health_probe_endpoints_for_test(8383, ctrl_port, "secret", socks_port);
+
+        let res = engine.ensure_run_ready().await;
+        assert_eq!(res.unwrap(), MihomoMode::Rule);
+        assert_eq!(
+            engine
+                .state
+                .health
+                .read()
+                .unwrap()
+                .get(&BUILTIN_MIHOMO_PROXY_ID)
+                .map(|h| h.healthy),
+            Some(true)
+        );
+        assert!(
+            engine.state.dns_state.read().unwrap().mihomo_healthy,
+            "ensure_run_ready recovery must sync DNS mihomo_healthy state"
+        );
+        assert_eq!(
+            engine.wfp_error.read().unwrap().as_deref(),
+            Some("wfp-sync-invoked-marker"),
+            "ensure_run_ready recovery must trigger WFP sync on unhealthy -> healthy transition"
         );
 
         socks_srv.await.unwrap();
