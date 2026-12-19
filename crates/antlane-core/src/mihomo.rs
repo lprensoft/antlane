@@ -3422,20 +3422,24 @@ fn determine_dns_outbound_strategy(
     DnsOutboundStrategy::DirectOnly
 }
 
-fn should_run_socks_health_probe(
-    last_ok: Option<(u32, u16, Instant)>,
+fn cached_socks_health_probe_latency(
+    last_ok: Option<(u32, u16, Instant, Option<u64>)>,
     cur_pid: u32,
     cur_port: u16,
     now: Instant,
-) -> bool {
+) -> Option<Option<u64>> {
     if cur_pid == 0 {
-        return true;
+        return None;
     }
     match last_ok {
-        Some((pid, port, ts)) if pid == cur_pid && port == cur_port => {
-            now.saturating_duration_since(ts) >= HEALTH_SOCKS_REPROBE_INTERVAL
+        Some((pid, port, ts, latency_ms))
+            if pid == cur_pid
+                && port == cur_port
+                && now.saturating_duration_since(ts) < HEALTH_SOCKS_REPROBE_INTERVAL =>
+        {
+            Some(latency_ms)
         }
-        _ => true,
+        _ => None,
     }
 }
 
@@ -3461,31 +3465,6 @@ fn apply_mihomo_memory_env(cmd: &mut Command) {
     {
         cmd.env(k, v);
     }
-}
-
-fn find_rule_provider_by_name_and_behavior(
-    root: &Mapping,
-    expected_name: &str,
-    expected_behavior: &str,
-) -> Option<String> {
-    let rp_map = mapping_get_ci(root, "rule-providers")?.as_mapping()?;
-    for (k, v) in rp_map {
-        let Some(name) = k.as_str() else {
-            continue;
-        };
-        if !name.eq_ignore_ascii_case(expected_name) {
-            continue;
-        }
-        let matches_behavior = v
-            .as_mapping()
-            .and_then(|m| mapping_get_ci(m, "behavior"))
-            .and_then(Value::as_str)
-            .is_some_and(|b| b.trim().eq_ignore_ascii_case(expected_behavior));
-        if matches_behavior {
-            return Some(name.to_string());
-        }
-    }
-    None
 }
 
 fn rule_line_requires_process_lookup(line: &str) -> bool {
@@ -3548,7 +3527,6 @@ fn build_hardened_dns_mapping(
     block_ipv6_on_proxy: bool,
     dns_port: u16,
     has_geosite_db: bool,
-    dns_domestic_rule_sets: Option<(&str, &str)>,
     strategy: &DnsOutboundStrategy,
 ) -> Mapping {
     let mut dns_map = Mapping::new();
@@ -3628,13 +3606,7 @@ fn build_hardened_dns_mapping(
             ] {
                 policy_map.insert(Value::String(local_pat.into()), domestic_val.clone());
             }
-            if let Some((cn_rs, priv_rs)) = dns_domestic_rule_sets {
-                policy_map.insert(
-                    Value::String(format!("rule-set:{cn_rs},{priv_rs}")),
-                    domestic_val.clone(),
-                );
-                policy_map.insert(Value::String("+.cn".into()), domestic_val);
-            } else if has_geosite_db {
+            if has_geosite_db {
                 policy_map.insert(Value::String("geosite:cn,private".into()), domestic_val);
             } else {
                 policy_map.insert(Value::String("+.cn".into()), domestic_val);
@@ -6159,14 +6131,6 @@ fn build_runtime_yaml_inner(
         used_ports.insert(wsl_proxy.port);
     }
 
-    let cn_domain_provider = find_rule_provider_by_name_and_behavior(root, "GeoSite-CN", "domain");
-    let private_domain_provider =
-        find_rule_provider_by_name_and_behavior(root, "GeoSite-Private", "domain");
-    let cn_ip_provider = find_rule_provider_by_name_and_behavior(root, "GeoIP-CN", "ipcidr");
-    let dns_domestic_rule_sets = cn_domain_provider
-        .as_deref()
-        .zip(private_domain_provider.as_deref());
-
     let dns_strategy =
         if let Some(dns_port) = internal_dns_port.filter(|_| cfg.dns.scope != DnsProxyScope::Off) {
         let strategy = determine_dns_outbound_strategy(
@@ -6181,7 +6145,6 @@ fn build_runtime_yaml_inner(
             block_ipv6_on_proxy,
             dns_port,
             has_geosite_db,
-            dns_domestic_rule_sets,
             &strategy,
         );
         root.insert(Value::String("dns".into()), Value::Mapping(hardened));
@@ -6828,20 +6791,12 @@ fn build_runtime_yaml_inner(
 
             if let SystemUpdaterRoutingMode::PinnedTarget(ref target) = updater_routing {
                 if system_updater.bypass_microsoft_update {
-                    if let Some(ref cn_rs) = cn_domain_provider {
-                        prepended_rules.push(format!(
-                            "AND,((IN-NAME,{SYSTEM_UPDATER_LISTENER_NAME}),(RULE-SET,{cn_rs})),DIRECT"
-                        ));
-                    } else if has_geosite_db {
+                    if has_geosite_db {
                         prepended_rules.push(format!(
                             "AND,((IN-NAME,{SYSTEM_UPDATER_LISTENER_NAME}),(GEOSITE,cn)),DIRECT"
                         ));
                     }
-                    if let Some(ref ip_rs) = cn_ip_provider {
-                        prepended_rules.push(format!(
-                            "AND,((IN-NAME,{SYSTEM_UPDATER_LISTENER_NAME}),(RULE-SET,{ip_rs})),DIRECT"
-                        ));
-                    } else if has_geoip_db {
+                    if has_geoip_db {
                         prepended_rules.push(format!(
                             "AND,((IN-NAME,{SYSTEM_UPDATER_LISTENER_NAME}),(GEOIP,CN)),DIRECT"
                         ));
@@ -10602,7 +10557,7 @@ pub struct MihomoManager {
     last_error: RwLock<Option<String>>,
     logs: Arc<Mutex<MihomoLogSink>>,
     reload_grace_until: Mutex<Option<Instant>>,
-    last_socks_probe_ok: Mutex<Option<(u32, u16, Instant)>>,
+    last_socks_probe_ok: Mutex<Option<(u32, u16, Instant, Option<u64>)>>,
     consecutive_failures: Mutex<u32>,
     next_restart_at: Mutex<Option<Instant>>,
     rule_bindings: RwLock<Vec<RuleTargetBinding>>,
@@ -12725,7 +12680,7 @@ impl MihomoManager {
         *self.published_version.write().unwrap() = None;
         *self.published_ports.write().unwrap() = (None, None, None);
         *self.published_telemetry.write().unwrap() = MihomoTelemetry::default();
-        *self.last_socks_probe_ok.lock().unwrap() = None;
+        self.invalidate_socks_health_probe_cache();
         self.invalidate_cached_proxies_snapshot();
     }
 
@@ -13987,6 +13942,7 @@ impl MihomoManager {
         *self.applied_dns_config.write().unwrap() = Some((cfg.dns.clone(), block_ipv6_on_proxy));
         *self.last_applied_mode.write().unwrap() = Some(cfg.mode);
         *self.last_applied_unified_delay.write().unwrap() = Some(cfg.unified_delay);
+        self.invalidate_socks_health_probe_cache();
         self.invalidate_cached_proxies_snapshot();
         self.runtime_config_generation.fetch_add(1, Ordering::AcqRel);
         *self.last_error.write().unwrap() = None;
@@ -20694,8 +20650,11 @@ impl MihomoManager {
         report
     }
 
+    pub fn invalidate_socks_health_probe_cache(&self) {
+        *self.last_socks_probe_ok.lock().unwrap() = None;
+    }
+
     pub async fn probe_health(&self) -> ProxyHealthStatus {
-        let started = Instant::now();
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -20734,7 +20693,7 @@ impl MihomoManager {
         let ver = match ctrl_ok {
             Ok(v) => v,
             Err(e) => {
-                *self.last_socks_probe_ok.lock().unwrap() = None;
+                self.invalidate_socks_health_probe_cache();
                 return ProxyHealthStatus {
                     proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                     healthy: false,
@@ -20747,18 +20706,17 @@ impl MihomoManager {
 
         let cur_pid = self.published_pid.load(Ordering::Acquire);
         let now = Instant::now();
-        let needs_socks_probe = should_run_socks_health_probe(
+        if let Some(cached_latency_ms) = cached_socks_health_probe_latency(
             *self.last_socks_probe_ok.lock().unwrap(),
             cur_pid,
             proxy.port,
             now,
-        );
-        if !needs_socks_probe {
+        ) {
             *self.published_version.write().unwrap() = Some(ver);
             return ProxyHealthStatus {
                 proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                 healthy: true,
-                latency_ms: Some(started.elapsed().as_millis() as u64),
+                latency_ms: cached_latency_ms,
                 last_checked_ms: now_ms,
                 last_error: None,
             };
@@ -20766,11 +20724,12 @@ impl MihomoManager {
 
         let socks_probe = crate::proxy_client::probe_proxy(&proxy).await;
         if socks_probe.healthy {
-            *self.last_socks_probe_ok.lock().unwrap() = Some((cur_pid, proxy.port, Instant::now()));
+            *self.last_socks_probe_ok.lock().unwrap() =
+                Some((cur_pid, proxy.port, Instant::now(), socks_probe.latency_ms));
             *self.published_version.write().unwrap() = Some(ver);
             socks_probe
         } else {
-            *self.last_socks_probe_ok.lock().unwrap() = None;
+            self.invalidate_socks_health_probe_cache();
             ProxyHealthStatus {
                 proxy_id: BUILTIN_MIHOMO_PROXY_ID,
                 healthy: false,
@@ -67723,7 +67682,7 @@ rules:
     }
 
     #[test]
-    fn runtime_yaml_reuses_rule_providers_for_dns_and_system_updater() {
+    fn runtime_yaml_ignores_untrusted_subscription_rule_providers_for_dns_and_updater() {
         let profile = r#"
 proxies:
   - { name: P1, type: ss, server: 198.51.100.1, port: 8388, cipher: aes-128-gcm, password: pass }
@@ -67747,7 +67706,9 @@ rules:
             fallback_proxy_id: None,
             bypass_microsoft_update: true,
         };
-        let built = build_runtime_yaml_with_selections_and_updater(
+
+        // Case 1: local Geo DBs present -> strictly uses trusted local geosite/geoip, never subscription rule-set
+        let built_with_geo = build_runtime_yaml_with_selections_and_updater(
             Some(profile),
             &cfg,
             true,
@@ -67765,62 +67726,149 @@ rules:
             None,
         )
         .unwrap();
-        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
-        let policy = parsed
+        let parsed_with_geo: Value = serde_yaml::from_str(&built_with_geo.yaml).unwrap();
+        let policy_with_geo = parsed_with_geo
             .get("dns")
             .and_then(|d| d.get("nameserver-policy"))
             .and_then(Value::as_mapping)
             .unwrap();
-        assert!(policy.contains_key(Value::String("rule-set:GeoSite-CN,GeoSite-Private".into())));
-        assert!(policy.contains_key(Value::String("+.cn".into())));
-        assert!(!policy.contains_key(Value::String("geosite:cn,private".into())));
+        assert!(!policy_with_geo.contains_key(Value::String("rule-set:GeoSite-CN,GeoSite-Private".into())));
+        assert!(policy_with_geo.contains_key(Value::String("geosite:cn,private".into())));
+        assert!(!policy_with_geo.contains_key(Value::String("+.cn".into())));
 
-        let rules: Vec<&str> = parsed
+        let rules_with_geo: Vec<&str> = parsed_with_geo
             .get("rules")
             .and_then(Value::as_sequence)
             .unwrap()
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert!(rules
+        assert!(rules_with_geo
             .iter()
-            .any(|r| r.contains("(RULE-SET,GeoSite-CN)")));
-        assert!(rules
+            .any(|r| r.contains("(IN-NAME,antlane-sys-updater),(GEOSITE,cn)")));
+        assert!(rules_with_geo
             .iter()
-            .any(|r| r.contains("(RULE-SET,GeoIP-CN)")));
-        assert!(!rules.iter().any(|r| r.contains("(GEOSITE,cn)")));
-        assert!(!rules.iter().any(|r| r.contains("(GEOIP,CN)")));
+            .any(|r| r.contains("(IN-NAME,antlane-sys-updater),(GEOIP,CN)")));
+        assert!(!rules_with_geo
+            .iter()
+            .any(|r| r.contains("(IN-NAME,antlane-sys-updater),(RULE-SET,")));
+
+        // Case 2: local Geo DBs absent -> falls back to +.cn for DNS and emits neither CN rule for updater
+        let built_without_geo = build_runtime_yaml_with_selections_and_updater(
+            Some(profile),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            &LiveProxySelections::default(),
+            false,
+            false,
+            &updater,
+            None,
+        )
+        .unwrap();
+        let parsed_without_geo: Value = serde_yaml::from_str(&built_without_geo.yaml).unwrap();
+        let policy_without_geo = parsed_without_geo
+            .get("dns")
+            .and_then(|d| d.get("nameserver-policy"))
+            .and_then(Value::as_mapping)
+            .unwrap();
+        assert!(!policy_without_geo.contains_key(Value::String("rule-set:GeoSite-CN,GeoSite-Private".into())));
+        assert!(!policy_without_geo.contains_key(Value::String("geosite:cn,private".into())));
+        assert!(policy_without_geo.contains_key(Value::String("+.cn".into())));
+
+        let rules_without_geo: Vec<&str> = parsed_without_geo
+            .get("rules")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!rules_without_geo
+            .iter()
+            .any(|r| r.contains("(IN-NAME,antlane-sys-updater),(RULE-SET,")));
+        assert!(!rules_without_geo
+            .iter()
+            .any(|r| r.contains("(IN-NAME,antlane-sys-updater),(GEOSITE,cn)")));
+        assert!(!rules_without_geo
+            .iter()
+            .any(|r| r.contains("(IN-NAME,antlane-sys-updater),(GEOIP,CN)")));
     }
 
     #[test]
     fn socks_health_probe_throttle_decisions() {
         let t0 = Instant::now();
-        assert!(should_run_socks_health_probe(None, 123, 19080, t0));
-        assert!(should_run_socks_health_probe(Some((123, 19080, t0)), 0, 19080, t0));
-        assert!(!should_run_socks_health_probe(
-            Some((123, 19080, t0)),
-            123,
-            19080,
-            t0 + Duration::from_secs(59),
-        ));
-        assert!(should_run_socks_health_probe(
-            Some((123, 19080, t0)),
-            123,
-            19080,
-            t0 + Duration::from_secs(60),
-        ));
-        assert!(should_run_socks_health_probe(
-            Some((123, 19080, t0)),
-            124,
-            19080,
-            t0 + Duration::from_secs(5),
-        ));
-        assert!(should_run_socks_health_probe(
-            Some((123, 19080, t0)),
-            123,
-            19081,
-            t0 + Duration::from_secs(5),
-        ));
+        assert_eq!(cached_socks_health_probe_latency(None, 123, 19080, t0), None);
+        assert_eq!(
+            cached_socks_health_probe_latency(Some((123, 19080, t0, Some(12))), 0, 19080, t0),
+            None
+        );
+        assert_eq!(
+            cached_socks_health_probe_latency(
+                Some((123, 19080, t0, Some(12))),
+                123,
+                19080,
+                t0 + Duration::from_secs(59),
+            ),
+            Some(Some(12))
+        );
+        assert_eq!(
+            cached_socks_health_probe_latency(
+                Some((123, 19080, t0, Some(12))),
+                123,
+                19080,
+                t0 + Duration::from_secs(60),
+            ),
+            None
+        );
+        assert_eq!(
+            cached_socks_health_probe_latency(
+                Some((123, 19080, t0, Some(12))),
+                124,
+                19080,
+                t0 + Duration::from_secs(5),
+            ),
+            None
+        );
+        assert_eq!(
+            cached_socks_health_probe_latency(
+                Some((123, 19080, t0, Some(12))),
+                123,
+                19081,
+                t0 + Duration::from_secs(5),
+            ),
+            None
+        );
+
+        let dir = std::env::temp_dir().join(format!("antlane-socks-cache-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        *mgr.last_socks_probe_ok.lock().unwrap() = Some((123, 19080, t0, Some(17)));
+        assert_eq!(
+            cached_socks_health_probe_latency(
+                *mgr.last_socks_probe_ok.lock().unwrap(),
+                123,
+                19080,
+                t0 + Duration::from_secs(1),
+            ),
+            Some(Some(17))
+        );
+        mgr.invalidate_socks_health_probe_cache();
+        assert_eq!(
+            cached_socks_health_probe_latency(
+                *mgr.last_socks_probe_ok.lock().unwrap(),
+                123,
+                19080,
+                t0 + Duration::from_secs(1),
+            ),
+            None
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

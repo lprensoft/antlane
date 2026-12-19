@@ -476,6 +476,7 @@ pub struct AntlaneEngine {
     mihomo_policy_resync: Mutex<MihomoPolicyResyncState>,
     mihomo_core_update_progress: Arc<RwLock<MihomoCoreUpdateProgress>>,
     mihomo_core_update_running: Arc<AtomicBool>,
+    last_seen_mihomo_connect_errors: AtomicU64,
     presets: RwLock<PresetRegistry>,
     automation_summary: RwLock<AutomationRuntimeSummary>,
     emergency_unlock_in_progress: AtomicBool,
@@ -1272,6 +1273,7 @@ impl AntlaneEngine {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             presets: RwLock::new(startup_presets.presets),
             automation_summary: RwLock::new(startup_presets.automation_summary),
             emergency_unlock_in_progress: AtomicBool::new(false),
@@ -1431,6 +1433,7 @@ impl AntlaneEngine {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             presets: RwLock::new(startup_presets.presets),
             automation_summary: RwLock::new(startup_presets.automation_summary),
             emergency_unlock_in_progress: AtomicBool::new(false),
@@ -1718,14 +1721,13 @@ impl AntlaneEngine {
                     if !mixed_listener_active {
                         eng5.traffic_stats.clear_mixed_poll_failure_if_idle();
                     }
-                    if ticks % 2 == 1
-                        && should_poll_mihomo_connections(
-                            eng5.traffic_stats.has_active_flows(),
-                            mixed_port_enabled,
-                            wsl_mixed_port_active,
-                            eng5.traffic_stats.has_active_mixed_conns(),
-                        )
-                    {
+                    if should_poll_mihomo_connections_on_tick(
+                        ticks,
+                        eng5.traffic_stats.has_active_flows(),
+                        mixed_port_enabled,
+                        wsl_mixed_port_active,
+                        eng5.traffic_stats.has_active_mixed_conns(),
+                    ) {
                         match conn_client.fetch(port, &secret).await {
                             Ok(snap) => {
                                 last_conn_err_log_tick = None;
@@ -1895,6 +1897,20 @@ impl AntlaneEngine {
         }
     }
 
+    fn maybe_invalidate_mihomo_socks_cache_on_connect_errors(&self) {
+        let cur = self
+            .state
+            .counters
+            .mihomo_proxy_connect_errors
+            .load(Ordering::Acquire);
+        let prev = self
+            .last_seen_mihomo_connect_errors
+            .swap(cur, Ordering::AcqRel);
+        if cur != prev {
+            self.mihomo.invalidate_socks_health_probe_cache();
+        }
+    }
+
     async fn check_all_proxies_and_sync_wfp(&self) {
         let has_builtin_rule = {
             let cfg = self.state.config.read().unwrap();
@@ -1908,6 +1924,7 @@ impl AntlaneEngine {
         let mut changed = false;
         let mut next_health = HashMap::new();
 
+        self.maybe_invalidate_mihomo_socks_cache_on_connect_errors();
         let mut mh = self.mihomo.probe_health().await;
         if !mh.healthy && self.mihomo.is_in_reload_grace() {
             let was_healthy = self
@@ -4560,6 +4577,7 @@ impl AntlaneEngine {
             .get(&BUILTIN_MIHOMO_PROXY_ID)
             .is_some_and(|h| h.healthy);
         if !already_healthy {
+            self.maybe_invalidate_mihomo_socks_cache_on_connect_errors();
             let probed = self.mihomo.probe_health().await;
             let healthy = probed.healthy;
             let err = probed.last_error.clone();
@@ -10748,6 +10766,26 @@ fn should_poll_mihomo_connections(
     has_active_flows || mixed_port_enabled || wsl_mixed_port_active || has_active_mixed_conns
 }
 
+fn should_poll_mihomo_connections_on_tick(
+    ticks: u64,
+    has_active_flows: bool,
+    mixed_port_enabled: bool,
+    wsl_mixed_port_active: bool,
+    has_active_mixed_conns: bool,
+) -> bool {
+    if !should_poll_mihomo_connections(
+        has_active_flows,
+        mixed_port_enabled,
+        wsl_mixed_port_active,
+        has_active_mixed_conns,
+    ) {
+        return false;
+    }
+    let needs_fast_mixed_poll =
+        mixed_port_enabled || wsl_mixed_port_active || has_active_mixed_conns;
+    needs_fast_mixed_poll || ticks % 2 == 1
+}
+
 fn wsl_firewall_cache_matches(
     previous: &Option<(String, u16, Vec<String>)>,
     desired: &Option<(String, u16, Vec<String>)>,
@@ -12548,6 +12586,7 @@ mod tests {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -14019,6 +14058,7 @@ mod tests {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -14315,6 +14355,7 @@ mod tests {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -14558,6 +14599,7 @@ mod tests {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -14689,6 +14731,7 @@ mod tests {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 42,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -14839,6 +14882,7 @@ mod tests {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -15086,6 +15130,7 @@ mod tests {
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 999,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -15420,6 +15465,7 @@ rules:
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -15556,6 +15602,7 @@ rules:
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -15795,6 +15842,7 @@ rules:
             mihomo_policy_resync: Mutex::new(MihomoPolicyResyncState::default()),
             mihomo_core_update_progress: Arc::new(RwLock::new(MihomoCoreUpdateProgress::default())),
             mihomo_core_update_running: Arc::new(AtomicBool::new(false)),
+            last_seen_mihomo_connect_errors: AtomicU64::new(0),
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
@@ -17342,6 +17390,26 @@ rules:
         assert!(!should_poll_mihomo_connections(
             false, false, false, false
         ));
+    }
+
+    #[test]
+    fn mihomo_connections_poll_cadence_keeps_1s_for_mixed_and_2s_for_transparent_only() {
+        // Mixed Port enabled -> every tick (1s)
+        assert!(should_poll_mihomo_connections_on_tick(1, false, true, false, false));
+        assert!(should_poll_mihomo_connections_on_tick(2, false, true, false, false));
+        // WSL Mixed Port active -> every tick (1s)
+        assert!(should_poll_mihomo_connections_on_tick(1, false, false, true, false));
+        assert!(should_poll_mihomo_connections_on_tick(2, false, false, true, false));
+        // Active tracked mixed connections -> every tick (1s)
+        assert!(should_poll_mihomo_connections_on_tick(1, false, false, false, true));
+        assert!(should_poll_mihomo_connections_on_tick(2, false, false, false, true));
+        // Transparent-only flows -> odd ticks only (2s)
+        assert!(should_poll_mihomo_connections_on_tick(1, true, false, false, false));
+        assert!(!should_poll_mihomo_connections_on_tick(2, true, false, false, false));
+        assert!(should_poll_mihomo_connections_on_tick(3, true, false, false, false));
+        // Idle -> never poll
+        assert!(!should_poll_mihomo_connections_on_tick(1, false, false, false, false));
+        assert!(!should_poll_mihomo_connections_on_tick(2, false, false, false, false));
     }
 
     #[test]

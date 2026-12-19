@@ -295,6 +295,7 @@ pub struct InterceptorCounters {
     pub orphaned_relay_drops: AtomicU64,
     pub tcp_table_fallbacks: AtomicU64,
     pub udp_table_fallbacks: AtomicU64,
+    pub mihomo_proxy_connect_errors: AtomicU64,
 }
 
 impl Default for InterceptorCounters {
@@ -309,6 +310,7 @@ impl Default for InterceptorCounters {
             orphaned_relay_drops: AtomicU64::new(0),
             tcp_table_fallbacks: AtomicU64::new(0),
             udp_table_fallbacks: AtomicU64::new(0),
+            mihomo_proxy_connect_errors: AtomicU64::new(0),
         }
     }
 }
@@ -3459,6 +3461,12 @@ fn ensure_wsl_udp_relay(
         let relay = match Socks5UdpRelay::establish(&proxy, Duration::from_secs(4)).await {
             Ok(r) => r,
             Err(e) => {
+                if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
+                    state_ref
+                        .counters
+                        .mihomo_proxy_connect_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 debug!("WSL SOCKS5 UDP ASSOCIATE failed: {}", e);
                 remove_wsl_udp_relay_if_matching(&state_ref, &key, relay_id);
                 return;
@@ -6680,6 +6688,12 @@ fn handle_outbound_ipv4_udp(
                 let relay = match Socks5UdpRelay::establish(&proxy, Duration::from_secs(4)).await {
                     Ok(r) => r,
                     Err(e) => {
+                        if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
+                            state_ref
+                                .counters
+                                .mihomo_proxy_connect_errors
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         debug!("SOCKS5 UDP ASSOCIATE failed: {}", e);
                         remove_udp_relay_if_matching(&state_ref, &key, relay_id);
                         return;
@@ -8177,10 +8191,129 @@ fn is_wsl_flow_still_authorized(
 
 const TCP_HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
+async fn copy_direction_with_half_close_idle<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    peer_eof: &AtomicBool,
+    peer_eof_notify: &tokio::sync::Notify,
+    half_close_idle_timeout: Duration,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let n = if peer_eof.load(Ordering::Acquire) {
+            tokio::time::timeout(half_close_idle_timeout, reader.read(&mut buf))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "TCP half-close read idle timeout",
+                    )
+                })??
+        } else {
+            let notified = peer_eof_notify.notified();
+            tokio::pin!(notified);
+            if peer_eof.load(Ordering::Acquire) {
+                tokio::time::timeout(half_close_idle_timeout, reader.read(&mut buf))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "TCP half-close read idle timeout",
+                        )
+                    })??
+            } else {
+                let read_fut = reader.read(&mut buf);
+                tokio::pin!(read_fut);
+                let fired_eof = tokio::select! {
+                    res = &mut read_fut => return_or_continue_read(res)?,
+                    _ = &mut notified => None,
+                };
+                match fired_eof {
+                    Some(n) => n,
+                    None => tokio::time::timeout(half_close_idle_timeout, &mut read_fut)
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "TCP half-close read idle timeout",
+                            )
+                        })??,
+                }
+            }
+        };
+
+        if n == 0 {
+            let _ = writer.shutdown().await;
+            return Ok(());
+        }
+
+        let mut written = 0usize;
+        while written < n {
+            let wrote = if peer_eof.load(Ordering::Acquire) {
+                tokio::time::timeout(half_close_idle_timeout, writer.write(&buf[written..n]))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "TCP half-close write idle timeout",
+                        )
+                    })??
+            } else {
+                let notified = peer_eof_notify.notified();
+                tokio::pin!(notified);
+                if peer_eof.load(Ordering::Acquire) {
+                    tokio::time::timeout(half_close_idle_timeout, writer.write(&buf[written..n]))
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "TCP half-close write idle timeout",
+                            )
+                        })??
+                } else {
+                    let write_fut = writer.write(&buf[written..n]);
+                    tokio::pin!(write_fut);
+                    let fired_eof = tokio::select! {
+                        res = &mut write_fut => return_or_continue_read(res)?,
+                        _ = &mut notified => None,
+                    };
+                    match fired_eof {
+                        Some(wrote) => wrote,
+                        None => tokio::time::timeout(half_close_idle_timeout, &mut write_fut)
+                            .await
+                            .map_err(|_| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "TCP half-close write idle timeout",
+                                )
+                            })??,
+                    }
+                }
+            };
+            if wrote == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            written += wrote;
+        }
+    }
+}
+
+#[inline]
+fn return_or_continue_read(res: std::io::Result<usize>) -> std::io::Result<Option<usize>> {
+    res.map(Some)
+}
+
 async fn relay_bidirectional_with_half_close_timeout<A, B>(
     a: &mut A,
     b: &mut B,
-    half_close_timeout: Duration,
+    half_close_idle_timeout: Duration,
 ) where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -8188,14 +8321,39 @@ async fn relay_bidirectional_with_half_close_timeout<A, B>(
     let (mut a_rd, mut a_wr) = tokio::io::split(a);
     let (mut b_rd, mut b_wr) = tokio::io::split(b);
 
+    let a_eof = AtomicBool::new(false);
+    let b_eof = AtomicBool::new(false);
+    let a_eof_notify = tokio::sync::Notify::new();
+    let b_eof_notify = tokio::sync::Notify::new();
+
     let a_to_b = async {
-        let res = tokio::io::copy(&mut a_rd, &mut b_wr).await;
-        let _ = b_wr.shutdown().await;
+        let res = copy_direction_with_half_close_idle(
+            &mut a_rd,
+            &mut b_wr,
+            &b_eof,
+            &b_eof_notify,
+            half_close_idle_timeout,
+        )
+        .await;
+        if res.is_ok() {
+            a_eof.store(true, Ordering::Release);
+            a_eof_notify.notify_waiters();
+        }
         res
     };
     let b_to_a = async {
-        let res = tokio::io::copy(&mut b_rd, &mut a_wr).await;
-        let _ = a_wr.shutdown().await;
+        let res = copy_direction_with_half_close_idle(
+            &mut b_rd,
+            &mut a_wr,
+            &a_eof,
+            &a_eof_notify,
+            half_close_idle_timeout,
+        )
+        .await;
+        if res.is_ok() {
+            b_eof.store(true, Ordering::Release);
+            b_eof_notify.notify_waiters();
+        }
         res
     };
 
@@ -8205,12 +8363,12 @@ async fn relay_bidirectional_with_half_close_timeout<A, B>(
     tokio::select! {
         res_ab = &mut a_to_b => {
             if res_ab.is_ok() {
-                let _ = tokio::time::timeout(half_close_timeout, &mut b_to_a).await;
+                let _ = (&mut b_to_a).await;
             }
         }
         res_ba = &mut b_to_a => {
             if res_ba.is_ok() {
-                let _ = tokio::time::timeout(half_close_timeout, &mut a_to_b).await;
+                let _ = (&mut a_to_b).await;
             }
         }
     }
@@ -8442,6 +8600,12 @@ async fn handle_relayed_wsl_tcp(
             }
         }
         Err(e) => {
+            if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
+                state
+                    .counters
+                    .mihomo_proxy_connect_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             state.emit_event(
                 0,
                 "WSL 2".to_string(),
@@ -8760,6 +8924,12 @@ async fn handle_relayed_tcp(
             }
         }
         Err(e) => {
+            if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
+                state
+                    .counters
+                    .mihomo_proxy_connect_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             state.emit_event(
                 flow.pid,
                 flow.process_name.clone(),
@@ -15898,5 +16068,86 @@ mod tests {
             .expect("stalled half-close must terminate promptly")
             .unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_bidirectional_streams_beyond_half_close_idle_timeout_while_active() {
+        let (mut client_ext, mut client_relay) = tokio::io::duplex(1024);
+        let (mut server_relay, mut server_ext) = tokio::io::duplex(1024);
+
+        let relay_task = tokio::spawn(async move {
+            relay_bidirectional_with_half_close_timeout(
+                &mut client_relay,
+                &mut server_relay,
+                Duration::from_secs(10),
+            )
+            .await;
+        });
+
+        let server_task = tokio::spawn(async move {
+            let mut req = Vec::new();
+            server_ext.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req, b"req");
+            for i in 0u8..15 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                server_ext.write_all(&[i]).await.unwrap();
+            }
+            server_ext.shutdown().await.unwrap();
+        });
+
+        client_ext.write_all(b"req").await.unwrap();
+        client_ext.shutdown().await.unwrap();
+
+        let mut resp = Vec::new();
+        client_ext.read_to_end(&mut resp).await.unwrap();
+        let expected: Vec<u8> = (0u8..15).collect();
+        assert_eq!(resp, expected);
+
+        server_task.await.unwrap();
+        relay_task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_bidirectional_resets_half_close_idle_timer_on_progress_then_times_out_on_stall() {
+        let (mut client_ext, mut client_relay) = tokio::io::duplex(1024);
+        let (mut server_relay, mut server_ext) = tokio::io::duplex(1024);
+
+        let start = tokio::time::Instant::now();
+        let relay_task = tokio::spawn(async move {
+            relay_bidirectional_with_half_close_timeout(
+                &mut client_relay,
+                &mut server_relay,
+                Duration::from_secs(10),
+            )
+            .await;
+        });
+
+        let server_task = tokio::spawn(async move {
+            let mut req = Vec::new();
+            server_ext.read_to_end(&mut req).await.unwrap();
+            assert_eq!(req, b"go");
+            server_ext.write_all(&[1]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            server_ext.write_all(&[2]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            server_ext.write_all(&[3]).await.unwrap();
+            // Intentionally keep write side open and stall indefinitely after t=12s.
+            std::future::pending::<()>().await;
+        });
+
+        client_ext.write_all(b"go").await.unwrap();
+        client_ext.shutdown().await.unwrap();
+
+        let mut resp = Vec::new();
+        client_ext.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, vec![1, 2, 3]);
+
+        relay_task.await.unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(21) && elapsed <= Duration::from_secs(23),
+            "expected idle timeout ~10s after last byte at t=12s, got {elapsed:?}"
+        );
+        server_task.abort();
     }
 }
