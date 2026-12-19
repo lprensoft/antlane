@@ -58,7 +58,6 @@ import {
   ServerIcon,
   SettingsIcon,
   ShieldIcon,
-  SlidersIcon,
   TrashIcon,
   UnlockIcon,
   ZapIcon,
@@ -2473,7 +2472,7 @@ export function RulesPage({
                             aria-label={t("rules.editTitle")}
                             onClick={() => handleEditRule(r)}
                           >
-                            <SlidersIcon width={15} height={15} />
+                            <EditIcon width={15} height={15} />
                           </button>
                           <button
                             type="button"

@@ -467,7 +467,7 @@ export function ConnectionsPage({
         title={t("conn.title")}
         subtitle={
           headerSubtitle ? (
-            <span className="conn-stat-line mono">{headerSubtitle}</span>
+            <span className="conn-stat-line">{headerSubtitle}</span>
           ) : undefined
         }
         actions={

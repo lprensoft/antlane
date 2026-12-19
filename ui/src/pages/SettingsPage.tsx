@@ -2213,29 +2213,6 @@ export function SettingsPage({
             ))}
           </div>
         )}
-        <SettingRow
-          icon={<CpuIcon />}
-          iconTone="info"
-          title={t("settings.statsTitle")}
-          description={
-            status?.diagnostics
-              ? t("settings.statsDesc", {
-                  pids: status.active_tracked_pids,
-                  jobs: status.diagnostics.active_jobs,
-                  nat: status.diagnostics.nat_entries,
-                  proxied: status.diagnostics.total_proxied,
-                  blocked: status.diagnostics.total_blocked,
-                })
-              : !serviceOffline && isElevated === false
-                ? t("settings.statsAdminOnly")
-                : t("settings.statsOffline")
-          }
-          control={
-            <span className="badge neutral mono selectable">
-              {status?.diagnostics ? `Port ${status.diagnostics.relay_port}` : "-"}
-            </span>
-          }
-        />
       </SettingGroup>
 
       <SettingGroup title={t("settings.backupGroup")}>
