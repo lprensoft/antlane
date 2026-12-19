@@ -1545,12 +1545,6 @@ fn validate_and_normalize_default_app_policy(
     Ok(())
 }
 
-fn push_unique_skipped_item(skipped_items: &mut Vec<String>, entry: String) {
-    if !skipped_items.contains(&entry) {
-        skipped_items.push(entry);
-    }
-}
-
 fn validate_and_normalize_rules(
     raw_rules: Vec<AppRule>,
     valid_proxy_ids: &HashSet<Uuid>,
@@ -1606,7 +1600,7 @@ fn validate_and_normalize_rules(
                     display_name, rule.pattern
                 ),
             };
-            push_unique_skipped_item(skipped_items, entry);
+            skipped_items.push(entry);
             continue;
         }
         if matches!(rule.match_mode, antlane_common::MatchMode::ProcessName)
@@ -1666,7 +1660,7 @@ fn validate_and_normalize_rules(
                                         rule.name
                                     ),
                                 };
-                                push_unique_skipped_item(skipped_items, entry);
+                                skipped_items.push(entry);
                                 continue;
                             }
                             bail!(
@@ -4952,6 +4946,67 @@ mod tests {
             1,
             "single cli.cmd v3 backup must produce exactly 1 skipped entry, got: {:?}",
             single_prepared.preview.skipped_items
+        );
+
+        // Two distinct rules (different UUIDs, different enabled flags) with the same name and
+        // pattern in the same preset must BOTH be reported (never collapsed by message text).
+        let dup_a = AppRule {
+            id: Uuid::new_v4(),
+            name: "SameName".to_string(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "cli.cmd".to_string(),
+            ..single_app.rules[0].clone()
+        };
+        let dup_b = AppRule {
+            id: Uuid::new_v4(),
+            name: "SameName".to_string(),
+            enabled: false,
+            match_mode: MatchMode::ProcessName,
+            pattern: "cli.cmd".to_string(),
+            ..dup_a.clone()
+        };
+        let mut two_app = AppConfig::default();
+        two_app.rules = vec![dup_a, dup_b];
+        let two_presets = PresetRegistry {
+            active_preset_id: DEFAULT_PRESET_ID,
+            revision: 1,
+            presets: vec![ConfigPreset {
+                id: DEFAULT_PRESET_ID,
+                name: "Default".to_string(),
+                default_app_policy: two_app.default_app_policy.clone(),
+                rules: two_app.rules.clone(),
+                active_profile_id: None,
+                active_routing_template_id: None,
+                mihomo_mode: mihomo.mode,
+                group_selections: HashMap::new(),
+                group_selections_state: GroupSelectionsState::FreshBlank,
+                allow_standard_user_switch: false,
+                pending_selection_caller_elevated: None,
+                pending_unverified_groups: Vec::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            }],
+        };
+        let two_json = build_backup_json_v3(
+            &two_app,
+            &mihomo,
+            None,
+            None,
+            Some(&two_presets),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let two_prepared = prepare_backup_import(&two_json, None, 19081, &[], None).unwrap();
+        assert_eq!(two_prepared.app_config.rules.len(), 0);
+        assert_eq!(
+            two_prepared.preview.skipped_items.len(),
+            2,
+            "two distinct rules with identical name/pattern must both be reported, got: {:?}",
+            two_prepared.preview.skipped_items
         );
     }
 }

@@ -2916,7 +2916,6 @@ fn has_shared_cli_bin_fs_markers(dir: &Path) -> bool {
     match dir_name_lower.as_deref() {
         Some("bin") => {
             if dir.join("choco.exe").is_file()
-                || dir.join("deno.exe").is_file()
                 || (dir.join("bun.exe").is_file() && dir.join("bunx.exe").is_file())
             {
                 return true;
@@ -4893,6 +4892,31 @@ mod tests {
         assert!(got_bun.contains(&normalize_win_path(&bun_cli)));
         assert!(!got_bun.contains(&normalize_win_path(&bun_exe)));
         assert!(!got_bun.contains(&normalize_win_path(&bunx_exe)));
+
+        // 6. Dedicated app bundling deno.exe inside bin\: must NOT be misclassified as a shared
+        //    CLI directory, so app.exe, helper.exe, and deno.exe all stay protected.
+        let app_deno_bin = root.join("app-with-deno").join("bin");
+        std::fs::create_dir_all(&app_deno_bin).unwrap();
+        let app_deno_main = app_deno_bin.join("app.exe");
+        let app_deno_helper = app_deno_bin.join("helper.exe");
+        let app_deno_rt = app_deno_bin.join("deno.exe");
+        std::fs::write(&app_deno_main, b"").unwrap();
+        std::fs::write(&app_deno_helper, b"").unwrap();
+        std::fs::write(&app_deno_rt, b"").unwrap();
+
+        let mut cfg_app_deno = AppConfig::default();
+        cfg_app_deno.scan_app_dir_for_kill_switch = true;
+        cfg_app_deno
+            .rules
+            .push(make_rule(MatchMode::ExecutablePath, app_deno_main.clone()));
+        let got_app_deno: HashSet<String> = collect_kill_switch_targets(&cfg_app_deno)
+            .executables
+            .iter()
+            .map(|p| normalize_win_path(p))
+            .collect();
+        assert!(got_app_deno.contains(&normalize_win_path(&app_deno_main)));
+        assert!(got_app_deno.contains(&normalize_win_path(&app_deno_helper)));
+        assert!(got_app_deno.contains(&normalize_win_path(&app_deno_rt)));
 
         let _ = std::fs::remove_dir_all(&root);
     }

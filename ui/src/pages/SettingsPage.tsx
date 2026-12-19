@@ -2786,8 +2786,8 @@ export function SettingsPage({
                       {t("settings.backupDetailsSkippedItems")}
                     </span>
                     <ul className="backup-detail-list">
-                      {importPreview.skipped_items.map((item) => (
-                        <li key={item}>{item}</li>
+                      {importPreview.skipped_items.map((item, idx) => (
+                        <li key={`${idx}-${item}`}>{item}</li>
                       ))}
                     </ul>
                   </div>
