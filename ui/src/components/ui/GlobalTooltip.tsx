@@ -36,6 +36,7 @@ export const WARM_TOOLTIP_DELAY_MS = 80;
 export const WARM_TOOLTIP_WINDOW_MS = 260;
 export const DEFAULT_TOOLTIP_GAP = 6;
 export const DEFAULT_TOOLTIP_MARGIN = 8;
+export const INTERSECTION_VISIBLE_THRESHOLD = 0.000001;
 
 const VALID_PLACEMENTS: ReadonlySet<TooltipPlacement> = new Set([
   "bottom",
@@ -368,14 +369,14 @@ export function createGlobalTooltipController(
         const isVisible =
           latest.isIntersecting &&
           (latest.intersectionRatio === undefined ||
-            latest.intersectionRatio > 0);
+            latest.intersectionRatio >= INTERSECTION_VISIBLE_THRESHOLD);
         const nextOccluded = !isVisible;
         if (active && active.el === el && active.occluded !== nextOccluded) {
           active = { ...active, occluded: nextOccluded };
           onActiveChange(active);
         }
       },
-      { root: null, threshold: 0 },
+      { root: null, threshold: INTERSECTION_VISIBLE_THRESHOLD },
     );
     nextObserver.observe(el);
     intersectionObserver = nextObserver;

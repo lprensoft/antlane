@@ -33,6 +33,7 @@ before(async () => {
           WARM_TOOLTIP_WINDOW_MS,
           DEFAULT_TOOLTIP_GAP,
           DEFAULT_TOOLTIP_MARGIN,
+          INTERSECTION_VISIBLE_THRESHOLD,
           normalizeTooltipText,
           parseTooltipPlacement,
           resolveTooltipDelay,
@@ -144,6 +145,7 @@ function createEventTarget() {
 function createFakeDom() {
   const observers = new Set();
   const intersectionObservers = new Set();
+  let lastIntersectionOptions = null;
 
   class FakeMutationObserver {
     constructor(callback) {
@@ -188,9 +190,10 @@ function createFakeDom() {
   }
 
   class FakeIntersectionObserver {
-    constructor(callback) {
+    constructor(callback, options) {
       this._callback = callback;
       this._target = null;
+      lastIntersectionOptions = options ?? null;
     }
 
     observe(target) {
@@ -279,6 +282,7 @@ function createFakeDom() {
     FakeIntersectionObserver,
     flushMutations,
     setIntersection,
+    getLastIntersectionOptions: () => lastIntersectionOptions,
   };
 }
 
@@ -844,6 +848,10 @@ describe("GlobalTooltip DOM interactions", () => {
     );
 
     h.dom.doc.dispatch("focusin", { target: btn });
+    assert.deepEqual(h.dom.getLastIntersectionOptions(), {
+      root: null,
+      threshold: mod.INTERSECTION_VISIBLE_THRESHOLD,
+    });
     assert.equal(h.getActive()?.text, "错误详情");
     assert.equal(h.getActive()?.occluded, false);
     assert.equal(btn.getAttribute("aria-describedby"), "existing-hint tip-1");
@@ -861,8 +869,12 @@ describe("GlobalTooltip DOM interactions", () => {
     h.clock.advanceBy(16);
     assert.equal(h.getRepositionCount(), 0);
 
-    // Scrolled back into view restores visibility
-    h.dom.setIntersection(btn, true, 1);
+    // Just touching container edge (ratio 0) stays occluded
+    h.dom.setIntersection(btn, true, 0);
+    assert.equal(h.getActive()?.occluded, true);
+
+    // Crossing the positive visibility threshold restores visibility
+    h.dom.setIntersection(btn, true, mod.INTERSECTION_VISIBLE_THRESHOLD);
     assert.equal(h.getActive()?.occluded, false);
 
     h.dom.doc.dispatch("focusout", { target: btn, relatedTarget: null });
