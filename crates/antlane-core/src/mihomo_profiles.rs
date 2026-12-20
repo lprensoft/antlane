@@ -649,7 +649,7 @@ pub(crate) fn is_error_status_text(raw: &str) -> bool {
     if let Ok(n) = s.parse::<i64>() {
         return is_error_code_int(n);
     }
-    if s.split_whitespace()
+    if s.split(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | ';'))
         .next()
         .and_then(|t| t.parse::<i64>().ok())
         .is_some_and(|n| n < 0 || (400..600).contains(&n))
@@ -721,6 +721,13 @@ pub(crate) fn is_error_message_text(raw: &str) -> bool {
         "not found",
         "bad request",
         "access denied",
+        "missing token",
+        "no token",
+        "token missing",
+        "token required",
+        "auth required",
+        "authentication required",
+        "login required",
         "错误",
         "失败",
         "过期",
@@ -1490,6 +1497,9 @@ mod tests {
             "ERROR=expired\nsocks5://example.org:1080#Demo",
             "STATUS=ERROR\nMESSAGE=Subscription expired\nsocks5://example.org:1080#Demo",
             "STATUS=403 Forbidden\nsocks5://example.org:1080#Demo",
+            "STATUS=429: Too Many Requests\nsocks5://example.org:1080#Demo",
+            "STATUS=404: Not Found\nsocks5://example.org:1080#Demo",
+            "MESSAGE=Missing token\nsocks5://example.org:1080#Demo",
             "code: 401\nmessage: token expired\nsocks5://example.org:1080#Demo",
             "success: false\nsocks5://example.org:1080#Demo",
         ] {
