@@ -1049,7 +1049,7 @@ pub fn format_inbound_list(snapshot: &CliInboundListSnapshot) -> String {
         if l.fail_closed {
             parts.push("防泄漏".to_string());
         }
-        if l.listen_scope == "lan" {
+        if l.listen_scope == "lan" && !l.config_syncing {
             parts.push(if l.firewall_rule_synced {
                 "防火墙已同步".to_string()
             } else {
@@ -2115,6 +2115,7 @@ mod tests {
         assert_eq!(lan_summary.last_error, None);
         assert!(text.contains(&format!("  LanReload ({lan_sync_id}) | 重载中")));
         assert!(!text.contains("防火墙已同步"));
+        assert!(!text.contains("防火墙未同步"));
         assert!(!text.contains("stale error"));
 
         let stopped_summary = snapshot
