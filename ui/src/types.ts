@@ -37,6 +37,8 @@ export interface CustomListenerRuntimeStatus {
   id: string;
   listening: boolean;
   listen_addr?: string | null;
+  protocol?: InboundListenerProtocol;
+  config_fingerprint?: string;
   target_stale: boolean;
   blocked_by_fail_closed: boolean;
   firewall_rule_synced: boolean;

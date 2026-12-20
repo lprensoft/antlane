@@ -827,14 +827,21 @@ impl CliInboundListSnapshot {
                     .custom_listeners_runtime
                     .iter()
                     .find(|r| r.id == listener.id);
+                let fp = listener.runtime_fingerprint();
                 let runtime_matches = rt.is_some_and(|r| {
-                    custom_listener_runtime_matches_config(listener.listen_scope, listener.port, r)
+                    custom_listener_runtime_matches_config(
+                        listener.protocol,
+                        listener.listen_scope,
+                        listener.port,
+                        Some(&fp),
+                        r,
+                    )
                 });
                 let config_syncing =
                     mihomo_running && listener.enabled && rt.is_some_and(|r| r.listening) && !runtime_matches;
                 let listening = mihomo_running && listener.enabled && runtime_matches;
-                let blocked_by_fail_closed =
-                    mihomo_running && listener.enabled && rt.is_some_and(|r| r.blocked_by_fail_closed);
+                let blocked_by_fail_closed = listening && rt.is_some_and(|r| r.blocked_by_fail_closed);
+                let target_stale = listening && rt.is_some_and(|r| r.target_stale);
                 let url = (listening && !blocked_by_fail_closed && listener.port > 0)
                     .then(|| format_proxy_url(listener.protocol, listener.port));
                 CliCustomListenerSummary {
@@ -849,7 +856,7 @@ impl CliInboundListSnapshot {
                     url,
                     has_auth: listener.has_auth,
                     target_override: listener.target_override.clone(),
-                    target_stale: rt.is_some_and(|r| r.target_stale),
+                    target_stale,
                     bypass_lan: listener.bypass_lan,
                     fail_closed: listener.fail_closed,
                     blocked_by_fail_closed,
@@ -927,12 +934,12 @@ fn inbound_state_label(
         "已禁用"
     } else if !mihomo_running {
         "内核未运行"
+    } else if config_syncing {
+        "重载中"
     } else if blocked_by_fail_closed {
         "已阻断 (fail-closed)"
     } else if listening {
         "监听中"
-    } else if config_syncing {
-        "重载中"
     } else {
         "未监听"
     }
@@ -1194,6 +1201,15 @@ pub fn resolve_inbound_url(status: &UserEngineStatus, target: &str) -> Result<St
     if !matched.enabled {
         return Err(format!("入站监听「{}」已禁用。", matched.name));
     }
+    if matched.config_syncing {
+        return Err(format!(
+            "入站监听「{}」配置正在重载同步中（当前监听 {}，目标 {}:{}），请稍后重试。",
+            matched.name,
+            matched.listen_addr.as_deref().unwrap_or("未知"),
+            matched.protocol,
+            matched.port
+        ));
+    }
     if matched.blocked_by_fail_closed {
         if status.mihomo.mode == MihomoMode::Direct {
             if matched.target_stale {
@@ -1216,14 +1232,6 @@ pub fn resolve_inbound_url(status: &UserEngineStatus, target: &str) -> Result<St
         return Err(format!(
             "入站监听「{}」已被 fail-closed 策略阻断。",
             matched.name
-        ));
-    }
-    if matched.config_syncing {
-        return Err(format!(
-            "入站监听「{}」配置正在重载同步中（当前监听 {}，目标端口 {}），请稍后重试。",
-            matched.name,
-            matched.listen_addr.as_deref().unwrap_or("未知"),
-            matched.port
         ));
     }
     if !matched.listening {
@@ -1546,6 +1554,8 @@ mod tests {
                 id: dev_http_id,
                 listening: true,
                 listen_addr: Some("127.0.0.1:17890".to_string()),
+                protocol: Some(InboundListenerProtocol::Http),
+                config_fingerprint: Some(status.custom_listeners[0].runtime_fingerprint()),
                 target_stale: false,
                 blocked_by_fail_closed: false,
                 firewall_rule_synced: false,
@@ -1555,6 +1565,8 @@ mod tests {
                 id: socks_lower_id,
                 listening: true,
                 listen_addr: Some("0.0.0.0:17891".to_string()),
+                protocol: Some(InboundListenerProtocol::Socks5),
+                config_fingerprint: Some(status.custom_listeners[1].runtime_fingerprint()),
                 target_stale: false,
                 blocked_by_fail_closed: false,
                 firewall_rule_synced: true,
@@ -1562,8 +1574,10 @@ mod tests {
             },
             CustomListenerRuntimeStatus {
                 id: socks_upper_id,
-                listening: false,
-                listen_addr: None,
+                listening: true,
+                listen_addr: Some("127.0.0.1:17892".to_string()),
+                protocol: Some(InboundListenerProtocol::Socks5),
+                config_fingerprint: Some(status.custom_listeners[2].runtime_fingerprint()),
                 target_stale: true,
                 blocked_by_fail_closed: true,
                 firewall_rule_synced: false,
@@ -1784,6 +1798,8 @@ mod tests {
                 id: blocked_id,
                 listening: true,
                 listen_addr: Some("127.0.0.1:18080".to_string()),
+                protocol: Some(InboundListenerProtocol::Http),
+                config_fingerprint: Some(status.custom_listeners[0].runtime_fingerprint()),
                 target_stale: false,
                 blocked_by_fail_closed: true,
                 firewall_rule_synced: false,
@@ -1794,6 +1810,8 @@ mod tests {
                 id: syncing_id,
                 listening: true,
                 listen_addr: Some("127.0.0.1:18080".to_string()),
+                protocol: Some(InboundListenerProtocol::Mixed),
+                config_fingerprint: None,
                 target_stale: false,
                 blocked_by_fail_closed: false,
                 firewall_rule_synced: false,
@@ -1804,6 +1822,8 @@ mod tests {
                 id: alias_mixed_id,
                 listening: true,
                 listen_addr: Some("127.0.0.1:19001".to_string()),
+                protocol: Some(InboundListenerProtocol::Socks5),
+                config_fingerprint: Some(status.custom_listeners[2].runtime_fingerprint()),
                 target_stale: false,
                 blocked_by_fail_closed: false,
                 firewall_rule_synced: false,
@@ -1813,6 +1833,8 @@ mod tests {
                 id: alias_wsl_id,
                 listening: true,
                 listen_addr: Some("127.0.0.1:19002".to_string()),
+                protocol: Some(InboundListenerProtocol::Http),
+                config_fingerprint: Some(status.custom_listeners[3].runtime_fingerprint()),
                 target_stale: false,
                 blocked_by_fail_closed: false,
                 firewall_rule_synced: false,
@@ -1887,5 +1909,124 @@ mod tests {
             resolve_inbound_url(&status, &alias_wsl_id.to_string()).unwrap(),
             "http://127.0.0.1:19002"
         );
+    }
+
+    #[test]
+    fn inbound_second_review_protocol_change_and_stale_fail_closed_suppression() {
+        use antlane_common::{CustomListenerRuntimeStatus, RedactedCustomListenerInfo};
+
+        let proto_change_id = Uuid::new_v4();
+        let edited_blocked_id = Uuid::new_v4();
+
+        let mut status = UserEngineStatus::default();
+        status.mihomo.running = true;
+        status.mihomo.mode = MihomoMode::Rule;
+
+        let old_blocked_cfg = RedactedCustomListenerInfo {
+            id: edited_blocked_id,
+            name: "WasBlocked".to_string(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Http,
+            port: 18081,
+            listen_scope: InboundListenScope::Loopback,
+            udp: false,
+            has_auth: false,
+            target_override: Some("Dead Node".to_string()),
+            bypass_lan: true,
+            fail_closed: true,
+        };
+        let new_edited_cfg = RedactedCustomListenerInfo {
+            id: edited_blocked_id,
+            name: "WasBlocked".to_string(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Http,
+            port: 28081,
+            listen_scope: InboundListenScope::Loopback,
+            udp: false,
+            has_auth: false,
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        };
+
+        status.custom_listeners = vec![
+            RedactedCustomListenerInfo {
+                id: proto_change_id,
+                name: "ProtoFlip".to_string(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Socks5,
+                port: 18080,
+                listen_scope: InboundListenScope::Loopback,
+                udp: true,
+                has_auth: false,
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+            new_edited_cfg,
+        ];
+
+        status.mihomo.custom_listeners_runtime = vec![
+            // Same-port protocol change: config is Socks5:18080, runtime is still Http:18080
+            CustomListenerRuntimeStatus {
+                id: proto_change_id,
+                listening: true,
+                listen_addr: Some("127.0.0.1:18080".to_string()),
+                protocol: Some(InboundListenerProtocol::Http),
+                config_fingerprint: None,
+                target_stale: false,
+                blocked_by_fail_closed: false,
+                firewall_rule_synced: false,
+                last_error: None,
+            },
+            // Previously fail-closed blocked entry edited (port + target + fail_closed changed)
+            CustomListenerRuntimeStatus {
+                id: edited_blocked_id,
+                listening: true,
+                listen_addr: Some("127.0.0.1:18081".to_string()),
+                protocol: Some(InboundListenerProtocol::Http),
+                config_fingerprint: Some(old_blocked_cfg.runtime_fingerprint()),
+                target_stale: true,
+                blocked_by_fail_closed: true,
+                firewall_rule_synced: false,
+                last_error: None,
+            },
+        ];
+
+        let snapshot = CliInboundListSnapshot::from_user_status(&status);
+        let text = format_inbound_list(&snapshot);
+
+        // Same-port protocol change -> config_syncing, listening == false, url == None, "重载中"
+        let proto_summary = snapshot
+            .custom_listeners
+            .iter()
+            .find(|l| l.id == proto_change_id)
+            .unwrap();
+        assert!(proto_summary.config_syncing);
+        assert!(!proto_summary.listening);
+        assert_eq!(proto_summary.url, None);
+        assert!(text.contains(&format!("  ProtoFlip ({proto_change_id}) | 重载中")));
+        let proto_err = resolve_inbound_url(&status, "ProtoFlip").unwrap_err();
+        assert!(proto_err.contains("重载同步中"));
+        assert!(proto_err.contains("127.0.0.1:18080"));
+        assert!(proto_err.contains("socks5:18080"));
+        assert!(!proto_err.contains("socks5h://127.0.0.1:18080"));
+
+        // Edited blocked entry -> config_syncing takes precedence, clears stale blocked/target_stale
+        let edited_summary = snapshot
+            .custom_listeners
+            .iter()
+            .find(|l| l.id == edited_blocked_id)
+            .unwrap();
+        assert!(edited_summary.config_syncing);
+        assert!(!edited_summary.listening);
+        assert!(!edited_summary.blocked_by_fail_closed);
+        assert!(!edited_summary.target_stale);
+        assert_eq!(edited_summary.url, None);
+        assert!(text.contains(&format!("  WasBlocked ({edited_blocked_id}) | 重载中")));
+        assert!(!text.contains("目标失效"));
+        let edited_err = resolve_inbound_url(&status, "WasBlocked").unwrap_err();
+        assert!(edited_err.contains("重载同步中"));
+        assert!(!edited_err.contains("因指定出口目标已失效"));
     }
 }

@@ -12311,17 +12311,20 @@ fn build_minimal_custom_listeners(
         .into_iter()
         .map(|l| {
             let rt = runtime_by_id.get(&l.id).copied();
+            let fp = l.runtime_fingerprint();
             let listening = mihomo_running
                 && l.enabled
                 && rt.is_some_and(|r| {
                     antlane_common::custom_listener_runtime_matches_config(
+                        l.protocol,
                         l.listen_scope,
                         l.port,
+                        Some(&fp),
                         r,
                     )
                 });
             let blocked_by_fail_closed =
-                mihomo_running && l.enabled && rt.is_some_and(|r| r.blocked_by_fail_closed);
+                listening && rt.is_some_and(|r| r.blocked_by_fail_closed);
             MinimalCustomListenerItem {
                 id: l.id,
                 name: l.name,
@@ -19428,6 +19431,67 @@ rules:
 
         let stopped = build_minimal_custom_listeners(cfg_items, &rt_items, false);
         assert!(stopped.iter().all(|i| !i.listening && !i.blocked_by_fail_closed));
+
+        // Same-port protocol change and same-port fingerprint change must clear listening and blocked_by_fail_closed.
+        let proto_change_id = Uuid::new_v4();
+        let fp_change_id = Uuid::new_v4();
+        let drift_cfg = vec![
+            CustomListenerConfig {
+                id: proto_change_id,
+                name: "ProtoDrift".into(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Socks5,
+                port: 18080,
+                listen_scope: InboundListenScope::Loopback,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+            CustomListenerConfig {
+                id: fp_change_id,
+                name: "FingerprintDrift".into(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Mixed,
+                port: 18081,
+                listen_scope: InboundListenScope::Loopback,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+        ];
+        let mut old_fp_cfg = drift_cfg[1].clone();
+        old_fp_cfg.fail_closed = true;
+        old_fp_cfg.target_override = Some("missing-group".into());
+        let drift_rt = vec![
+            antlane_common::CustomListenerRuntimeStatus {
+                id: proto_change_id,
+                listening: true,
+                listen_addr: Some("127.0.0.1:18080".into()),
+                protocol: Some(InboundListenerProtocol::Http),
+                config_fingerprint: None,
+                ..Default::default()
+            },
+            antlane_common::CustomListenerRuntimeStatus {
+                id: fp_change_id,
+                listening: true,
+                listen_addr: Some("127.0.0.1:18081".into()),
+                blocked_by_fail_closed: true,
+                protocol: Some(InboundListenerProtocol::Mixed),
+                config_fingerprint: Some(old_fp_cfg.runtime_fingerprint()),
+                ..Default::default()
+            },
+        ];
+        let drifted = build_minimal_custom_listeners(drift_cfg, &drift_rt, true);
+        assert!(!drifted[0].listening);
+        assert!(!drifted[0].blocked_by_fail_closed);
+        assert!(!drifted[1].listening);
+        assert!(!drifted[1].blocked_by_fail_closed);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

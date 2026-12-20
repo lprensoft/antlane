@@ -2852,6 +2852,8 @@ mod tests {
             id: listener_id,
             listening: true,
             listen_addr: Some("0.0.0.0:18080".to_string()),
+            protocol: Some(InboundListenerProtocol::Mixed),
+            config_fingerprint: None,
             target_stale: false,
             blocked_by_fail_closed: false,
             firewall_rule_synced: true,

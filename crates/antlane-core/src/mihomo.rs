@@ -7179,6 +7179,8 @@ fn build_runtime_yaml_inner(
                     id: item.id,
                     listening: false,
                     listen_addr: None,
+                    protocol: None,
+                    config_fingerprint: None,
                     target_stale: false,
                     blocked_by_fail_closed: false,
                     firewall_rule_synced: false,
@@ -7200,6 +7202,8 @@ fn build_runtime_yaml_inner(
                     id: item.id,
                     listening: false,
                     listen_addr: None,
+                    protocol: None,
+                    config_fingerprint: None,
                     target_stale: false,
                     blocked_by_fail_closed: false,
                     firewall_rule_synced: false,
@@ -7367,6 +7371,8 @@ fn build_runtime_yaml_inner(
                 id: item.id,
                 listening: true,
                 listen_addr: Some(format!("{listen_ip}:{}", item.port)),
+                protocol: Some(item.protocol),
+                config_fingerprint: Some(item.runtime_fingerprint()),
                 target_stale,
                 blocked_by_fail_closed,
                 firewall_rule_synced: false,
@@ -12595,6 +12601,8 @@ impl MihomoManager {
                         id,
                         listening: false,
                         listen_addr: None,
+                        protocol: None,
+                        config_fingerprint: None,
                         target_stale: false,
                         blocked_by_fail_closed: false,
                         firewall_rule_synced: false,
@@ -29094,6 +29102,33 @@ rules:
         assert!(rt_socks.blocked_by_fail_closed);
         assert!(!rt_socks.firewall_rule_synced);
         assert_eq!(rt_socks.listen_addr.as_deref(), Some("0.0.0.0:11002"));
+        assert_eq!(rt_socks.protocol, Some(InboundListenerProtocol::Socks5));
+        assert_eq!(
+            rt_socks.config_fingerprint.as_deref(),
+            Some(items[1].runtime_fingerprint().as_str())
+        );
+
+        let rt_mixed = built_rule
+            .custom_listeners_runtime
+            .iter()
+            .find(|s| s.id == id_mixed)
+            .unwrap();
+        assert_eq!(rt_mixed.protocol, Some(InboundListenerProtocol::Mixed));
+        assert_eq!(
+            rt_mixed.config_fingerprint.as_deref(),
+            Some(items[0].runtime_fingerprint().as_str())
+        );
+
+        let rt_http = built_rule
+            .custom_listeners_runtime
+            .iter()
+            .find(|s| s.id == id_http)
+            .unwrap();
+        assert_eq!(rt_http.protocol, Some(InboundListenerProtocol::Http));
+        assert_eq!(
+            rt_http.config_fingerprint.as_deref(),
+            Some(items[2].runtime_fingerprint().as_str())
+        );
 
         let rt_disabled = built_rule
             .custom_listeners_runtime
@@ -29102,6 +29137,8 @@ rules:
             .unwrap();
         assert!(!rt_disabled.listening);
         assert!(rt_disabled.listen_addr.is_none());
+        assert_eq!(rt_disabled.protocol, None);
+        assert_eq!(rt_disabled.config_fingerprint, None);
 
         // Global mode
         let built_global = build(MihomoMode::Global);

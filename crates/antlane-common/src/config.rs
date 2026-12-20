@@ -648,6 +648,25 @@ pub struct CustomListenerConfig {
 }
 
 impl CustomListenerConfig {
+    /// Returns a deterministic non-secret fingerprint of this listener's runtime-effective configuration.
+    pub fn runtime_fingerprint(&self) -> String {
+        let has_user = self
+            .username
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_pass = self.password.as_deref().is_some_and(|s| !s.is_empty());
+        custom_listener_config_fingerprint(
+            self.protocol,
+            self.port,
+            self.listen_scope,
+            self.udp,
+            has_user && has_pass,
+            self.target_override.as_deref(),
+            self.bypass_lan,
+            self.fail_closed,
+        )
+    }
+
     /// Converts this listener config into a credential-redacted summary safe for standard users.
     pub fn to_redacted(&self) -> RedactedCustomListenerInfo {
         let has_user = self
@@ -679,6 +698,10 @@ pub struct CustomListenerRuntimeStatus {
     pub listening: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<InboundListenerProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_fingerprint: Option<String>,
     #[serde(default)]
     pub target_stale: bool,
     #[serde(default)]
@@ -689,10 +712,67 @@ pub struct CustomListenerRuntimeStatus {
     pub last_error: Option<String>,
 }
 
-/// Returns whether a runtime status entry is actively listening on the exact configured scope and port.
+/// Computes a deterministic 64-bit FNV-1a non-secret fingerprint (16 lowercase hex chars)
+/// for a custom inbound listener's runtime-effective configuration.
+///
+/// Never includes raw credentials (`username`/`password`) — only the boolean `has_auth`.
+#[allow(clippy::too_many_arguments)]
+pub fn custom_listener_config_fingerprint(
+    protocol: InboundListenerProtocol,
+    port: u16,
+    listen_scope: InboundListenScope,
+    udp: bool,
+    has_auth: bool,
+    target_override: Option<&str>,
+    bypass_lan: bool,
+    fail_closed: bool,
+) -> String {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    let mut hash = FNV_OFFSET_BASIS;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+
+    let proto_byte = match protocol {
+        InboundListenerProtocol::Mixed => 0u8,
+        InboundListenerProtocol::Socks5 => 1u8,
+        InboundListenerProtocol::Http => 2u8,
+    };
+    let scope_byte = match listen_scope {
+        InboundListenScope::Loopback => 0u8,
+        InboundListenScope::Lan => 1u8,
+    };
+    let effective_udp = protocol != InboundListenerProtocol::Http && udp;
+    let target = target_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+
+    feed(&mut hash, &[proto_byte]);
+    feed(&mut hash, &port.to_le_bytes());
+    feed(&mut hash, &[scope_byte]);
+    feed(&mut hash, &[u8::from(effective_udp)]);
+    feed(&mut hash, &[u8::from(has_auth)]);
+    feed(&mut hash, &(target.len() as u64).to_le_bytes());
+    feed(&mut hash, target.as_bytes());
+    feed(&mut hash, &[u8::from(bypass_lan)]);
+    feed(&mut hash, &[u8::from(fail_closed)]);
+
+    format!("{hash:016x}")
+}
+
+/// Returns whether a runtime status entry is actively listening on the exact configured
+/// protocol, scope, port, and (when both sides report one) non-secret config fingerprint.
 pub fn custom_listener_runtime_matches_config(
+    protocol: InboundListenerProtocol,
     listen_scope: InboundListenScope,
     port: u16,
+    expected_fingerprint: Option<&str>,
     rt: &CustomListenerRuntimeStatus,
 ) -> bool {
     if port == 0 || !rt.listening {
@@ -703,7 +783,21 @@ pub fn custom_listener_runtime_matches_config(
         InboundListenScope::Lan => "0.0.0.0",
     };
     let expected_addr = format!("{expected_ip}:{port}");
-    rt.listen_addr.as_deref().map(str::trim) == Some(expected_addr.as_str())
+    if rt.listen_addr.as_deref().map(str::trim) != Some(expected_addr.as_str()) {
+        return false;
+    }
+    if let Some(actual_proto) = rt.protocol {
+        if actual_proto != protocol {
+            return false;
+        }
+    }
+    if let (Some(actual_fp), Some(exp_fp)) = (rt.config_fingerprint.as_deref(), expected_fingerprint)
+    {
+        if actual_fp != exp_fp {
+            return false;
+        }
+    }
+    true
 }
 
 /// Credential-redacted custom inbound listener summary exposed to standard-user sessions.
@@ -729,6 +823,22 @@ pub struct RedactedCustomListenerInfo {
     pub bypass_lan: bool,
     #[serde(default)]
     pub fail_closed: bool,
+}
+
+impl RedactedCustomListenerInfo {
+    /// Returns the same deterministic non-secret fingerprint as `CustomListenerConfig::runtime_fingerprint`.
+    pub fn runtime_fingerprint(&self) -> String {
+        custom_listener_config_fingerprint(
+            self.protocol,
+            self.port,
+            self.listen_scope,
+            self.udp,
+            self.has_auth,
+            self.target_override.as_deref(),
+            self.bypass_lan,
+            self.fail_closed,
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1602,59 +1712,199 @@ mod tests {
     #[test]
     fn custom_listener_runtime_matches_config_checks_flag_scope_and_port() {
         let id = Uuid::new_v4();
-        let make_rt = |listening: bool, addr: Option<&str>| CustomListenerRuntimeStatus {
-            id,
-            listening,
-            listen_addr: addr.map(str::to_string),
-            ..CustomListenerRuntimeStatus::default()
+        let make_rt = |listening: bool,
+                       addr: Option<&str>,
+                       protocol: Option<InboundListenerProtocol>,
+                       config_fingerprint: Option<String>| {
+            CustomListenerRuntimeStatus {
+                id,
+                listening,
+                listen_addr: addr.map(str::to_string),
+                protocol,
+                config_fingerprint,
+                ..CustomListenerRuntimeStatus::default()
+            }
         };
 
-        // Matching loopback & LAN
+        // Matching loopback & LAN (legacy runtime without protocol / fingerprint falls back to addr/port)
         assert!(custom_listener_runtime_matches_config(
+            InboundListenerProtocol::Mixed,
             InboundListenScope::Loopback,
             18080,
-            &make_rt(true, Some("127.0.0.1:18080"))
+            None,
+            &make_rt(true, Some("127.0.0.1:18080"), None, None)
         ));
         assert!(custom_listener_runtime_matches_config(
+            InboundListenerProtocol::Mixed,
             InboundListenScope::Loopback,
             18080,
-            &make_rt(true, Some("  127.0.0.1:18080  "))
+            Some("0123456789abcdef"),
+            &make_rt(true, Some("  127.0.0.1:18080  "), None, None)
         ));
         assert!(custom_listener_runtime_matches_config(
+            InboundListenerProtocol::Mixed,
             InboundListenScope::Lan,
             18080,
-            &make_rt(true, Some("0.0.0.0:18080"))
+            None,
+            &make_rt(true, Some("0.0.0.0:18080"), None, None)
+        ));
+
+        // Legacy CustomListenerRuntimeStatus deserializes missing protocol & config_fingerprint as None
+        let legacy_json = format!(r#"{{"id":"{id}","listening":true,"listen_addr":"127.0.0.1:18080"}}"#);
+        let legacy_rt: CustomListenerRuntimeStatus = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(legacy_rt.protocol, None);
+        assert_eq!(legacy_rt.config_fingerprint, None);
+        assert!(custom_listener_runtime_matches_config(
+            InboundListenerProtocol::Socks5,
+            InboundListenScope::Loopback,
+            18080,
+            Some("deadbeefdeadbeef"),
+            &legacy_rt
         ));
 
         // Mismatched port
         assert!(!custom_listener_runtime_matches_config(
+            InboundListenerProtocol::Mixed,
             InboundListenScope::Loopback,
             28080,
-            &make_rt(true, Some("127.0.0.1:18080"))
+            None,
+            &make_rt(true, Some("127.0.0.1:18080"), None, None)
         ));
 
         // Mismatched scope
         assert!(!custom_listener_runtime_matches_config(
+            InboundListenerProtocol::Mixed,
             InboundListenScope::Lan,
             7891,
-            &make_rt(true, Some("127.0.0.1:7891"))
+            None,
+            &make_rt(true, Some("127.0.0.1:7891"), None, None)
         ));
+
+        // Same-port protocol change (Http -> Socks5) fails match
+        assert!(!custom_listener_runtime_matches_config(
+            InboundListenerProtocol::Socks5,
+            InboundListenScope::Loopback,
+            18080,
+            None,
+            &make_rt(
+                true,
+                Some("127.0.0.1:18080"),
+                Some(InboundListenerProtocol::Http),
+                None,
+            )
+        ));
+
+        // Same-port auth / target_override / fail_closed fingerprint changes fail match
+        let base = CustomListenerConfig {
+            id,
+            name: "Dev".to_string(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Socks5,
+            port: 18080,
+            listen_scope: InboundListenScope::Loopback,
+            udp: true,
+            username: Some("alice".to_string()),
+            password: Some("secret".to_string()),
+            target_override: Some("HK Auto".to_string()),
+            bypass_lan: true,
+            fail_closed: false,
+        };
+        let base_fp = base.runtime_fingerprint();
+        assert_eq!(base_fp.len(), 16);
+        assert!(base_fp.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(base_fp, base.to_redacted().runtime_fingerprint());
+
+        let base_rt = make_rt(
+            true,
+            Some("127.0.0.1:18080"),
+            Some(InboundListenerProtocol::Socks5),
+            Some(base_fp.clone()),
+        );
+        assert!(custom_listener_runtime_matches_config(
+            base.protocol,
+            base.listen_scope,
+            base.port,
+            Some(&base_fp),
+            &base_rt
+        ));
+
+        let no_auth = CustomListenerConfig {
+            username: None,
+            password: None,
+            ..base.clone()
+        };
+        assert_ne!(no_auth.runtime_fingerprint(), base_fp);
+        assert!(!custom_listener_runtime_matches_config(
+            no_auth.protocol,
+            no_auth.listen_scope,
+            no_auth.port,
+            Some(&no_auth.runtime_fingerprint()),
+            &base_rt
+        ));
+
+        let diff_target = CustomListenerConfig {
+            target_override: Some("US Auto".to_string()),
+            ..base.clone()
+        };
+        assert_ne!(diff_target.runtime_fingerprint(), base_fp);
+        assert!(!custom_listener_runtime_matches_config(
+            diff_target.protocol,
+            diff_target.listen_scope,
+            diff_target.port,
+            Some(&diff_target.runtime_fingerprint()),
+            &base_rt
+        ));
+
+        let diff_fail_closed = CustomListenerConfig {
+            fail_closed: true,
+            ..base.clone()
+        };
+        assert_ne!(diff_fail_closed.runtime_fingerprint(), base_fp);
+        assert!(!custom_listener_runtime_matches_config(
+            diff_fail_closed.protocol,
+            diff_fail_closed.listen_scope,
+            diff_fail_closed.port,
+            Some(&diff_fail_closed.runtime_fingerprint()),
+            &base_rt
+        ));
+
+        // Http ignores udp flag in fingerprint normalization
+        let http_udp_true = CustomListenerConfig {
+            protocol: InboundListenerProtocol::Http,
+            udp: true,
+            ..base.clone()
+        };
+        let http_udp_false = CustomListenerConfig {
+            protocol: InboundListenerProtocol::Http,
+            udp: false,
+            ..base
+        };
+        assert_eq!(
+            http_udp_true.runtime_fingerprint(),
+            http_udp_false.runtime_fingerprint()
+        );
 
         // Not listening, missing addr, or port 0
         assert!(!custom_listener_runtime_matches_config(
+            InboundListenerProtocol::Mixed,
             InboundListenScope::Loopback,
             18080,
-            &make_rt(false, Some("127.0.0.1:18080"))
+            None,
+            &make_rt(false, Some("127.0.0.1:18080"), None, None)
         ));
         assert!(!custom_listener_runtime_matches_config(
+            InboundListenerProtocol::Mixed,
             InboundListenScope::Loopback,
             18080,
-            &make_rt(true, None)
+            None,
+            &make_rt(true, None, None, None)
         ));
         assert!(!custom_listener_runtime_matches_config(
+            InboundListenerProtocol::Mixed,
             InboundListenScope::Loopback,
             0,
-            &make_rt(true, Some("127.0.0.1:0"))
+            None,
+            &make_rt(true, Some("127.0.0.1:0"), None, None)
         ));
     }
 }

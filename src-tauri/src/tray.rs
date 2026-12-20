@@ -505,14 +505,20 @@ impl TrayRuntimeState {
             .iter()
             .map(|cfg| {
                 let rt = runtime_by_id.get(&cfg.id).copied();
+                let fp = cfg.runtime_fingerprint();
                 let listening = status.mihomo.running
                     && cfg.enabled
                     && rt.is_some_and(|r| {
-                        custom_listener_runtime_matches_config(cfg.listen_scope, cfg.port, r)
+                        custom_listener_runtime_matches_config(
+                            cfg.protocol,
+                            cfg.listen_scope,
+                            cfg.port,
+                            Some(&fp),
+                            r,
+                        )
                     });
-                let blocked_by_fail_closed = status.mihomo.running
-                    && cfg.enabled
-                    && rt.is_some_and(|r| r.blocked_by_fail_closed);
+                let blocked_by_fail_closed =
+                    listening && rt.is_some_and(|r| r.blocked_by_fail_closed);
                 MinimalCustomListenerItem {
                     id: cfg.id,
                     name: cfg.name.clone(),
@@ -3766,12 +3772,15 @@ mod tests {
                 fail_closed: false,
             },
         ];
+        let socks_fp = engine_status.config.custom_listeners[0].runtime_fingerprint();
         engine_status.mihomo.running = true;
         engine_status.mihomo.custom_listeners_runtime = vec![
             antlane_common::CustomListenerRuntimeStatus {
                 id: id_a,
                 listening: true,
                 listen_addr: Some("127.0.0.1:10808".to_string()),
+                protocol: Some(InboundListenerProtocol::Socks5),
+                config_fingerprint: Some(socks_fp.clone()),
                 ..Default::default()
             },
         ];
@@ -3784,12 +3793,31 @@ mod tests {
         assert!(!state.custom_listeners[1].blocked_by_fail_closed);
         assert_eq!(state.custom_listeners[1].listen_scope, InboundListenScope::Lan);
 
-        // Hot-reload port mismatch yields listening == false; blocked_by_fail_closed propagates.
+        // Matching runtime with blocked_by_fail_closed: true propagates blocked and disables copy.
+        engine_status.mihomo.custom_listeners_runtime = vec![
+            antlane_common::CustomListenerRuntimeStatus {
+                id: id_a,
+                listening: true,
+                listen_addr: Some("127.0.0.1:10808".to_string()),
+                protocol: Some(InboundListenerProtocol::Socks5),
+                config_fingerprint: Some(socks_fp.clone()),
+                blocked_by_fail_closed: true,
+                ..Default::default()
+            },
+        ];
+        state.apply_engine_status(AppLocale::En, &engine_status);
+        assert!(state.custom_listeners[0].listening);
+        assert!(state.custom_listeners[0].blocked_by_fail_closed);
+        assert!(!is_custom_inbound_copy_enabled(&state, &state.custom_listeners[0]));
+
+        // Hot-reload port mismatch yields listening == false and does NOT carry old blocked state.
         engine_status.mihomo.custom_listeners_runtime = vec![
             antlane_common::CustomListenerRuntimeStatus {
                 id: id_a,
                 listening: true,
                 listen_addr: Some("127.0.0.1:18080".to_string()),
+                protocol: Some(InboundListenerProtocol::Socks5),
+                config_fingerprint: Some(socks_fp.clone()),
                 blocked_by_fail_closed: true,
                 ..Default::default()
             },
@@ -3797,16 +3825,53 @@ mod tests {
                 id: id_b,
                 listening: true,
                 listen_addr: Some("0.0.0.0:8080".to_string()),
+                protocol: Some(InboundListenerProtocol::Http),
                 blocked_by_fail_closed: true,
                 ..Default::default()
             },
         ];
         state.apply_engine_status(AppLocale::En, &engine_status);
         assert!(!state.custom_listeners[0].listening);
-        assert!(state.custom_listeners[0].blocked_by_fail_closed);
+        assert!(!state.custom_listeners[0].blocked_by_fail_closed);
+        assert!(!is_custom_inbound_copy_enabled(&state, &state.custom_listeners[0]));
         // Disabled listener stays non-listening and non-blocked in runtime view.
         assert!(!state.custom_listeners[1].listening);
         assert!(!state.custom_listeners[1].blocked_by_fail_closed);
+
+        // Same-port protocol change (config Socks5:10808 vs runtime Http:10808) yields
+        // listening == false, blocked_by_fail_closed == false, and copy disabled.
+        engine_status.mihomo.custom_listeners_runtime = vec![
+            antlane_common::CustomListenerRuntimeStatus {
+                id: id_a,
+                listening: true,
+                listen_addr: Some("127.0.0.1:10808".to_string()),
+                protocol: Some(InboundListenerProtocol::Http),
+                config_fingerprint: Some(socks_fp),
+                blocked_by_fail_closed: true,
+                ..Default::default()
+            },
+        ];
+        state.apply_engine_status(AppLocale::En, &engine_status);
+        assert!(!state.custom_listeners[0].listening);
+        assert!(!state.custom_listeners[0].blocked_by_fail_closed);
+        assert!(!is_custom_inbound_copy_enabled(&state, &state.custom_listeners[0]));
+
+        // Same-port fingerprint mismatch also yields listening == false, blocked == false, copy disabled.
+        engine_status.mihomo.custom_listeners_runtime = vec![
+            antlane_common::CustomListenerRuntimeStatus {
+                id: id_a,
+                listening: true,
+                listen_addr: Some("127.0.0.1:10808".to_string()),
+                protocol: Some(InboundListenerProtocol::Socks5),
+                config_fingerprint: Some("0000000000000000".to_string()),
+                blocked_by_fail_closed: true,
+                ..Default::default()
+            },
+        ];
+        state.apply_engine_status(AppLocale::En, &engine_status);
+        assert!(!state.custom_listeners[0].listening);
+        assert!(!state.custom_listeners[0].blocked_by_fail_closed);
+        assert!(!is_custom_inbound_copy_enabled(&state, &state.custom_listeners[0]));
 
         // Stopped core clears listening and blocked_by_fail_closed.
         engine_status.mihomo.running = false;
