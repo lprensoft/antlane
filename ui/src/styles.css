@@ -6416,6 +6416,10 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   border-left: none;
 }
 
+.dash-metric:last-child {
+  padding-right: 2px;
+}
+
 .dash-metric-label {
   font-size: 12px;
   color: var(--muted);
