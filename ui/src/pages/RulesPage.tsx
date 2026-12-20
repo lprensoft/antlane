@@ -675,25 +675,46 @@ export function RulesPage({
   const mainMixedEnabled = Boolean(status?.mihomo?.config.mixed_port_enabled);
   const mainMixedPort = status?.mihomo?.config.mixed_port ?? 7897;
   const mainMixedAllowLan = Boolean(status?.mihomo?.config.mixed_allow_lan);
-  const mainMixedRuntimePort = status?.mihomo?.mixed_port ?? mainMixedPort;
   const mainMixedCoreRunning = Boolean(
     !serviceOffline && status?.mihomo && status.mihomo.running,
   );
-  const mainMixedExpectedAddr = `${mainMixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mainMixedPort}`;
+  const mainMixedRuntimeActivePort =
+    mainMixedCoreRunning && (status?.mihomo?.mixed_port ?? 0) > 0
+      ? (status?.mihomo?.mixed_port ?? null)
+      : null;
+  const mainMixedRuntimePort = mainMixedRuntimeActivePort ?? mainMixedPort;
+  const mainMixedRuntimeListening = mainMixedRuntimeActivePort !== null;
+  const mainMixedRuntimeAddr = mainMixedRuntimeListening
+    ? status?.mihomo?.mixed_listen_addr?.trim() ||
+      `${mainMixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mainMixedRuntimeActivePort}`
+    : null;
+  const mainMixedRuntimeIsLan = Boolean(
+    mainMixedRuntimeAddr?.startsWith("0.0.0.0:"),
+  );
+  const mainMixedExpectedAddr = mainMixedEnabled
+    ? `${mainMixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mainMixedPort}`
+    : null;
   const mainMixedAddrLabel =
-    status?.mihomo?.mixed_listen_addr ??
-    `${mainMixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mainMixedRuntimePort}`;
+    mainMixedRuntimeAddr ??
+    `${mainMixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mainMixedPort}`;
   const mainMixedConfigSyncing = Boolean(
-    mainMixedCoreRunning &&
-      mainMixedEnabled &&
-      status?.mihomo?.mixed_listen_addr &&
-      status.mihomo.mixed_listen_addr !== mainMixedExpectedAddr,
+    mainMixedRuntimeListening &&
+      (!mainMixedEnabled || mainMixedRuntimeAddr !== mainMixedExpectedAddr),
+  );
+  const mainMixedStaleLanExposure = Boolean(
+    mainMixedConfigSyncing &&
+      mainMixedRuntimeIsLan &&
+      (!mainMixedEnabled || !mainMixedAllowLan),
+  );
+  const mainMixedNotListening = Boolean(
+    mainMixedCoreRunning && mainMixedEnabled && !mainMixedRuntimeListening,
   );
   const mainMixedFirewallWarn = Boolean(
     mainMixedCoreRunning &&
       mainMixedEnabled &&
       mainMixedAllowLan &&
       !mainMixedConfigSyncing &&
+      !mainMixedNotListening &&
       status?.mihomo?.mixed_firewall_rule_synced === false,
   );
   const mainMixedToggleLocked =
@@ -702,16 +723,24 @@ export function RulesPage({
   const mainMixedUrl = `http://127.0.0.1:${mainMixedRuntimePort}`;
   const mainMixedEnvSnippet = `export http_proxy=http://127.0.0.1:${mainMixedRuntimePort} https_proxy=http://127.0.0.1:${mainMixedRuntimePort} all_proxy=socks5h://127.0.0.1:${mainMixedRuntimePort}`;
 
-  const mainMixedStateLabel = !mainMixedEnabled
-    ? t("rules.mixedStateDisabled")
-    : mainMixedCoreRunning
-      ? t("rules.mixedStateEnabled")
-      : t("rules.mixedStateCoreStopped");
-  const mainMixedStateTone = !mainMixedEnabled
-    ? "neutral"
-    : mainMixedCoreRunning
-      ? "accent"
-      : "warn";
+  const mainMixedStateLabel = mainMixedConfigSyncing
+    ? t("rules.mixedStateDriftListening")
+    : mainMixedNotListening
+      ? t("rules.mixedStateNotListening")
+      : !mainMixedEnabled
+        ? t("rules.mixedStateDisabled")
+        : mainMixedCoreRunning
+          ? t("rules.mixedStateEnabled")
+          : t("rules.mixedStateCoreStopped");
+  const mainMixedStateTone = mainMixedStaleLanExposure
+    ? "danger"
+    : mainMixedConfigSyncing || mainMixedNotListening
+      ? "warn"
+      : !mainMixedEnabled
+        ? "neutral"
+        : mainMixedCoreRunning
+          ? "accent"
+          : "warn";
 
   const handleCopyMixedUrl = async () => {
     try {
@@ -3227,11 +3256,16 @@ export function RulesPage({
               <SettingRow
                 icon={<GlobeIcon />}
                 iconTone={
-                  !mainMixedEnabled
-                    ? "neutral"
-                    : mainMixedCoreRunning && !mainMixedFirewallWarn
-                      ? "accent"
-                      : "warn"
+                  mainMixedStaleLanExposure
+                    ? "danger"
+                    : mainMixedConfigSyncing ||
+                        mainMixedNotListening ||
+                        mainMixedFirewallWarn ||
+                        (mainMixedEnabled && !mainMixedCoreRunning)
+                      ? "warn"
+                      : mainMixedEnabled
+                        ? "accent"
+                        : "neutral"
                 }
                 title={
                   <span className="rules-other-row-title">
@@ -3239,8 +3273,10 @@ export function RulesPage({
                     <Badge tone="neutral" mono>
                       {mainMixedAddrLabel}
                     </Badge>
-                    {mainMixedAllowLan && (
-                      <Badge tone="warn">{t("rules.inboundScopeLan")}</Badge>
+                    {(mainMixedAllowLan || mainMixedRuntimeIsLan) && (
+                      <Badge tone={mainMixedStaleLanExposure ? "danger" : "warn"}>
+                        {t("rules.inboundScopeLan")}
+                      </Badge>
                     )}
                     <Badge tone={mainMixedStateTone}>{mainMixedStateLabel}</Badge>
                   </span>
@@ -3248,6 +3284,16 @@ export function RulesPage({
                 description={
                   <>
                     <div>{t("rules.mixedDesc")}</div>
+                    {mainMixedConfigSyncing && mainMixedRuntimeAddr && (
+                      <div className="setting-hint-warn">
+                        {t(
+                          mainMixedStaleLanExposure
+                            ? "rules.mixedDriftLanWarn"
+                            : "rules.mixedDriftGenericWarn",
+                          { addr: mainMixedRuntimeAddr },
+                        )}
+                      </div>
+                    )}
                     {mainMixedFirewallWarn && (
                       <div className="setting-hint-warn">
                         {t("rules.mixedWarnFirewall")}

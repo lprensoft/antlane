@@ -688,6 +688,7 @@ fn execute_preset_use(target: &str) -> i32 {
 pub struct CliMixedInboundSummary {
     pub enabled: bool,
     pub listening: bool,
+    pub runtime_listening: bool,
     pub port: u16,
     pub listen_scope: String,
     pub listen_addr: Option<String>,
@@ -791,8 +792,8 @@ impl CliInboundListSnapshot {
                 "127.0.0.1"
             }
         );
-        let raw_mixed_listening = mihomo_running && mixed_enabled && mixed_active_port.is_some();
-        let actual_mixed_addr = raw_mixed_listening.then(|| {
+        let runtime_listening = mihomo_running && mixed_active_port.is_some();
+        let actual_mixed_addr = runtime_listening.then(|| {
             status
                 .mihomo
                 .mixed_listen_addr
@@ -809,10 +810,13 @@ impl CliInboundListSnapshot {
                     )
                 })
         });
-        let mixed_runtime_matches = raw_mixed_listening
-            && actual_mixed_addr.as_deref() == Some(expected_mixed_addr.as_str());
-        let mixed_config_syncing = raw_mixed_listening && !mixed_runtime_matches;
-        let mixed_listening = raw_mixed_listening && mixed_runtime_matches;
+        let mixed_runtime_matches = if mixed_enabled {
+            runtime_listening && actual_mixed_addr.as_deref() == Some(expected_mixed_addr.as_str())
+        } else {
+            !runtime_listening
+        };
+        let mixed_config_syncing = runtime_listening && !mixed_runtime_matches;
+        let mixed_listening = runtime_listening && mixed_enabled && mixed_runtime_matches;
         let mixed_fw_synced =
             mixed_listening && mixed_allow_lan && status.mihomo.mixed_firewall_rule_synced;
         let mixed_fw_error = if mixed_config_syncing || !mixed_allow_lan || !mixed_listening {
@@ -823,6 +827,7 @@ impl CliInboundListSnapshot {
         let mixed = CliMixedInboundSummary {
             enabled: mixed_enabled,
             listening: mixed_listening,
+            runtime_listening,
             port: mixed_port,
             listen_scope: mixed_listen_scope.to_string(),
             listen_addr: actual_mixed_addr,
@@ -934,6 +939,7 @@ impl CliInboundListSnapshot {
             "mixed": {
                 "enabled": self.mixed.enabled,
                 "listening": self.mixed.listening,
+                "runtime_listening": self.mixed.runtime_listening,
                 "port": self.mixed.port,
                 "listen_scope": self.mixed.listen_scope,
                 "listen_addr": self.mixed.listen_addr,
@@ -1014,14 +1020,33 @@ pub fn format_inbound_list(snapshot: &CliInboundListSnapshot) -> String {
         snapshot.custom_listeners.len()
     ));
 
-    let mixed_marker = if snapshot.mixed.listening { "*" } else { " " };
-    let mixed_state = inbound_state_label(
-        snapshot.mihomo_running,
-        snapshot.mixed.enabled,
-        snapshot.mixed.listening,
-        false,
-        snapshot.mixed.config_syncing,
-    );
+    let mixed_drift_disabled = !snapshot.mixed.enabled && snapshot.mixed.runtime_listening;
+    let mixed_stale_lan_exposure = snapshot.mixed.runtime_listening
+        && snapshot.mixed.config_syncing
+        && snapshot
+            .mixed
+            .listen_addr
+            .as_deref()
+            .is_some_and(|a| a.starts_with("0.0.0.0:"))
+        && (!snapshot.mixed.enabled || snapshot.mixed.listen_scope != "lan");
+    let mixed_marker = if mixed_drift_disabled || mixed_stale_lan_exposure {
+        "!"
+    } else if snapshot.mixed.listening {
+        "*"
+    } else {
+        " "
+    };
+    let mixed_state = if mixed_drift_disabled {
+        "配置已禁用（仍在监听）"
+    } else {
+        inbound_state_label(
+            snapshot.mihomo_running,
+            snapshot.mixed.enabled,
+            snapshot.mixed.listening,
+            false,
+            snapshot.mixed.config_syncing,
+        )
+    };
     let mut mixed_parts = vec![
         format!("{mixed_marker} mixed (主 Mixed 端口) | {mixed_state}"),
         format!("mixed / {}", snapshot.mixed.listen_scope),
@@ -1033,6 +1058,9 @@ pub fn format_inbound_list(snapshot: &CliInboundListSnapshot) -> String {
     }
     if let Some(url) = &snapshot.mixed.url {
         mixed_parts.push(url.clone());
+    }
+    if mixed_stale_lan_exposure {
+        mixed_parts.push("警告: 旧 LAN 监听仍对外开放".to_string());
     }
     if snapshot.mixed.listen_scope == "lan"
         && snapshot.mixed.listening
@@ -2229,5 +2257,40 @@ mod tests {
         let syncing_text = format_inbound_list(&syncing_snap);
         assert!(syncing_text.contains("重载中"));
         assert!(!syncing_text.contains("stale fw err"));
+    }
+
+    #[test]
+    fn inbound_list_surfaces_stale_lan_listener_when_hot_reload_fails() {
+        // Case 1: Config disabled mixed port, but runtime still listens on 0.0.0.0:7897.
+        let mut status = UserEngineStatus::default();
+        status.mihomo.running = true;
+        status.mihomo.mode = MihomoMode::Rule;
+        status.mihomo.mixed_port_enabled = false;
+        status.mihomo.mixed_allow_lan = false;
+        status.mihomo.configured_mixed_port = 7897;
+        status.mihomo.mixed_port = Some(7897);
+        status.mihomo.mixed_listen_addr = Some("0.0.0.0:7897".to_string());
+
+        let snap = CliInboundListSnapshot::from_user_status(&status);
+        assert!(snap.mixed.runtime_listening);
+        assert!(!snap.mixed.listening);
+        assert!(snap.mixed.config_syncing);
+        assert_eq!(snap.mixed.listen_addr.as_deref(), Some("0.0.0.0:7897"));
+        let text = format_inbound_list(&snap);
+        assert!(text.contains("配置已禁用（仍在监听）"));
+        assert!(text.contains("0.0.0.0:7897"));
+        assert!(text.contains("旧 LAN 监听仍对外开放"));
+
+        // Case 2: Config switched to loopback, but runtime still listens on 0.0.0.0:7897.
+        status.mihomo.mixed_port_enabled = true;
+        status.mihomo.mixed_allow_lan = false;
+        let snap2 = CliInboundListSnapshot::from_user_status(&status);
+        assert!(snap2.mixed.runtime_listening);
+        assert!(!snap2.mixed.listening);
+        assert!(snap2.mixed.config_syncing);
+        assert_eq!(snap2.mixed.listen_addr.as_deref(), Some("0.0.0.0:7897"));
+        let text2 = format_inbound_list(&snap2);
+        assert!(text2.contains("重载中"));
+        assert!(text2.contains("旧 LAN 监听仍对外开放"));
     }
 }

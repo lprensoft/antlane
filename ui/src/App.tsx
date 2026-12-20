@@ -1883,16 +1883,11 @@ export default function App() {
     const token = tokenOverride ?? getCurrentPresetToken();
     try {
       const currentCfg = currentMihomoConfig();
-      const touchesProtectedMixed =
-        Boolean(currentCfg.mixed_allow_lan) &&
-        ((patch.mixed_port !== undefined && patch.mixed_port !== currentCfg.mixed_port) ||
-          (patch.mixed_port_enabled === true && !currentCfg.mixed_port_enabled));
       const touchesAdminField =
         "enabled" in patch ||
         "custom_binary_path" in patch ||
         "bundled_binary_name" in patch ||
         "mixed_allow_lan" in patch ||
-        touchesProtectedMixed ||
         "dns" in patch ||
         "log_level" in patch;
       if (touchesAdminField) {

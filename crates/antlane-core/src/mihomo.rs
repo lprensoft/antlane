@@ -11068,6 +11068,7 @@ pub struct MihomoManager {
     published_mixed_listen_addr: RwLock<Option<String>>,
     published_mixed_firewall_synced: AtomicBool,
     published_mixed_firewall_error: RwLock<Option<String>>,
+    lan_firewall_rules_installed: AtomicBool,
     published_telemetry: Arc<RwLock<MihomoTelemetry>>,
     telemetry_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     last_error: RwLock<Option<String>>,
@@ -11549,6 +11550,7 @@ impl MihomoManager {
             published_mixed_listen_addr: RwLock::new(None),
             published_mixed_firewall_synced: AtomicBool::new(false),
             published_mixed_firewall_error: RwLock::new(None),
+            lan_firewall_rules_installed: AtomicBool::new(false),
             published_telemetry: Arc::new(RwLock::new(MihomoTelemetry::default())),
             telemetry_tasks: Mutex::new(Vec::new()),
             last_error: RwLock::new(initial_last_error),
@@ -12706,6 +12708,21 @@ impl MihomoManager {
             .read()
             .unwrap()
             .is_some()
+    }
+
+    pub fn has_installed_lan_firewall_rules(&self) -> bool {
+        self.lan_firewall_rules_installed.load(Ordering::Acquire)
+    }
+
+    pub fn set_lan_firewall_rules_installed(&self, installed: bool) {
+        self.lan_firewall_rules_installed
+            .store(installed, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_cached_lan_firewall_for_test(&self) {
+        let mut rt = self.published_custom_listeners_runtime.write().unwrap();
+        self.apply_cached_lan_firewall_status(None, &mut rt, None);
     }
 
     pub fn set_custom_listeners_firewall_status_for_signature(
@@ -16033,15 +16050,35 @@ impl MihomoManager {
         relay_port: Option<u16>,
         preset_mode_commit: Option<Box<dyn FnOnce(MihomoMode) -> Result<()> + Send + '_>>,
     ) -> Result<(MihomoConfig, MihomoConfig)> {
+        self.save_user_config_patch_for_caller_with_preset_commit(
+            patch,
+            block_ipv6_on_proxy,
+            false,
+            relay_port,
+            preset_mode_commit,
+        )
+        .await
+    }
+
+    pub async fn save_user_config_patch_for_caller_with_preset_commit(
+        &self,
+        patch: UserMihomoConfigPatch,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+        relay_port: Option<u16>,
+        preset_mode_commit: Option<Box<dyn FnOnce(MihomoMode) -> Result<()> + Send + '_>>,
+    ) -> Result<(MihomoConfig, MihomoConfig)> {
         let _life = self.lifecycle_lock.lock().await;
         let existing_cfg = self.config.read().unwrap().clone();
         let target_cfg = apply_user_mihomo_patch(&existing_cfg, &patch);
-        validate_standard_user_mihomo_config_change(&existing_cfg, &target_cfg)?;
+        if !caller_elevated {
+            validate_standard_user_mihomo_config_change(&existing_cfg, &target_cfg)?;
+        }
         self.save_config_locked_inner_with_bundled_source_and_preset(
             target_cfg,
             existing_cfg,
             block_ipv6_on_proxy,
-            false,
+            caller_elevated,
             true,
             relay_port,
             self.effective_builtin_mihomo_source_path().as_deref(),

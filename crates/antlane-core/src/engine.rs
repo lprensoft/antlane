@@ -6255,15 +6255,22 @@ impl AntlaneEngine {
     }
 
     async fn refresh_wsl_after_mihomo_change(&self) {
+        self.refresh_wsl_after_mihomo_change_with_lan_hint(false)
+            .await;
+    }
+
+    async fn refresh_wsl_after_mihomo_change_with_lan_hint(&self, force_lan_fw_sync: bool) {
         if self.state.config.read().unwrap().wsl_proxy.enabled {
             if let Err(e) = self.refresh_wsl_status().await {
                 warn!("Failed refreshing WSL runtime after mihomo change: {}", e);
             }
         }
         let mihomo_cfg = self.mihomo.config();
-        let has_lan_or_synced = (mihomo_cfg.mixed_port_enabled
-            && mihomo_cfg.mixed_allow_lan
-            && mihomo_cfg.mixed_port > 0)
+        let has_lan_or_synced = force_lan_fw_sync
+            || self.mihomo.has_installed_lan_firewall_rules()
+            || (mihomo_cfg.mixed_port_enabled
+                && mihomo_cfg.mixed_allow_lan
+                && mihomo_cfg.mixed_port > 0)
             || self.mihomo.is_mixed_lan_firewall_synced()
             || self.mihomo.has_mixed_firewall_error()
             || self
@@ -6447,6 +6454,7 @@ impl AntlaneEngine {
             .await
             {
                 Ok(Ok(())) => {
+                    self.mihomo.set_lan_firewall_rules_installed(true);
                     self.mihomo.set_custom_listeners_firewall_status_for_signature(
                         Some(exe_sig),
                         tcp_sig,
@@ -6488,11 +6496,22 @@ impl AntlaneEngine {
                 }
             }
         } else {
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || fw.remove_lan_rules()).await {
-                warn!(
-                    "Failed removing inbound listener LAN firewall rules: {}",
-                    e
-                );
+            match tokio::task::spawn_blocking(move || fw.remove_lan_rules()).await {
+                Ok(Ok(_)) => {
+                    self.mihomo.set_lan_firewall_rules_installed(false);
+                }
+                Ok(Err(e)) => {
+                    warn!(
+                        "Failed removing inbound listener LAN firewall rules: {}",
+                        e
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        "Failed joining inbound listener LAN firewall removal task: {}",
+                        e
+                    );
+                }
             }
             self.mihomo.set_custom_listeners_firewall_status_for_signature(
                 None,
@@ -6610,9 +6629,13 @@ impl AntlaneEngine {
                 }
             }
         }
+        let prev_mixed_lan = prev_cfg.mixed_port_enabled
+            && prev_cfg.mixed_allow_lan
+            && prev_cfg.mixed_port > 0;
         drop(_rule_guard);
         self.reconcile_pending_preset_selections_if_needed().await;
-        self.refresh_wsl_after_mihomo_change().await;
+        self.refresh_wsl_after_mihomo_change_with_lan_hint(prev_mixed_lan)
+            .await;
         Ok(())
     }
 
@@ -6623,6 +6646,22 @@ impl AntlaneEngine {
     pub async fn save_user_mihomo_config_expected(
         &self,
         patch: UserMihomoConfigPatch,
+        expected_preset_id: Option<Uuid>,
+        expected_revision: Option<u64>,
+    ) -> Result<()> {
+        self.save_user_mihomo_config_for_caller_expected(
+            patch,
+            false,
+            expected_preset_id,
+            expected_revision,
+        )
+        .await
+    }
+
+    pub async fn save_user_mihomo_config_for_caller_expected(
+        &self,
+        patch: UserMihomoConfigPatch,
+        caller_elevated: bool,
         expected_preset_id: Option<Uuid>,
         expected_revision: Option<u64>,
     ) -> Result<()> {
@@ -6657,9 +6696,10 @@ impl AntlaneEngine {
             });
         let (prev_cfg, next_cfg) = self
             .mihomo
-            .save_user_config_patch_with_preset_commit(
+            .save_user_config_patch_for_caller_with_preset_commit(
                 patch,
                 block_ipv6,
+                caller_elevated,
                 Some(relay_port),
                 Some(mode_commit),
             )
@@ -6676,9 +6716,13 @@ impl AntlaneEngine {
                 }
             }
         }
+        let prev_mixed_lan = prev_cfg.mixed_port_enabled
+            && prev_cfg.mixed_allow_lan
+            && prev_cfg.mixed_port > 0;
         drop(_rule_guard);
         self.reconcile_pending_preset_selections_if_needed().await;
-        self.refresh_wsl_after_mihomo_change().await;
+        self.refresh_wsl_after_mihomo_change_with_lan_hint(prev_mixed_lan)
+            .await;
         Ok(())
     }
 
@@ -28270,10 +28314,22 @@ rules:
             Some("0.0.0.0:7897")
         );
         assert!(user_status.mihomo.mixed_firewall_rule_synced);
+        assert!(engine.mihomo.has_installed_lan_firewall_rules());
         let minimal_status = engine.get_minimal_status().await;
         assert!(minimal_status.mixed_allow_lan);
 
-        // Standard user turns OFF mixed port -> removes LAN firewall rule.
+        let remove_before_user_off = match engine.custom_listeners_fw.as_ref() {
+            CustomListenersFirewallBackend::Mock { remove_calls, .. } => {
+                remove_calls.load(Ordering::Relaxed)
+            }
+            CustomListenersFirewallBackend::Live => panic!("expected mock backend"),
+        };
+        // Simulate hot-reload clearing cached synced status before refresh_wsl_after_mihomo_change runs.
+        engine.mihomo.clear_cached_lan_firewall_for_test();
+        assert!(!engine.mihomo.is_mixed_lan_firewall_synced());
+        assert!(engine.mihomo.has_installed_lan_firewall_rules());
+
+        // Standard user turns OFF mixed port -> must invoke remove_lan_rules (+1).
         engine
             .save_user_mihomo_config(UserMihomoConfigPatch {
                 mixed_port_enabled: Some(false),
@@ -28281,14 +28337,57 @@ rules:
             })
             .await
             .unwrap();
-        let remove_calls = match engine.custom_listeners_fw.as_ref() {
+        let remove_after_user_off = match engine.custom_listeners_fw.as_ref() {
             CustomListenersFirewallBackend::Mock { remove_calls, .. } => {
                 remove_calls.load(Ordering::Relaxed)
             }
             CustomListenersFirewallBackend::Live => panic!("expected mock backend"),
         };
-        assert!(remove_calls >= 1);
+        assert_eq!(
+            remove_after_user_off,
+            remove_before_user_off + 1,
+            "turning off mixed port must remove LAN firewall rules even when synced cache was cleared"
+        );
         assert!(!engine.mihomo.is_mixed_lan_firewall_synced());
+        assert!(!engine.mihomo.has_installed_lan_firewall_rules());
+
+        // Re-enable mixed LAN as admin, sync rules, clear cached synced flag, then turn off mixed_allow_lan only.
+        engine.save_mihomo_config(lan_cfg.clone(), true).await.unwrap();
+        engine.mihomo.set_published_mixed_runtime_for_test(
+            4242,
+            Some(fake_exe.clone()),
+            Some(7897),
+            Some("0.0.0.0:7897".to_string()),
+        );
+        engine.sync_custom_listeners_firewall_rules().await;
+        assert!(engine.mihomo.is_mixed_lan_firewall_synced());
+        assert!(engine.mihomo.has_installed_lan_firewall_rules());
+
+        let remove_before_lan_off = match engine.custom_listeners_fw.as_ref() {
+            CustomListenersFirewallBackend::Mock { remove_calls, .. } => {
+                remove_calls.load(Ordering::Relaxed)
+            }
+            CustomListenersFirewallBackend::Live => panic!("expected mock backend"),
+        };
+        engine.mihomo.clear_cached_lan_firewall_for_test();
+        assert!(!engine.mihomo.is_mixed_lan_firewall_synced());
+
+        let mut loopback_cfg = lan_cfg.clone();
+        loopback_cfg.mixed_allow_lan = false;
+        engine.save_mihomo_config(loopback_cfg, true).await.unwrap();
+        let remove_after_lan_off = match engine.custom_listeners_fw.as_ref() {
+            CustomListenersFirewallBackend::Mock { remove_calls, .. } => {
+                remove_calls.load(Ordering::Relaxed)
+            }
+            CustomListenersFirewallBackend::Live => panic!("expected mock backend"),
+        };
+        assert_eq!(
+            remove_after_lan_off,
+            remove_before_lan_off + 1,
+            "turning off mixed_allow_lan must remove LAN firewall rules even when synced cache was cleared"
+        );
+        assert!(!engine.mihomo.is_mixed_lan_firewall_synced());
+        assert!(!engine.mihomo.has_installed_lan_firewall_rules());
 
         engine
             .mihomo

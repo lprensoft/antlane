@@ -716,21 +716,45 @@ export function DashboardPage({
         ? { tone: "danger" as const, label: t("dash.defaultPolicyBlockBadge") }
         : { tone: "accent" as const, label: t("dash.defaultPolicyDirectBadge") };
 
+  const mixedRuntimeActivePort =
+    !serviceOffline && mihomo?.running && (mihomo.mixed_port ?? 0) > 0
+      ? (mihomo.mixed_port ?? null)
+      : null;
+  const mixedRuntimeAddr = mixedRuntimeActivePort
+    ? mihomo?.mixed_listen_addr?.trim() ||
+      `${mixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mixedRuntimeActivePort}`
+    : null;
+  const mixedRuntimeIsLan = Boolean(mixedRuntimeAddr?.startsWith("0.0.0.0:"));
+  const mixedExpectedAddr = mixedEnabled
+    ? `${mixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mixedPort}`
+    : null;
+  const mixedDrift = Boolean(
+    mixedRuntimeActivePort &&
+      (!mixedEnabled || mixedRuntimeAddr !== mixedExpectedAddr),
+  );
   const mixedSuffix =
     !serviceOffline && mihomo?.running && mixedEnabled
       ? t("dash.heroMixedSuffix", { port: mihomo.mixed_port ?? mixedPort })
       : "";
-  const mixedHintText = !mixedEnabled
-    ? t(mixedAllowLan ? "dash.mixedOffLanHint" : "dash.mixedOffHint", {
-        port: mixedPort,
-      })
-    : mihomo?.running
-      ? t(mixedAllowLan ? "dash.mixedOnLanHint" : "dash.mixedOnHint", {
-          port: mihomo.mixed_port ?? mixedPort,
-        })
-      : t(mixedAllowLan ? "dash.mixedPendingLanHint" : "dash.mixedPendingHint", {
-          port: mixedPort,
-        });
+  const mixedHintText =
+    mixedDrift && mixedRuntimeAddr
+      ? t("dash.mixedDriftHint", { addr: mixedRuntimeAddr })
+      : !mixedEnabled
+        ? t(mixedAllowLan ? "dash.mixedOffLanHint" : "dash.mixedOffHint", {
+            port: mixedPort,
+          })
+        : mihomo?.running
+          ? t(mixedAllowLan ? "dash.mixedOnLanHint" : "dash.mixedOnHint", {
+              port: mihomo.mixed_port ?? mixedPort,
+            })
+          : t(
+              mixedAllowLan
+                ? "dash.mixedPendingLanHint"
+                : "dash.mixedPendingHint",
+              {
+                port: mixedPort,
+              },
+            );
 
   const heroTitle = serviceOffline
     ? t("dash.heroOfflineTitle")
@@ -1522,7 +1546,7 @@ export function DashboardPage({
             <div className="dash-kv-row" title={mixedHintText}>
               <span className="dash-kv-key">
                 {t("dash.mixedPortSwitchLabel", { port: mixedPort })}
-                {mixedAllowLan ? " · LAN" : ""}
+                {mixedAllowLan || mixedRuntimeIsLan ? " · LAN" : ""}
               </span>
               <span className="dash-kv-val">
                 <ToggleSwitch

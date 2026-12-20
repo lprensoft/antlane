@@ -2263,25 +2263,14 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                         .await
                         .map_err(|e| e.to_string())?;
                     let next_enabled = !status.mihomo.config.mixed_port_enabled;
-                    let req = if next_enabled && status.mihomo.config.mixed_allow_lan {
-                        let mut cfg = status.mihomo.config.clone();
-                        cfg.mixed_port_enabled = true;
-                        IpcRequest::SaveMihomoConfig {
-                            config: cfg,
-                            apply_bundled_binary_name: false,
-                            expected_preset_id: None,
-                            expected_revision: None,
-                        }
-                    } else {
-                        let patch = antlane_common::UserMihomoConfigPatch {
-                            mixed_port_enabled: Some(next_enabled),
-                            ..Default::default()
-                        };
-                        IpcRequest::SaveUserMihomoConfig {
-                            patch,
-                            expected_preset_id: None,
-                            expected_revision: None,
-                        }
+                    let patch = antlane_common::UserMihomoConfigPatch {
+                        mixed_port_enabled: Some(next_enabled),
+                        ..Default::default()
+                    };
+                    let req = IpcRequest::SaveUserMihomoConfig {
+                        patch,
+                        expected_preset_id: None,
+                        expected_revision: None,
                     };
                     match ipc_client::request(req).await {
                         Ok(IpcResponse::Ok) => {
