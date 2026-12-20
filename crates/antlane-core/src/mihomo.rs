@@ -4087,9 +4087,11 @@ fn normalized_optional_win_path(raw: Option<&str>) -> Option<String> {
 }
 
 /// Validates that a standard-user (`!caller_elevated`) full-config `SaveMihomoConfig` call only
-/// modifies non-privileged runtime options (`mode`, `mixed_port*`, `delay_test_*`, `unified_delay`,
-/// `custom_rules`) and leaves admin-protected fields (`enabled`, `custom_binary_path`,
-/// `bundled_binary_name`, `dns`, `log_level`) untouched.
+/// modifies non-privileged runtime options (`mode`, `mixed_port*` when LAN is disabled,
+/// `delay_test_*`, `unified_delay`, `custom_rules`) and leaves admin-protected fields (`enabled`,
+/// `custom_binary_path`, `bundled_binary_name`, `mixed_allow_lan`, `dns`, `log_level`) untouched.
+/// When `existing.mixed_allow_lan` is enabled, standard users may only turn `mixed_port_enabled`
+/// off (`true -> false`), not change `mixed_port` or re-enable listening.
 pub fn validate_standard_user_mihomo_config_change(
     existing: &MihomoConfig,
     next: &MihomoConfig,
@@ -4110,6 +4112,23 @@ pub fn validate_standard_user_mihomo_config_change(
         != normalized_optional_bundled_name_key(next.bundled_binary_name.as_deref())
     {
         return Err(anyhow!("修改或重置内置内核文件名需要管理员权限"));
+    }
+    if next.mixed_allow_lan != existing.mixed_allow_lan {
+        return Err(anyhow!(
+            "修改默认 Mixed 端口的允许局域网连接设置需要管理员权限"
+        ));
+    }
+    if existing.mixed_allow_lan {
+        if next.mixed_port != existing.mixed_port {
+            return Err(anyhow!(
+                "默认 Mixed 端口已启用局域网连接，修改端口需要管理员权限"
+            ));
+        }
+        if !existing.mixed_port_enabled && next.mixed_port_enabled {
+            return Err(anyhow!(
+                "默认 Mixed 端口已启用局域网连接，重新开启监听需要管理员权限"
+            ));
+        }
     }
     if next.dns != existing.dns {
         return Err(anyhow!(
@@ -7394,7 +7413,14 @@ fn build_runtime_yaml_inner(
         );
         mixed.insert(
             Value::String("listen".into()),
-            Value::String("127.0.0.1".into()),
+            Value::String(
+                if cfg.mixed_allow_lan {
+                    "0.0.0.0"
+                } else {
+                    "127.0.0.1"
+                }
+                .into(),
+            ),
         );
         mixed.insert(Value::String("udp".into()), Value::Bool(true));
         listeners.push(Value::Mapping(mixed));
@@ -10985,6 +11011,7 @@ struct SyncedLanFirewallState {
     tcp_ports: Vec<u16>,
     udp_ports: Vec<u16>,
     synced_ids: HashSet<Uuid>,
+    mixed_synced: bool,
     last_error: Option<String>,
 }
 
@@ -11038,6 +11065,11 @@ pub struct MihomoManager {
     published_controller: Arc<RwLock<Option<(u16, String)>>>,
     published_version: RwLock<Option<String>>,
     published_ports: RwLock<(Option<u16>, Option<u16>, Option<u16>)>,
+    published_mixed_listen_addr: RwLock<Option<String>>,
+    published_mixed_firewall_synced: AtomicBool,
+    published_mixed_firewall_error: RwLock<Option<String>>,
+    lan_firewall_rules_installed: AtomicBool,
+    lan_firewall_sync_lock: Arc<AsyncMutex<()>>,
     published_telemetry: Arc<RwLock<MihomoTelemetry>>,
     telemetry_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     last_error: RwLock<Option<String>>,
@@ -11516,6 +11548,11 @@ impl MihomoManager {
             published_controller: Arc::new(RwLock::new(None)),
             published_version: RwLock::new(None),
             published_ports: RwLock::new((None, None, None)),
+            published_mixed_listen_addr: RwLock::new(None),
+            published_mixed_firewall_synced: AtomicBool::new(false),
+            published_mixed_firewall_error: RwLock::new(None),
+            lan_firewall_rules_installed: AtomicBool::new(false),
+            lan_firewall_sync_lock: Arc::new(AsyncMutex::new(())),
             published_telemetry: Arc::new(RwLock::new(MihomoTelemetry::default())),
             telemetry_tasks: Mutex::new(Vec::new()),
             last_error: RwLock::new(initial_last_error),
@@ -11760,6 +11797,20 @@ impl MihomoManager {
             tls: false,
             tls_server_name: None,
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_published_mixed_runtime_for_test(
+        &self,
+        pid: u32,
+        binary_path: Option<PathBuf>,
+        mixed_port: Option<u16>,
+        mixed_listen_addr: Option<String>,
+    ) {
+        self.published_pid.store(pid, Ordering::SeqCst);
+        *self.published_binary_path.write().unwrap() = binary_path;
+        *self.published_ports.write().unwrap() = (Some(19080), Some(19090), mixed_port);
+        *self.published_mixed_listen_addr.write().unwrap() = mixed_listen_addr;
     }
 
     pub fn effective_builtin_mihomo_source_path(&self) -> Option<PathBuf> {
@@ -12650,12 +12701,49 @@ impl MihomoManager {
         }
     }
 
+    pub fn is_mixed_lan_firewall_synced(&self) -> bool {
+        self.published_mixed_firewall_synced.load(Ordering::Acquire)
+    }
+
+    pub fn has_mixed_firewall_error(&self) -> bool {
+        self.published_mixed_firewall_error
+            .read()
+            .unwrap()
+            .is_some()
+    }
+
+    pub fn has_installed_lan_firewall_rules(&self) -> bool {
+        self.lan_firewall_rules_installed.load(Ordering::Acquire)
+    }
+
+    pub fn set_lan_firewall_rules_installed(&self, installed: bool) {
+        self.lan_firewall_rules_installed
+            .store(installed, Ordering::Release);
+    }
+
+    pub async fn lock_lan_firewall_sync_owned(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.lan_firewall_sync_lock).lock_owned().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_config_for_test(&self, cfg: MihomoConfig) {
+        *self.config.write().unwrap() = cfg;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_cached_lan_firewall_for_test(&self) {
+        let mut rt = self.published_custom_listeners_runtime.write().unwrap();
+        self.apply_cached_lan_firewall_status(None, &mut rt, None);
+    }
+
     pub fn set_custom_listeners_firewall_status_for_signature(
         &self,
         exe_path: Option<PathBuf>,
         tcp_ports: Vec<u16>,
         udp_ports: Vec<u16>,
         synced_ids: &HashSet<Uuid>,
+        mixed_lan_active: bool,
+        mixed_synced: bool,
         error: Option<String>,
     ) {
         let tcp_norm = normalize_lan_firewall_ports(tcp_ports);
@@ -12666,11 +12754,20 @@ impl MihomoManager {
                 tcp_ports: tcp_norm,
                 udp_ports: udp_norm,
                 synced_ids: synced_ids.clone(),
+                mixed_synced,
                 last_error: error.clone(),
             });
         } else {
             *self.synced_lan_firewall_state.write().unwrap() = None;
         }
+        self.published_mixed_firewall_synced
+            .store(mixed_synced, Ordering::Release);
+        *self.published_mixed_firewall_error.write().unwrap() =
+            if mixed_lan_active && !mixed_synced {
+                error.clone()
+            } else {
+                None
+            };
         self.set_custom_listeners_firewall_status(synced_ids, error);
     }
 
@@ -12678,33 +12775,37 @@ impl MihomoManager {
         &self,
         exe_path: &Path,
         runtime: &[CustomListenerRuntimeStatus],
+        mixed_lan_port: Option<u16>,
     ) -> Option<(PathBuf, Vec<u16>, Vec<u16>)> {
         let listening_ids: HashSet<Uuid> = runtime
             .iter()
             .filter(|st| st.listening)
             .map(|st| st.id)
             .collect();
-        if listening_ids.is_empty() {
-            return None;
-        }
-        let listeners = self.custom_listeners.read().unwrap();
         let mut tcp_ports = Vec::new();
         let mut udp_ports = Vec::new();
-        for l in listeners.iter() {
-            if !l.enabled
-                || l.listen_scope != InboundListenScope::Lan
-                || !listening_ids.contains(&l.id)
-            {
-                continue;
-            }
-            if l.port > 0 {
-                tcp_ports.push(l.port);
-                if matches!(
-                    l.protocol,
-                    InboundListenerProtocol::Mixed | InboundListenerProtocol::Socks5
-                ) && l.udp
+        if let Some(port) = mixed_lan_port.filter(|&p| p > 0) {
+            tcp_ports.push(port);
+            udp_ports.push(port);
+        }
+        if !listening_ids.is_empty() {
+            let listeners = self.custom_listeners.read().unwrap();
+            for l in listeners.iter() {
+                if !l.enabled
+                    || l.listen_scope != InboundListenScope::Lan
+                    || !listening_ids.contains(&l.id)
                 {
-                    udp_ports.push(l.port);
+                    continue;
+                }
+                if l.port > 0 {
+                    tcp_ports.push(l.port);
+                    if matches!(
+                        l.protocol,
+                        InboundListenerProtocol::Mixed | InboundListenerProtocol::Socks5
+                    ) && l.udp
+                    {
+                        udp_ports.push(l.port);
+                    }
                 }
             }
         }
@@ -12720,11 +12821,16 @@ impl MihomoManager {
         &self,
         exe_path: Option<&Path>,
         runtime: &mut [CustomListenerRuntimeStatus],
+        mixed_lan_port: Option<u16>,
     ) {
-        let current_sig = exe_path.and_then(|p| self.compute_active_lan_firewall_signature(p, runtime));
+        let current_sig = exe_path
+            .and_then(|p| self.compute_active_lan_firewall_signature(p, runtime, mixed_lan_port));
         let mut cached_guard = self.synced_lan_firewall_state.write().unwrap();
         let Some((sig_exe, sig_tcp, sig_udp)) = current_sig else {
             *cached_guard = None;
+            self.published_mixed_firewall_synced
+                .store(false, Ordering::Release);
+            *self.published_mixed_firewall_error.write().unwrap() = None;
             return;
         };
         if let Some(ref cached) = *cached_guard {
@@ -12738,10 +12844,17 @@ impl MihomoManager {
                         st.firewall_rule_synced = true;
                     }
                 }
+                let mixed_ok = mixed_lan_port.is_some() && cached.mixed_synced;
+                self.published_mixed_firewall_synced
+                    .store(mixed_ok, Ordering::Release);
+                *self.published_mixed_firewall_error.write().unwrap() = None;
                 return;
             }
         }
         *cached_guard = None;
+        self.published_mixed_firewall_synced
+            .store(false, Ordering::Release);
+        *self.published_mixed_firewall_error.write().unwrap() = None;
     }
 
     fn custom_listener_enabled_ports(&self) -> HashSet<u16> {
@@ -13428,6 +13541,10 @@ impl MihomoManager {
         *self.published_controller.write().unwrap() = None;
         *self.published_version.write().unwrap() = None;
         *self.published_ports.write().unwrap() = (None, None, None);
+        *self.published_mixed_listen_addr.write().unwrap() = None;
+        self.published_mixed_firewall_synced
+            .store(false, Ordering::Release);
+        *self.published_mixed_firewall_error.write().unwrap() = None;
         *self.published_telemetry.write().unwrap() = MihomoTelemetry::default();
         self.invalidate_socks_health_probe_cache();
         self.invalidate_cached_proxies_snapshot();
@@ -14702,11 +14819,23 @@ impl MihomoManager {
         self.wsl_target_stale
             .store(wsl_target_stale, Ordering::Release);
         let current_bin_path = self.published_binary_path.read().unwrap().clone();
+        let mixed_lan_port = mixed_effective.filter(|_| cfg.mixed_allow_lan);
         self.apply_cached_lan_firewall_status(
             current_bin_path.as_deref(),
             &mut custom_listeners_runtime,
+            mixed_lan_port,
         );
         *self.published_custom_listeners_runtime.write().unwrap() = custom_listeners_runtime;
+        *self.published_mixed_listen_addr.write().unwrap() = mixed_effective.map(|p| {
+            format!(
+                "{}:{p}",
+                if cfg.mixed_allow_lan {
+                    "0.0.0.0"
+                } else {
+                    "127.0.0.1"
+                }
+            )
+        });
         *self.published_ports.write().unwrap() =
             (Some(socks_port), Some(ctrl_port), mixed_effective);
         *self.last_dns_strategy.write().unwrap() = new_dns_strategy.clone();
@@ -15170,18 +15299,30 @@ impl MihomoManager {
         *self.published_wsl_route.write().unwrap() = wsl_runtime_route;
         self.wsl_target_stale
             .store(wsl_target_stale, Ordering::Release);
-        self.apply_cached_lan_firewall_status(
-            Some(binary_path.as_path()),
-            &mut custom_listeners_runtime,
-        );
-        *self.published_custom_listeners_runtime.write().unwrap() = custom_listeners_runtime;
-        *self.published_controller.write().unwrap() =
-            Some((controller_port, controller_secret.clone()));
         let mixed_effective = if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
             Some(cfg.mixed_port)
         } else {
             None
         };
+        let mixed_lan_port = mixed_effective.filter(|_| cfg.mixed_allow_lan);
+        self.apply_cached_lan_firewall_status(
+            Some(binary_path.as_path()),
+            &mut custom_listeners_runtime,
+            mixed_lan_port,
+        );
+        *self.published_custom_listeners_runtime.write().unwrap() = custom_listeners_runtime;
+        *self.published_controller.write().unwrap() =
+            Some((controller_port, controller_secret.clone()));
+        *self.published_mixed_listen_addr.write().unwrap() = mixed_effective.map(|p| {
+            format!(
+                "{}:{p}",
+                if cfg.mixed_allow_lan {
+                    "0.0.0.0"
+                } else {
+                    "127.0.0.1"
+                }
+            )
+        });
         *self.published_ports.write().unwrap() = (
             Some(internal_socks_port),
             Some(controller_port),
@@ -15920,14 +16061,35 @@ impl MihomoManager {
         relay_port: Option<u16>,
         preset_mode_commit: Option<Box<dyn FnOnce(MihomoMode) -> Result<()> + Send + '_>>,
     ) -> Result<(MihomoConfig, MihomoConfig)> {
+        self.save_user_config_patch_for_caller_with_preset_commit(
+            patch,
+            block_ipv6_on_proxy,
+            false,
+            relay_port,
+            preset_mode_commit,
+        )
+        .await
+    }
+
+    pub async fn save_user_config_patch_for_caller_with_preset_commit(
+        &self,
+        patch: UserMihomoConfigPatch,
+        block_ipv6_on_proxy: bool,
+        caller_elevated: bool,
+        relay_port: Option<u16>,
+        preset_mode_commit: Option<Box<dyn FnOnce(MihomoMode) -> Result<()> + Send + '_>>,
+    ) -> Result<(MihomoConfig, MihomoConfig)> {
         let _life = self.lifecycle_lock.lock().await;
         let existing_cfg = self.config.read().unwrap().clone();
         let target_cfg = apply_user_mihomo_patch(&existing_cfg, &patch);
+        if !caller_elevated {
+            validate_standard_user_mihomo_config_change(&existing_cfg, &target_cfg)?;
+        }
         self.save_config_locked_inner_with_bundled_source_and_preset(
             target_cfg,
             existing_cfg,
             block_ipv6_on_proxy,
-            false,
+            caller_elevated,
             true,
             relay_port,
             self.effective_builtin_mihomo_source_path().as_deref(),
@@ -21947,6 +22109,11 @@ impl MihomoManager {
             internal_dns_ready: internal_dns_port.is_some(),
             controller_port,
             mixed_port,
+            mixed_listen_addr: self.published_mixed_listen_addr.read().unwrap().clone(),
+            mixed_firewall_rule_synced: self
+                .published_mixed_firewall_synced
+                .load(Ordering::Acquire),
+            mixed_firewall_error: self.published_mixed_firewall_error.read().unwrap().clone(),
             last_error,
             stale_rule_bindings,
             direct_blocked_rules,
@@ -29650,10 +29817,12 @@ rules:
             vec![14567],
             vec![14567],
             &HashSet::from([id_lan]),
+            false,
+            false,
             None,
         );
         // Same signature (exe, tcp, udp) preserves synced = true.
-        mgr.apply_cached_lan_firewall_status(Some(&exe_a), &mut rt_lan);
+        mgr.apply_cached_lan_firewall_status(Some(&exe_a), &mut rt_lan, None);
         assert!(rt_lan[0].firewall_rule_synced);
         // Changed exe invalidates cached sync state.
         let mut rt_exe_changed = vec![CustomListenerRuntimeStatus {
@@ -29662,7 +29831,7 @@ rules:
             listen_addr: Some("0.0.0.0:14567".into()),
             ..CustomListenerRuntimeStatus::default()
         }];
-        mgr.apply_cached_lan_firewall_status(Some(&exe_b), &mut rt_exe_changed);
+        mgr.apply_cached_lan_firewall_status(Some(&exe_b), &mut rt_exe_changed, None);
         assert!(!rt_exe_changed[0].firewall_rule_synced);
         assert!(mgr.synced_lan_firewall_state.read().unwrap().is_none());
 
@@ -29672,6 +29841,8 @@ rules:
             vec![14567],
             vec![14567],
             &HashSet::from([id_lan]),
+            false,
+            false,
             None,
         );
         let mut changed_port = lan_item;
@@ -29683,7 +29854,7 @@ rules:
             listen_addr: Some("0.0.0.0:14568".into()),
             ..CustomListenerRuntimeStatus::default()
         }];
-        mgr.apply_cached_lan_firewall_status(Some(&exe_a), &mut rt_port_changed);
+        mgr.apply_cached_lan_firewall_status(Some(&exe_a), &mut rt_port_changed, None);
         assert!(!rt_port_changed[0].firewall_rule_synced);
 
         // clear_published_state clears synced_lan_firewall_state.
@@ -29692,6 +29863,8 @@ rules:
             vec![14568],
             vec![14568],
             &HashSet::from([id_lan]),
+            false,
+            false,
             None,
         );
         mgr.clear_published_state();
@@ -70553,5 +70726,208 @@ rules:
         .unwrap_err();
         assert!(is_controller_response_too_large(&err2));
         srv2.await.unwrap();
+    }
+
+    #[test]
+    fn runtime_yaml_mixed_allow_lan_scopes_only_antlane_mixed_listener() {
+        let mut cfg_local = MihomoConfig::default();
+        cfg_local.mixed_port_enabled = true;
+        cfg_local.mixed_port = 7897;
+        cfg_local.mixed_allow_lan = false;
+        let built_local = build_runtime_yaml_with_geo_assets(
+            Some("proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n"),
+            &cfg_local,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let doc_local: Value = serde_yaml::from_str(&built_local.yaml).unwrap();
+        assert_eq!(
+            doc_local.get("allow-lan").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            doc_local.get("bind-address").and_then(Value::as_str),
+            Some("127.0.0.1")
+        );
+        let mixed_local = doc_local
+            .get("listeners")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .find(|l| l.get("name").and_then(Value::as_str) == Some("antlane-mixed"))
+            .unwrap();
+        assert_eq!(
+            mixed_local.get("listen").and_then(Value::as_str),
+            Some("127.0.0.1")
+        );
+
+        let mut cfg_lan = cfg_local.clone();
+        cfg_lan.mixed_allow_lan = true;
+        let built_lan = build_runtime_yaml_with_geo_assets(
+            Some("proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n"),
+            &cfg_lan,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            None,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let doc_lan: Value = serde_yaml::from_str(&built_lan.yaml).unwrap();
+        assert_eq!(
+            doc_lan.get("allow-lan").and_then(Value::as_bool),
+            Some(false),
+            "root allow-lan must stay false even when mixed_allow_lan is enabled"
+        );
+        assert_eq!(
+            doc_lan.get("bind-address").and_then(Value::as_str),
+            Some("127.0.0.1")
+        );
+        let mixed_lan = doc_lan
+            .get("listeners")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .find(|l| l.get("name").and_then(Value::as_str) == Some("antlane-mixed"))
+            .unwrap();
+        assert_eq!(
+            mixed_lan.get("listen").and_then(Value::as_str),
+            Some("0.0.0.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn standard_user_mixed_allow_lan_permission_boundaries() {
+        // 1. Toggle mixed_allow_lan is always rejected.
+        let mut base = MihomoConfig {
+            mixed_port_enabled: true,
+            mixed_port: 7897,
+            mixed_allow_lan: false,
+            ..MihomoConfig::default()
+        };
+        let mut enable_lan = base.clone();
+        enable_lan.mixed_allow_lan = true;
+        assert!(validate_standard_user_mihomo_config_change(&base, &enable_lan).is_err());
+        assert!(validate_standard_user_mihomo_config_change(&enable_lan, &base).is_err());
+
+        // 2. When mixed_allow_lan is true:
+        base.mixed_allow_lan = true;
+        let mut change_port = base.clone();
+        change_port.mixed_port = 7899;
+        assert!(validate_standard_user_mihomo_config_change(&base, &change_port).is_err());
+
+        let mut disable_mixed = base.clone();
+        disable_mixed.mixed_port_enabled = false;
+        assert!(
+            validate_standard_user_mihomo_config_change(&base, &disable_mixed).is_ok(),
+            "standard user must be allowed to turn OFF a LAN-exposed mixed port"
+        );
+
+        let mut reenable_mixed = disable_mixed.clone();
+        reenable_mixed.mixed_port_enabled = true;
+        assert!(validate_standard_user_mihomo_config_change(&disable_mixed, &reenable_mixed).is_err());
+
+        let mut change_unrelated = base.clone();
+        change_unrelated.mode = MihomoMode::Global;
+        change_unrelated.unified_delay = false;
+        assert!(validate_standard_user_mihomo_config_change(&base, &change_unrelated).is_ok());
+
+        // 3. Enforce via save_user_config_patch_with_preset_commit too.
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mixed-lan-user-patch-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        mgr.save_config_for_engine_with_options_and_preset_commit(
+            base.clone(),
+            false,
+            true,
+            None,
+            None,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        // Port change rejected.
+        assert!(mgr
+            .save_user_config_patch(
+                UserMihomoConfigPatch {
+                    mixed_port: Some(7999),
+                    ..Default::default()
+                },
+                false,
+                None,
+            )
+            .await
+            .is_err());
+        // Turning OFF succeeds.
+        mgr.save_user_config_patch(
+            UserMihomoConfigPatch {
+                mixed_port_enabled: Some(false),
+                ..Default::default()
+            },
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!mgr.config().mixed_port_enabled);
+        // Re-enabling rejected.
+        assert!(mgr
+            .save_user_config_patch(
+                UserMihomoConfigPatch {
+                    mixed_port_enabled: Some(true),
+                    ..Default::default()
+                },
+                false,
+                None,
+            )
+            .await
+            .is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_lan_firewall_status_tracks_default_mixed_lan_port() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mixed-lan-fw-cache-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let exe = PathBuf::from(r"C:\Program Files\Antlane\mihomo.exe");
+        let mut rt = Vec::new();
+        mgr.set_custom_listeners_firewall_status_for_signature(
+            Some(exe.clone()),
+            vec![7897],
+            vec![7897],
+            &HashSet::new(),
+            true,
+            true,
+            None,
+        );
+        assert!(mgr.is_mixed_lan_firewall_synced());
+        mgr.apply_cached_lan_firewall_status(Some(&exe), &mut rt, Some(7897));
+        assert!(mgr.is_mixed_lan_firewall_synced());
+        // Changing mixed port invalidates cached sync state.
+        mgr.apply_cached_lan_firewall_status(Some(&exe), &mut rt, Some(7898));
+        assert!(!mgr.is_mixed_lan_firewall_synced());
+        assert!(mgr.synced_lan_firewall_state.read().unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

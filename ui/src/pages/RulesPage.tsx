@@ -309,6 +309,9 @@ export function RulesPage({
   // Main Mixed Port modal & copy state
   const [mixedModalOpen, setMixedModalOpen] = useState(false);
   const [mixedPortInput, setMixedPortInput] = useState("7897");
+  const [mixedAllowLanDraft, setMixedAllowLanDraft] = useState(false);
+  const [mixedCopyLanNote, setMixedCopyLanNote] = useState<string | null>(null);
+  const mixedCopyLanNoteTimerRef = useRef<number | null>(null);
   const [mixedModalError, setMixedModalError] = useState<string | null>(null);
   const [mixedUrlCopied, setMixedUrlCopied] = useState(false);
   const [mixedEnvCopied, setMixedEnvCopied] = useState(false);
@@ -671,29 +674,89 @@ export function RulesPage({
   // --- Main Mixed Port helpers ---
   const mainMixedEnabled = Boolean(status?.mihomo?.config.mixed_port_enabled);
   const mainMixedPort = status?.mihomo?.config.mixed_port ?? 7897;
-  const mainMixedRuntimePort = status?.mihomo?.mixed_port ?? mainMixedPort;
+  const mainMixedAllowLan = Boolean(status?.mihomo?.config.mixed_allow_lan);
   const mainMixedCoreRunning = Boolean(
     !serviceOffline && status?.mihomo && status.mihomo.running,
   );
+  const mainMixedRuntimeActivePort =
+    mainMixedCoreRunning && (status?.mihomo?.mixed_port ?? 0) > 0
+      ? (status?.mihomo?.mixed_port ?? null)
+      : null;
+  const mainMixedRuntimePort = mainMixedRuntimeActivePort ?? mainMixedPort;
+  const mainMixedRuntimeListening = mainMixedRuntimeActivePort !== null;
+  const mainMixedRuntimeAddr = mainMixedRuntimeListening
+    ? status?.mihomo?.mixed_listen_addr?.trim() ||
+      `${mainMixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mainMixedRuntimeActivePort}`
+    : null;
+  const mainMixedRuntimeIsLan = Boolean(
+    mainMixedRuntimeAddr?.startsWith("0.0.0.0:"),
+  );
+  const mainMixedExpectedAddr = mainMixedEnabled
+    ? `${mainMixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mainMixedPort}`
+    : null;
+  const mainMixedAddrLabel =
+    mainMixedRuntimeAddr ??
+    `${mainMixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mainMixedPort}`;
+  const mainMixedConfigSyncing = Boolean(
+    mainMixedRuntimeListening &&
+      (!mainMixedEnabled || mainMixedRuntimeAddr !== mainMixedExpectedAddr),
+  );
+  const mainMixedStaleLanExposure = Boolean(
+    mainMixedConfigSyncing &&
+      mainMixedRuntimeIsLan &&
+      (!mainMixedEnabled || !mainMixedAllowLan),
+  );
+  const mainMixedNotListening = Boolean(
+    mainMixedCoreRunning && mainMixedEnabled && !mainMixedRuntimeListening,
+  );
+  const mainMixedFirewallWarn = Boolean(
+    mainMixedCoreRunning &&
+      mainMixedEnabled &&
+      mainMixedAllowLan &&
+      !mainMixedConfigSyncing &&
+      !mainMixedNotListening &&
+      status?.mihomo?.mixed_firewall_rule_synced === false,
+  );
+  const mainMixedToggleLocked =
+    mainMixedAllowLan && !mainMixedEnabled && adminUnavailable;
+  const mainMixedPortLocked = mainMixedAllowLan && adminUnavailable;
   const mainMixedUrl = `http://127.0.0.1:${mainMixedRuntimePort}`;
   const mainMixedEnvSnippet = `export http_proxy=http://127.0.0.1:${mainMixedRuntimePort} https_proxy=http://127.0.0.1:${mainMixedRuntimePort} all_proxy=socks5h://127.0.0.1:${mainMixedRuntimePort}`;
 
-  const mainMixedStateLabel = !mainMixedEnabled
-    ? t("rules.mixedStateDisabled")
-    : mainMixedCoreRunning
-      ? t("rules.mixedStateEnabled")
-      : t("rules.mixedStateCoreStopped");
-  const mainMixedStateTone = !mainMixedEnabled
-    ? "neutral"
-    : mainMixedCoreRunning
-      ? "accent"
-      : "warn";
+  const mainMixedStateLabel = mainMixedConfigSyncing
+    ? t("rules.mixedStateDriftListening")
+    : mainMixedNotListening
+      ? t("rules.mixedStateNotListening")
+      : !mainMixedEnabled
+        ? t("rules.mixedStateDisabled")
+        : mainMixedCoreRunning
+          ? t("rules.mixedStateEnabled")
+          : t("rules.mixedStateCoreStopped");
+  const mainMixedStateTone = mainMixedStaleLanExposure
+    ? "danger"
+    : mainMixedConfigSyncing || mainMixedNotListening
+      ? "warn"
+      : !mainMixedEnabled
+        ? "neutral"
+        : mainMixedCoreRunning
+          ? "accent"
+          : "warn";
 
   const handleCopyMixedUrl = async () => {
     try {
       await navigator.clipboard.writeText(mainMixedUrl);
       setMixedUrlCopied(true);
       window.setTimeout(() => setMixedUrlCopied(false), 1600);
+      if (mainMixedAllowLan) {
+        setMixedCopyLanNote(t("rules.mixedCopyLanNote", { url: mainMixedUrl }));
+        if (mixedCopyLanNoteTimerRef.current !== null) {
+          window.clearTimeout(mixedCopyLanNoteTimerRef.current);
+        }
+        mixedCopyLanNoteTimerRef.current = window.setTimeout(() => {
+          setMixedCopyLanNote(null);
+          mixedCopyLanNoteTimerRef.current = null;
+        }, 4000);
+      }
     } catch {
       // Clipboard unavailable
     }
@@ -711,6 +774,7 @@ export function RulesPage({
 
   const handleOpenMixedModal = () => {
     setMixedPortInput(String(mainMixedPort));
+    setMixedAllowLanDraft(mainMixedAllowLan);
     setMixedModalError(null);
     setMixedModalOpen(true);
   };
@@ -721,8 +785,19 @@ export function RulesPage({
       setMixedModalError(t("rules.mixedPortErr"));
       return;
     }
+    const patch: Partial<MihomoConfig> = {};
+    if (parsed !== mainMixedPort) {
+      patch.mixed_port = parsed;
+    }
+    if (mixedAllowLanDraft !== mainMixedAllowLan) {
+      patch.mixed_allow_lan = mixedAllowLanDraft;
+    }
     setMixedModalError(null);
-    const ok = await onSaveMihomoPatch({ mixed_port: parsed });
+    if (Object.keys(patch).length === 0) {
+      setMixedModalOpen(false);
+      return;
+    }
+    const ok = await onSaveMihomoPatch(patch);
     if (ok) {
       setMixedModalOpen(false);
       setMixedSavedNotice(t("rules.mixedSaved"));
@@ -1220,6 +1295,9 @@ export function RulesPage({
       }
       if (mixedSavedNoticeTimerRef.current !== null) {
         window.clearTimeout(mixedSavedNoticeTimerRef.current);
+      }
+      if (mixedCopyLanNoteTimerRef.current !== null) {
+        window.clearTimeout(mixedCopyLanNoteTimerRef.current);
       }
       if (inboundSavedNoticeTimerRef.current !== null) {
         window.clearTimeout(inboundSavedNoticeTimerRef.current);
@@ -3178,22 +3256,56 @@ export function RulesPage({
               <SettingRow
                 icon={<GlobeIcon />}
                 iconTone={
-                  !mainMixedEnabled
-                    ? "neutral"
-                    : mainMixedCoreRunning
-                      ? "accent"
-                      : "warn"
+                  mainMixedStaleLanExposure
+                    ? "danger"
+                    : mainMixedConfigSyncing ||
+                        mainMixedNotListening ||
+                        mainMixedFirewallWarn ||
+                        (mainMixedEnabled && !mainMixedCoreRunning)
+                      ? "warn"
+                      : mainMixedEnabled
+                        ? "accent"
+                        : "neutral"
                 }
                 title={
                   <span className="rules-other-row-title">
                     <span>{t("rules.mixedTitle")}</span>
                     <Badge tone="neutral" mono>
-                      127.0.0.1:{mainMixedRuntimePort}
+                      {mainMixedAddrLabel}
                     </Badge>
+                    {(mainMixedAllowLan || mainMixedRuntimeIsLan) && (
+                      <Badge tone={mainMixedStaleLanExposure ? "danger" : "warn"}>
+                        {t("rules.inboundScopeLan")}
+                      </Badge>
+                    )}
                     <Badge tone={mainMixedStateTone}>{mainMixedStateLabel}</Badge>
                   </span>
                 }
-                description={t("rules.mixedDesc")}
+                description={
+                  <>
+                    <div>{t("rules.mixedDesc")}</div>
+                    {mainMixedConfigSyncing && mainMixedRuntimeAddr && (
+                      <div className="setting-hint-warn">
+                        {t(
+                          mainMixedStaleLanExposure
+                            ? "rules.mixedDriftLanWarn"
+                            : "rules.mixedDriftGenericWarn",
+                          { addr: mainMixedRuntimeAddr },
+                        )}
+                      </div>
+                    )}
+                    {mainMixedFirewallWarn && (
+                      <div className="setting-hint-warn">
+                        {t("rules.mixedWarnFirewall")}
+                      </div>
+                    )}
+                    {mainMixedFirewallWarn && status?.mihomo?.mixed_firewall_error && (
+                      <div className="setting-hint-muted">
+                        {status.mihomo.mixed_firewall_error}
+                      </div>
+                    )}
+                  </>
+                }
                 control={
                   <div className="inbound-row-controls">
                     <Button
@@ -3223,18 +3335,40 @@ export function RulesPage({
                     </Button>
                     <ToggleSwitch
                       checked={mainMixedEnabled}
-                      disabled={serviceOffline || !status || mihomoPending}
+                      disabled={
+                        serviceOffline ||
+                        !status ||
+                        mihomoPending ||
+                        mainMixedToggleLocked
+                      }
+                      title={
+                        mainMixedToggleLocked
+                          ? t("settings.mihomoMixedPortLanAdminTip")
+                          : undefined
+                      }
                       onChange={(next) => {
-                        void onSaveMihomoPatch({
-                          mixed_port_enabled: next,
-                          mixed_port: mainMixedPort,
-                        });
+                        if (!next) {
+                          void onSaveMihomoPatch({ mixed_port_enabled: false });
+                        } else if (mainMixedAllowLan) {
+                          void onSaveMihomoPatch({ mixed_port_enabled: true });
+                        } else {
+                          void onSaveMihomoPatch({
+                            mixed_port_enabled: true,
+                            mixed_port: mainMixedPort,
+                          });
+                        }
                       }}
                       ariaLabel={t("rules.mixedTitle")}
                     />
                   </div>
                 }
               />
+              {mixedCopyLanNote && (
+                <div className="inline-hint wsl-saved-notice">
+                  <InfoIcon width={14} height={14} />
+                  <span>{mixedCopyLanNote}</span>
+                </div>
+              )}
               {mixedSavedNotice && (
                 <div className="inline-hint wsl-saved-notice">
                   <CheckCircleIcon width={14} height={14} />
@@ -3858,7 +3992,14 @@ export function RulesPage({
                 type="text"
                 inputMode="numeric"
                 value={mixedPortInput}
-                disabled={serviceOffline || !status || mihomoPending}
+                disabled={
+                  serviceOffline || !status || mihomoPending || mainMixedPortLocked
+                }
+                title={
+                  mainMixedPortLocked
+                    ? t("settings.mihomoMixedPortLanAdminTip")
+                    : undefined
+                }
                 onChange={(e) => {
                   setMixedPortInput(e.target.value);
                   setMixedModalError(null);
@@ -3873,7 +4014,44 @@ export function RulesPage({
               />
             }
           />
+          <SettingRow
+            icon={<GlobeIcon />}
+            iconTone={mixedAllowLanDraft ? "warn" : "neutral"}
+            title={t("rules.mixedAllowLanTitle")}
+            description={
+              <>
+                <div>{t("rules.mixedAllowLanDesc")}</div>
+                {adminUnavailable && (
+                  <div className="setting-hint-muted">
+                    {t("rules.mixedAllowLanAdminHint")}
+                  </div>
+                )}
+              </>
+            }
+            control={
+              <ToggleSwitch
+                size="sm"
+                checked={mixedAllowLanDraft}
+                disabled={adminUnavailable || mihomoPending}
+                onChange={(next) => {
+                  setMixedAllowLanDraft(next);
+                  setMixedModalError(null);
+                }}
+                ariaLabel={t("rules.mixedAllowLanTitle")}
+              />
+            }
+          />
         </div>
+
+        {mixedAllowLanDraft && (
+          <Banner
+            tone="warn"
+            compact
+            icon={<AlertIcon />}
+            title={t("rules.mixedLanNoAuthWarnTitle")}
+            description={t("rules.mixedLanNoAuthWarnDesc")}
+          />
+        )}
 
         <div className="field">
           <label>{t("rules.mixedEnvLabel")}</label>

@@ -618,8 +618,9 @@ impl RequestHandler for AntlaneEngine {
                     expected_revision,
                 } => {
                     match self
-                        .save_user_mihomo_config_expected(
+                        .save_user_mihomo_config_for_caller_expected(
                             patch,
+                            client_elevated,
                             expected_preset_id,
                             expected_revision,
                         )
@@ -3296,6 +3297,140 @@ rules:
             status.config.custom_listeners[0].password.as_deref(),
             Some(antlane_common::PASSWORD_MASK)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_user_mihomo_config_lan_mixed_enforces_privilege_and_preserves_concurrent_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-ipc-mixed-lan-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let automation = Arc::new(AutomationCoordinator::new(Arc::clone(&engine)));
+        let user_handler = ServiceUserIpcHandler {
+            engine: Arc::clone(&engine),
+            automation: Arc::clone(&automation),
+        };
+        let admin_handler = ServiceIpcHandler {
+            engine: Arc::clone(&engine),
+            shutdown_tx,
+            require_elevation: true,
+            automation,
+        };
+        let pid = std::process::id();
+
+        let initial_cfg = antlane_common::MihomoConfig {
+            mixed_port_enabled: false,
+            mixed_port: 7897,
+            mixed_allow_lan: true,
+            mode: antlane_common::MihomoMode::Global,
+            custom_rules: vec!["DOMAIN,example.com,DIRECT".into()],
+            ..Default::default()
+        };
+        engine
+            .save_mihomo_config(initial_cfg, true)
+            .await
+            .unwrap();
+
+        // Standard user pipe MUST reject re-enabling LAN Mixed even if claiming elevated.
+        match user_handler
+            .handle(
+                IpcRequest::SaveUserMihomoConfig {
+                    patch: antlane_common::UserMihomoConfigPatch {
+                        mixed_port_enabled: Some(true),
+                        ..Default::default()
+                    },
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => {
+                assert!(message.contains("管理员权限"), "got: {message}");
+            }
+            other => panic!("expected rejection on user pipe, got {other:?}"),
+        }
+
+        // Standard user pipe MUST reject changing mixed_port while LAN is enabled.
+        match user_handler
+            .handle(
+                IpcRequest::SaveUserMihomoConfig {
+                    patch: antlane_common::UserMihomoConfigPatch {
+                        mixed_port: Some(7999),
+                        ..Default::default()
+                    },
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
+                pid,
+                false,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => {
+                assert!(message.contains("管理员权限"), "got: {message}");
+            }
+            other => panic!("expected port change rejection on user pipe, got {other:?}"),
+        }
+
+        // Admin pipe re-enables LAN Mixed with partial patch and preserves mode / custom_rules / mixed_allow_lan.
+        match admin_handler
+            .handle(
+                IpcRequest::SaveUserMihomoConfig {
+                    patch: antlane_common::UserMihomoConfigPatch {
+                        mixed_port_enabled: Some(true),
+                        ..Default::default()
+                    },
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::Ok => {}
+            other => panic!("expected Ok from admin handler, got {other:?}"),
+        }
+        let after_enable = engine.get_status().await.mihomo.config;
+        assert!(after_enable.mixed_port_enabled);
+        assert!(after_enable.mixed_allow_lan);
+        assert_eq!(after_enable.mixed_port, 7897);
+        assert_eq!(after_enable.mode, antlane_common::MihomoMode::Global);
+        assert_eq!(
+            after_enable.custom_rules,
+            vec!["DOMAIN,example.com,DIRECT".to_string()]
+        );
+
+        // Standard user pipe CAN turn OFF LAN Mixed via partial patch.
+        match user_handler
+            .handle(
+                IpcRequest::SaveUserMihomoConfig {
+                    patch: antlane_common::UserMihomoConfigPatch {
+                        mixed_port_enabled: Some(false),
+                        ..Default::default()
+                    },
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
+                pid,
+                false,
+            )
+            .await
+        {
+            IpcResponse::Ok => {}
+            other => panic!("expected Ok when standard user disables LAN mixed, got {other:?}"),
+        }
+        assert!(!engine.get_status().await.mihomo.config.mixed_port_enabled);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

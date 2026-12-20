@@ -1713,59 +1713,224 @@ export function SettingsPage({
             </>
           }
         />
-        <SettingRow
-          icon={<GlobeIcon />}
-          iconTone={status?.mihomo?.config.mixed_port_enabled ? "accent" : "neutral"}
-          title={t("settings.mihomoMixedTitle")}
-          description={t("settings.mihomoMixedDesc")}
-          control={
-            <div className="mihomo-mixed-controls">
-              <input
-                type="number"
-                min={1}
-                max={65535}
-                className="input is-sm mono mihomo-port-input"
-                disabled={userUnavailable || mihomoPending}
-                value={mihomoMixedPortInput}
-                onChange={(e) => {
-                  mihomoPortDirtyRef.current = true;
-                  setMihomoMixedPortInput(e.target.value);
-                }}
+        {(() => {
+          const mixedEnabled = Boolean(status?.mihomo?.config.mixed_port_enabled);
+          const mixedAllowLan = Boolean(status?.mihomo?.config.mixed_allow_lan);
+          const mixedPort = status?.mihomo?.config.mixed_port ?? 7897;
+          const mixedCoreRunning = Boolean(!userUnavailable && status?.mihomo?.running);
+          const mixedRuntimeActivePort =
+            mixedCoreRunning && (status?.mihomo?.mixed_port ?? 0) > 0
+              ? (status?.mihomo?.mixed_port ?? null)
+              : null;
+          const mixedRuntimeListening = mixedRuntimeActivePort !== null;
+          const mixedRuntimeAddr = mixedRuntimeListening
+            ? status?.mihomo?.mixed_listen_addr?.trim() ||
+              `${mixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mixedRuntimeActivePort}`
+            : null;
+          const mixedRuntimeIsLan = Boolean(
+            mixedRuntimeAddr?.startsWith("0.0.0.0:"),
+          );
+          const expectedMixedAddr = mixedEnabled
+            ? `${mixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mixedPort}`
+            : null;
+          const mixedSyncing = Boolean(
+            mixedRuntimeListening &&
+              (!mixedEnabled || mixedRuntimeAddr !== expectedMixedAddr),
+          );
+          const mixedStaleLanExposure = Boolean(
+            mixedSyncing &&
+              mixedRuntimeIsLan &&
+              (!mixedEnabled || !mixedAllowLan),
+          );
+          const mixedFwWarn = Boolean(
+            mixedCoreRunning &&
+              mixedEnabled &&
+              mixedAllowLan &&
+              !mixedSyncing &&
+              mixedRuntimeListening &&
+              status?.mihomo?.mixed_firewall_rule_synced === false,
+          );
+          const mixedPortLocked = mixedAllowLan && controlUnavailable;
+          const mixedToggleLocked = mixedAllowLan && !mixedEnabled && controlUnavailable;
+          return (
+            <>
+              <SettingRow
+                icon={<GlobeIcon />}
+                iconTone={
+                  mixedStaleLanExposure
+                    ? "danger"
+                    : mixedSyncing
+                      ? "warn"
+                      : mixedEnabled
+                        ? "accent"
+                        : "neutral"
+                }
+                title={
+                  <span className="rules-other-row-title">
+                    <span>{t("settings.mihomoMixedTitle")}</span>
+                    {(mixedAllowLan || mixedRuntimeIsLan) && (
+                      <Badge tone={mixedStaleLanExposure ? "danger" : "warn"}>
+                        {t("settings.mihomoMixedLanBadge")}
+                      </Badge>
+                    )}
+                  </span>
+                }
+                description={
+                  <>
+                    <div>{t("settings.mihomoMixedDesc")}</div>
+                    {mixedSyncing && mixedRuntimeAddr && (
+                      <div className="setting-hint-warn">
+                        {t(
+                          mixedStaleLanExposure
+                            ? "rules.mixedDriftLanWarn"
+                            : "rules.mixedDriftGenericWarn",
+                          { addr: mixedRuntimeAddr },
+                        )}
+                      </div>
+                    )}
+                  </>
+                }
+                control={
+                  <div className="mihomo-mixed-controls">
+                    <input
+                      type="number"
+                      min={1}
+                      max={65535}
+                      className="input is-sm mono mihomo-port-input"
+                      disabled={userUnavailable || mihomoPending || mixedPortLocked}
+                      title={
+                        mixedPortLocked
+                          ? t("settings.mihomoMixedPortLanAdminTip")
+                          : undefined
+                      }
+                      value={mihomoMixedPortInput}
+                      onChange={(e) => {
+                        mihomoPortDirtyRef.current = true;
+                        setMihomoMixedPortInput(e.target.value);
+                      }}
+                    />
+                    <Button
+                      size="sm"
+                      disabled={userUnavailable || mihomoPending || mixedPortLocked}
+                      title={
+                        mixedPortLocked
+                          ? t("settings.mihomoMixedPortLanAdminTip")
+                          : undefined
+                      }
+                      onClick={() => void handleApplyMihomoMixedPort()}
+                    >
+                      <span>{t("settings.mihomoMixedSaveBtn")}</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={onGoInbounds}
+                    >
+                      <span>{t("settings.mihomoManageInboundsBtn")}</span>
+                    </Button>
+                    <ToggleSwitch
+                      checked={mixedEnabled}
+                      disabled={
+                        userUnavailable || !status || mihomoPending || mixedToggleLocked
+                      }
+                      title={
+                        mixedToggleLocked
+                          ? t("settings.mihomoMixedPortLanAdminTip")
+                          : undefined
+                      }
+                      onChange={(next) => {
+                        if (!next) {
+                          mihomoPortDirtyRef.current = false;
+                          void onSaveMihomoPatch({ mixed_port_enabled: false });
+                          return;
+                        }
+                        if (mixedAllowLan) {
+                          void onSaveMihomoPatch({ mixed_port_enabled: true });
+                          return;
+                        }
+                        const parsed = Number(mihomoMixedPortInput.trim());
+                        const port =
+                          Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535
+                            ? parsed
+                            : 7897;
+                        mihomoPortDirtyRef.current = false;
+                        void onSaveMihomoPatch({
+                          mixed_port_enabled: true,
+                          mixed_port: port,
+                        });
+                      }}
+                      ariaLabel={t("settings.mihomoMixedAria")}
+                    />
+                  </div>
+                }
               />
-              <Button
-                size="sm"
-                disabled={userUnavailable || mihomoPending}
-                onClick={() => void handleApplyMihomoMixedPort()}
-              >
-                <span>{t("settings.mihomoMixedSaveBtn")}</span>
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={onGoInbounds}
-              >
-                <span>{t("settings.mihomoManageInboundsBtn")}</span>
-              </Button>
-              <ToggleSwitch
-                checked={Boolean(status?.mihomo?.config.mixed_port_enabled)}
-                disabled={userUnavailable || !status || mihomoPending}
-                onChange={(next) => {
-                  const parsed = Number(mihomoMixedPortInput.trim());
-                  const port =
-                    Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535
-                      ? parsed
-                      : 7897;
-                  mihomoPortDirtyRef.current = false;
-                  void onSaveMihomoPatch({
-                    mixed_port_enabled: next,
-                    mixed_port: port,
-                  });
-                }}
-                ariaLabel={t("settings.mihomoMixedAria")}
+              <SettingRow
+                icon={<ServerIcon />}
+                iconTone={
+                  mixedStaleLanExposure
+                    ? "danger"
+                    : mixedAllowLan
+                      ? "warn"
+                      : "neutral"
+                }
+                title={
+                  <span className="rules-other-row-title">
+                    <span>{t("settings.mihomoMixedAllowLanTitle")}</span>
+                    {mixedStaleLanExposure && mixedRuntimeAddr ? (
+                      <Badge tone="danger" mono>
+                        {mixedRuntimeAddr}
+                      </Badge>
+                    ) : mixedAllowLan ? (
+                      <Badge tone="neutral" mono>
+                        0.0.0.0:{mixedPort}
+                      </Badge>
+                    ) : null}
+                  </span>
+                }
+                description={
+                  <>
+                    <div>{t("settings.mihomoMixedAllowLanDesc")}</div>
+                    {mixedSyncing && mixedRuntimeAddr && (
+                      <div className="setting-hint-warn">
+                        {t(
+                          mixedStaleLanExposure
+                            ? "rules.mixedDriftLanWarn"
+                            : "rules.mixedDriftGenericWarn",
+                          { addr: mixedRuntimeAddr },
+                        )}
+                      </div>
+                    )}
+                    {mixedFwWarn && (
+                      <div className="setting-hint-warn">
+                        {t("settings.mihomoMixedFwWarn")}
+                      </div>
+                    )}
+                    {mixedFwWarn && status?.mihomo?.mixed_firewall_error && (
+                      <div className="setting-hint-muted">
+                        {status.mihomo.mixed_firewall_error}
+                      </div>
+                    )}
+                  </>
+                }
+                control={
+                  <ToggleSwitch
+                    checked={mixedAllowLan}
+                    disabled={controlUnavailable || !status || mihomoPending}
+                    title={
+                      controlUnavailable
+                        ? t("settings.mihomoMixedAllowLanAdminTip")
+                        : undefined
+                    }
+                    onChange={(next) =>
+                      void onSaveMihomoPatch({ mixed_allow_lan: next })
+                    }
+                    ariaLabel={t("settings.mihomoMixedAllowLanAria")}
+                  />
+                }
               />
-            </div>
-          }
-        />
+            </>
+          );
+        })()}
         <SettingRow
           icon={<ZapIcon />}
           iconTone={

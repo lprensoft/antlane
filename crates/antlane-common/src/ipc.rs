@@ -471,6 +471,12 @@ pub struct MihomoStatus {
     pub internal_dns_ready: bool,
     pub controller_port: Option<u16>,
     pub mixed_port: Option<u16>,
+    #[serde(default)]
+    pub mixed_listen_addr: Option<String>,
+    #[serde(default)]
+    pub mixed_firewall_rule_synced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixed_firewall_error: Option<String>,
     pub last_error: Option<String>,
     #[serde(default)]
     pub stale_rule_bindings: Vec<Uuid>,
@@ -653,7 +659,7 @@ pub struct EngineStatus {
 }
 
 /// Standard-user partial patch for built-in Mihomo runtime preferences.
-/// Admin-protected fields (`enabled`, `custom_binary_path`, `dns`, `log_level`) are omitted by construction.
+/// Admin-protected fields (`enabled`, `custom_binary_path`, `mixed_allow_lan`, `dns`, `log_level`) are omitted by construction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct UserMihomoConfigPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -732,6 +738,14 @@ pub struct UserMihomoStatus {
     pub mode: MihomoMode,
     pub mixed_port_enabled: bool,
     pub configured_mixed_port: u16,
+    #[serde(default)]
+    pub mixed_allow_lan: bool,
+    #[serde(default)]
+    pub mixed_listen_addr: Option<String>,
+    #[serde(default)]
+    pub mixed_firewall_rule_synced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixed_firewall_error: Option<String>,
     pub mixed_default_policy: MixedDefaultPolicy,
     pub delay_test_url: String,
     pub delay_test_timeout_ms: u32,
@@ -1026,6 +1040,9 @@ impl EngineStatus {
                 internal_dns_ready: mihomo.internal_dns_ready,
                 controller_port: None,
                 mixed_port: mihomo.mixed_port,
+                mixed_listen_addr: mihomo.mixed_listen_addr,
+                mixed_firewall_rule_synced: mihomo.mixed_firewall_rule_synced,
+                mixed_firewall_error: mihomo.mixed_firewall_error,
                 last_error: mihomo.last_error,
                 stale_rule_bindings: Vec::new(),
                 direct_blocked_rules: Vec::new(),
@@ -1045,6 +1062,7 @@ impl EngineStatus {
                     log_level: mihomo.log_level,
                     mixed_port_enabled: mihomo.mixed_port_enabled,
                     mixed_port: mihomo.configured_mixed_port,
+                    mixed_allow_lan: mihomo.mixed_allow_lan,
                     mixed_default_policy: mihomo.mixed_default_policy,
                     active_profile_id: mihomo.active_profile_id,
                     active_profile_name: mihomo.active_profile_name,
@@ -1105,6 +1123,8 @@ pub struct MinimalEngineStatus {
     pub mihomo_mode: MihomoMode,
     pub mixed_port_enabled: bool,
     pub mixed_port: Option<u16>,
+    #[serde(default)]
+    pub mixed_allow_lan: bool,
     pub started_at_ms: u64,
     #[serde(default = "default_preset_id")]
     pub active_preset_id: Uuid,
@@ -1132,6 +1152,7 @@ impl Default for MinimalEngineStatus {
             mihomo_mode: MihomoMode::default(),
             mixed_port_enabled: false,
             mixed_port: None,
+            mixed_allow_lan: false,
             started_at_ms: 0,
             active_preset_id: default_preset_id(),
             active_preset_name: default_preset_name(),
@@ -2329,6 +2350,10 @@ mod tests {
         let parsed_user: UserMihomoStatus = serde_json::from_str(legacy_user_json).unwrap();
         assert_eq!(parsed_user.bundled_binary_exists, None);
         assert!(!parsed_user.core_recovery_pending);
+        assert!(!parsed_user.mixed_allow_lan);
+        assert_eq!(parsed_user.mixed_listen_addr, None);
+        assert!(!parsed_user.mixed_firewall_rule_synced);
+        assert_eq!(parsed_user.mixed_firewall_error, None);
 
         let full_status = EngineStatus::from_user_status(UserEngineStatus {
             mihomo: parsed_user,
@@ -2337,6 +2362,10 @@ mod tests {
         assert!(full_status.mihomo.binary_exists);
         assert_eq!(full_status.mihomo.bundled_binary_exists, None);
         assert!(!full_status.mihomo.core_recovery_pending);
+        assert!(!full_status.mihomo.config.mixed_allow_lan);
+        assert_eq!(full_status.mihomo.mixed_listen_addr, None);
+        assert!(!full_status.mihomo.mixed_firewall_rule_synced);
+        assert_eq!(full_status.mihomo.mixed_firewall_error, None);
 
         for expected in [Some(true), Some(false)] {
             let mapped = EngineStatus::from_user_status(UserEngineStatus {
@@ -2373,6 +2402,10 @@ mod tests {
         assert!(parsed_admin.binary_exists);
         assert_eq!(parsed_admin.bundled_binary_exists, None);
         assert!(!parsed_admin.core_recovery_pending);
+        assert!(!parsed_admin.config.mixed_allow_lan);
+        assert_eq!(parsed_admin.mixed_listen_addr, None);
+        assert!(!parsed_admin.mixed_firewall_rule_synced);
+        assert_eq!(parsed_admin.mixed_firewall_error, None);
     }
 
     #[test]

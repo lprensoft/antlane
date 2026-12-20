@@ -208,12 +208,21 @@ impl AppLocale {
         }
     }
 
-    fn mixed_port_label(self, port: u16) -> String {
-        match self {
-            Self::ZhCn => format!("Mixed 端口 ({port})"),
-            Self::ZhTw => format!("Mixed 連接埠 ({port})"),
-            Self::En => format!("Mixed Port ({port})"),
-            Self::Ru => format!("Порт Mixed ({port})"),
+    fn mixed_port_label(self, port: u16, allow_lan: bool) -> String {
+        if allow_lan {
+            match self {
+                Self::ZhCn => format!("Mixed 端口 ({port} · LAN)"),
+                Self::ZhTw => format!("Mixed 連接埠 ({port} · LAN)"),
+                Self::En => format!("Mixed Port ({port} · LAN)"),
+                Self::Ru => format!("Порт Mixed ({port} · LAN)"),
+            }
+        } else {
+            match self {
+                Self::ZhCn => format!("Mixed 端口 ({port})"),
+                Self::ZhTw => format!("Mixed 連接埠 ({port})"),
+                Self::En => format!("Mixed Port ({port})"),
+                Self::Ru => format!("Порт Mixed ({port})"),
+            }
         }
     }
 
@@ -370,6 +379,7 @@ pub struct TrayRuntimeState {
     pub mihomo_mode: MihomoMode,
     pub mixed_port_enabled: bool,
     pub mixed_port: u16,
+    pub mixed_allow_lan: bool,
     pub active_profile_name: Option<String>,
     pub active_node_name: Option<String>,
     pub custom_proxy_names: HashMap<String, String>,
@@ -392,6 +402,7 @@ impl Default for TrayRuntimeState {
             mihomo_mode: MihomoMode::Rule,
             mixed_port_enabled: false,
             mixed_port: 7897,
+            mixed_allow_lan: false,
             active_profile_name: None,
             active_node_name: None,
             custom_proxy_names: HashMap::new(),
@@ -482,6 +493,7 @@ impl TrayRuntimeState {
         self.mihomo_running = next_running;
         self.mihomo_mode = next_mode;
         self.mixed_port_enabled = status.mihomo.config.mixed_port_enabled;
+        self.mixed_allow_lan = status.mihomo.config.mixed_allow_lan;
         self.mixed_port = if effective_mixed_port > 0 {
             effective_mixed_port
         } else {
@@ -574,6 +586,7 @@ impl TrayRuntimeState {
         self.mihomo_running = status.mihomo_running;
         self.mihomo_mode = status.mihomo_mode;
         self.mixed_port_enabled = status.mixed_port_enabled;
+        self.mixed_allow_lan = status.mixed_allow_lan;
         self.mixed_port = if effective_mixed_port > 0 {
             effective_mixed_port
         } else {
@@ -608,6 +621,7 @@ impl TrayRuntimeState {
         self.mihomo_running = status.mihomo_running;
         self.mihomo_mode = status.mihomo_mode;
         self.mixed_port_enabled = status.mixed_port_enabled;
+        self.mixed_allow_lan = status.mixed_allow_lan;
         if effective_mixed_port > 0 {
             self.mixed_port = effective_mixed_port;
         }
@@ -683,6 +697,7 @@ impl TrayRuntimeState {
         self.service_started_at_ms = None;
         self.presets.clear();
         self.custom_listeners.clear();
+        self.mixed_allow_lan = false;
     }
 }
 
@@ -1312,6 +1327,11 @@ fn format_custom_inbound_copy_url(protocol: InboundListenerProtocol, port: u16) 
     }
 }
 
+fn is_toggle_mixed_enabled(state: &TrayRuntimeState) -> bool {
+    state.mihomo_enabled
+        && (state.is_elevated || !state.mixed_allow_lan || state.mixed_port_enabled)
+}
+
 fn is_custom_inbound_copy_enabled(
     state: &TrayRuntimeState,
     item: &MinimalCustomListenerItem,
@@ -1500,11 +1520,12 @@ fn build_tray_menu(
         &preset_refs,
     )?;
 
+    let toggle_mixed_enabled = is_toggle_mixed_enabled(state);
     let toggle_mixed_item = CheckMenuItem::with_id(
         app,
         "toggle_mixed",
-        locale.mixed_port_label(port),
-        state.mihomo_enabled,
+        locale.mixed_port_label(port, state.mixed_allow_lan),
+        toggle_mixed_enabled,
         state.mixed_port_enabled,
         None::<&str>,
     )?;
@@ -2246,13 +2267,12 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                         mixed_port_enabled: Some(next_enabled),
                         ..Default::default()
                     };
-                    match ipc_client::request(IpcRequest::SaveUserMihomoConfig {
+                    let req = IpcRequest::SaveUserMihomoConfig {
                         patch,
                         expected_preset_id: None,
                         expected_revision: None,
-                    })
-                    .await
-                    {
+                    };
+                    match ipc_client::request(req).await {
                         Ok(IpcResponse::Ok) => {
                             app_log::info(&format!(
                                 "Mixed port {} from tray menu",
@@ -2674,6 +2694,7 @@ mod tests {
             mihomo_mode: MihomoMode::Rule,
             mixed_port_enabled: true,
             mixed_port: 7897,
+            mixed_allow_lan: false,
             active_profile_name: Some("Airport".into()),
             active_node_name: Some("HK-01".into()),
             custom_proxy_names: HashMap::new(),
@@ -3986,6 +4007,44 @@ mod tests {
             &state,
             &state.custom_listeners[0]
         ));
+    }
+
+    #[test]
+    fn mixed_port_lan_label_and_toggle_permission_matrix() {
+        assert_eq!(AppLocale::ZhCn.mixed_port_label(7897, false), "Mixed 端口 (7897)");
+        assert_eq!(
+            AppLocale::ZhCn.mixed_port_label(7897, true),
+            "Mixed 端口 (7897 · LAN)"
+        );
+        assert_eq!(
+            AppLocale::En.mixed_port_label(7897, true),
+            "Mixed Port (7897 · LAN)"
+        );
+        assert_eq!(
+            AppLocale::ZhTw.mixed_port_label(7897, true),
+            "Mixed 連接埠 (7897 · LAN)"
+        );
+        assert_eq!(
+            AppLocale::Ru.mixed_port_label(7897, true),
+            "Порт Mixed (7897 · LAN)"
+        );
+
+        let mut state = TrayRuntimeState::default();
+        state.mihomo_enabled = true;
+        state.mixed_allow_lan = true;
+        state.is_elevated = false;
+
+        // Standard user CAN turn OFF when enabled.
+        state.mixed_port_enabled = true;
+        assert!(is_toggle_mixed_enabled(&state));
+
+        // Standard user CANNOT turn ON when disabled and LAN is enabled.
+        state.mixed_port_enabled = false;
+        assert!(!is_toggle_mixed_enabled(&state));
+
+        // Admin CAN turn ON when disabled and LAN is enabled.
+        state.is_elevated = true;
+        assert!(is_toggle_mixed_enabled(&state));
     }
 
     #[test]
