@@ -254,11 +254,7 @@ impl AppLocale {
         }
     }
 
-    fn inbound_item_label(
-        self,
-        item: &MinimalCustomListenerItem,
-        mihomo_running: bool,
-    ) -> String {
+    fn inbound_item_label(self, item: &MinimalCustomListenerItem, mihomo_running: bool) -> String {
         let proto = match item.protocol {
             InboundListenerProtocol::Mixed => "Mixed",
             InboundListenerProtocol::Socks5 => "SOCKS5",
@@ -305,11 +301,7 @@ impl AppLocale {
         }
     }
 
-    fn current_route_label(
-        self,
-        profile_name: Option<&str>,
-        node_name: Option<&str>,
-    ) -> String {
+    fn current_route_label(self, profile_name: Option<&str>, node_name: Option<&str>) -> String {
         if let Some(profile) = profile_name.filter(|s| !s.trim().is_empty()) {
             let p = truncate_chars(profile.trim(), 18);
             let summary = if let Some(node) = node_name.filter(|s| !s.trim().is_empty()) {
@@ -1166,15 +1158,19 @@ pub fn create_main_window_now(app: &AppHandle) -> Result<(), String> {
             }
             return Ok(());
         }
-        let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-            .title(locale.window_title())
-            .inner_size(f64::from(DEFAULT_WINDOW_WIDTH), f64::from(DEFAULT_WINDOW_HEIGHT))
-            .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
-            .center()
-            .visible(false)
-            .decorations(false)
-            .shadow(true)
-            .theme(ui_prefs::resolve_tauri_theme(&theme_mode));
+        let mut builder =
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title(locale.window_title())
+                .inner_size(
+                    f64::from(DEFAULT_WINDOW_WIDTH),
+                    f64::from(DEFAULT_WINDOW_HEIGHT),
+                )
+                .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
+                .center()
+                .visible(false)
+                .decorations(false)
+                .shadow(true)
+                .theme(ui_prefs::resolve_tauri_theme(&theme_mode));
         if use_mica {
             builder = builder
                 .transparent(true)
@@ -1323,8 +1319,8 @@ pub fn set_window_theme_mode(app: &AppHandle, mode: &str) {
 
 pub fn set_lightweight_mode(app: &AppHandle, enabled: bool) -> Result<bool, String> {
     let lifecycle = app.state::<AppLifecycleState>();
-    let next =
-        lifecycle.set_lightweight_mode_with_saver(enabled, |prefs| ui_prefs::try_save_prefs(app, prefs))?;
+    let next = lifecycle
+        .set_lightweight_mode_with_saver(enabled, |prefs| ui_prefs::try_save_prefs(app, prefs))?;
     app_log::info(&format!(
         "Lightweight mode {}",
         if next { "enabled" } else { "disabled" }
@@ -1831,10 +1827,7 @@ fn rebuild_tray_menu_and_tooltip(app: &AppHandle) {
     }
 }
 
-fn apply_runtime_update(
-    app: &AppHandle,
-    updater: impl FnOnce(AppLocale, &mut TrayRuntimeState),
-) {
+fn apply_runtime_update(app: &AppHandle, updater: impl FnOnce(AppLocale, &mut TrayRuntimeState)) {
     let lifecycle = app.state::<AppLifecycleState>();
     let locale = lifecycle.locale();
     let (changed, next) = {
@@ -1868,12 +1861,7 @@ fn resolve_friendly_tray_node_name(
     raw_name: Option<String>,
     custom_proxy_names: &HashMap<String, String>,
 ) -> Option<String> {
-    raw_name.map(|name| {
-        custom_proxy_names
-            .get(&name)
-            .cloned()
-            .unwrap_or(name)
-    })
+    raw_name.map(|name| custom_proxy_names.get(&name).cloned().unwrap_or(name))
 }
 
 pub fn sync_from_proxies_snapshot(app: &AppHandle, snap: &MihomoProxiesSnapshot) {
@@ -2147,9 +2135,7 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 };
                 std::thread::spawn(move || {
                     if let Err(err) = service_bootstrap::relaunch_gui_as_standard_user(
-                        &handle,
-                        locale,
-                        view_state,
+                        &handle, locale, view_state,
                     ) {
                         app_log::warn(&format!("Tray return to standard user failed: {err}"));
                     }
@@ -2164,7 +2150,8 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                         Err(e) => return Err(e.to_string()),
                     };
                     let next = !status.engine_enabled;
-                    match ipc_client::request(IpcRequest::SetEngineEnabled { enabled: next }).await {
+                    match ipc_client::request(IpcRequest::SetEngineEnabled { enabled: next }).await
+                    {
                         Ok(IpcResponse::Ok) => {
                             app_log::info(&format!(
                                 "Proxy engine {} from tray menu",
@@ -2257,7 +2244,8 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                             );
                         };
                         let Some(rev) = expected_revision else {
-                            let msg = "Preset revision unavailable; tray state refreshed".to_string();
+                            let msg =
+                                "Preset revision unavailable; tray state refreshed".to_string();
                             emit_error(&msg);
                             return Err(msg);
                         };
@@ -2312,11 +2300,7 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                         Ok(IpcResponse::Ok) => {
                             app_log::info(&format!(
                                 "Mixed port {} from tray menu",
-                                if next_enabled {
-                                    "enabled"
-                                } else {
-                                    "disabled"
-                                }
+                                if next_enabled { "enabled" } else { "disabled" }
                             ));
                             Ok(())
                         }
@@ -2338,7 +2322,9 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     if copy_text_to_windows_clipboard(&addr) {
                         app_log::info(&format!("Copied Mixed proxy address {addr} from tray"));
                     } else {
-                        app_log::warn(&format!("Failed to copy Mixed proxy address {addr} from tray"));
+                        app_log::warn(&format!(
+                            "Failed to copy Mixed proxy address {addr} from tray"
+                        ));
                     }
                 }
             }
@@ -2418,7 +2404,11 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             } => {
                 let handle = tray.app_handle().clone();
                 if !is_main_window_visible(&handle) {
-                    if let Ok(mut guard) = handle.state::<AppLifecycleState>().last_hover_refresh.lock() {
+                    if let Ok(mut guard) = handle
+                        .state::<AppLifecycleState>()
+                        .last_hover_refresh
+                        .lock()
+                    {
                         *guard = Some(Instant::now());
                     }
                     tauri::async_runtime::spawn(async move {
@@ -2465,7 +2455,8 @@ fn record_window_bounds_snapshot(
                 let (x, y) = monitor
                     .map(|m| {
                         let cx = m.x + ((m.width as i32 - DEFAULT_WINDOW_WIDTH as i32) / 2).max(0);
-                        let cy = m.y + ((m.height as i32 - DEFAULT_WINDOW_HEIGHT as i32) / 2).max(0);
+                        let cy =
+                            m.y + ((m.height as i32 - DEFAULT_WINDOW_HEIGHT as i32) / 2).max(0);
                         (cx, cy)
                     })
                     .unwrap_or((100, 100));
@@ -2499,7 +2490,9 @@ pub fn capture_and_persist_main_window_bounds(app: &AppHandle) {
                     height: ms.height,
                 }
             });
-            record_window_bounds_snapshot(&lifecycle, is_max, is_min, outer_pos, inner_size, monitor);
+            record_window_bounds_snapshot(
+                &lifecycle, is_max, is_min, outer_pos, inner_size, monitor,
+            );
         }
     }
     persist_prefs_if_changed(app, &lifecycle);
@@ -2553,7 +2546,9 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
                     height: ms.height,
                 }
             });
-            record_window_bounds_snapshot(&lifecycle, is_max, is_min, outer_pos, inner_size, monitor);
+            record_window_bounds_snapshot(
+                &lifecycle, is_max, is_min, outer_pos, inner_size, monitor,
+            );
             persist_prefs_if_changed(window.app_handle(), &lifecycle);
 
             if lifecycle.is_quitting() {
@@ -2562,7 +2557,9 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
             if crate::updater::is_in_progress(window.app_handle()) {
                 api.prevent_close();
                 let _ = window.hide();
-                app_log::info("Main window hidden instead of destroyed while update is in progress");
+                app_log::info(
+                    "Main window hidden instead of destroyed while update is in progress",
+                );
                 return;
             }
             if !lifecycle.lightweight_mode() {
@@ -3432,10 +3429,19 @@ mod tests {
         );
 
         assert_eq!(parse_mode_menu_item_id("mode_rule"), None);
-        assert_eq!(parse_mode_menu_item_id("mode:invalid:00000000-0000-0000-0000-000000000000"), None);
+        assert_eq!(
+            parse_mode_menu_item_id("mode:invalid:00000000-0000-0000-0000-000000000000"),
+            None
+        );
         assert_eq!(parse_mode_menu_item_id("mode:rule:not-a-uuid:1"), None);
-        assert_eq!(parse_mode_menu_item_id(&format!("mode:rule:{preset_id}:not-a-num")), None);
-        assert_eq!(parse_mode_menu_item_id(&format!("mode:rule:{preset_id}:1:extra")), None);
+        assert_eq!(
+            parse_mode_menu_item_id(&format!("mode:rule:{preset_id}:not-a-num")),
+            None
+        );
+        assert_eq!(
+            parse_mode_menu_item_id(&format!("mode:rule:{preset_id}:1:extra")),
+            None
+        );
     }
 
     #[test]
@@ -3570,51 +3576,56 @@ mod tests {
         let preset_b = Uuid::new_v4();
         let mut state = TrayRuntimeState::default();
 
-        let make_engine = |started_at_ms: u64, rev: u64, preset_id: Uuid, name: &str, mode: MihomoMode| {
-            let mut st = EngineStatus {
-                service_running: true,
-                engine_enabled: true,
-                windivert_loaded: true,
-                windivert_error: None,
-                config_error: None,
-                wfp_active: false,
-                persistent_kill_switch_rules: 0,
-                wfp_error: None,
-                wfp_filters: vec![],
-                upstream_health: HashMap::new(),
-                active_tracked_pids: 0,
-                active_connections: None,
-                active_apps: None,
-                live_apps: vec![],
-                rules_count: None,
-                enabled_rules_count: None,
-                kill_switch_rules_count: None,
-            builtin_proxy_kill_switch_rules_count: None,
-                total_connections: None,
-                total_proxied: None,
-                total_blocked: None,
-                privileged_proxy_ids: vec![],
-                custom_listener_auth_ids: vec![],
-                user_scoped: false,
-                detected_default_gateways: vec![],
-                config: Default::default(),
-                diagnostics: None,
-                started_at_ms,
-                mihomo: Default::default(),
-                wsl_status: Default::default(),
-                active_preset_id: preset_id,
-                active_preset_name: name.to_string(),
-                presets_revision: rev,
-                active_default_policy: Default::default(),
-                presets_count: 2,
-                automation: Default::default(),
+        let make_engine =
+            |started_at_ms: u64, rev: u64, preset_id: Uuid, name: &str, mode: MihomoMode| {
+                let mut st = EngineStatus {
+                    service_running: true,
+                    engine_enabled: true,
+                    windivert_loaded: true,
+                    windivert_error: None,
+                    config_error: None,
+                    wfp_active: false,
+                    persistent_kill_switch_rules: 0,
+                    wfp_error: None,
+                    wfp_filters: vec![],
+                    upstream_health: HashMap::new(),
+                    active_tracked_pids: 0,
+                    active_connections: None,
+                    active_apps: None,
+                    live_apps: vec![],
+                    rules_count: None,
+                    enabled_rules_count: None,
+                    kill_switch_rules_count: None,
+                    builtin_proxy_kill_switch_rules_count: None,
+                    total_connections: None,
+                    total_proxied: None,
+                    total_blocked: None,
+                    privileged_proxy_ids: vec![],
+                    custom_listener_auth_ids: vec![],
+                    user_scoped: false,
+                    detected_default_gateways: vec![],
+                    config: Default::default(),
+                    diagnostics: None,
+                    started_at_ms,
+                    mihomo: Default::default(),
+                    wsl_status: Default::default(),
+                    active_preset_id: preset_id,
+                    active_preset_name: name.to_string(),
+                    presets_revision: rev,
+                    active_default_policy: Default::default(),
+                    presets_count: 2,
+                    automation: Default::default(),
+                };
+                st.mihomo.config.enabled = true;
+                st.mihomo.config.mode = mode;
+                st
             };
-            st.mihomo.config.enabled = true;
-            st.mihomo.config.mode = mode;
-            st
-        };
 
-        let make_minimal = |started_at_ms: u64, rev: Option<u64>, preset_id: Uuid, name: &str, mode: MihomoMode| {
+        let make_minimal = |started_at_ms: u64,
+                            rev: Option<u64>,
+                            preset_id: Uuid,
+                            name: &str,
+                            mode: MihomoMode| {
             MinimalEngineStatus {
                 service_running: true,
                 engine_enabled: true,
@@ -3631,36 +3642,37 @@ mod tests {
             }
         };
 
-        let make_reg = |started_at_ms: u64, rev: u64, preset_id: Uuid, name: &str, mode: MihomoMode| {
-            PresetRegistrySnapshot {
-                active_preset_id: preset_id,
-                revision: rev,
-                started_at_ms,
-                presets: vec![antlane_common::PresetSummary {
-                    id: preset_id,
-                    name: name.to_string(),
-                    is_builtin: false,
-                    is_active: true,
-                    default_app_policy: antlane_common::DefaultAppPolicy::Direct,
-                    rules_count: 0,
-                    enabled_rules_count: 0,
-                    active_profile_id: None,
-                    active_profile_name: None,
-                    active_routing_template_id: None,
-                    active_routing_template_name: None,
-                    mihomo_mode: mode,
-                    group_selections_count: 0,
-                    group_selections_state: antlane_common::GroupSelectionsState::FreshBlank,
-                    allow_standard_user_switch: true,
-                    profile_valid: true,
-                    template_valid: true,
-                    proxies_valid: true,
-                    reference_errors: vec![],
-                    created_at_ms: 0,
-                    updated_at_ms: 0,
-                }],
-            }
-        };
+        let make_reg =
+            |started_at_ms: u64, rev: u64, preset_id: Uuid, name: &str, mode: MihomoMode| {
+                PresetRegistrySnapshot {
+                    active_preset_id: preset_id,
+                    revision: rev,
+                    started_at_ms,
+                    presets: vec![antlane_common::PresetSummary {
+                        id: preset_id,
+                        name: name.to_string(),
+                        is_builtin: false,
+                        is_active: true,
+                        default_app_policy: antlane_common::DefaultAppPolicy::Direct,
+                        rules_count: 0,
+                        enabled_rules_count: 0,
+                        active_profile_id: None,
+                        active_profile_name: None,
+                        active_routing_template_id: None,
+                        active_routing_template_name: None,
+                        mihomo_mode: mode,
+                        group_selections_count: 0,
+                        group_selections_state: antlane_common::GroupSelectionsState::FreshBlank,
+                        allow_standard_user_switch: true,
+                        profile_valid: true,
+                        template_valid: true,
+                        proxies_valid: true,
+                        reference_errors: vec![],
+                        created_at_ms: 0,
+                        updated_at_ms: 0,
+                    }],
+                }
+            };
 
         // Initial service instance started at 1000, advanced to rev 3 on PresetB/Direct.
         state.apply_engine_status(
@@ -3673,8 +3685,20 @@ mod tests {
         assert_eq!(state.mihomo_mode, MihomoMode::Direct);
 
         // Stale rev 2 updates from ALL partial/full/registry entry points must be rejected.
-        state.apply_minimal_status(&make_minimal(1000, Some(2), preset_a, "Default", MihomoMode::Rule));
-        state.apply_presets_from_minimal(&make_minimal(1000, Some(2), preset_a, "Default", MihomoMode::Rule));
+        state.apply_minimal_status(&make_minimal(
+            1000,
+            Some(2),
+            preset_a,
+            "Default",
+            MihomoMode::Rule,
+        ));
+        state.apply_presets_from_minimal(&make_minimal(
+            1000,
+            Some(2),
+            preset_a,
+            "Default",
+            MihomoMode::Rule,
+        ));
         state.apply_preset_registry(&make_reg(1000, 2, preset_a, "Default", MihomoMode::Rule));
         state.apply_engine_status(
             AppLocale::En,
@@ -3685,7 +3709,13 @@ mod tests {
         assert_eq!(state.mihomo_mode, MihomoMode::Direct);
 
         // Restarted service instance (started_at_ms = 2000) with lower rev 1 must be accepted.
-        state.apply_minimal_status(&make_minimal(2000, Some(1), preset_a, "Restarted", MihomoMode::Rule));
+        state.apply_minimal_status(&make_minimal(
+            2000,
+            Some(1),
+            preset_a,
+            "Restarted",
+            MihomoMode::Rule,
+        ));
         assert_eq!(state.service_started_at_ms, Some(2000));
         assert_eq!(state.presets_revision, Some(1));
         assert_eq!(state.active_preset_id, preset_a);
@@ -3698,8 +3728,20 @@ mod tests {
             AppLocale::En,
             &make_engine(1000, 99, preset_b, "OldInstance", MihomoMode::Global),
         );
-        state.apply_presets_from_minimal(&make_minimal(1000, Some(99), preset_b, "OldInstance", MihomoMode::Global));
-        state.apply_preset_registry(&make_reg(1000, 99, preset_b, "OldInstance", MihomoMode::Global));
+        state.apply_presets_from_minimal(&make_minimal(
+            1000,
+            Some(99),
+            preset_b,
+            "OldInstance",
+            MihomoMode::Global,
+        ));
+        state.apply_preset_registry(&make_reg(
+            1000,
+            99,
+            preset_b,
+            "OldInstance",
+            MihomoMode::Global,
+        ));
         assert_eq!(state.service_started_at_ms, Some(2000));
         assert_eq!(state.presets_revision, Some(1));
         assert_eq!(state.active_preset_id, preset_a);
@@ -3715,7 +3757,13 @@ mod tests {
         assert_eq!(state.mihomo_mode, MihomoMode::Rule);
 
         // Newer restarted service instance via apply_preset_registry must also be accepted.
-        state.apply_preset_registry(&make_reg(3000, 1, preset_b, "Restarted3", MihomoMode::Direct));
+        state.apply_preset_registry(&make_reg(
+            3000,
+            1,
+            preset_b,
+            "Restarted3",
+            MihomoMode::Direct,
+        ));
         assert_eq!(state.service_started_at_ms, Some(3000));
         assert_eq!(state.presets_revision, Some(1));
         assert_eq!(state.active_preset_id, preset_b);
@@ -3765,10 +3813,7 @@ mod tests {
             AppLocale::En.open_inbounds_label(),
             "Manage Local Inbounds..."
         );
-        assert_eq!(
-            AppLocale::Ru.open_inbounds_label(),
-            "Управление входами..."
-        );
+        assert_eq!(AppLocale::Ru.open_inbounds_label(), "Управление входами...");
 
         let lan_running = MinimalCustomListenerItem {
             id: Uuid::new_v4(),
@@ -3974,16 +4019,15 @@ mod tests {
         ];
         let socks_fp = engine_status.config.custom_listeners[0].runtime_fingerprint();
         engine_status.mihomo.running = true;
-        engine_status.mihomo.custom_listeners_runtime = vec![
-            antlane_common::CustomListenerRuntimeStatus {
+        engine_status.mihomo.custom_listeners_runtime =
+            vec![antlane_common::CustomListenerRuntimeStatus {
                 id: id_a,
                 listening: true,
                 listen_addr: Some("127.0.0.1:10808".to_string()),
                 protocol: Some(InboundListenerProtocol::Socks5),
                 config_fingerprint: Some(socks_fp.clone()),
                 ..Default::default()
-            },
-        ];
+            }];
 
         state.apply_engine_status(AppLocale::En, &engine_status);
         assert_eq!(state.custom_listeners.len(), 2);
@@ -3991,11 +4035,14 @@ mod tests {
         assert!(!state.custom_listeners[0].blocked_by_fail_closed);
         assert!(!state.custom_listeners[1].listening);
         assert!(!state.custom_listeners[1].blocked_by_fail_closed);
-        assert_eq!(state.custom_listeners[1].listen_scope, InboundListenScope::Lan);
+        assert_eq!(
+            state.custom_listeners[1].listen_scope,
+            InboundListenScope::Lan
+        );
 
         // Matching runtime with blocked_by_fail_closed: true propagates blocked and disables copy.
-        engine_status.mihomo.custom_listeners_runtime = vec![
-            antlane_common::CustomListenerRuntimeStatus {
+        engine_status.mihomo.custom_listeners_runtime =
+            vec![antlane_common::CustomListenerRuntimeStatus {
                 id: id_a,
                 listening: true,
                 listen_addr: Some("127.0.0.1:10808".to_string()),
@@ -4003,12 +4050,14 @@ mod tests {
                 config_fingerprint: Some(socks_fp.clone()),
                 blocked_by_fail_closed: true,
                 ..Default::default()
-            },
-        ];
+            }];
         state.apply_engine_status(AppLocale::En, &engine_status);
         assert!(state.custom_listeners[0].listening);
         assert!(state.custom_listeners[0].blocked_by_fail_closed);
-        assert!(!is_custom_inbound_copy_enabled(&state, &state.custom_listeners[0]));
+        assert!(!is_custom_inbound_copy_enabled(
+            &state,
+            &state.custom_listeners[0]
+        ));
 
         // Hot-reload port mismatch yields listening == false and does NOT carry old blocked state.
         engine_status.mihomo.custom_listeners_runtime = vec![
@@ -4033,15 +4082,18 @@ mod tests {
         state.apply_engine_status(AppLocale::En, &engine_status);
         assert!(!state.custom_listeners[0].listening);
         assert!(!state.custom_listeners[0].blocked_by_fail_closed);
-        assert!(!is_custom_inbound_copy_enabled(&state, &state.custom_listeners[0]));
+        assert!(!is_custom_inbound_copy_enabled(
+            &state,
+            &state.custom_listeners[0]
+        ));
         // Disabled listener stays non-listening and non-blocked in runtime view.
         assert!(!state.custom_listeners[1].listening);
         assert!(!state.custom_listeners[1].blocked_by_fail_closed);
 
         // Same-port protocol change (config Socks5:10808 vs runtime Http:10808) yields
         // listening == false, blocked_by_fail_closed == false, and copy disabled.
-        engine_status.mihomo.custom_listeners_runtime = vec![
-            antlane_common::CustomListenerRuntimeStatus {
+        engine_status.mihomo.custom_listeners_runtime =
+            vec![antlane_common::CustomListenerRuntimeStatus {
                 id: id_a,
                 listening: true,
                 listen_addr: Some("127.0.0.1:10808".to_string()),
@@ -4049,16 +4101,18 @@ mod tests {
                 config_fingerprint: Some(socks_fp),
                 blocked_by_fail_closed: true,
                 ..Default::default()
-            },
-        ];
+            }];
         state.apply_engine_status(AppLocale::En, &engine_status);
         assert!(!state.custom_listeners[0].listening);
         assert!(!state.custom_listeners[0].blocked_by_fail_closed);
-        assert!(!is_custom_inbound_copy_enabled(&state, &state.custom_listeners[0]));
+        assert!(!is_custom_inbound_copy_enabled(
+            &state,
+            &state.custom_listeners[0]
+        ));
 
         // Same-port fingerprint mismatch also yields listening == false, blocked == false, copy disabled.
-        engine_status.mihomo.custom_listeners_runtime = vec![
-            antlane_common::CustomListenerRuntimeStatus {
+        engine_status.mihomo.custom_listeners_runtime =
+            vec![antlane_common::CustomListenerRuntimeStatus {
                 id: id_a,
                 listening: true,
                 listen_addr: Some("127.0.0.1:10808".to_string()),
@@ -4066,12 +4120,14 @@ mod tests {
                 config_fingerprint: Some("0000000000000000".to_string()),
                 blocked_by_fail_closed: true,
                 ..Default::default()
-            },
-        ];
+            }];
         state.apply_engine_status(AppLocale::En, &engine_status);
         assert!(!state.custom_listeners[0].listening);
         assert!(!state.custom_listeners[0].blocked_by_fail_closed);
-        assert!(!is_custom_inbound_copy_enabled(&state, &state.custom_listeners[0]));
+        assert!(!is_custom_inbound_copy_enabled(
+            &state,
+            &state.custom_listeners[0]
+        ));
 
         // Stopped core clears listening and blocked_by_fail_closed.
         engine_status.mihomo.running = false;
@@ -4173,7 +4229,10 @@ mod tests {
 
     #[test]
     fn mixed_port_lan_label_and_toggle_permission_matrix() {
-        assert_eq!(AppLocale::ZhCn.mixed_port_label(7897, false), "Mixed 端口 (7897)");
+        assert_eq!(
+            AppLocale::ZhCn.mixed_port_label(7897, false),
+            "Mixed 端口 (7897)"
+        );
         assert_eq!(
             AppLocale::ZhCn.mixed_port_label(7897, true),
             "Mixed 端口 (7897 · LAN)"
