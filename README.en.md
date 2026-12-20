@@ -41,11 +41,11 @@ Running AI IDEs, Coding Agents (such as Cursor, Claude Desktop, VS Code, or CLI 
 
 | Dashboard (Overview, Exit Purity & AI Probe) | App Rules (Transparent Routing, WSL 2 & Direct Bypass) |
 | :---: | :---: |
-| ![Antlane Dashboard](docs/screenshots/dashboard-light.png) | ![Antlane App Rules](docs/screenshots/rules-light.png) |
+| ![Antlane Dashboard](docs/screenshots/dashboard.png) | ![Antlane App Rules](docs/screenshots/rules.png) |
 
 | Connection Logs (Single-Line Stream & SNI Sniffing) | Traffic Stats (Proxied Traffic Trends & Breakdown) |
 | :---: | :---: |
-| ![Antlane Connections](docs/screenshots/connections-light.png) | ![Antlane Traffic Stats](docs/screenshots/traffic-stats-light.png) |
+| ![Antlane Connections](docs/screenshots/connections.png) | ![Antlane Traffic Stats](docs/screenshots/traffic-stats.png) |
 
 ---
 

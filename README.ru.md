@@ -41,11 +41,11 @@
 
 | Обзор (чистота IP, AI-проверка и режим) | Правила приложений (прозрачный прокси, WSL 2 и прямой обход) |
 | :---: | :---: |
-| ![Antlane Dashboard](docs/screenshots/dashboard-light.png) | ![Antlane App Rules](docs/screenshots/rules-light.png) |
+| ![Antlane Dashboard](docs/screenshots/dashboard.png) | ![Antlane App Rules](docs/screenshots/rules.png) |
 
 | Журнал соединений (однострочный поток и SNI-сниффинг) | Статистика трафика (графики и разбивка по правилам/приложениям) |
 | :---: | :---: |
-| ![Antlane Connections](docs/screenshots/connections-light.png) | ![Antlane Traffic Stats](docs/screenshots/traffic-stats-light.png) |
+| ![Antlane Connections](docs/screenshots/connections.png) | ![Antlane Traffic Stats](docs/screenshots/traffic-stats.png) |
 
 ---
 

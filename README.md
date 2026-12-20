@@ -41,11 +41,11 @@
 
 | 仪表盘（运行总览、出口纯净度与 AI 探测） | 应用规则（透明路由、WSL 2 与直连放行） |
 | :---: | :---: |
-| ![Antlane Dashboard](docs/screenshots/dashboard-light.png) | ![Antlane App Rules](docs/screenshots/rules-light.png) |
+| ![Antlane Dashboard](docs/screenshots/dashboard.png) | ![Antlane App Rules](docs/screenshots/rules.png) |
 
 | 连接日志（紧凑单行流、子进程溯源与 SNI 嗅探） | 流量统计（代理出站流量趋势与多维明细） |
 | :---: | :---: |
-| ![Antlane Connections](docs/screenshots/connections-light.png) | ![Antlane Traffic Stats](docs/screenshots/traffic-stats-light.png) |
+| ![Antlane Connections](docs/screenshots/connections.png) | ![Antlane Traffic Stats](docs/screenshots/traffic-stats.png) |
 
 ---
 
