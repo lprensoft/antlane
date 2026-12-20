@@ -2281,6 +2281,7 @@ mod tests {
                             mixed_port_enabled: false,
                             mixed_port: Some(7897),
                             started_at_ms: 12345,
+                            custom_listeners: Vec::new(),
                             ..Default::default()
                         },
                     },

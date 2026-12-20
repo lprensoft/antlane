@@ -1,6 +1,7 @@
 import type { NavPage } from "./components/Sidebar";
 import type { ProxySubTab } from "./pages/ProxiesPage";
 import type { RoutingSubTab } from "./pages/RoutingRulesPage";
+import type { RulesSubTab } from "./pages/RulesPage";
 import type { SystemLogsTab } from "./pages/SystemLogsPage";
 import type { TrafficRange } from "./types";
 
@@ -12,6 +13,7 @@ export interface RelaunchViewState {
   page: NavPage;
   proxy_sub_tab?: ProxySubTab;
   routing_sub_tab?: RoutingSubTab;
+  rules_sub_tab?: RulesSubTab;
   logs_sub_tab?: SystemLogsTab;
   traffic_tab?: TrafficBreakdownTab;
   traffic_range?: TrafficRange;
@@ -22,6 +24,7 @@ export interface BuildRelaunchViewStateInput {
   page: NavPage;
   proxySubTab?: ProxySubTab;
   routingSubTab?: RoutingSubTab;
+  rulesSubTab?: RulesSubTab;
   logsSubTab?: SystemLogsTab;
   trafficTab?: TrafficBreakdownTab;
   trafficRange?: TrafficRange;
@@ -54,6 +57,8 @@ const ALLOWED_ROUTING_SUB_TABS = new Set<RoutingSubTab>([
   "templates",
   "custom",
 ]);
+
+const ALLOWED_RULES_SUB_TABS = new Set<RulesSubTab>(["apps", "inbounds"]);
 
 const ALLOWED_LOGS_SUB_TABS = new Set<SystemLogsTab>(["antlane", "mihomo"]);
 
@@ -103,6 +108,12 @@ export function buildRelaunchViewState(
   ) {
     result.routing_sub_tab = input.routingSubTab;
   } else if (
+    input.page === "rules" &&
+    input.rulesSubTab &&
+    ALLOWED_RULES_SUB_TABS.has(input.rulesSubTab)
+  ) {
+    result.rules_sub_tab = input.rulesSubTab;
+  } else if (
     input.page === "logs" &&
     input.logsSubTab &&
     ALLOWED_LOGS_SUB_TABS.has(input.logsSubTab)
@@ -151,6 +162,11 @@ export function sanitizeRelaunchViewState(
       typeof candidate.routing_sub_tab === "string" &&
       ALLOWED_ROUTING_SUB_TABS.has(candidate.routing_sub_tab as RoutingSubTab)
         ? (candidate.routing_sub_tab as RoutingSubTab)
+        : undefined,
+    rulesSubTab:
+      typeof candidate.rules_sub_tab === "string" &&
+      ALLOWED_RULES_SUB_TABS.has(candidate.rules_sub_tab as RulesSubTab)
+        ? (candidate.rules_sub_tab as RulesSubTab)
         : undefined,
     logsSubTab:
       typeof candidate.logs_sub_tab === "string" &&

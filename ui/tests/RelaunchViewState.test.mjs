@@ -87,6 +87,18 @@ describe("buildRelaunchViewState", () => {
 
     assert.deepEqual(
       buildRelaunchViewState({
+        page: "rules",
+        rulesSubTab: "inbounds",
+        proxySubTab: "external",
+      }),
+      {
+        page: "rules",
+        rules_sub_tab: "inbounds",
+      },
+    );
+
+    assert.deepEqual(
+      buildRelaunchViewState({
         page: "logs",
         logsSubTab: "mihomo",
       }),
@@ -143,6 +155,7 @@ describe("sanitizeRelaunchViewState", () => {
         page,
         proxy_sub_tab: "external",
         routing_sub_tab: "providers",
+        rules_sub_tab: "inbounds",
         logs_sub_tab: "antlane",
         traffic_tab: "apps",
         traffic_range: "today",
@@ -158,6 +171,10 @@ describe("sanitizeRelaunchViewState", () => {
       assert.equal(
         cleaned.routing_sub_tab,
         page === "routing" ? "providers" : undefined,
+      );
+      assert.equal(
+        cleaned.rules_sub_tab,
+        page === "rules" ? "inbounds" : undefined,
       );
       assert.equal(
         cleaned.logs_sub_tab,

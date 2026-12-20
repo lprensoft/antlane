@@ -2396,6 +2396,7 @@ mod tests {
         let settings_view = RelaunchViewState {
             page: "settings".to_string(),
             proxy_sub_tab: None,
+            rules_sub_tab: None,
             routing_sub_tab: None,
             logs_sub_tab: None,
             traffic_tab: None,

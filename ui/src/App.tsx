@@ -1544,6 +1544,11 @@ export default function App() {
 
     const navPromise = listen<string>("tray-navigate", (ev) => {
       if (!active) return;
+      if (ev.payload === "rules:inbounds") {
+        setRulesSubTab("inbounds");
+        setPage("rules");
+        return;
+      }
       if (VALID_TRAY_NAV_PAGES.has(ev.payload as NavPage)) {
         setPage(ev.payload as NavPage);
       }
@@ -1638,10 +1643,16 @@ export default function App() {
         .takePendingNavigation()
         .then((target) => {
           if (!active) return;
+          if ((target as unknown) === "rules:inbounds") {
+            setRulesSubTab("inbounds");
+            setPage("rules");
+            return;
+          }
           const restored = sanitizeRelaunchViewState(target);
           if (!restored) return;
           const nextProxySubTab = restored.proxy_sub_tab ?? "mihomo";
           const nextRoutingSubTab = restored.routing_sub_tab ?? "active";
+          const nextRulesSubTab = restored.rules_sub_tab ?? "apps";
           const nextLogsSubTab = restored.logs_sub_tab ?? "antlane";
           const nextTrafficTab = restored.traffic_tab ?? "rules";
           const nextTrafficRange = restored.traffic_range ?? "last_24h";
@@ -1652,6 +1663,9 @@ export default function App() {
           }
           if (restored.routing_sub_tab) {
             setRoutingSubTab(restored.routing_sub_tab);
+          }
+          if (restored.rules_sub_tab) {
+            setRulesSubTab(restored.rules_sub_tab);
           }
           if (restored.logs_sub_tab) {
             setSystemLogsTab(restored.logs_sub_tab);
@@ -1668,7 +1682,7 @@ export default function App() {
               subTabKey: resolveSubTabKeyForView(restored.page, {
                 proxySubTab: nextProxySubTab,
                 routingSubTab: nextRoutingSubTab,
-                rulesSubTab: "apps",
+                rulesSubTab: nextRulesSubTab,
                 logsSubTab: nextLogsSubTab,
                 trafficTab: nextTrafficTab,
                 trafficRange: nextTrafficRange,
@@ -2391,6 +2405,7 @@ export default function App() {
         page,
         proxySubTab,
         routingSubTab,
+        rulesSubTab,
         logsSubTab: systemLogsTab,
         trafficTab,
         trafficRange,
@@ -2400,6 +2415,7 @@ export default function App() {
       page,
       proxySubTab,
       routingSubTab,
+      rulesSubTab,
       systemLogsTab,
       trafficTab,
       trafficRange,

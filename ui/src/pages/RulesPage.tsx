@@ -3989,7 +3989,6 @@ export function RulesPage({
           <div className="field inbound-form-span2">
             <label>{t("rules.inboundScopeLabel")}</label>
             <SegmentedControl<InboundListenScope>
-              className="inbound-scope-segmented"
               role="radiogroup"
               ariaLabel={t("rules.inboundScopeLabel")}
               disabled={adminUnavailable || inboundSaving}
