@@ -649,10 +649,17 @@ pub(crate) fn is_error_status_text(raw: &str) -> bool {
     if let Ok(n) = s.parse::<i64>() {
         return is_error_code_int(n);
     }
-    if s.split(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | ';'))
-        .next()
-        .and_then(|t| t.parse::<i64>().ok())
-        .is_some_and(|n| n < 0 || (400..600).contains(&n))
+    let lead_end = s
+        .char_indices()
+        .find(|&(i, c)| {
+            c.is_whitespace()
+                || matches!(c, ':' | ';')
+                || (c == ',' && !s.as_bytes().get(i + 1).is_some_and(|b| b.is_ascii_digit()))
+        })
+        .map_or(s.len(), |(i, _)| i);
+    if s[..lead_end]
+        .parse::<i64>()
+        .is_ok_and(|n| n < 0 || (400..600).contains(&n))
     {
         return true;
     }
@@ -693,7 +700,11 @@ pub(crate) fn is_error_status_text(raw: &str) -> bool {
 
 pub(crate) fn is_error_message_text(raw: &str) -> bool {
     let s = raw.trim().to_ascii_lowercase();
-    for tok in s.split(|c: char| !c.is_ascii_alphanumeric()) {
+    let words: Vec<&str> = s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    for (i, &tok) in words.iter().enumerate() {
         if matches!(
             tok,
             "error"
@@ -716,18 +727,28 @@ pub(crate) fn is_error_message_text(raw: &str) -> bool {
         ) {
             return true;
         }
+        if let Some(&next) = words.get(i + 1) {
+            match (tok, next) {
+                ("missing", "token") | ("token", "missing") => return true,
+                ("no", "token") => {
+                    if !matches!(words.get(i + 2).copied(), Some("required" | "needed")) {
+                        return true;
+                    }
+                }
+                ("token" | "auth" | "authentication" | "login", "required") => {
+                    let prev = i.checked_sub(1).and_then(|idx| words.get(idx).copied());
+                    if !matches!(prev, Some("no" | "not")) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     const PHRASES: &[&str] = &[
         "not found",
         "bad request",
         "access denied",
-        "missing token",
-        "no token",
-        "token missing",
-        "token required",
-        "auth required",
-        "authentication required",
-        "login required",
         "错误",
         "失败",
         "过期",
@@ -1498,8 +1519,10 @@ mod tests {
             "STATUS=ERROR\nMESSAGE=Subscription expired\nsocks5://example.org:1080#Demo",
             "STATUS=403 Forbidden\nsocks5://example.org:1080#Demo",
             "STATUS=429: Too Many Requests\nsocks5://example.org:1080#Demo",
+            "STATUS=429, Too Many Requests\nsocks5://example.org:1080#Demo",
             "STATUS=404: Not Found\nsocks5://example.org:1080#Demo",
             "MESSAGE=Missing token\nsocks5://example.org:1080#Demo",
+            "MESSAGE=Authentication required\nsocks5://example.org:1080#Demo",
             "code: 401\nmessage: token expired\nsocks5://example.org:1080#Demo",
             "success: false\nsocks5://example.org:1080#Demo",
         ] {
@@ -1520,6 +1543,10 @@ mod tests {
             "STATUS=🚀 剩余流量: 100 GB\nsocks5://example.org:1080#Valid1",
             "STATUS=剩余流量: 100.5GB\nsocks5://example.org:1080#Valid1",
             "STATUS=到期时间: 2027-01-30\nsocks5://example.org:1080#Valid1",
+            "STATUS=512,5 GB remaining\nsocks5://example.org:1080#Valid1",
+            "STATUS=500,000 MB remaining\nsocks5://example.org:1080#Valid1",
+            "MESSAGE=No token required\nsocks5://example.org:1080#Valid1",
+            "MESSAGE=Public subscription - no login required\nsocks5://example.org:1080#Valid1",
         ] {
             for meta_input in [
                 meta_plain.to_string(),
@@ -1537,12 +1564,18 @@ mod tests {
             }
         }
 
-        // P2: Clash YAML with harmless "Token" reminder in message must still pass through unchanged
+        // P2: Clash YAML with harmless "Token" reminder or negated auth notice must pass through unchanged
         let token_notice_yaml =
             "message: 请勿泄露订阅 Token\nproxies:\n  - {name: Demo, type: socks5, server: example.org, port: 1080}\n";
         assert_eq!(
             parse_remote_subscription_content(token_notice_yaml).unwrap(),
             token_notice_yaml
+        );
+        let no_auth_yaml =
+            "message: No authentication required\nproxies:\n  - {name: Demo, type: socks5, server: example.org, port: 1080}\n";
+        assert_eq!(
+            parse_remote_subscription_content(no_auth_yaml).unwrap(),
+            no_auth_yaml
         );
 
         // P2: Node name containing "Disabled" after `status: OK` must not taint status validation
