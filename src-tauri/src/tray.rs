@@ -34,6 +34,8 @@ const PRESET_MENU_ID_PREFIX: &str = "preset:";
 const MODE_MENU_ID_PREFIX: &str = "mode:";
 const CUSTOM_INBOUND_MENU_ID_PREFIX: &str = "copy_inbound:";
 const CF_UNICODETEXT: u32 = 13;
+const MAX_TRAY_TOOLTIP_UTF16_UNITS: usize = 127;
+const TOOLTIP_PRESET_MAX_UTF16_UNITS: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppLocale {
@@ -348,6 +350,15 @@ impl AppLocale {
             Self::ZhTw => "結束 Antlane",
             Self::En => "Quit Antlane",
             Self::Ru => "Выйти из Antlane",
+        }
+    }
+
+    fn preset_tooltip_prefix(self) -> &'static str {
+        match self {
+            Self::ZhCn => "方案：",
+            Self::ZhTw => "方案：",
+            Self::En => "Preset: ",
+            Self::Ru => "Пресет: ",
         }
     }
 
@@ -985,6 +996,28 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     } else {
         head
     }
+}
+
+fn truncate_utf16(s: &str, max_units: usize) -> String {
+    if max_units == 0 {
+        return String::new();
+    }
+    if s.encode_utf16().count() <= max_units {
+        return s.to_string();
+    }
+    let budget = max_units.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let len = ch.len_utf16();
+        if used + len > budget {
+            break;
+        }
+        out.push(ch);
+        used += len;
+    }
+    out.push('…');
+    out
 }
 
 pub fn resolve_active_node_name(
@@ -1700,86 +1733,83 @@ fn format_tray_tooltip(
     startup: Option<&BackendStartupStatus>,
     state: &TrayRuntimeState,
 ) -> String {
-    if !state.service_online {
-        return match (
+    let tooltip = if !state.service_online {
+        let status_line = match (
             locale,
             startup
                 .map(|s| s.phase.clone())
                 .unwrap_or(BackendStartupPhase::Failed),
         ) {
-            (AppLocale::ZhCn, BackendStartupPhase::Running) => {
-                "Antlane — 后台服务运行中".to_string()
-            }
+            (AppLocale::ZhCn, BackendStartupPhase::Running) => "后台服务运行中",
             (AppLocale::ZhCn, BackendStartupPhase::Checking | BackendStartupPhase::Starting) => {
-                "Antlane — 正在启动后台服务...".to_string()
+                "正在启动后台服务..."
             }
-            (AppLocale::ZhCn, BackendStartupPhase::Failed) => {
-                "Antlane — 后台服务未运行".to_string()
-            }
-            (AppLocale::ZhTw, BackendStartupPhase::Running) => {
-                "Antlane — 背景服務運作中".to_string()
-            }
+            (AppLocale::ZhCn, BackendStartupPhase::Failed) => "后台服务未运行",
+            (AppLocale::ZhTw, BackendStartupPhase::Running) => "背景服務運作中",
             (AppLocale::ZhTw, BackendStartupPhase::Checking | BackendStartupPhase::Starting) => {
-                "Antlane — 正在啟動背景服務...".to_string()
+                "正在啟動背景服務..."
             }
-            (AppLocale::ZhTw, BackendStartupPhase::Failed) => {
-                "Antlane — 背景服務未啟動".to_string()
-            }
-            (AppLocale::En, BackendStartupPhase::Running) => {
-                "Antlane — Service Running".to_string()
-            }
+            (AppLocale::ZhTw, BackendStartupPhase::Failed) => "背景服務未啟動",
+            (AppLocale::En, BackendStartupPhase::Running) => "Service Running",
             (AppLocale::En, BackendStartupPhase::Checking | BackendStartupPhase::Starting) => {
-                "Antlane — Starting Service...".to_string()
+                "Starting Service..."
             }
-            (AppLocale::En, BackendStartupPhase::Failed) => {
-                "Antlane — Service Offline".to_string()
-            }
-            (AppLocale::Ru, BackendStartupPhase::Running) => {
-                "Antlane — Служба работает".to_string()
-            }
+            (AppLocale::En, BackendStartupPhase::Failed) => "Service Offline",
+            (AppLocale::Ru, BackendStartupPhase::Running) => "Служба работает",
             (AppLocale::Ru, BackendStartupPhase::Checking | BackendStartupPhase::Starting) => {
-                "Antlane — Запуск службы...".to_string()
+                "Запуск службы..."
             }
-            (AppLocale::Ru, BackendStartupPhase::Failed) => {
-                "Antlane — Служба не запущена".to_string()
-            }
+            (AppLocale::Ru, BackendStartupPhase::Failed) => "Служба не запущена",
         };
-    }
-
-    let engine_text = match (locale, state.engine_enabled) {
-        (AppLocale::ZhCn, true) => "运行中",
-        (AppLocale::ZhCn, false) => "已暂停",
-        (AppLocale::ZhTw, true) => "運作中",
-        (AppLocale::ZhTw, false) => "已暫停",
-        (AppLocale::En, true) => "Running",
-        (AppLocale::En, false) => "Paused",
-        (AppLocale::Ru, true) => "Работает",
-        (AppLocale::Ru, false) => "Пауза",
-    };
-
-    let preset_name = state.active_preset_name.trim();
-    let preset_label = if preset_name.is_empty() {
-        "Default".to_string()
+        format!("Antlane\n{status_line}")
     } else {
-        truncate_chars(preset_name, 24)
-    };
-    let summary = if state.mihomo_enabled {
-        format!(
-            "{engine_text} ({preset_label} · {})",
-            locale.mode_tooltip_label(state.mihomo_mode)
-        )
-    } else {
-        format!("{engine_text} ({preset_label})")
+        let engine_text = match (locale, state.engine_enabled) {
+            (AppLocale::ZhCn, true) => "运行中",
+            (AppLocale::ZhCn, false) => "已暂停",
+            (AppLocale::ZhTw, true) => "運作中",
+            (AppLocale::ZhTw, false) => "已暫停",
+            (AppLocale::En, true) => "Running",
+            (AppLocale::En, false) => "Paused",
+            (AppLocale::Ru, true) => "Работает",
+            (AppLocale::Ru, false) => "Пауза",
+        };
+
+        let header = if state.is_elevated {
+            format!("Antlane · {engine_text}")
+        } else {
+            format!(
+                "Antlane · {engine_text} ({})",
+                locale.standard_mode_tooltip_suffix()
+            )
+        };
+
+        let sanitized_preset = state
+            .active_preset_name
+            .replace(['\r', '\n'], " ");
+        let preset_name = sanitized_preset.trim();
+        let preset_label = if preset_name.is_empty() {
+            "Default".to_string()
+        } else {
+            truncate_utf16(preset_name, TOOLTIP_PRESET_MAX_UTF16_UNITS)
+        };
+        let preset_line = if state.mihomo_enabled {
+            format!(
+                "{}{preset_label} · {}",
+                locale.preset_tooltip_prefix(),
+                locale.mode_tooltip_label(state.mihomo_mode)
+            )
+        } else {
+            format!("{}{preset_label}", locale.preset_tooltip_prefix())
+        };
+
+        let mut lines = vec![header, preset_line];
+        if state.mihomo_running && state.mixed_port_enabled && state.mixed_port > 0 {
+            lines.push(format!("Mixed :{}", state.mixed_port));
+        }
+        lines.join("\n")
     };
 
-    let mut parts = vec![summary];
-    if !state.is_elevated {
-        parts.push(locale.standard_mode_tooltip_suffix().to_string());
-    }
-    if state.mihomo_running && state.mixed_port_enabled && state.mixed_port > 0 {
-        parts.push(format!("Mixed :{}", state.mixed_port));
-    }
-    format!("Antlane — {}", parts.join(" · "))
+    truncate_utf16(&tooltip, MAX_TRAY_TOOLTIP_UTF16_UNITS)
 }
 
 fn rebuild_tray_menu_and_tooltip(app: &AppHandle) {
@@ -2707,15 +2737,15 @@ mod tests {
         };
         assert_eq!(
             format_tray_tooltip(AppLocale::ZhCn, None, &state),
-            "Antlane — 运行中 (Default · 规则模式) · Mixed :7897"
+            "Antlane · 运行中\n方案：Default · 规则模式\nMixed :7897"
         );
         assert_eq!(
             format_tray_tooltip(AppLocale::ZhTw, None, &state),
-            "Antlane — 運作中 (Default · 規則模式) · Mixed :7897"
+            "Antlane · 運作中\n方案：Default · 規則模式\nMixed :7897"
         );
         assert_eq!(
             format_tray_tooltip(AppLocale::En, None, &state),
-            "Antlane — Running (Default · Rule) · Mixed :7897"
+            "Antlane · Running\nPreset: Default · Rule\nMixed :7897"
         );
         let ro_state = TrayRuntimeState {
             is_elevated: false,
@@ -2723,7 +2753,7 @@ mod tests {
         };
         assert_eq!(
             format_tray_tooltip(AppLocale::ZhCn, None, &ro_state),
-            "Antlane — 运行中 (Default · 规则模式) · 普通用户 · Mixed :7897"
+            "Antlane · 运行中 (普通用户)\n方案：Default · 规则模式\nMixed :7897"
         );
         assert_eq!(
             AppLocale::ZhCn.current_route_label(
@@ -2734,11 +2764,11 @@ mod tests {
         );
         assert_eq!(
             format_tray_tooltip(AppLocale::Ru, None, &state),
-            "Antlane — Работает (Default · По правилам) · Mixed :7897"
+            "Antlane · Работает\nПресет: Default · По правилам\nMixed :7897"
         );
         assert_eq!(
             format_tray_tooltip(AppLocale::Ru, None, &ro_state),
-            "Antlane — Работает (Default · По правилам) · Обычный режим · Mixed :7897"
+            "Antlane · Работает (Обычный режим)\nПресет: Default · По правилам\nMixed :7897"
         );
         assert_eq!(
             AppLocale::Ru.current_route_label(
@@ -2818,7 +2848,7 @@ mod tests {
         };
         assert_eq!(
             format_tray_tooltip(AppLocale::En, None, &work_tooltip_state),
-            "Antlane — Running (Work) · Standard"
+            "Antlane · Running (Standard)\nPreset: Work"
         );
 
         let elevated_work_tooltip_state = TrayRuntimeState {
@@ -2827,8 +2857,92 @@ mod tests {
         };
         assert_eq!(
             format_tray_tooltip(AppLocale::En, None, &elevated_work_tooltip_state),
-            "Antlane — Running (Work)"
+            "Antlane · Running\nPreset: Work"
         );
+    }
+
+    #[test]
+    fn multiline_tray_tooltip_respects_windows_utf16_limit_and_offline_states() {
+        assert_eq!(truncate_utf16("Short", 10), "Short");
+        assert_eq!(truncate_utf16("abcdefghij", 6), "abcde…");
+        assert_eq!(truncate_utf16("香港节点测试超长名称", 6), "香港节点测…");
+        let emoji_clipped = truncate_utf16(&"🚀".repeat(10), 7);
+        assert_eq!(emoji_clipped, "🚀🚀🚀…");
+        assert_eq!(emoji_clipped.encode_utf16().count(), 7);
+        assert_eq!(truncate_utf16("anything", 0), "");
+
+        let locales = [
+            AppLocale::ZhCn,
+            AppLocale::ZhTw,
+            AppLocale::En,
+            AppLocale::Ru,
+        ];
+        let phases = [
+            BackendStartupPhase::Running,
+            BackendStartupPhase::Checking,
+            BackendStartupPhase::Starting,
+            BackendStartupPhase::Failed,
+        ];
+        let offline_state = TrayRuntimeState {
+            service_online: false,
+            ..Default::default()
+        };
+
+        for locale in locales {
+            for phase in &phases {
+                let startup = BackendStartupStatus {
+                    seq: 1,
+                    phase: phase.clone(),
+                    error_code: None,
+                    message: None,
+                };
+                let tip = format_tray_tooltip(locale, Some(&startup), &offline_state);
+                assert!(
+                    tip.encode_utf16().count() <= MAX_TRAY_TOOLTIP_UTF16_UNITS,
+                    "offline tooltip exceeded UTF-16 limit for {locale:?}/{phase:?}: {tip:?}"
+                );
+                assert!(!tip.contains('\r'));
+                assert_eq!(tip.lines().count(), 2);
+                assert_eq!(tip.lines().next(), Some("Antlane"));
+            }
+        }
+
+        let long_presets = [
+            "A".repeat(80),
+            "超长配置方案名称测试".repeat(6),
+            "🚀".repeat(40),
+            "Line1\r\nLine2\nLine3 with extra text".to_string(),
+        ];
+        let modes = [MihomoMode::Rule, MihomoMode::Global, MihomoMode::Direct];
+
+        for locale in locales {
+            for mode in modes {
+                for engine_enabled in [true, false] {
+                    for preset in &long_presets {
+                        let state = TrayRuntimeState {
+                            is_elevated: false,
+                            service_online: true,
+                            engine_enabled,
+                            mihomo_enabled: true,
+                            mihomo_running: true,
+                            mihomo_mode: mode,
+                            mixed_port_enabled: true,
+                            mixed_port: 65535,
+                            active_preset_name: preset.clone(),
+                            ..Default::default()
+                        };
+                        let tip = format_tray_tooltip(locale, None, &state);
+                        assert!(
+                            tip.encode_utf16().count() <= MAX_TRAY_TOOLTIP_UTF16_UNITS,
+                            "online tooltip exceeded UTF-16 limit for {locale:?}/{mode:?}: {tip:?}"
+                        );
+                        assert!(!tip.contains('\r'));
+                        assert_eq!(tip.lines().count(), 3, "unexpected lines in {tip:?}");
+                        assert_eq!(tip.lines().nth(2), Some("Mixed :65535"));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
