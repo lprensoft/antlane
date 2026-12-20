@@ -35,7 +35,6 @@ const MODE_MENU_ID_PREFIX: &str = "mode:";
 const CUSTOM_INBOUND_MENU_ID_PREFIX: &str = "copy_inbound:";
 const CF_UNICODETEXT: u32 = 13;
 const MAX_TRAY_TOOLTIP_UTF16_UNITS: usize = 127;
-const TOOLTIP_PRESET_MAX_UTF16_UNITS: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppLocale {
@@ -1783,28 +1782,35 @@ fn format_tray_tooltip(
             )
         };
 
-        let sanitized_preset = state
-            .active_preset_name
-            .replace(['\r', '\n'], " ");
+        let mixed_line = (state.mihomo_running && state.mixed_port_enabled && state.mixed_port > 0)
+            .then(|| format!("Mixed :{}", state.mixed_port));
+        let preset_prefix = locale.preset_tooltip_prefix();
+        let mode_suffix = if state.mihomo_enabled {
+            format!(" · {}", locale.mode_tooltip_label(state.mihomo_mode))
+        } else {
+            String::new()
+        };
+        let fixed_units = header.encode_utf16().count()
+            + 1
+            + preset_prefix.encode_utf16().count()
+            + mode_suffix.encode_utf16().count()
+            + mixed_line
+                .as_ref()
+                .map_or(0, |line| 1 + line.encode_utf16().count());
+        let preset_budget = MAX_TRAY_TOOLTIP_UTF16_UNITS.saturating_sub(fixed_units);
+
+        let sanitized_preset = state.active_preset_name.replace(['\r', '\n'], " ");
         let preset_name = sanitized_preset.trim();
         let preset_label = if preset_name.is_empty() {
-            "Default".to_string()
+            truncate_utf16("Default", preset_budget)
         } else {
-            truncate_utf16(preset_name, TOOLTIP_PRESET_MAX_UTF16_UNITS)
+            truncate_utf16(preset_name, preset_budget)
         };
-        let preset_line = if state.mihomo_enabled {
-            format!(
-                "{}{preset_label} · {}",
-                locale.preset_tooltip_prefix(),
-                locale.mode_tooltip_label(state.mihomo_mode)
-            )
-        } else {
-            format!("{}{preset_label}", locale.preset_tooltip_prefix())
-        };
+        let preset_line = format!("{preset_prefix}{preset_label}{mode_suffix}");
 
         let mut lines = vec![header, preset_line];
-        if state.mihomo_running && state.mixed_port_enabled && state.mixed_port > 0 {
-            lines.push(format!("Mixed :{}", state.mixed_port));
+        if let Some(mixed) = mixed_line {
+            lines.push(mixed);
         }
         lines.join("\n")
     };
@@ -2943,6 +2949,48 @@ mod tests {
                 }
             }
         }
+
+        let shared_prefix_preset = "Company-VPN-Production-Tokyo-01";
+        for locale in [AppLocale::ZhCn, AppLocale::En] {
+            let state = TrayRuntimeState {
+                is_elevated: false,
+                service_online: true,
+                engine_enabled: true,
+                mihomo_enabled: true,
+                mihomo_running: true,
+                mihomo_mode: MihomoMode::Rule,
+                mixed_port_enabled: true,
+                mixed_port: 65535,
+                active_preset_name: shared_prefix_preset.to_string(),
+                ..Default::default()
+            };
+            let tip = format_tray_tooltip(locale, None, &state);
+            assert!(
+                tip.contains(shared_prefix_preset),
+                "expected full preset name in {locale:?} tooltip: {tip:?}"
+            );
+            assert!(!tip.contains('…'), "unexpected truncation in {tip:?}");
+        }
+
+        let overlong_ascii_state = TrayRuntimeState {
+            is_elevated: false,
+            service_online: true,
+            engine_enabled: true,
+            mihomo_enabled: true,
+            mihomo_running: true,
+            mihomo_mode: MihomoMode::Rule,
+            mixed_port_enabled: true,
+            mixed_port: 65535,
+            active_preset_name: "A".repeat(120),
+            ..Default::default()
+        };
+        let overlong_tip = format_tray_tooltip(AppLocale::En, None, &overlong_ascii_state);
+        assert_eq!(
+            overlong_tip.encode_utf16().count(),
+            MAX_TRAY_TOOLTIP_UTF16_UNITS
+        );
+        assert!(overlong_tip.contains('…'));
+        assert_eq!(overlong_tip.lines().nth(2), Some("Mixed :65535"));
     }
 
     #[test]
