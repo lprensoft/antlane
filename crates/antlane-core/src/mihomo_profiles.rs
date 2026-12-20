@@ -649,16 +649,16 @@ pub(crate) fn is_error_status_text(raw: &str) -> bool {
     if let Ok(n) = s.parse::<i64>() {
         return is_error_code_int(n);
     }
-    let mut first_token = true;
+    if s.split_whitespace()
+        .next()
+        .and_then(|t| t.parse::<i64>().ok())
+        .is_some_and(|n| n < 0 || (400..600).contains(&n))
+    {
+        return true;
+    }
     for tok in s.split(|c: char| !c.is_ascii_alphanumeric()) {
         if tok.is_empty() {
             continue;
-        }
-        if first_token {
-            first_token = false;
-            if tok.parse::<i64>().is_ok_and(is_error_code_int) {
-                return true;
-            }
         }
         if matches!(
             tok,
@@ -711,7 +711,6 @@ pub(crate) fn is_error_message_text(raw: &str) -> bool {
                 | "suspended"
                 | "blocked"
                 | "rejected"
-                | "token"
                 | "exception"
                 | "timeout"
         ) {
@@ -806,11 +805,18 @@ pub fn parse_remote_subscription_content(raw_body: &str) -> Result<String> {
                     .map(crate::mihomo_uri::is_supported_share_uri_line)
                     .unwrap_or(false)
             });
-            if mapping_indicates_api_error(map) {
-                bail!("订阅服务器返回了错误响应，不是有效的 Clash/mihomo YAML 或节点列表");
-            }
-            if has_clash_subscription_section(map) && !has_uri_mapping_key {
+            let has_clash_section = has_clash_subscription_section(map);
+            if has_clash_section && !has_uri_mapping_key {
+                if mapping_indicates_api_error(map) {
+                    bail!("订阅服务器返回了错误响应，不是有效的 Clash/mihomo YAML 或节点列表");
+                }
                 return Ok(normalized.to_string());
+            }
+            let has_standalone_uri_lines = normalized
+                .lines()
+                .any(crate::mihomo_uri::is_supported_share_uri_line);
+            if !has_standalone_uri_lines && mapping_indicates_api_error(map) {
+                bail!("订阅服务器返回了错误响应，不是有效的 Clash/mihomo YAML 或节点列表");
             }
         }
     }
@@ -1483,6 +1489,7 @@ mod tests {
             "error: token expired\nsocks5://example.org:1080#Demo",
             "ERROR=expired\nsocks5://example.org:1080#Demo",
             "STATUS=ERROR\nMESSAGE=Subscription expired\nsocks5://example.org:1080#Demo",
+            "STATUS=403 Forbidden\nsocks5://example.org:1080#Demo",
             "code: 401\nmessage: token expired\nsocks5://example.org:1080#Demo",
             "success: false\nsocks5://example.org:1080#Demo",
         ] {
@@ -1496,10 +1503,13 @@ mod tests {
             );
         }
 
-        // P2: Structured metadata lines (STATUS=OK / REMARKS= / emoji status) + URI must succeed in BOTH forms
+        // P2: Structured metadata lines (STATUS=OK / REMARKS= / traffic & expiry) + URI must succeed in BOTH forms
         for meta_plain in [
             "STATUS=OK\nREMARKS=TestSub\nsocks5://example.org:1080#Valid1",
             "STATUS=🚀 剩余流量: 100GB\nsocks5://example.org:1080#Valid1",
+            "STATUS=🚀 剩余流量: 100 GB\nsocks5://example.org:1080#Valid1",
+            "STATUS=剩余流量: 100.5GB\nsocks5://example.org:1080#Valid1",
+            "STATUS=到期时间: 2027-01-30\nsocks5://example.org:1080#Valid1",
         ] {
             for meta_input in [
                 meta_plain.to_string(),
@@ -1515,6 +1525,32 @@ mod tests {
                     Some("Valid1")
                 );
             }
+        }
+
+        // P2: Clash YAML with harmless "Token" reminder in message must still pass through unchanged
+        let token_notice_yaml =
+            "message: 请勿泄露订阅 Token\nproxies:\n  - {name: Demo, type: socks5, server: example.org, port: 1080}\n";
+        assert_eq!(
+            parse_remote_subscription_content(token_notice_yaml).unwrap(),
+            token_notice_yaml
+        );
+
+        // P2: Node name containing "Disabled" after `status: OK` must not taint status validation
+        let disabled_node_uri_list =
+            "status: OK\n  socks5://example.org:1080#HK-UDP-Disabled";
+        for input in [
+            disabled_node_uri_list.to_string(),
+            B64_STD.encode(disabled_node_uri_list.as_bytes()),
+        ] {
+            let converted = parse_remote_subscription_content(&input)
+                .expect("status: OK with #HK-UDP-Disabled node must succeed");
+            let parsed: serde_yaml::Value = serde_yaml::from_str(&converted).unwrap();
+            let proxies = parsed.get("proxies").unwrap().as_sequence().unwrap();
+            assert_eq!(proxies.len(), 1);
+            assert_eq!(
+                proxies[0].get("name").and_then(|v| v.as_str()),
+                Some("HK-UDP-Disabled")
+            );
         }
 
         // P2: YAML merge keys (<<: *base) must be accepted and return original YAML unchanged
