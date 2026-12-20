@@ -661,7 +661,34 @@ pub(crate) fn is_error_status_text(raw: &str) -> bool {
         .parse::<i64>()
         .is_ok_and(|n| n < 0 || (400..600).contains(&n))
     {
-        return true;
+        let next_word = s[lead_end..]
+            .trim_start_matches(char::is_whitespace)
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or("");
+        if !matches!(
+            next_word,
+            "b" | "kb"
+                | "mb"
+                | "gb"
+                | "tb"
+                | "pb"
+                | "kib"
+                | "mib"
+                | "gib"
+                | "tib"
+                | "day"
+                | "days"
+                | "hr"
+                | "hrs"
+                | "hour"
+                | "hours"
+                | "min"
+                | "mins"
+                | "ms"
+        ) {
+            return true;
+        }
     }
     for tok in s.split(|c: char| !c.is_ascii_alphanumeric()) {
         if tok.is_empty() {
@@ -1521,6 +1548,7 @@ mod tests {
             "STATUS=429: Too Many Requests\nsocks5://example.org:1080#Demo",
             "STATUS=429, Too Many Requests\nsocks5://example.org:1080#Demo",
             "STATUS=404: Not Found\nsocks5://example.org:1080#Demo",
+            "STATUS=500 Internal Server Error\nsocks5://example.org:1080#Demo",
             "MESSAGE=Missing token\nsocks5://example.org:1080#Demo",
             "MESSAGE=Authentication required\nsocks5://example.org:1080#Demo",
             "code: 401\nmessage: token expired\nsocks5://example.org:1080#Demo",
@@ -1545,6 +1573,8 @@ mod tests {
             "STATUS=到期时间: 2027-01-30\nsocks5://example.org:1080#Valid1",
             "STATUS=512,5 GB remaining\nsocks5://example.org:1080#Valid1",
             "STATUS=500,000 MB remaining\nsocks5://example.org:1080#Valid1",
+            "STATUS=500 GB remaining\nsocks5://example.org:1080#Valid1",
+            "STATUS=450 days left\nsocks5://example.org:1080#Valid1",
             "MESSAGE=No token required\nsocks5://example.org:1080#Valid1",
             "MESSAGE=Public subscription - no login required\nsocks5://example.org:1080#Valid1",
         ] {
