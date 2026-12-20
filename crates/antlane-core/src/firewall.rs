@@ -335,18 +335,7 @@ where
         )?)
     };
 
-    for rule_name in [
-        CUSTOM_LISTENERS_LAN_TCP_FIREWALL_RULE_NAME,
-        CUSTOM_LISTENERS_LAN_UDP_FIREWALL_RULE_NAME,
-    ] {
-        let outcome = runner(&build_delete_custom_listeners_rule_args(rule_name))?;
-        if !outcome.success {
-            debug!(
-                "Pre-cleanup delete of custom listener firewall rule '{}' returned {:?}: {}",
-                rule_name, outcome.exit_code, outcome.detail
-            );
-        }
-    }
+    let _ = remove_custom_listeners_lan_inbound_rules_with(&mut runner)?;
 
     for args in [tcp_args, udp_args].into_iter().flatten() {
         let outcome = runner(&args)?;
@@ -1047,10 +1036,15 @@ mod tests {
             &[9002],
             |args| {
                 calls.push(args.to_vec());
+                let is_delete = args.get(2).map(String::as_str) == Some("delete");
                 Ok(NetshOutcome {
-                    success: !args.iter().any(|a| a == "delete"),
-                    exit_code: Some(0),
-                    detail: String::new(),
+                    success: !is_delete,
+                    exit_code: Some(if is_delete { 1 } else { 0 }),
+                    detail: if is_delete {
+                        "No rules match the specified criteria.".into()
+                    } else {
+                        "Ok.".into()
+                    },
                 })
             },
         )
@@ -1128,6 +1122,44 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("exit=5"));
         assert!(err.to_string().contains("Access is denied."));
+
+        // Pre-cleanup delete failure (e.g. old UDP rule denied while switching to TCP-only)
+        // must abort before adding any new rule.
+        let mut add_called = false;
+        let pre_err = ensure_custom_listeners_lan_inbound_rules_with(
+            Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+            &[9001],
+            &[],
+            |args| {
+                if args.get(2).map(String::as_str) == Some("add") {
+                    add_called = true;
+                    return Ok(NetshOutcome {
+                        success: true,
+                        exit_code: Some(0),
+                        detail: "Ok.".into(),
+                    });
+                }
+                let is_udp = args
+                    .iter()
+                    .any(|a| a == "name=Antlane Custom Inbound Listeners (UDP)");
+                if is_udp {
+                    Ok(NetshOutcome {
+                        success: false,
+                        exit_code: Some(1),
+                        detail: "Access is denied.".into(),
+                    })
+                } else {
+                    Ok(NetshOutcome {
+                        success: true,
+                        exit_code: Some(0),
+                        detail: "Ok.".into(),
+                    })
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(!add_called, "ensure must not add rules if pre-cleanup delete fails");
+        assert!(pre_err.to_string().contains("Access is denied."));
 
         // Remove maps any deleted rule to true and all missing (including localized) to false.
         let mut removed = Vec::new();

@@ -457,6 +457,7 @@ enum CustomListenersFirewallBackend {
         remove_calls: AtomicU64,
         wsl_remove_calls: AtomicU64,
         next_error: RwLock<Option<String>>,
+        ensure_gate: RwLock<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>,
     },
 }
 
@@ -467,6 +468,7 @@ impl CustomListenersFirewallBackend {
             remove_calls: AtomicU64::new(0),
             wsl_remove_calls: AtomicU64::new(0),
             next_error: RwLock::new(None),
+            ensure_gate: RwLock::new(None),
         }
     }
 
@@ -485,8 +487,14 @@ impl CustomListenersFirewallBackend {
             Self::Mock {
                 ensure_calls,
                 next_error,
+                ensure_gate,
                 ..
             } => {
+                let gate = ensure_gate.write().unwrap().take();
+                if let Some((enter, exit)) = gate {
+                    enter.wait();
+                    exit.wait();
+                }
                 if let Some(err) = next_error.write().unwrap().take() {
                     return Err(anyhow!(err));
                 }
@@ -6405,7 +6413,8 @@ impl AntlaneEngine {
     }
 
     async fn sync_custom_listeners_firewall_rules(&self) {
-        let _fw_guard = self.mihomo.lock_lan_firewall_sync().await;
+        let fw_guard = self.mihomo.lock_lan_firewall_sync_owned().await;
+        let shutting_down = self.shutting_down.load(Ordering::Acquire);
         let listeners = self.state.config.read().unwrap().custom_listeners.clone();
         let mihomo_cfg = self.mihomo.config();
         let mixed_lan_active = mihomo_cfg.mixed_port_enabled
@@ -6429,7 +6438,7 @@ impl AntlaneEngine {
         }
         let mihomo_running = self.mihomo.runtime_pid() != 0;
         let fw = Arc::clone(&self.custom_listeners_fw);
-        if mihomo_running && (!tcp_ports.is_empty() || !udp_ports.is_empty()) {
+        if !shutting_down && mihomo_running && (!tcp_ports.is_empty() || !udp_ports.is_empty()) {
             let Some(mihomo_exe) = self.mihomo.verified_wfp_exempt_binary_path() else {
                 let msg =
                     "未找到已验证的内置内核可执行文件，无法同步入站 LAN 防火墙规则"
@@ -6450,11 +6459,12 @@ impl AntlaneEngine {
             let tcp_sig = tcp_ports.clone();
             let udp_sig = udp_ports.clone();
             match tokio::task::spawn_blocking(move || {
-                fw.ensure_lan_rules(&mihomo_exe, &tcp_ports, &udp_ports)
+                let res = fw.ensure_lan_rules(&mihomo_exe, &tcp_ports, &udp_ports);
+                (fw_guard, res)
             })
             .await
             {
-                Ok(Ok(())) => {
+                Ok((_fw_guard, Ok(()))) => {
                     self.mihomo.set_lan_firewall_rules_installed(true);
                     self.mihomo.set_custom_listeners_firewall_status_for_signature(
                         Some(exe_sig),
@@ -6466,7 +6476,7 @@ impl AntlaneEngine {
                         None,
                     );
                 }
-                Ok(Err(e)) => {
+                Ok((_fw_guard, Err(e))) => {
                     let msg = e.to_string();
                     warn!(
                         "Failed syncing inbound listener LAN firewall rules: {}",
@@ -6497,11 +6507,16 @@ impl AntlaneEngine {
                 }
             }
         } else {
-            match tokio::task::spawn_blocking(move || fw.remove_lan_rules()).await {
-                Ok(Ok(_)) => {
+            match tokio::task::spawn_blocking(move || {
+                let res = fw.remove_lan_rules();
+                (fw_guard, res)
+            })
+            .await
+            {
+                Ok((_fw_guard, Ok(_))) => {
                     self.mihomo.set_lan_firewall_rules_installed(false);
                 }
-                Ok(Err(e)) => {
+                Ok((_fw_guard, Err(e))) => {
                     warn!(
                         "Failed removing inbound listener LAN firewall rules: {}",
                         e
@@ -10571,13 +10586,18 @@ impl AntlaneEngine {
         self.windivert_loaded.store(false, Ordering::Release);
         let fw = Arc::clone(&self.custom_listeners_fw);
         let _ = tokio::task::spawn_blocking(move || fw.remove_wsl_rules()).await;
-        let _lan_fw_guard = self.mihomo.lock_lan_firewall_sync().await;
+        let lan_fw_guard = self.mihomo.lock_lan_firewall_sync_owned().await;
         let fw = Arc::clone(&self.custom_listeners_fw);
-        match tokio::task::spawn_blocking(move || fw.remove_lan_rules()).await {
-            Ok(Ok(_)) => {
+        match tokio::task::spawn_blocking(move || {
+            let res = fw.remove_lan_rules();
+            (lan_fw_guard, res)
+        })
+        .await
+        {
+            Ok((_lan_fw_guard, Ok(_))) => {
                 self.mihomo.set_lan_firewall_rules_installed(false);
             }
-            Ok(Err(e)) => {
+            Ok((_lan_fw_guard, Err(e))) => {
                 warn!(
                     "Failed removing inbound listener LAN firewall rules on shutdown: {}",
                     e
@@ -10590,7 +10610,6 @@ impl AntlaneEngine {
                 );
             }
         }
-        drop(_lan_fw_guard);
         *self.state.wsl.firewall_signature.write().unwrap() = None;
         if let Err(e) = self.traffic_stats.flush_now() {
             warn!("Traffic stats flush on shutdown failed: {}", e);
@@ -28505,6 +28524,14 @@ rules:
 
         let fake_exe = dir.join("mihomo.exe");
         std::fs::write(&fake_exe, b"fake").unwrap();
+        // Start with Mixed LAN ENABLED before spawning the sync task.
+        let lan_cfg = MihomoConfig {
+            mixed_port_enabled: true,
+            mixed_port: 7897,
+            mixed_allow_lan: true,
+            ..MihomoConfig::default()
+        };
+        engine.mihomo.set_config_for_test(lan_cfg);
         engine.mihomo.set_published_mixed_runtime_for_test(
             4242,
             Some(fake_exe),
@@ -28523,8 +28550,8 @@ rules:
             CustomListenersFirewallBackend::Live => panic!("expected mock backend"),
         };
 
-        // Hold the sync lock to simulate an in-flight LAN firewall operation.
-        let guard = engine.mihomo.lock_lan_firewall_sync().await;
+        // Hold the sync lock to simulate an in-flight LAN firewall operation while config is enabled.
+        let guard = engine.mihomo.lock_lan_firewall_sync_owned().await;
         let engine_clone = Arc::clone(&engine);
         let sync_task = tokio::spawn(async move {
             engine_clone.sync_custom_listeners_firewall_rules().await;
@@ -28536,7 +28563,9 @@ rules:
             "sync_custom_listeners_firewall_rules must wait for lan_firewall_sync_lock"
         );
 
-        // Leave config disabled and release lock; waiting task must re-read disabled config and remove rules.
+        // Mutate config from ENABLED -> DISABLED while holding the lock.
+        // If sync read config before acquiring the lock, it would call ensure_lan_rules instead of remove_lan_rules.
+        engine.mihomo.set_config_for_test(MihomoConfig::default());
         drop(guard);
         sync_task.await.unwrap();
 
@@ -28558,6 +28587,100 @@ rules:
         engine
             .mihomo
             .set_published_mixed_runtime_for_test(0, None, None, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_aborted_in_flight_lan_firewall_ensure_before_removing() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-lan-fw-shutdown-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let fake_exe = dir.join("mihomo.exe");
+        std::fs::write(&fake_exe, b"fake").unwrap();
+        engine.mihomo.set_config_for_test(MihomoConfig {
+            mixed_port_enabled: true,
+            mixed_port: 7897,
+            mixed_allow_lan: true,
+            ..MihomoConfig::default()
+        });
+        engine.mihomo.set_published_mixed_runtime_for_test(
+            4242,
+            Some(fake_exe),
+            Some(7897),
+            Some("0.0.0.0:7897".to_string()),
+        );
+
+        let enter_barrier = Arc::new(std::sync::Barrier::new(2));
+        let exit_barrier = Arc::new(std::sync::Barrier::new(2));
+        match engine.custom_listeners_fw.as_ref() {
+            CustomListenersFirewallBackend::Mock { ensure_gate, .. } => {
+                *ensure_gate.write().unwrap() =
+                    Some((Arc::clone(&enter_barrier), Arc::clone(&exit_barrier)));
+            }
+            CustomListenersFirewallBackend::Live => panic!("expected mock backend"),
+        }
+
+        let eng_bg = Arc::clone(&engine);
+        let bg_task = tokio::spawn(async move {
+            eng_bg.sync_custom_listeners_firewall_rules().await;
+        });
+
+        // Wait until ensure_lan_rules is actively running on the blocking pool holding the OwnedMutexGuard.
+        let enter_wait = Arc::clone(&enter_barrier);
+        tokio::task::spawn_blocking(move || enter_wait.wait())
+            .await
+            .unwrap();
+
+        // Abort the async task (like shutdown aborting bg_tasks); the blocking thread still holds the guard.
+        bg_task.abort();
+        let _ = bg_task.await;
+
+        let remove_before = match engine.custom_listeners_fw.as_ref() {
+            CustomListenersFirewallBackend::Mock { remove_calls, .. } => {
+                remove_calls.load(Ordering::Relaxed)
+            }
+            CustomListenersFirewallBackend::Live => panic!("expected mock backend"),
+        };
+
+        let eng_shutdown = Arc::clone(&engine);
+        let shutdown_task = tokio::spawn(async move {
+            eng_shutdown.shutdown().await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !shutdown_task.is_finished(),
+            "shutdown must wait for aborted task's in-flight ensure_lan_rules to release the owned lock"
+        );
+
+        // Release the blocking ensure_lan_rules call; shutdown must now run remove_lan_rules after it.
+        let exit_wait = Arc::clone(&exit_barrier);
+        tokio::task::spawn_blocking(move || exit_wait.wait())
+            .await
+            .unwrap();
+        shutdown_task.await.unwrap();
+
+        let (ensure_count, remove_after) = match engine.custom_listeners_fw.as_ref() {
+            CustomListenersFirewallBackend::Mock {
+                ensure_calls,
+                remove_calls,
+                ..
+            } => (
+                ensure_calls.lock().unwrap().len(),
+                remove_calls.load(Ordering::Relaxed),
+            ),
+            CustomListenersFirewallBackend::Live => panic!("expected mock backend"),
+        };
+        assert_eq!(ensure_count, 1);
+        assert_eq!(remove_after, remove_before + 1);
+        assert!(!engine.mihomo.has_installed_lan_firewall_rules());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
