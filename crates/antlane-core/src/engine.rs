@@ -50,7 +50,8 @@ use antlane_common::{
     MihomoConfig, MihomoCoreChannel, MihomoCoreSource, MihomoCoreUpdateCheckResult,
     MihomoCoreUpdatePhase, MihomoCoreUpdateProgress, MihomoCoreUpdateTarget, MihomoDnsConfig,
     MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem,
-    MihomoRuleProviderInfo, MinimalEngineStatus, MinimalPresetItem, PresetRegistry,
+    MihomoRuleProviderInfo, MinimalCustomListenerItem, MinimalEngineStatus, MinimalPresetItem,
+    PresetRegistry,
     PresetRegistrySnapshot, PresetSaveResult, PresetSummary, PresetSwitchResult,
     ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RedactedCustomListenerInfo,
     RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleDirectBlockInfo,
@@ -3226,14 +3227,32 @@ impl AntlaneEngine {
     }
 
     pub async fn get_minimal_status(&self) -> MinimalEngineStatus {
-        let (engine_enabled, builtin_proxy_kill_switch_rules_count) = {
+        let (engine_enabled, builtin_proxy_kill_switch_rules_count, raw_custom_listeners) = {
             let cfg = self.state.config.read().unwrap();
             (
                 cfg.engine_enabled,
                 count_builtin_proxy_kill_switch_rules(&cfg.rules),
+                cfg.custom_listeners.clone(),
             )
         };
         let mihomo = self.mihomo.status().await;
+        let listening_by_id: HashMap<Uuid, bool> = mihomo
+            .custom_listeners_runtime
+            .iter()
+            .map(|rt| (rt.id, rt.listening))
+            .collect();
+        let custom_listeners: Vec<MinimalCustomListenerItem> = raw_custom_listeners
+            .into_iter()
+            .map(|l| MinimalCustomListenerItem {
+                listening: listening_by_id.get(&l.id).copied().unwrap_or(false),
+                id: l.id,
+                name: l.name,
+                protocol: l.protocol,
+                port: l.port,
+                listen_scope: l.listen_scope,
+                enabled: l.enabled,
+            })
+            .collect();
         let (active_preset_id, active_preset_name, mihomo_mode, presets, presets_revision) = {
             let reg = self.presets.read().unwrap();
             let active = reg.presets.iter().find(|p| p.id == reg.active_preset_id);
@@ -3278,6 +3297,7 @@ impl AntlaneEngine {
             active_preset_name,
             presets,
             presets_revision: Some(presets_revision),
+            custom_listeners,
         }
     }
 
@@ -19225,6 +19245,84 @@ rules:
                 .all(|st| st.id != errored_id),
             "successful reload must prune deleted listener load error"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn minimal_status_populates_custom_listeners_without_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-minimal-custom-in-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let auth_id = Uuid::new_v4();
+        let second_id = Uuid::new_v4();
+        let mut cfg = AppConfig::default();
+        cfg.custom_listeners = vec![
+            CustomListenerConfig {
+                id: auth_id,
+                name: "Auth Entry".into(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Socks5,
+                port: 18991,
+                listen_scope: InboundListenScope::Lan,
+                udp: true,
+                username: Some("secret-user".into()),
+                password: Some("secret-pass".into()),
+                target_override: Some("GroupA".into()),
+                bypass_lan: true,
+                fail_closed: true,
+            },
+            CustomListenerConfig {
+                id: second_id,
+                name: "Disabled Entry".into(),
+                enabled: false,
+                protocol: InboundListenerProtocol::Http,
+                port: 18992,
+                listen_scope: InboundListenScope::Loopback,
+                udp: false,
+                username: None,
+                password: None,
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+        ];
+        save_config(&cfg_path, &cfg).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let minimal = engine.get_minimal_status().await;
+        assert_eq!(minimal.custom_listeners.len(), 2);
+        assert_eq!(
+            minimal.custom_listeners[0],
+            MinimalCustomListenerItem {
+                id: auth_id,
+                name: "Auth Entry".into(),
+                protocol: InboundListenerProtocol::Socks5,
+                port: 18991,
+                listen_scope: InboundListenScope::Lan,
+                enabled: true,
+                listening: false,
+            }
+        );
+        assert_eq!(
+            minimal.custom_listeners[1],
+            MinimalCustomListenerItem {
+                id: second_id,
+                name: "Disabled Entry".into(),
+                protocol: InboundListenerProtocol::Http,
+                port: 18992,
+                listen_scope: InboundListenScope::Loopback,
+                enabled: false,
+                listening: false,
+            }
+        );
+        let json = serde_json::to_string(&minimal).unwrap();
+        for forbidden in ["secret-user", "secret-pass", "GroupA", "password", "username", "target_override"] {
+            assert!(!json.contains(forbidden), "minimal status leaked '{forbidden}': {json}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

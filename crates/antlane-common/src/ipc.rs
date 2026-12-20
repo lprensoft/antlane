@@ -1,9 +1,10 @@
 use crate::config::{
     AppConfig, AppRule, AutomationConfig, AutomationRuntimeStatus, AutomationRuntimeSummary,
     CustomListenerConfig, CustomListenerRuntimeStatus, DefaultAppPolicy, DirectBypassConfig,
-    DnsEnhancedMode, DnsProxyScope, GroupSelectionsState, MihomoConfig, MihomoDnsConfig,
-    MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, ProxyProtocol,
-    ProxyServerConfig, RedactedCustomListenerInfo, RoutingTemplate, RoutingTemplateDetail,
+    DnsEnhancedMode, DnsProxyScope, GroupSelectionsState, InboundListenScope,
+    InboundListenerProtocol, MihomoConfig, MihomoDnsConfig, MihomoLogLevel, MihomoMode,
+    MihomoProfile, MixedDefaultPolicy, ProxyProtocol, ProxyServerConfig,
+    RedactedCustomListenerInfo, RoutingTemplate, RoutingTemplateDetail,
     SubscriptionRoutingSummary, SystemUpdaterProxyConfig, WslProxyConfig, WslProxyMode,
     DEFAULT_PRESET_ID, PASSWORD_MASK,
 };
@@ -1078,6 +1079,17 @@ pub struct MinimalPresetItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinimalCustomListenerItem {
+    pub id: Uuid,
+    pub name: String,
+    pub protocol: InboundListenerProtocol,
+    pub port: u16,
+    pub listen_scope: InboundListenScope,
+    pub enabled: bool,
+    pub listening: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MinimalEngineStatus {
     pub service_running: bool,
     pub engine_enabled: bool,
@@ -1100,6 +1112,8 @@ pub struct MinimalEngineStatus {
     pub presets: Vec<MinimalPresetItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presets_revision: Option<u64>,
+    #[serde(default)]
+    pub custom_listeners: Vec<MinimalCustomListenerItem>,
 }
 
 impl Default for MinimalEngineStatus {
@@ -1121,6 +1135,7 @@ impl Default for MinimalEngineStatus {
             active_preset_name: default_preset_name(),
             presets: Vec::new(),
             presets_revision: None,
+            custom_listeners: Vec::new(),
         }
     }
 }
@@ -2872,5 +2887,45 @@ mod tests {
         assert!(mapped_legacy.config.custom_listeners.is_empty());
         assert!(mapped_legacy.custom_listener_auth_ids.is_empty());
         assert!(mapped_legacy.mihomo.custom_listeners_runtime.is_empty());
+    }
+
+    #[test]
+    fn minimal_engine_status_defaults_and_round_trips_custom_listeners_without_secrets() {
+        let legacy_json = r#"{
+            "service_running": true,
+            "engine_enabled": true,
+            "windivert_loaded": true,
+            "wfp_active": false,
+            "persistent_kill_switch_rules": 0,
+            "mihomo_enabled": true,
+            "mihomo_running": true,
+            "mihomo_mode": "rule",
+            "mixed_port_enabled": true,
+            "mixed_port": 7897,
+            "started_at_ms": 123
+        }"#;
+        let legacy: MinimalEngineStatus = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.custom_listeners.is_empty());
+
+        let item_id = Uuid::new_v4();
+        let item = MinimalCustomListenerItem {
+            id: item_id,
+            name: "Dev SOCKS".to_string(),
+            protocol: InboundListenerProtocol::Socks5,
+            port: 18080,
+            listen_scope: InboundListenScope::Lan,
+            enabled: true,
+            listening: true,
+        };
+        let status = MinimalEngineStatus {
+            custom_listeners: vec![item.clone()],
+            ..MinimalEngineStatus::default()
+        };
+        let encoded = serde_json::to_string(&status).unwrap();
+        assert!(!encoded.contains("\"username\""));
+        assert!(!encoded.contains("\"password\""));
+        assert!(!encoded.contains("\"target_override\""));
+        let decoded: MinimalEngineStatus = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.custom_listeners, vec![item]);
     }
 }

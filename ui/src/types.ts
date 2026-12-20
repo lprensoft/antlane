@@ -827,6 +827,16 @@ export interface EngineStatus {
   automation?: AutomationRuntimeSummary;
 }
 
+export interface MinimalCustomListenerItem {
+  id: string;
+  name: string;
+  protocol: InboundListenerProtocol;
+  port: number;
+  listen_scope: InboundListenScope;
+  enabled: boolean;
+  listening: boolean;
+}
+
 export interface MinimalEngineStatus {
   service_running: boolean;
   engine_enabled: boolean;
@@ -844,6 +854,7 @@ export interface MinimalEngineStatus {
   active_preset_name?: string;
   presets?: MinimalPresetItem[];
   presets_revision?: number | null;
+  custom_listeners?: MinimalCustomListenerItem[];
 }
 
 export type BackendStartupPhase = "checking" | "starting" | "running" | "failed";

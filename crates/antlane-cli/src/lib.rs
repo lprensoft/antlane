@@ -3,12 +3,13 @@ pub mod ipc;
 pub mod spawn;
 
 use antlane_common::{
-    DefaultAppPolicy, IpcRequest, IpcResponse, MihomoMode, PresetRegistrySnapshot, PresetSummary,
-    RunSessionPolicy,
+    DefaultAppPolicy, InboundListenScope, InboundListenerProtocol, IpcRequest, IpcResponse,
+    MihomoMode, PresetRegistrySnapshot, PresetSummary, RunSessionPolicy, UserEngineStatus,
+    WslProxyMode,
 };
 use args::{
-    parse_top_level, preset_help_text, run_help_text, top_level_help_text, PresetAction,
-    RunOptions, TopLevelAction,
+    inbound_help_text, parse_top_level, preset_help_text, run_help_text, top_level_help_text,
+    InboundAction, PresetAction, RunOptions, TopLevelAction,
 };
 use std::ffi::OsString;
 use std::path::Path;
@@ -73,6 +74,14 @@ fn dispatch_cli(args: Vec<OsString>, allow_launch_gui: bool) -> i32 {
             }
             PresetAction::List => execute_preset_list(),
             PresetAction::Use { target } => execute_preset_use(&target),
+        },
+        Ok(TopLevelAction::Inbound(action)) => match action {
+            InboundAction::Help => {
+                println!("{}", inbound_help_text());
+                0
+            }
+            InboundAction::List { json } => execute_inbound_list(json),
+            InboundAction::Url { target } => execute_inbound_url(&target),
         },
         Err(err) => {
             eprintln!("antlane: {err}");
@@ -675,6 +684,541 @@ fn execute_preset_use(target: &str) -> i32 {
     code
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliMixedInboundSummary {
+    pub enabled: bool,
+    pub listening: bool,
+    pub port: u16,
+    pub listen_addr: Option<String>,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliWslInboundSummary {
+    pub enabled: bool,
+    pub listening: bool,
+    pub port: u16,
+    pub mode: String,
+    pub listen_addr: Option<String>,
+    pub url: Option<String>,
+    pub target_override: Option<String>,
+    pub target_stale: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliCustomListenerSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub enabled: bool,
+    pub listening: bool,
+    pub protocol: String,
+    pub port: u16,
+    pub listen_scope: String,
+    pub listen_addr: Option<String>,
+    pub url: Option<String>,
+    pub has_auth: bool,
+    pub target_override: Option<String>,
+    pub target_stale: bool,
+    pub bypass_lan: bool,
+    pub fail_closed: bool,
+    pub blocked_by_fail_closed: bool,
+    pub firewall_rule_synced: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliInboundListSnapshot {
+    pub mihomo_running: bool,
+    pub mihomo_mode: String,
+    pub mixed: CliMixedInboundSummary,
+    pub wsl: CliWslInboundSummary,
+    pub custom_listeners: Vec<CliCustomListenerSummary>,
+}
+
+fn format_listener_protocol(protocol: InboundListenerProtocol) -> &'static str {
+    match protocol {
+        InboundListenerProtocol::Mixed => "mixed",
+        InboundListenerProtocol::Socks5 => "socks5",
+        InboundListenerProtocol::Http => "http",
+    }
+}
+
+fn format_listen_scope(scope: InboundListenScope) -> &'static str {
+    match scope {
+        InboundListenScope::Loopback => "loopback",
+        InboundListenScope::Lan => "lan",
+    }
+}
+
+fn format_wsl_mode(mode: WslProxyMode) -> &'static str {
+    match mode {
+        WslProxyMode::Auto => "auto",
+        WslProxyMode::Transparent => "transparent",
+        WslProxyMode::Port => "port",
+    }
+}
+
+pub fn format_proxy_url(protocol: InboundListenerProtocol, port: u16) -> String {
+    match protocol {
+        InboundListenerProtocol::Socks5 => format!("socks5h://127.0.0.1:{port}"),
+        InboundListenerProtocol::Mixed | InboundListenerProtocol::Http => {
+            format!("http://127.0.0.1:{port}")
+        }
+    }
+}
+
+impl CliInboundListSnapshot {
+    pub fn from_user_status(status: &UserEngineStatus) -> Self {
+        let mihomo_running = status.mihomo.running;
+        let mihomo_mode = format_mihomo_mode(status.mihomo.mode).to_string();
+
+        let mixed_active_port = status.mihomo.mixed_port.filter(|&p| p > 0);
+        let mixed_enabled = status.mihomo.mixed_port_enabled;
+        let mixed_listening = mihomo_running && mixed_enabled && mixed_active_port.is_some();
+        let mixed_port = mixed_active_port.unwrap_or(status.mihomo.configured_mixed_port);
+        let mixed = CliMixedInboundSummary {
+            enabled: mixed_enabled,
+            listening: mixed_listening,
+            port: mixed_port,
+            listen_addr: mixed_listening.then(|| format!("127.0.0.1:{mixed_port}")),
+            url: mixed_listening
+                .then(|| format_proxy_url(InboundListenerProtocol::Mixed, mixed_port)),
+        };
+
+        let wsl_active_port = status.wsl_status.active_port.filter(|&p| p > 0);
+        let wsl_enabled = status.wsl_proxy_enabled && status.wsl_proxy_port_enabled;
+        let wsl_listening = mihomo_running && wsl_enabled && wsl_active_port.is_some();
+        let wsl_port = wsl_active_port.unwrap_or(status.wsl_proxy_port);
+        let wsl_listen_addr = if wsl_listening {
+            if status.wsl_status.active_listen_ips.is_empty() {
+                Some(format!("127.0.0.1:{wsl_port}"))
+            } else {
+                Some(
+                    status
+                        .wsl_status
+                        .active_listen_ips
+                        .iter()
+                        .map(|ip| format!("{ip}:{wsl_port}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+            }
+        } else {
+            None
+        };
+        let wsl = CliWslInboundSummary {
+            enabled: wsl_enabled,
+            listening: wsl_listening,
+            port: wsl_port,
+            mode: format_wsl_mode(status.wsl_proxy_mode).to_string(),
+            listen_addr: wsl_listen_addr,
+            url: wsl_listening.then(|| format_proxy_url(InboundListenerProtocol::Mixed, wsl_port)),
+            target_override: None,
+            target_stale: status.wsl_status.target_stale,
+        };
+
+        let custom_listeners = status
+            .custom_listeners
+            .iter()
+            .map(|listener| {
+                let rt = status
+                    .mihomo
+                    .custom_listeners_runtime
+                    .iter()
+                    .find(|r| r.id == listener.id);
+                let listening = mihomo_running && listener.enabled && rt.is_some_and(|r| r.listening);
+                let url = (listening && listener.port > 0)
+                    .then(|| format_proxy_url(listener.protocol, listener.port));
+                CliCustomListenerSummary {
+                    id: listener.id,
+                    name: listener.name.clone(),
+                    enabled: listener.enabled,
+                    listening,
+                    protocol: format_listener_protocol(listener.protocol).to_string(),
+                    port: listener.port,
+                    listen_scope: format_listen_scope(listener.listen_scope).to_string(),
+                    listen_addr: rt.and_then(|r| r.listen_addr.clone()),
+                    url,
+                    has_auth: listener.has_auth,
+                    target_override: listener.target_override.clone(),
+                    target_stale: rt.is_some_and(|r| r.target_stale),
+                    bypass_lan: listener.bypass_lan,
+                    fail_closed: listener.fail_closed,
+                    blocked_by_fail_closed: rt.is_some_and(|r| r.blocked_by_fail_closed),
+                    firewall_rule_synced: rt.is_some_and(|r| r.firewall_rule_synced),
+                    last_error: rt.and_then(|r| r.last_error.clone()),
+                }
+            })
+            .collect();
+
+        Self {
+            mihomo_running,
+            mihomo_mode,
+            mixed,
+            wsl,
+            custom_listeners,
+        }
+    }
+
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "mihomo_running": self.mihomo_running,
+            "mihomo_mode": self.mihomo_mode,
+            "mixed": {
+                "enabled": self.mixed.enabled,
+                "listening": self.mixed.listening,
+                "port": self.mixed.port,
+                "listen_addr": self.mixed.listen_addr,
+                "url": self.mixed.url,
+            },
+            "wsl": {
+                "enabled": self.wsl.enabled,
+                "listening": self.wsl.listening,
+                "port": self.wsl.port,
+                "mode": self.wsl.mode,
+                "listen_addr": self.wsl.listen_addr,
+                "url": self.wsl.url,
+                "target_override": self.wsl.target_override,
+                "target_stale": self.wsl.target_stale,
+            },
+            "custom_listeners": self.custom_listeners.iter().map(|l| {
+                serde_json::json!({
+                    "id": l.id,
+                    "name": l.name,
+                    "enabled": l.enabled,
+                    "listening": l.listening,
+                    "protocol": l.protocol,
+                    "port": l.port,
+                    "listen_scope": l.listen_scope,
+                    "listen_addr": l.listen_addr,
+                    "url": l.url,
+                    "has_auth": l.has_auth,
+                    "target_override": l.target_override,
+                    "target_stale": l.target_stale,
+                    "bypass_lan": l.bypass_lan,
+                    "fail_closed": l.fail_closed,
+                    "blocked_by_fail_closed": l.blocked_by_fail_closed,
+                    "firewall_rule_synced": l.firewall_rule_synced,
+                    "last_error": l.last_error,
+                })
+            }).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn inbound_state_label(
+    mihomo_running: bool,
+    enabled: bool,
+    listening: bool,
+    blocked_by_fail_closed: bool,
+) -> &'static str {
+    if listening {
+        "监听中"
+    } else if !enabled {
+        "已禁用"
+    } else if blocked_by_fail_closed {
+        "已阻断 (fail-closed)"
+    } else if !mihomo_running {
+        "内核未运行"
+    } else {
+        "未监听"
+    }
+}
+
+pub fn format_inbound_list(snapshot: &CliInboundListSnapshot) -> String {
+    let core_state = if snapshot.mihomo_running {
+        "运行中"
+    } else {
+        "未运行"
+    };
+    let mut lines = Vec::with_capacity(snapshot.custom_listeners.len() + 3);
+    lines.push(format!(
+        "入站监听列表 (内置内核: {}, 模式: {}, 自定义监听: {} 个):",
+        core_state,
+        snapshot.mihomo_mode,
+        snapshot.custom_listeners.len()
+    ));
+
+    let mixed_marker = if snapshot.mixed.listening { "*" } else { " " };
+    let mixed_state = inbound_state_label(
+        snapshot.mihomo_running,
+        snapshot.mixed.enabled,
+        snapshot.mixed.listening,
+        false,
+    );
+    let mut mixed_parts = vec![format!(
+        "{mixed_marker} mixed (主 Mixed 端口) | {mixed_state}"
+    )];
+    if let Some(addr) = &snapshot.mixed.listen_addr {
+        mixed_parts.push(addr.clone());
+    } else if snapshot.mixed.port > 0 {
+        mixed_parts.push(format!("端口: {}", snapshot.mixed.port));
+    }
+    if let Some(url) = &snapshot.mixed.url {
+        mixed_parts.push(url.clone());
+    }
+    lines.push(mixed_parts.join(" | "));
+
+    let wsl_marker = if snapshot.wsl.listening { "*" } else { " " };
+    let wsl_state = inbound_state_label(
+        snapshot.mihomo_running,
+        snapshot.wsl.enabled,
+        snapshot.wsl.listening,
+        false,
+    );
+    let mut wsl_parts = vec![
+        format!("{wsl_marker} wsl (WSL 2 端口) | {wsl_state}"),
+        format!("模式: {}", snapshot.wsl.mode),
+    ];
+    if let Some(addr) = &snapshot.wsl.listen_addr {
+        wsl_parts.push(addr.clone());
+    } else if snapshot.wsl.port > 0 {
+        wsl_parts.push(format!("端口: {}", snapshot.wsl.port));
+    }
+    if let Some(url) = &snapshot.wsl.url {
+        wsl_parts.push(url.clone());
+    }
+    if let Some(target) = &snapshot.wsl.target_override {
+        wsl_parts.push(format!("分流: {target}"));
+    }
+    if snapshot.wsl.target_stale {
+        wsl_parts.push("目标失效".to_string());
+    }
+    lines.push(wsl_parts.join(" | "));
+
+    for l in &snapshot.custom_listeners {
+        let marker = if l.listening { "*" } else { " " };
+        let state = inbound_state_label(
+            snapshot.mihomo_running,
+            l.enabled,
+            l.listening,
+            l.blocked_by_fail_closed,
+        );
+        let mut parts = vec![
+            format!("{marker} {} ({}) | {state}", l.name, l.id),
+            format!("{} / {}", l.protocol, l.listen_scope),
+        ];
+        if let Some(addr) = &l.listen_addr {
+            parts.push(addr.clone());
+        } else if l.port > 0 {
+            parts.push(format!("端口: {}", l.port));
+        }
+        if let Some(url) = &l.url {
+            parts.push(url.clone());
+        }
+        if l.has_auth {
+            parts.push("认证".to_string());
+        }
+        if let Some(target) = &l.target_override {
+            parts.push(format!("分流: {target}"));
+        }
+        if l.target_stale {
+            parts.push("目标失效".to_string());
+        }
+        if l.fail_closed {
+            parts.push("防泄漏".to_string());
+        }
+        if l.listen_scope == "lan" {
+            parts.push(if l.firewall_rule_synced {
+                "防火墙已同步".to_string()
+            } else {
+                "防火墙未同步".to_string()
+            });
+        }
+        if let Some(err) = &l.last_error {
+            parts.push(format!("错误: {err}"));
+        }
+        lines.push(parts.join(" | "));
+    }
+
+    lines.join("\n")
+}
+
+pub fn resolve_inbound_url(status: &UserEngineStatus, target: &str) -> Result<String, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("入站监听名称、UUID 或别名不能为空。".to_string());
+    }
+
+    let snapshot = CliInboundListSnapshot::from_user_status(status);
+    let query_lower = trimmed.to_lowercase();
+
+    if query_lower == "mixed" {
+        if !snapshot.mihomo_running {
+            return Err("内置内核未运行，主 Mixed 端口当前不可用。".to_string());
+        }
+        if !snapshot.mixed.enabled {
+            return Err("主 Mixed 端口未启用。".to_string());
+        }
+        if !snapshot.mixed.listening {
+            return Err("主 Mixed 端口当前未在监听。".to_string());
+        }
+        return snapshot
+            .mixed
+            .url
+            .ok_or_else(|| "主 Mixed 端口未分配有效监听端口。".to_string());
+    }
+
+    if query_lower == "wsl" {
+        if !snapshot.mihomo_running {
+            return Err("内置内核未运行，WSL 2 代理端口当前不可用。".to_string());
+        }
+        if !status.wsl_proxy_enabled {
+            return Err("WSL 2 代理未启用。".to_string());
+        }
+        if !status.wsl_proxy_port_enabled {
+            return Err("WSL 2 代理端口模式未启用。".to_string());
+        }
+        if !snapshot.wsl.listening {
+            return Err("WSL 2 代理端口当前未在监听。".to_string());
+        }
+        return snapshot
+            .wsl
+            .url
+            .ok_or_else(|| "WSL 2 代理端口未分配有效监听端口。".to_string());
+    }
+
+    let matched = if let Ok(target_id) = Uuid::parse_str(trimmed) {
+        snapshot
+            .custom_listeners
+            .iter()
+            .find(|l| l.id == target_id)
+            .ok_or_else(|| {
+                format!(
+                    "未找到 ID 为 {target_id} 的自定义入站监听；可运行 `antlane inbound list` 查看可用监听。"
+                )
+            })?
+    } else {
+        let exact_matches: Vec<&CliCustomListenerSummary> = snapshot
+            .custom_listeners
+            .iter()
+            .filter(|l| l.name == trimmed || l.name.trim() == trimmed)
+            .collect();
+        if exact_matches.len() == 1 {
+            exact_matches[0]
+        } else if exact_matches.len() > 1 {
+            let ids = exact_matches
+                .iter()
+                .map(|l| l.id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "存在多个名为「{trimmed}」的自定义入站监听（{ids}），请改用 UUID 查询。"
+            ));
+        } else {
+            let ci_matches: Vec<&CliCustomListenerSummary> = snapshot
+                .custom_listeners
+                .iter()
+                .filter(|l| l.name.trim().to_lowercase() == query_lower)
+                .collect();
+            if ci_matches.len() == 1 {
+                ci_matches[0]
+            } else if ci_matches.len() > 1 {
+                let candidates = ci_matches
+                    .iter()
+                    .map(|l| format!("{} ({})", l.name, l.id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "名称「{trimmed}」不区分大小写匹配到多个自定义入站监听（{candidates}），请使用精确名称或 UUID。"
+                ));
+            } else {
+                return Err(format!(
+                    "未找到名为「{trimmed}」的入站监听；可运行 `antlane inbound list` 查看可用监听。"
+                ));
+            }
+        }
+    };
+
+    if !snapshot.mihomo_running {
+        return Err(format!(
+            "内置内核未运行，入站监听「{}」当前不可用。",
+            matched.name
+        ));
+    }
+    if !matched.enabled {
+        return Err(format!("入站监听「{}」已禁用。", matched.name));
+    }
+    if matched.blocked_by_fail_closed {
+        return Err(format!(
+            "入站监听「{}」因目标失效已被 fail-closed 阻断。",
+            matched.name
+        ));
+    }
+    if !matched.listening {
+        if let Some(err) = &matched.last_error {
+            return Err(format!(
+                "入站监听「{}」当前未在监听（{err}）。",
+                matched.name
+            ));
+        }
+        return Err(format!("入站监听「{}」当前未在监听。", matched.name));
+    }
+
+    matched
+        .url
+        .clone()
+        .ok_or_else(|| format!("入站监听「{}」未分配有效监听端口。", matched.name))
+}
+
+fn fetch_user_status(subcmd: &str) -> Result<Box<UserEngineStatus>, i32> {
+    match ipc::send_request_with_timeout(&IpcRequest::GetUserStatus, ipc::DEFAULT_IPC_TIMEOUT) {
+        Ok(IpcResponse::UserStatus { data }) => Ok(data),
+        Ok(IpcResponse::Error { message }) => {
+            eprintln!("antlane inbound {subcmd}: {message}");
+            Err(1)
+        }
+        Ok(other) => {
+            eprintln!("antlane inbound {subcmd}: 服务返回了意外的响应: {other:?}");
+            Err(1)
+        }
+        Err(e) => {
+            eprintln!("antlane inbound {subcmd}: {e}");
+            Err(1)
+        }
+    }
+}
+
+fn execute_inbound_list(json: bool) -> i32 {
+    let status = match fetch_user_status("list") {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let snapshot = CliInboundListSnapshot::from_user_status(&status);
+    if json {
+        match serde_json::to_string_pretty(&snapshot.to_json_value()) {
+            Ok(out) => {
+                println!("{out}");
+                0
+            }
+            Err(e) => {
+                eprintln!("antlane inbound list: 序列化 JSON 失败: {e}");
+                1
+            }
+        }
+    } else {
+        println!("{}", format_inbound_list(&snapshot));
+        0
+    }
+}
+
+fn execute_inbound_url(target: &str) -> i32 {
+    let status = match fetch_user_status("url") {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match resolve_inbound_url(&status, target) {
+        Ok(url) => {
+            println!("{url}");
+            0
+        }
+        Err(msg) => {
+            eprintln!("antlane inbound url: {msg}");
+            1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,5 +1377,248 @@ mod tests {
         );
         assert_ne!(code_ipc_err, 0);
         assert!(err_ipc[0].contains("denied"));
+    }
+
+    fn make_inbound_status() -> (UserEngineStatus, Uuid, Uuid, Uuid, Uuid) {
+        use antlane_common::{CustomListenerRuntimeStatus, RedactedCustomListenerInfo, WslRuntimeStatus};
+
+        let dev_http_id = Uuid::new_v4();
+        let socks_lower_id = Uuid::new_v4();
+        let socks_upper_id = Uuid::new_v4();
+        let disabled_id = Uuid::new_v4();
+
+        let mut status = UserEngineStatus::default();
+        status.mihomo.running = true;
+        status.mihomo.mode = MihomoMode::Rule;
+        status.mihomo.mixed_port_enabled = true;
+        status.mihomo.mixed_port = Some(7890);
+        status.mihomo.configured_mixed_port = 7890;
+
+        status.wsl_proxy_enabled = true;
+        status.wsl_proxy_port_enabled = true;
+        status.wsl_proxy_mode = WslProxyMode::Port;
+        status.wsl_proxy_port = 7898;
+        status.wsl_status = WslRuntimeStatus {
+            active_port: Some(7898),
+            active_listen_ips: vec!["172.24.0.1".to_string(), "127.0.0.1".to_string()],
+            target_stale: true,
+            ..WslRuntimeStatus::default()
+        };
+
+        status.custom_listeners = vec![
+            RedactedCustomListenerInfo {
+                id: dev_http_id,
+                name: "Dev HTTP".to_string(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Http,
+                port: 17890,
+                listen_scope: InboundListenScope::Loopback,
+                udp: false,
+                has_auth: true,
+                target_override: Some("HK Auto".to_string()),
+                bypass_lan: true,
+                fail_closed: true,
+            },
+            RedactedCustomListenerInfo {
+                id: socks_lower_id,
+                name: "socks".to_string(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Socks5,
+                port: 17891,
+                listen_scope: InboundListenScope::Lan,
+                udp: true,
+                has_auth: false,
+                target_override: None,
+                bypass_lan: false,
+                fail_closed: false,
+            },
+            RedactedCustomListenerInfo {
+                id: socks_upper_id,
+                name: "Socks".to_string(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Socks5,
+                port: 17892,
+                listen_scope: InboundListenScope::Loopback,
+                udp: true,
+                has_auth: false,
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+            RedactedCustomListenerInfo {
+                id: disabled_id,
+                name: "Disabled Mixed".to_string(),
+                enabled: false,
+                protocol: InboundListenerProtocol::Mixed,
+                port: 17893,
+                listen_scope: InboundListenScope::Loopback,
+                udp: true,
+                has_auth: false,
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+        ];
+
+        status.mihomo.custom_listeners_runtime = vec![
+            CustomListenerRuntimeStatus {
+                id: dev_http_id,
+                listening: true,
+                listen_addr: Some("127.0.0.1:17890".to_string()),
+                target_stale: false,
+                blocked_by_fail_closed: false,
+                firewall_rule_synced: false,
+                last_error: None,
+            },
+            CustomListenerRuntimeStatus {
+                id: socks_lower_id,
+                listening: true,
+                listen_addr: Some("0.0.0.0:17891".to_string()),
+                target_stale: false,
+                blocked_by_fail_closed: false,
+                firewall_rule_synced: true,
+                last_error: None,
+            },
+            CustomListenerRuntimeStatus {
+                id: socks_upper_id,
+                listening: false,
+                listen_addr: None,
+                target_stale: true,
+                blocked_by_fail_closed: true,
+                firewall_rule_synced: false,
+                last_error: Some("目标节点不存在".to_string()),
+            },
+        ];
+
+        (status, dev_http_id, socks_lower_id, socks_upper_id, disabled_id)
+    }
+
+    #[test]
+    fn format_inbound_list_displays_all_sections_and_flags() {
+        let (status, dev_http_id, _, _, _) = make_inbound_status();
+        let snapshot = CliInboundListSnapshot::from_user_status(&status);
+        let text = format_inbound_list(&snapshot);
+
+        assert!(text.contains("内置内核: 运行中"));
+        assert!(text.contains("模式: rule"));
+        assert!(text.contains("自定义监听: 4 个"));
+        assert!(text.contains("* mixed (主 Mixed 端口) | 监听中 | 127.0.0.1:7890 | http://127.0.0.1:7890"));
+        assert!(text.contains("* wsl (WSL 2 端口) | 监听中 | 模式: port | 172.24.0.1:7898, 127.0.0.1:7898 | http://127.0.0.1:7898 | 目标失效"));
+        assert!(text.contains(&format!("* Dev HTTP ({dev_http_id}) | 监听中 | http / loopback | 127.0.0.1:17890 | http://127.0.0.1:17890 | 认证 | 分流: HK Auto | 防泄漏")));
+        assert!(text.contains("socks5h://127.0.0.1:17891"));
+        assert!(text.contains("防火墙已同步"));
+        assert!(text.contains("已阻断 (fail-closed)"));
+        assert!(text.contains("目标节点不存在"));
+        assert!(text.contains("Disabled Mixed"));
+        assert!(text.contains("已禁用"));
+    }
+
+    #[test]
+    fn inbound_list_json_is_strictly_redacted() {
+        let (status, _, _, _, _) = make_inbound_status();
+        let snapshot = CliInboundListSnapshot::from_user_status(&status);
+        let json = serde_json::to_string_pretty(&snapshot.to_json_value()).unwrap();
+
+        assert!(!json.contains("\"password\""));
+        assert!(!json.contains("\"username\""));
+        assert!(json.contains("\"has_auth\": true"));
+        assert!(json.contains("\"mihomo_running\": true"));
+        assert!(json.contains("\"mihomo_mode\": \"rule\""));
+        assert!(json.contains("\"http://127.0.0.1:7890\""));
+        assert!(json.contains("\"http://127.0.0.1:7898\""));
+        assert!(json.contains("\"socks5h://127.0.0.1:17891\""));
+        assert!(json.contains("\"blocked_by_fail_closed\": true"));
+        assert!(json.contains("\"firewall_rule_synced\": true"));
+        assert!(json.contains("\"target_override\": \"HK Auto\""));
+        assert!(json.contains("\"target_stale\": true"));
+    }
+
+    #[test]
+    fn resolve_inbound_url_handles_aliases_uuid_exact_ci_ambiguity_and_inactive_states() {
+        let (mut status, dev_http_id, socks_lower_id, socks_upper_id, disabled_id) =
+            make_inbound_status();
+
+        // Built-in aliases (case-insensitive)
+        assert_eq!(
+            resolve_inbound_url(&status, "mixed").unwrap(),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            resolve_inbound_url(&status, "MIXED").unwrap(),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            resolve_inbound_url(&status, "wsl").unwrap(),
+            "http://127.0.0.1:7898"
+        );
+        assert_eq!(
+            resolve_inbound_url(&status, "WSL").unwrap(),
+            "http://127.0.0.1:7898"
+        );
+
+        // UUID match
+        assert_eq!(
+            resolve_inbound_url(&status, &dev_http_id.to_string()).unwrap(),
+            "http://127.0.0.1:17890"
+        );
+        assert_eq!(
+            resolve_inbound_url(&status, &socks_lower_id.to_string()).unwrap(),
+            "socks5h://127.0.0.1:17891"
+        );
+        // Missing UUID
+        assert!(resolve_inbound_url(&status, &Uuid::new_v4().to_string()).is_err());
+
+        // Case-insensitive unique name
+        assert_eq!(
+            resolve_inbound_url(&status, "dev http").unwrap(),
+            "http://127.0.0.1:17890"
+        );
+
+        // Exact case-sensitive match breaks ambiguity
+        assert_eq!(
+            resolve_inbound_url(&status, "socks").unwrap(),
+            "socks5h://127.0.0.1:17891"
+        );
+        let upper_err = resolve_inbound_url(&status, "Socks").unwrap_err();
+        assert!(upper_err.contains("fail-closed"));
+        assert!(resolve_inbound_url(&status, &socks_upper_id.to_string())
+            .unwrap_err()
+            .contains("fail-closed"));
+
+        // Case-insensitive ambiguity must error and suggest UUID
+        let ambig_err = resolve_inbound_url(&status, "SOCKS").unwrap_err();
+        assert!(ambig_err.contains("UUID"));
+
+        // Disabled custom listener
+        let disabled_err = resolve_inbound_url(&status, &disabled_id.to_string()).unwrap_err();
+        assert!(disabled_err.contains("已禁用"));
+
+        // Missing / empty
+        assert!(resolve_inbound_url(&status, "nonexistent").is_err());
+        assert!(resolve_inbound_url(&status, "   ").is_err());
+
+        // Disabled mixed / wsl
+        status.mihomo.mixed_port_enabled = false;
+        assert!(resolve_inbound_url(&status, "mixed")
+            .unwrap_err()
+            .contains("未启用"));
+        status.wsl_proxy_port_enabled = false;
+        assert!(resolve_inbound_url(&status, "wsl")
+            .unwrap_err()
+            .contains("未启用"));
+
+        // Core stopped
+        status.mihomo.running = false;
+        status.mihomo.mixed_port_enabled = true;
+        status.wsl_proxy_port_enabled = true;
+        assert!(resolve_inbound_url(&status, "mixed")
+            .unwrap_err()
+            .contains("内核未运行"));
+        assert!(resolve_inbound_url(&status, "wsl")
+            .unwrap_err()
+            .contains("内核未运行"));
+        assert!(resolve_inbound_url(&status, "Dev HTTP")
+            .unwrap_err()
+            .contains("内核未运行"));
     }
 }

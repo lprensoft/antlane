@@ -30,10 +30,18 @@ pub enum PresetAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboundAction {
+    List { json: bool },
+    Url { target: String },
+    Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TopLevelAction {
     LaunchGui(Vec<OsString>),
     Run(RunOptions),
     Preset(PresetAction),
+    Inbound(InboundAction),
     Help { run_subcommand: bool },
     Version,
 }
@@ -63,7 +71,7 @@ pub fn should_dispatch_gui_args_to_cli(args: &[OsString]) -> bool {
     };
     matches!(
         first,
-        "run" | "preset" | "help" | "version" | "-h" | "--help" | "-V" | "--version"
+        "run" | "preset" | "inbound" | "help" | "version" | "-h" | "--help" | "-V" | "--version"
     )
 }
 
@@ -88,6 +96,7 @@ pub fn parse_top_level(args: &[OsString]) -> Result<TopLevelAction, ParseError> 
             }),
         },
         "preset" => Ok(TopLevelAction::Preset(parse_preset_args(&args[1..])?)),
+        "inbound" => Ok(TopLevelAction::Inbound(parse_inbound_args(&args[1..])?)),
         "-h" | "--help" => Ok(TopLevelAction::Help {
             run_subcommand: false,
         }),
@@ -99,8 +108,9 @@ pub fn parse_top_level(args: &[OsString]) -> Result<TopLevelAction, ParseError> 
                 run_subcommand: true,
             }),
             Some("preset") if args.len() == 2 => Ok(TopLevelAction::Preset(PresetAction::Help)),
+            Some("inbound") if args.len() == 2 => Ok(TopLevelAction::Inbound(InboundAction::Help)),
             Some(other) => Err(ParseError(format!(
-                "未知帮助主题 '{other}'。用法: `antlane --help`、`antlane run --help` 或 `antlane preset --help`。"
+                "未知帮助主题 '{other}'。用法: `antlane --help`、`antlane run --help`、`antlane preset --help` 或 `antlane inbound --help`。"
             ))),
         },
         "version" | "-V" | "--version" => Ok(TopLevelAction::Version),
@@ -526,6 +536,117 @@ pub fn parse_preset_args(args: &[OsString]) -> Result<PresetAction, ParseError> 
     }
 }
 
+pub fn parse_inbound_args(args: &[OsString]) -> Result<InboundAction, ParseError> {
+    let Some(first_os) = args.first() else {
+        return Ok(InboundAction::Help);
+    };
+    let Some(first) = first_os.to_str() else {
+        return Err(ParseError(
+            "无效的 inbound 子命令参数。用法: `antlane inbound list [--json]` 或 `antlane inbound url <名称或UUID>`。"
+                .to_string(),
+        ));
+    };
+
+    match first {
+        "-h" | "--help" => {
+            if args.len() > 1 {
+                return Err(ParseError(
+                    "`antlane inbound --help` 不接受额外参数。".to_string(),
+                ));
+            }
+            Ok(InboundAction::Help)
+        }
+        "help" => {
+            if args.len() > 1 {
+                return Err(ParseError(
+                    "`antlane inbound help` 不接受额外参数。".to_string(),
+                ));
+            }
+            Ok(InboundAction::Help)
+        }
+        "list" => {
+            let mut json = false;
+            for (idx, arg) in args[1..].iter().enumerate() {
+                let Some(s) = arg.to_str() else {
+                    return Err(ParseError(format!(
+                        "`antlane inbound list` 不接受额外参数 '{}'。",
+                        arg.to_string_lossy()
+                    )));
+                };
+                match s {
+                    "--json" => json = true,
+                    "-h" | "--help" if args.len() == 2 && idx == 0 => {
+                        return Ok(InboundAction::Help);
+                    }
+                    other => {
+                        return Err(ParseError(format!(
+                            "`antlane inbound list` 不支持参数 '{other}'。用法: `antlane inbound list [--json]`"
+                        )));
+                    }
+                }
+            }
+            Ok(InboundAction::List { json })
+        }
+        "url" => {
+            let rest = &args[1..];
+            if rest.is_empty() {
+                return Err(ParseError(
+                    "缺少要查询的入站监听名称、UUID 或内置别名（mixed / wsl）。用法: `antlane inbound url <名称或UUID>`"
+                        .to_string(),
+                ));
+            }
+            let first_url_os = &rest[0];
+            let Some(first_url) = first_url_os.to_str() else {
+                return Err(ParseError(
+                    "入站监听名称或 UUID 包含无效字符。".to_string(),
+                ));
+            };
+            if matches!(first_url, "-h" | "--help") {
+                if rest.len() > 1 {
+                    return Err(ParseError(
+                        "`antlane inbound url --help` 不接受额外参数。".to_string(),
+                    ));
+                }
+                return Ok(InboundAction::Help);
+            }
+            let target_slice = if first_url == "--" {
+                &rest[1..]
+            } else if first_url.starts_with('-') {
+                return Err(ParseError(format!(
+                    "未知选项 '{first_url}'。用法: `antlane inbound url <名称或UUID>`"
+                )));
+            } else {
+                rest
+            };
+
+            let Some(target_os) = target_slice.first() else {
+                return Err(ParseError(
+                    "缺少要查询的入站监听名称、UUID 或内置别名（mixed / wsl）。用法: `antlane inbound url <名称或UUID>`"
+                        .to_string(),
+                ));
+            };
+            if let Some(extra) = target_slice.get(1) {
+                return Err(ParseError(format!(
+                    "`antlane inbound url` 只接受单个名称或 UUID，遇到多余参数 '{}'（如果名称包含空格请使用引号包裹）。",
+                    extra.to_string_lossy()
+                )));
+            }
+            let target = target_os
+                .to_str()
+                .ok_or_else(|| ParseError("入站监听名称或 UUID 包含无效字符。".to_string()))?;
+            if target.trim().is_empty() {
+                return Err(ParseError("入站监听名称或 UUID 不能为空。".to_string()));
+            }
+            Ok(InboundAction::Url {
+                target: target.to_string(),
+            })
+        }
+        other => Err(ParseError(format!(
+            "未知 inbound 子命令 '{other}'。可用子命令: `list`, `url`；运行 `antlane inbound --help` 查看用法。"
+        ))),
+    }
+}
+
 pub fn top_level_help_text() -> String {
     format!(
         "\
@@ -537,7 +658,9 @@ Antlane CLI v{version} — Windows 透明分应用代理命令行启动器
                                      通过 Antlane 代理通道无感运行目标程序及其子进程
   antlane preset list                列出所有配置方案及当前激活状态
   antlane preset use <名称或UUID>     切换当前激活的配置方案
-  antlane help [run|preset]          显示帮助信息
+  antlane inbound list [--json]      列出所有入站监听（含主 Mixed、WSL 2 与自定义监听）
+  antlane inbound url <名称或UUID>    输出指定入站监听的本地代理 URL
+  antlane help [run|preset|inbound]  显示帮助信息
   antlane --version                  显示版本号
 
 参数划分规则:
@@ -551,10 +674,28 @@ Antlane CLI v{version} — Windows 透明分应用代理命令行启动器
   antlane run -- my-tool.exe --help
   antlane preset list
   antlane preset use Default
+  antlane inbound list --json
+  antlane inbound url mixed
 
-运行 `antlane run --help` 或 `antlane preset --help` 查看对应子命令完整说明。",
+运行 `antlane run --help`、`antlane preset --help` 或 `antlane inbound --help` 查看对应子命令完整说明。",
         version = env!("CARGO_PKG_VERSION")
     )
+}
+
+pub fn inbound_help_text() -> &'static str {
+    "\
+antlane inbound — 查询 Antlane 本地入站代理监听状态与地址（只读）
+
+用法:
+  antlane inbound list [--json]        列出主 Mixed 端口、WSL 2 端口与自定义入站监听（可输出 JSON）
+  antlane inbound url <NAME_OR_ID>     输出指定入站监听的本地代理 URL（支持 mixed、wsl、自定义名称或 UUID）
+  antlane inbound --help               显示此帮助信息
+
+说明:
+  - 本命令仅通过只读用户状态通道查询，普通用户与管理员均可使用；
+  - 输出严格脱敏，不包含任何入站监听用户名或密码；
+  - `inbound url` 仅在内置内核运行且目标监听启用并处于监听状态时返回 0 并输出纯 URL，便于脚本调用（例如 `curl -x \"$(antlane inbound url mixed)\"`）；
+  - 若自定义监听名称包含空格，请用引号包裹（例如 `antlane inbound url \"Dev HTTP\"`）；若存在重名冲突，请直接传入 UUID。"
 }
 
 pub fn preset_help_text() -> String {
@@ -825,6 +966,7 @@ mod tests {
 
         assert!(should_dispatch_gui_args_to_cli(&os_vec(&["run", "curl"])));
         assert!(should_dispatch_gui_args_to_cli(&os_vec(&["preset", "list"])));
+        assert!(should_dispatch_gui_args_to_cli(&os_vec(&["inbound", "list"])));
         assert!(should_dispatch_gui_args_to_cli(&os_vec(&["--help"])));
         assert!(should_dispatch_gui_args_to_cli(&os_vec(&["--version"])));
         assert!(!should_dispatch_gui_args_to_cli(&[]));
@@ -898,5 +1040,89 @@ mod tests {
         assert!(top_level_help_text().contains("antlane preset use"));
         assert!(preset_help_text().contains("antlane preset list"));
         assert!(preset_help_text().contains("antlane preset use"));
+    }
+
+    #[test]
+    fn inbound_subcommands_parse_list_url_help_and_reject_invalid_args() {
+        assert_eq!(
+            parse_top_level(&os_vec(&["inbound"])).unwrap(),
+            TopLevelAction::Inbound(InboundAction::Help)
+        );
+        for help_args in [
+            vec!["inbound", "--help"],
+            vec!["inbound", "-h"],
+            vec!["inbound", "help"],
+            vec!["inbound", "list", "--help"],
+            vec!["inbound", "list", "-h"],
+            vec!["inbound", "url", "--help"],
+            vec!["inbound", "url", "-h"],
+            vec!["help", "inbound"],
+        ] {
+            assert_eq!(
+                parse_top_level(&os_vec(&help_args)).unwrap(),
+                TopLevelAction::Inbound(InboundAction::Help),
+                "expected InboundAction::Help for {help_args:?}"
+            );
+        }
+
+        assert_eq!(
+            parse_top_level(&os_vec(&["inbound", "list"])).unwrap(),
+            TopLevelAction::Inbound(InboundAction::List { json: false })
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["inbound", "list", "--json"])).unwrap(),
+            TopLevelAction::Inbound(InboundAction::List { json: true })
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["inbound", "url", "mixed"])).unwrap(),
+            TopLevelAction::Inbound(InboundAction::Url {
+                target: "mixed".to_string()
+            })
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["inbound", "url", "Dev HTTP"])).unwrap(),
+            TopLevelAction::Inbound(InboundAction::Url {
+                target: "Dev HTTP".to_string()
+            })
+        );
+        let id = "11111111-2222-4333-8444-555555555555";
+        assert_eq!(
+            parse_top_level(&os_vec(&["inbound", "url", id])).unwrap(),
+            TopLevelAction::Inbound(InboundAction::Url {
+                target: id.to_string()
+            })
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["inbound", "url", "--", "-dash-listener"])).unwrap(),
+            TopLevelAction::Inbound(InboundAction::Url {
+                target: "-dash-listener".to_string()
+            })
+        );
+
+        for bad in [
+            vec!["inbound", "unknown"],
+            vec!["inbound", "--help", "extra"],
+            vec!["inbound", "help", "extra"],
+            vec!["inbound", "list", "extra"],
+            vec!["inbound", "list", "--bad-flag"],
+            vec!["inbound", "list", "--json", "--bad-flag"],
+            vec!["inbound", "list", "--json", "--help"],
+            vec!["inbound", "url"],
+            vec!["inbound", "url", "   "],
+            vec!["inbound", "url", "--"],
+            vec!["inbound", "url", "--unknown", "mixed"],
+            vec!["inbound", "url", "mixed", "extra"],
+            vec!["inbound", "url", "--help", "extra"],
+        ] {
+            assert!(
+                parse_top_level(&os_vec(&bad)).is_err(),
+                "expected parse failure for {bad:?}"
+            );
+        }
+
+        assert!(top_level_help_text().contains("antlane inbound list"));
+        assert!(top_level_help_text().contains("antlane inbound url"));
+        assert!(inbound_help_text().contains("antlane inbound list"));
+        assert!(inbound_help_text().contains("antlane inbound url"));
     }
 }

@@ -9,6 +9,8 @@ pub struct RelaunchViewState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_sub_tab: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_sub_tab: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_sub_tab: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs_sub_tab: Option<String>,
@@ -39,6 +41,10 @@ fn is_allowed_page(page: &str) -> bool {
 
 fn is_allowed_proxy_sub_tab(tab: &str) -> bool {
     matches!(tab, "mihomo" | "providers" | "external")
+}
+
+fn is_allowed_rules_sub_tab(tab: &str) -> bool {
+    matches!(tab, "apps" | "inbounds")
 }
 
 fn is_allowed_routing_sub_tab(tab: &str) -> bool {
@@ -75,6 +81,7 @@ impl RelaunchViewState {
         Some(Self {
             page: trimmed.to_string(),
             proxy_sub_tab: None,
+            rules_sub_tab: None,
             routing_sub_tab: None,
             logs_sub_tab: None,
             traffic_tab: None,
@@ -93,6 +100,14 @@ impl RelaunchViewState {
             self.proxy_sub_tab
                 .map(|s| s.trim().to_string())
                 .filter(|s| is_allowed_proxy_sub_tab(s))
+        } else {
+            None
+        };
+
+        let rules_sub_tab = if page == "rules" {
+            self.rules_sub_tab
+                .map(|s| s.trim().to_string())
+                .filter(|s| is_allowed_rules_sub_tab(s))
         } else {
             None
         };
@@ -134,6 +149,7 @@ impl RelaunchViewState {
         Some(Self {
             page,
             proxy_sub_tab,
+            rules_sub_tab,
             routing_sub_tab,
             logs_sub_tab,
             traffic_tab,
@@ -153,6 +169,7 @@ impl RelaunchViewState {
 
         let sub = match clean.page.as_str() {
             "proxies" => clean.proxy_sub_tab.as_deref(),
+            "rules" => clean.rules_sub_tab.as_deref(),
             "routing" => clean.routing_sub_tab.as_deref(),
             "logs" => clean.logs_sub_tab.as_deref(),
             "traffic" => clean.traffic_tab.as_deref(),
@@ -218,6 +235,7 @@ impl RelaunchViewState {
         if let Some(ref sub_val) = sub {
             let sub_ok = match page.as_str() {
                 "proxies" => is_allowed_proxy_sub_tab(sub_val),
+                "rules" => is_allowed_rules_sub_tab(sub_val),
                 "routing" => is_allowed_routing_sub_tab(sub_val),
                 "logs" => is_allowed_logs_sub_tab(sub_val),
                 "traffic" => is_allowed_traffic_tab(sub_val),
@@ -233,6 +251,7 @@ impl RelaunchViewState {
 
         Self {
             proxy_sub_tab: if page == "proxies" { sub.clone() } else { None },
+            rules_sub_tab: if page == "rules" { sub.clone() } else { None },
             routing_sub_tab: if page == "routing" { sub.clone() } else { None },
             logs_sub_tab: if page == "logs" { sub.clone() } else { None },
             traffic_tab: if page == "traffic" { sub } else { None },
@@ -291,6 +310,7 @@ mod tests {
             let state = RelaunchViewState {
                 page: page.to_string(),
                 proxy_sub_tab: Some("providers".to_string()),
+                rules_sub_tab: Some("inbounds".to_string()),
                 routing_sub_tab: Some("templates".to_string()),
                 logs_sub_tab: Some("mihomo".to_string()),
                 traffic_tab: Some("apps".to_string()),
@@ -303,6 +323,10 @@ mod tests {
             assert_eq!(
                 clean.proxy_sub_tab.as_deref(),
                 if page == "proxies" { Some("providers") } else { None }
+            );
+            assert_eq!(
+                clean.rules_sub_tab.as_deref(),
+                if page == "rules" { Some("inbounds") } else { None }
             );
             assert_eq!(
                 clean.routing_sub_tab.as_deref(),
@@ -331,6 +355,7 @@ mod tests {
         let zero = RelaunchViewState {
             page: "settings".to_string(),
             proxy_sub_tab: None,
+            rules_sub_tab: None,
             routing_sub_tab: None,
             logs_sub_tab: None,
             traffic_tab: None,
@@ -344,6 +369,7 @@ mod tests {
         let huge = RelaunchViewState {
             page: "settings".to_string(),
             proxy_sub_tab: None,
+            rules_sub_tab: None,
             routing_sub_tab: None,
             logs_sub_tab: None,
             traffic_tab: None,
@@ -361,6 +387,7 @@ mod tests {
             RelaunchViewState {
                 page: "proxies".to_string(),
                 proxy_sub_tab: Some("external".to_string()),
+                rules_sub_tab: None,
                 routing_sub_tab: None,
                 logs_sub_tab: None,
                 traffic_tab: None,
@@ -368,8 +395,19 @@ mod tests {
                 scroll_top: Some(120),
             },
             RelaunchViewState {
+                page: "rules".to_string(),
+                proxy_sub_tab: None,
+                rules_sub_tab: Some("inbounds".to_string()),
+                routing_sub_tab: None,
+                logs_sub_tab: None,
+                traffic_tab: None,
+                traffic_range: None,
+                scroll_top: None,
+            },
+            RelaunchViewState {
                 page: "routing".to_string(),
                 proxy_sub_tab: None,
+                rules_sub_tab: None,
                 routing_sub_tab: Some("custom".to_string()),
                 logs_sub_tab: None,
                 traffic_tab: None,
@@ -379,6 +417,7 @@ mod tests {
             RelaunchViewState {
                 page: "logs".to_string(),
                 proxy_sub_tab: None,
+                rules_sub_tab: None,
                 routing_sub_tab: None,
                 logs_sub_tab: Some("mihomo".to_string()),
                 traffic_tab: None,
@@ -388,6 +427,7 @@ mod tests {
             RelaunchViewState {
                 page: "traffic".to_string(),
                 proxy_sub_tab: None,
+                rules_sub_tab: None,
                 routing_sub_tab: None,
                 logs_sub_tab: None,
                 traffic_tab: Some("proxies".to_string()),
@@ -397,6 +437,7 @@ mod tests {
             RelaunchViewState {
                 page: "dashboard".to_string(),
                 proxy_sub_tab: None,
+                rules_sub_tab: None,
                 routing_sub_tab: None,
                 logs_sub_tab: None,
                 traffic_tab: None,

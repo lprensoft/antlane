@@ -10,9 +10,10 @@ use crate::ui_prefs::{
 };
 use crate::view_state::RelaunchViewState;
 use antlane_common::{
-    custom_proxy_mihomo_name, EngineStatus, IpcRequest, IpcResponse, MihomoMode,
-    MihomoProxiesSnapshot, MihomoProxyGroup, MinimalEngineStatus, MinimalPresetItem,
-    PresetRegistrySnapshot, DEFAULT_PRESET_ID,
+    custom_proxy_mihomo_name, EngineStatus, InboundListenScope, InboundListenerProtocol,
+    IpcRequest, IpcResponse, MihomoMode, MihomoProxiesSnapshot, MihomoProxyGroup,
+    MinimalCustomListenerItem, MinimalEngineStatus, MinimalPresetItem, PresetRegistrySnapshot,
+    DEFAULT_PRESET_ID,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -30,6 +31,7 @@ use uuid::Uuid;
 const TRAY_ID: &str = "antlane-tray";
 const PRESET_MENU_ID_PREFIX: &str = "preset:";
 const MODE_MENU_ID_PREFIX: &str = "mode:";
+const CUSTOM_INBOUND_MENU_ID_PREFIX: &str = "copy_inbound:";
 const CF_UNICODETEXT: u32 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +225,68 @@ impl AppLocale {
         }
     }
 
+    fn inbounds_menu_label(self) -> &'static str {
+        match self {
+            Self::ZhCn => "本地入口",
+            Self::ZhTw => "本機入口",
+            Self::En => "Local Inbounds",
+            Self::Ru => "Локальные входы",
+        }
+    }
+
+    fn open_inbounds_label(self) -> &'static str {
+        match self {
+            Self::ZhCn => "管理本地入口...",
+            Self::ZhTw => "管理本機入口...",
+            Self::En => "Manage Local Inbounds...",
+            Self::Ru => "Управление входами...",
+        }
+    }
+
+    fn inbound_item_label(
+        self,
+        item: &MinimalCustomListenerItem,
+        mihomo_running: bool,
+    ) -> String {
+        let proto = match item.protocol {
+            InboundListenerProtocol::Mixed => "Mixed",
+            InboundListenerProtocol::Socks5 => "SOCKS5",
+            InboundListenerProtocol::Http => "HTTP",
+        };
+        let name = item.name.trim();
+        let display_name = if name.is_empty() {
+            proto.to_string()
+        } else {
+            truncate_chars(name, 20)
+        };
+        let base = if item.listen_scope == InboundListenScope::Lan {
+            format!("{display_name} ({proto} :{} · LAN)", item.port)
+        } else {
+            format!("{display_name} ({proto} :{})", item.port)
+        };
+        let state_suffix = if !item.enabled {
+            match self {
+                Self::ZhCn => Some("已禁用"),
+                Self::ZhTw => Some("已停用"),
+                Self::En => Some("Disabled"),
+                Self::Ru => Some("Отключено"),
+            }
+        } else if !mihomo_running || !item.listening {
+            match self {
+                Self::ZhCn => Some("未运行"),
+                Self::ZhTw => Some("未運作"),
+                Self::En => Some("Stopped"),
+                Self::Ru => Some("Остановлено"),
+            }
+        } else {
+            None
+        };
+        match state_suffix {
+            Some(suffix) => format!("{base} — {suffix}"),
+            None => base,
+        }
+    }
+
     fn current_route_label(
         self,
         profile_name: Option<&str>,
@@ -306,6 +370,7 @@ pub struct TrayRuntimeState {
     pub presets_revision: Option<u64>,
     pub service_started_at_ms: Option<u64>,
     pub presets: Vec<MinimalPresetItem>,
+    pub custom_listeners: Vec<MinimalCustomListenerItem>,
 }
 
 impl Default for TrayRuntimeState {
@@ -327,6 +392,7 @@ impl Default for TrayRuntimeState {
             presets_revision: None,
             service_started_at_ms: None,
             presets: Vec::new(),
+            custom_listeners: Vec::new(),
         }
     }
 }
@@ -420,6 +486,26 @@ impl TrayRuntimeState {
             .iter()
             .map(|p| (custom_proxy_mihomo_name(p.id), p.name.clone()))
             .collect();
+        let runtime_listening: HashMap<Uuid, bool> = status
+            .mihomo
+            .custom_listeners_runtime
+            .iter()
+            .map(|rt| (rt.id, rt.listening))
+            .collect();
+        self.custom_listeners = status
+            .config
+            .custom_listeners
+            .iter()
+            .map(|cfg| MinimalCustomListenerItem {
+                id: cfg.id,
+                name: cfg.name.clone(),
+                protocol: cfg.protocol,
+                port: cfg.port,
+                listen_scope: cfg.listen_scope,
+                enabled: cfg.enabled,
+                listening: runtime_listening.get(&cfg.id).copied().unwrap_or(false),
+            })
+            .collect();
         self.active_preset_id = status.active_preset_id;
         self.active_preset_name = status.active_preset_name.clone();
         self.presets_revision = Some(status.presets_revision);
@@ -462,6 +548,7 @@ impl TrayRuntimeState {
         self.active_preset_id = status.active_preset_id;
         self.active_preset_name = status.active_preset_name.clone();
         self.presets = status.presets.clone();
+        self.custom_listeners = status.custom_listeners.clone();
     }
 
     fn apply_presets_from_minimal(&mut self, status: &MinimalEngineStatus) {
@@ -494,6 +581,7 @@ impl TrayRuntimeState {
         self.active_preset_id = status.active_preset_id;
         self.active_preset_name = status.active_preset_name.clone();
         self.presets = status.presets.clone();
+        self.custom_listeners = status.custom_listeners.clone();
     }
 
     fn apply_preset_registry(&mut self, snapshot: &PresetRegistrySnapshot) {
@@ -552,6 +640,7 @@ impl TrayRuntimeState {
         self.presets_revision = None;
         self.service_started_at_ms = None;
         self.presets.clear();
+        self.custom_listeners.clear();
     }
 }
 
@@ -733,7 +822,15 @@ impl AppLifecycleState {
             if guard.listener_ready {
                 return true;
             }
-            if let Some(view) = RelaunchViewState::page_only(page) {
+            let view = if page.trim() == "rules:inbounds" {
+                RelaunchViewState::page_only("rules").map(|mut v| {
+                    v.rules_sub_tab = Some("inbounds".to_string());
+                    v
+                })
+            } else {
+                RelaunchViewState::page_only(page)
+            };
+            if let Some(view) = view {
                 guard.pending = Some(view);
             }
         }
@@ -1155,6 +1252,24 @@ fn parse_preset_menu_item_id(menu_id: &str) -> Option<Uuid> {
     Uuid::parse_str(raw).ok()
 }
 
+fn custom_inbound_menu_item_id(id: Uuid) -> String {
+    format!("{CUSTOM_INBOUND_MENU_ID_PREFIX}{id}")
+}
+
+fn parse_custom_inbound_menu_item_id(menu_id: &str) -> Option<Uuid> {
+    let raw = menu_id.strip_prefix(CUSTOM_INBOUND_MENU_ID_PREFIX)?;
+    Uuid::parse_str(raw).ok()
+}
+
+fn format_custom_inbound_copy_url(protocol: InboundListenerProtocol, port: u16) -> String {
+    match protocol {
+        InboundListenerProtocol::Socks5 => format!("socks5h://127.0.0.1:{port}"),
+        InboundListenerProtocol::Mixed | InboundListenerProtocol::Http => {
+            format!("http://127.0.0.1:{port}")
+        }
+    }
+}
+
 fn mode_menu_item_id(
     mode: MihomoMode,
     active_preset_id: Uuid,
@@ -1347,6 +1462,44 @@ fn build_tray_menu(
         None::<&str>,
     )?;
 
+    let inbounds_submenu = if !state.custom_listeners.is_empty() {
+        let mut inbound_items = Vec::with_capacity(state.custom_listeners.len());
+        for item in &state.custom_listeners {
+            let label = locale.inbound_item_label(item, state.mihomo_running);
+            let enabled = state.service_online && item.enabled && item.port > 0;
+            inbound_items.push(MenuItem::with_id(
+                app,
+                custom_inbound_menu_item_id(item.id),
+                label,
+                enabled,
+                None::<&str>,
+            )?);
+        }
+        let inbounds_sep = PredefinedMenuItem::separator(app)?;
+        let open_inbounds_item = MenuItem::with_id(
+            app,
+            "open_inbounds",
+            locale.open_inbounds_label(),
+            true,
+            None::<&str>,
+        )?;
+        let mut refs: Vec<&dyn IsMenuItem<Wry>> = inbound_items
+            .iter()
+            .map(|item| item as &dyn IsMenuItem<Wry>)
+            .collect();
+        refs.push(&inbounds_sep);
+        refs.push(&open_inbounds_item);
+        Some(Submenu::with_id_and_items(
+            app,
+            "inbounds_menu",
+            locale.inbounds_menu_label(),
+            true,
+            &refs,
+        )?)
+    } else {
+        None
+    };
+
     if !state.service_online {
         let start_item = MenuItem::with_id(
             app,
@@ -1404,23 +1557,26 @@ fn build_tray_menu(
             None::<&str>,
         )?;
         let sep4 = PredefinedMenuItem::separator(app)?;
-        return Menu::with_items(
-            app,
-            &[
-                &show_item,
-                &sep1,
-                &presets_submenu,
-                &mode_submenu,
-                &toggle_mixed_item,
-                &copy_mixed_item,
-                &sep2,
-                &open_proxies_item,
-                &sep3,
-                &relaunch_item,
-                &sep4,
-                &quit_item,
-            ],
-        );
+        let mut items: Vec<&dyn IsMenuItem<Wry>> = vec![
+            &show_item,
+            &sep1,
+            &presets_submenu,
+            &mode_submenu,
+            &toggle_mixed_item,
+            &copy_mixed_item,
+        ];
+        if let Some(ref submenu) = inbounds_submenu {
+            items.push(submenu);
+        }
+        items.extend([
+            &sep2 as &dyn IsMenuItem<Wry>,
+            &open_proxies_item,
+            &sep3,
+            &relaunch_item,
+            &sep4,
+            &quit_item,
+        ]);
+        return Menu::with_items(app, &items);
     }
 
     let engine_item = CheckMenuItem::with_id(
@@ -1440,25 +1596,28 @@ fn build_tray_menu(
     )?;
     let sep4 = PredefinedMenuItem::separator(app)?;
 
-    Menu::with_items(
-        app,
-        &[
-            &show_item,
-            &sep1,
-            &engine_item,
-            &presets_submenu,
-            &mode_submenu,
-            &toggle_mixed_item,
-            &copy_mixed_item,
-            &sep2,
-            &open_proxies_item,
-            &open_connections_item,
-            &sep3,
-            &relaunch_standard_item,
-            &sep4,
-            &quit_item,
-        ],
-    )
+    let mut items: Vec<&dyn IsMenuItem<Wry>> = vec![
+        &show_item,
+        &sep1,
+        &engine_item,
+        &presets_submenu,
+        &mode_submenu,
+        &toggle_mixed_item,
+        &copy_mixed_item,
+    ];
+    if let Some(ref submenu) = inbounds_submenu {
+        items.push(submenu);
+    }
+    items.extend([
+        &sep2 as &dyn IsMenuItem<Wry>,
+        &open_proxies_item,
+        &open_connections_item,
+        &sep3,
+        &relaunch_standard_item,
+        &sep4,
+        &quit_item,
+    ]);
+    Menu::with_items(app, &items)
 }
 
 fn format_tray_tooltip(
@@ -1839,6 +1998,7 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_main_window(app),
             "open_proxies" => open_main_window_at(app, "proxies"),
+            "open_inbounds" => open_main_window_at(app, "rules:inbounds"),
             "open_connections" => open_main_window_at(app, "connections"),
             "start_service" => {
                 let handle = app.clone();
@@ -2069,6 +2229,29 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                         app_log::info(&format!("Copied Mixed proxy address {addr} from tray"));
                     } else {
                         app_log::warn(&format!("Failed to copy Mixed proxy address {addr} from tray"));
+                    }
+                }
+            }
+            id if parse_custom_inbound_menu_item_id(id).is_some() => {
+                if let Some(listener_id) = parse_custom_inbound_menu_item_id(id) {
+                    let state = app.state::<AppLifecycleState>().runtime_snapshot();
+                    if state.service_online {
+                        if let Some(item) = state
+                            .custom_listeners
+                            .iter()
+                            .find(|l| l.id == listener_id && l.enabled && l.port > 0)
+                        {
+                            let addr = format_custom_inbound_copy_url(item.protocol, item.port);
+                            if copy_text_to_windows_clipboard(&addr) {
+                                app_log::info(&format!(
+                                    "Copied custom inbound address {addr} from tray"
+                                ));
+                            } else {
+                                app_log::warn(&format!(
+                                    "Failed to copy custom inbound address {addr} from tray"
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -2447,6 +2630,7 @@ mod tests {
             presets_revision: Some(1),
             service_started_at_ms: None,
             presets: vec![],
+            custom_listeners: vec![],
         };
         assert_eq!(
             format_tray_tooltip(AppLocale::ZhCn, None, &state),
@@ -2735,6 +2919,7 @@ mod tests {
         state.set_pending_view_state(RelaunchViewState {
             page: "settings".to_string(),
             proxy_sub_tab: Some("providers".to_string()),
+            rules_sub_tab: None,
             routing_sub_tab: None,
             logs_sub_tab: None,
             traffic_tab: None,
@@ -2746,6 +2931,7 @@ mod tests {
             Some(RelaunchViewState {
                 page: "settings".to_string(),
                 proxy_sub_tab: None,
+                rules_sub_tab: None,
                 routing_sub_tab: None,
                 logs_sub_tab: None,
                 traffic_tab: None,
@@ -2759,6 +2945,7 @@ mod tests {
         state.set_pending_view_state(RelaunchViewState {
             page: "settings".to_string(),
             proxy_sub_tab: None,
+            rules_sub_tab: None,
             routing_sub_tab: None,
             logs_sub_tab: None,
             traffic_tab: None,
@@ -2775,6 +2962,7 @@ mod tests {
         state.set_active_view_state(RelaunchViewState {
             page: "traffic".to_string(),
             proxy_sub_tab: None,
+            rules_sub_tab: None,
             routing_sub_tab: None,
             logs_sub_tab: None,
             traffic_tab: Some("proxies".to_string()),
@@ -2786,6 +2974,7 @@ mod tests {
             Some(RelaunchViewState {
                 page: "traffic".to_string(),
                 proxy_sub_tab: None,
+                rules_sub_tab: None,
                 routing_sub_tab: None,
                 logs_sub_tab: None,
                 traffic_tab: Some("proxies".to_string()),
@@ -3296,5 +3485,258 @@ mod tests {
         assert_eq!(state.presets_revision, Some(1));
         assert_eq!(state.active_preset_id, preset_b);
         assert_eq!(state.mihomo_mode, MihomoMode::Direct);
+    }
+
+    #[test]
+    fn custom_inbound_menu_id_and_copy_url_helpers() {
+        let id = Uuid::new_v4();
+        let menu_id = custom_inbound_menu_item_id(id);
+        assert_eq!(menu_id, format!("copy_inbound:{id}"));
+        assert_eq!(parse_custom_inbound_menu_item_id(&menu_id), Some(id));
+        assert_eq!(parse_custom_inbound_menu_item_id("copy_mixed"), None);
+        assert_eq!(
+            parse_custom_inbound_menu_item_id("copy_inbound:not-a-uuid"),
+            None
+        );
+        assert_eq!(
+            parse_custom_inbound_menu_item_id(&format!("preset:{id}")),
+            None
+        );
+
+        assert_eq!(
+            format_custom_inbound_copy_url(InboundListenerProtocol::Mixed, 10808),
+            "http://127.0.0.1:10808"
+        );
+        assert_eq!(
+            format_custom_inbound_copy_url(InboundListenerProtocol::Http, 8080),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            format_custom_inbound_copy_url(InboundListenerProtocol::Socks5, 1080),
+            "socks5h://127.0.0.1:1080"
+        );
+    }
+
+    #[test]
+    fn custom_inbound_labels_cover_all_locales_and_states() {
+        assert_eq!(AppLocale::ZhCn.inbounds_menu_label(), "本地入口");
+        assert_eq!(AppLocale::ZhTw.inbounds_menu_label(), "本機入口");
+        assert_eq!(AppLocale::En.inbounds_menu_label(), "Local Inbounds");
+        assert_eq!(AppLocale::Ru.inbounds_menu_label(), "Локальные входы");
+
+        assert_eq!(AppLocale::ZhCn.open_inbounds_label(), "管理本地入口...");
+        assert_eq!(AppLocale::ZhTw.open_inbounds_label(), "管理本機入口...");
+        assert_eq!(
+            AppLocale::En.open_inbounds_label(),
+            "Manage Local Inbounds..."
+        );
+        assert_eq!(
+            AppLocale::Ru.open_inbounds_label(),
+            "Управление входами..."
+        );
+
+        let lan_running = MinimalCustomListenerItem {
+            id: Uuid::new_v4(),
+            name: "Dev LAN Proxy Very Long Name Here".to_string(),
+            protocol: InboundListenerProtocol::Socks5,
+            port: 10808,
+            listen_scope: InboundListenScope::Lan,
+            enabled: true,
+            listening: true,
+        };
+        let label_en = AppLocale::En.inbound_item_label(&lan_running, true);
+        assert!(label_en.contains("SOCKS5 :10808 · LAN"));
+        assert!(label_en.contains('…'));
+        assert!(!label_en.contains("Stopped"));
+        assert!(!label_en.contains("Disabled"));
+
+        let stopped = MinimalCustomListenerItem {
+            name: "Local".to_string(),
+            protocol: InboundListenerProtocol::Mixed,
+            listen_scope: InboundListenScope::Loopback,
+            listening: false,
+            ..lan_running.clone()
+        };
+        assert_eq!(
+            AppLocale::ZhCn.inbound_item_label(&stopped, true),
+            "Local (Mixed :10808) — 未运行"
+        );
+        assert_eq!(
+            AppLocale::ZhTw.inbound_item_label(&stopped, true),
+            "Local (Mixed :10808) — 未運作"
+        );
+        assert_eq!(
+            AppLocale::En.inbound_item_label(&stopped, false),
+            "Local (Mixed :10808) — Stopped"
+        );
+        assert_eq!(
+            AppLocale::Ru.inbound_item_label(&stopped, true),
+            "Local (Mixed :10808) — Остановлено"
+        );
+
+        let disabled = MinimalCustomListenerItem {
+            enabled: false,
+            ..stopped
+        };
+        assert_eq!(
+            AppLocale::ZhCn.inbound_item_label(&disabled, true),
+            "Local (Mixed :10808) — 已禁用"
+        );
+        assert_eq!(
+            AppLocale::ZhTw.inbound_item_label(&disabled, true),
+            "Local (Mixed :10808) — 已停用"
+        );
+        assert_eq!(
+            AppLocale::En.inbound_item_label(&disabled, true),
+            "Local (Mixed :10808) — Disabled"
+        );
+        assert_eq!(
+            AppLocale::Ru.inbound_item_label(&disabled, true),
+            "Local (Mixed :10808) — Отключено"
+        );
+    }
+
+    #[test]
+    fn custom_listeners_sync_respects_stale_guard_and_clears_offline() {
+        let id_a = Uuid::new_v4();
+        let id_b = Uuid::new_v4();
+        let mut state = TrayRuntimeState::default();
+
+        let mut engine_status = EngineStatus {
+            service_running: true,
+            engine_enabled: true,
+            windivert_loaded: false,
+            windivert_error: None,
+            config_error: None,
+            wfp_active: false,
+            persistent_kill_switch_rules: 0,
+            wfp_error: None,
+            wfp_filters: vec![],
+            upstream_health: HashMap::new(),
+            active_tracked_pids: 0,
+            active_connections: None,
+            active_apps: None,
+            live_apps: vec![],
+            rules_count: None,
+            enabled_rules_count: None,
+            kill_switch_rules_count: None,
+            builtin_proxy_kill_switch_rules_count: None,
+            total_connections: None,
+            total_proxied: None,
+            total_blocked: None,
+            privileged_proxy_ids: vec![],
+            custom_listener_auth_ids: vec![],
+            user_scoped: false,
+            detected_default_gateways: vec![],
+            config: Default::default(),
+            diagnostics: None,
+            started_at_ms: 1000,
+            mihomo: Default::default(),
+            wsl_status: Default::default(),
+            active_preset_id: DEFAULT_PRESET_ID,
+            active_preset_name: "Default".to_string(),
+            presets_revision: 5,
+            active_default_policy: Default::default(),
+            presets_count: 1,
+            automation: Default::default(),
+        };
+        engine_status.config.custom_listeners = vec![
+            antlane_common::CustomListenerConfig {
+                id: id_a,
+                name: "Socks".to_string(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Socks5,
+                port: 10808,
+                listen_scope: InboundListenScope::Loopback,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+            antlane_common::CustomListenerConfig {
+                id: id_b,
+                name: "LAN HTTP".to_string(),
+                enabled: false,
+                protocol: InboundListenerProtocol::Http,
+                port: 8080,
+                listen_scope: InboundListenScope::Lan,
+                udp: false,
+                username: Some("u".to_string()),
+                password: Some("p".to_string()),
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+        ];
+        engine_status.mihomo.custom_listeners_runtime = vec![
+            antlane_common::CustomListenerRuntimeStatus {
+                id: id_a,
+                listening: true,
+                ..Default::default()
+            },
+        ];
+
+        state.apply_engine_status(AppLocale::En, &engine_status);
+        assert_eq!(state.custom_listeners.len(), 2);
+        assert!(state.custom_listeners[0].listening);
+        assert!(!state.custom_listeners[1].listening);
+        assert_eq!(state.custom_listeners[1].listen_scope, InboundListenScope::Lan);
+
+        // Stale minimal status (rev 4 < 5) must NOT overwrite custom_listeners.
+        let stale_minimal = MinimalEngineStatus {
+            service_running: true,
+            engine_enabled: true,
+            started_at_ms: 1000,
+            presets_revision: Some(4),
+            custom_listeners: vec![],
+            ..Default::default()
+        };
+        state.apply_minimal_status(&stale_minimal);
+        assert_eq!(state.custom_listeners.len(), 2);
+
+        // Newer minimal status (rev 6 > 5) updates custom_listeners.
+        let replacement = MinimalCustomListenerItem {
+            id: id_b,
+            name: "Replaced".to_string(),
+            protocol: InboundListenerProtocol::Mixed,
+            port: 9090,
+            listen_scope: InboundListenScope::Loopback,
+            enabled: true,
+            listening: true,
+        };
+        let newer_minimal = MinimalEngineStatus {
+            service_running: true,
+            engine_enabled: true,
+            started_at_ms: 1000,
+            presets_revision: Some(6),
+            custom_listeners: vec![replacement.clone()],
+            ..Default::default()
+        };
+        state.apply_minimal_status(&newer_minimal);
+        assert_eq!(state.custom_listeners, vec![replacement]);
+
+        state.mark_offline();
+        assert!(state.custom_listeners.is_empty());
+    }
+
+    #[test]
+    fn route_tray_navigation_rules_inbounds_queues_sub_tab() {
+        let state = AppLifecycleState::new();
+        assert!(!state.route_tray_navigation("rules:inbounds"));
+        assert_eq!(
+            state.claim_nav_listener_and_take_pending(),
+            Some(RelaunchViewState {
+                page: "rules".to_string(),
+                proxy_sub_tab: None,
+                rules_sub_tab: Some("inbounds".to_string()),
+                routing_sub_tab: None,
+                logs_sub_tab: None,
+                traffic_tab: None,
+                traffic_range: None,
+                scroll_top: None,
+            })
+        );
     }
 }
