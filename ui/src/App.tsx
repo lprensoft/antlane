@@ -4,7 +4,7 @@ import { api } from "./api";
 import { AlertIcon, RefreshIcon, ShieldIcon } from "./components/Icons";
 import { Sidebar, type NavPage } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
-import { Badge, Banner, Button } from "./components/ui";
+import { Badge, Banner, Button, GlobalTooltip } from "./components/ui";
 import { UpdateModal } from "./components/UpdateModal";
 import { useI18n } from "./i18n";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
@@ -3373,6 +3373,8 @@ export default function App() {
         t={t}
         onStartInstall={handleStartUpdateInstall}
       />
+
+      <GlobalTooltip />
     </div>
   );
 }

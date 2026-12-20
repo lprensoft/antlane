@@ -69,6 +69,11 @@
   /* Ambient protection color; overridden by .app-layout[data-protect]. */
   --state-color: var(--accent);
   --radius-card: 12px;
+  --tooltip-bg: #262b28;
+  --tooltip-border: #434b46;
+  --tooltip-text: #e2e7e4;
+  --tooltip-shadow: 0 6px 18px rgba(0, 0, 0, 0.38);
+  --tooltip-radius: 7px;
 }
 
 [data-theme="light"] {
@@ -120,6 +125,10 @@
   --lane-direct: #1f7fc4;
   --lane-block: #d0602e;
   --state-color: var(--accent);
+  --tooltip-bg: #ffffff;
+  --tooltip-border: #cfd7d2;
+  --tooltip-text: #1b221e;
+  --tooltip-shadow: 0 6px 18px rgba(15, 23, 19, 0.12), 0 1px 3px rgba(15, 23, 19, 0.06);
 }
 
 /* Windows 11 native Mica backdrop: expose DWM Mica through the shell & sidebar
@@ -1553,16 +1562,110 @@ textarea,
   outline: none;
 }
 
+.app-tooltip {
+  position: fixed;
+  z-index: 3000;
+  pointer-events: none;
+  max-width: min(300px, calc(100vw - 16px));
+  padding: 5px 9px;
+  border-radius: var(--tooltip-radius);
+  border: 1px solid var(--tooltip-border);
+  background: var(--tooltip-bg);
+  color: var(--tooltip-text);
+  box-shadow: var(--tooltip-shadow);
+  font-size: 12px;
+  font-weight: 450;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  -webkit-user-select: none;
+  user-select: none;
+  visibility: hidden;
+  opacity: 0;
+}
+
+.app-tooltip.is-positioned {
+  visibility: visible;
+  opacity: 1;
+}
+
+.app-tooltip.is-positioned[data-placement="bottom"] {
+  animation: app-tooltip-in-bottom 110ms ease-out;
+}
+
+.app-tooltip.is-positioned[data-placement="top"] {
+  animation: app-tooltip-in-top 110ms ease-out;
+}
+
+.app-tooltip.is-positioned[data-placement="left"] {
+  animation: app-tooltip-in-left 110ms ease-out;
+}
+
+.app-tooltip.is-positioned[data-placement="right"] {
+  animation: app-tooltip-in-right 110ms ease-out;
+}
+
+@keyframes app-tooltip-in-bottom {
+  from {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes app-tooltip-in-top {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes app-tooltip-in-left {
+  from {
+    opacity: 0;
+    transform: translateX(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes app-tooltip-in-right {
+  from {
+    opacity: 0;
+    transform: translateX(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-tooltip.is-positioned {
+    animation: none !important;
+  }
+}
+
 .help-tooltip-popover {
   position: fixed;
-  z-index: 1000;
+  z-index: 3000;
   pointer-events: none;
   padding: 9px 11px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: var(--card-bg);
-  color: var(--text);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+  border-radius: var(--tooltip-radius);
+  border: 1px solid var(--tooltip-border);
+  background: var(--tooltip-bg);
+  color: var(--tooltip-text);
+  box-shadow: var(--tooltip-shadow);
   font-size: 12px;
   line-height: 1.5;
 }
