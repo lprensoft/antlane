@@ -3236,23 +3236,11 @@ impl AntlaneEngine {
             )
         };
         let mihomo = self.mihomo.status().await;
-        let listening_by_id: HashMap<Uuid, bool> = mihomo
-            .custom_listeners_runtime
-            .iter()
-            .map(|rt| (rt.id, rt.listening))
-            .collect();
-        let custom_listeners: Vec<MinimalCustomListenerItem> = raw_custom_listeners
-            .into_iter()
-            .map(|l| MinimalCustomListenerItem {
-                listening: listening_by_id.get(&l.id).copied().unwrap_or(false),
-                id: l.id,
-                name: l.name,
-                protocol: l.protocol,
-                port: l.port,
-                listen_scope: l.listen_scope,
-                enabled: l.enabled,
-            })
-            .collect();
+        let custom_listeners = build_minimal_custom_listeners(
+            raw_custom_listeners,
+            &mihomo.custom_listeners_runtime,
+            mihomo.running,
+        );
         let (active_preset_id, active_preset_name, mihomo_mode, presets, presets_revision) = {
             let reg = self.presets.read().unwrap();
             let active = reg.presets.iter().find(|p| p.id == reg.active_preset_id);
@@ -12312,6 +12300,42 @@ fn custom_listener_names_map(listeners: &[CustomListenerConfig]) -> HashMap<Uuid
         .collect()
 }
 
+fn build_minimal_custom_listeners(
+    raw_custom_listeners: Vec<CustomListenerConfig>,
+    runtime_list: &[antlane_common::CustomListenerRuntimeStatus],
+    mihomo_running: bool,
+) -> Vec<MinimalCustomListenerItem> {
+    let runtime_by_id: HashMap<Uuid, &antlane_common::CustomListenerRuntimeStatus> =
+        runtime_list.iter().map(|rt| (rt.id, rt)).collect();
+    raw_custom_listeners
+        .into_iter()
+        .map(|l| {
+            let rt = runtime_by_id.get(&l.id).copied();
+            let listening = mihomo_running
+                && l.enabled
+                && rt.is_some_and(|r| {
+                    antlane_common::custom_listener_runtime_matches_config(
+                        l.listen_scope,
+                        l.port,
+                        r,
+                    )
+                });
+            let blocked_by_fail_closed =
+                mihomo_running && l.enabled && rt.is_some_and(|r| r.blocked_by_fail_closed);
+            MinimalCustomListenerItem {
+                id: l.id,
+                name: l.name,
+                protocol: l.protocol,
+                port: l.port,
+                listen_scope: l.listen_scope,
+                enabled: l.enabled,
+                listening,
+                blocked_by_fail_closed,
+            }
+        })
+        .collect()
+}
+
 fn resolve_custom_listener_masked_passwords(
     incoming: &mut [CustomListenerConfig],
     existing: &[CustomListenerConfig],
@@ -19305,6 +19329,7 @@ rules:
                 listen_scope: InboundListenScope::Lan,
                 enabled: true,
                 listening: false,
+                blocked_by_fail_closed: false,
             }
         );
         assert_eq!(
@@ -19317,12 +19342,92 @@ rules:
                 listen_scope: InboundListenScope::Loopback,
                 enabled: false,
                 listening: false,
+                blocked_by_fail_closed: false,
             }
         );
         let json = serde_json::to_string(&minimal).unwrap();
         for forbidden in ["secret-user", "secret-pass", "GroupA", "password", "username", "target_override"] {
             assert!(!json.contains(forbidden), "minimal status leaked '{forbidden}': {json}");
         }
+
+        // Verify strict runtime addr matching and blocked_by_fail_closed propagation.
+        let match_id = Uuid::new_v4();
+        let mismatch_id = Uuid::new_v4();
+        let blocked_id = Uuid::new_v4();
+        let cfg_items = vec![
+            CustomListenerConfig {
+                id: match_id,
+                name: "Match".into(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Mixed,
+                port: 28080,
+                listen_scope: InboundListenScope::Loopback,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+            CustomListenerConfig {
+                id: mismatch_id,
+                name: "PortDrift".into(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Mixed,
+                port: 28080,
+                listen_scope: InboundListenScope::Loopback,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+            CustomListenerConfig {
+                id: blocked_id,
+                name: "FailClosed".into(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Socks5,
+                port: 28081,
+                listen_scope: InboundListenScope::Lan,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: Some("missing-group".into()),
+                bypass_lan: true,
+                fail_closed: true,
+            },
+        ];
+        let rt_items = vec![
+            antlane_common::CustomListenerRuntimeStatus {
+                id: match_id,
+                listening: true,
+                listen_addr: Some("127.0.0.1:28080".into()),
+                ..Default::default()
+            },
+            antlane_common::CustomListenerRuntimeStatus {
+                id: mismatch_id,
+                listening: true,
+                listen_addr: Some("127.0.0.1:18080".into()),
+                ..Default::default()
+            },
+            antlane_common::CustomListenerRuntimeStatus {
+                id: blocked_id,
+                listening: true,
+                listen_addr: Some("0.0.0.0:28081".into()),
+                blocked_by_fail_closed: true,
+                ..Default::default()
+            },
+        ];
+        let running = build_minimal_custom_listeners(cfg_items.clone(), &rt_items, true);
+        assert!(running[0].listening);
+        assert!(!running[0].blocked_by_fail_closed);
+        assert!(!running[1].listening, "mismatched runtime port must not report listening");
+        assert!(running[2].listening);
+        assert!(running[2].blocked_by_fail_closed);
+
+        let stopped = build_minimal_custom_listeners(cfg_items, &rt_items, false);
+        assert!(stopped.iter().all(|i| !i.listening && !i.blocked_by_fail_closed));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

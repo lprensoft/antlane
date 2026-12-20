@@ -10,10 +10,10 @@ use crate::ui_prefs::{
 };
 use crate::view_state::RelaunchViewState;
 use antlane_common::{
-    custom_proxy_mihomo_name, EngineStatus, InboundListenScope, InboundListenerProtocol,
-    IpcRequest, IpcResponse, MihomoMode, MihomoProxiesSnapshot, MihomoProxyGroup,
-    MinimalCustomListenerItem, MinimalEngineStatus, MinimalPresetItem, PresetRegistrySnapshot,
-    DEFAULT_PRESET_ID,
+    custom_listener_runtime_matches_config, custom_proxy_mihomo_name, EngineStatus,
+    InboundListenScope, InboundListenerProtocol, IpcRequest, IpcResponse, MihomoMode,
+    MihomoProxiesSnapshot, MihomoProxyGroup, MinimalCustomListenerItem, MinimalEngineStatus,
+    MinimalPresetItem, PresetRegistrySnapshot, DEFAULT_PRESET_ID,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -271,6 +271,13 @@ impl AppLocale {
                 Self::En => Some("Disabled"),
                 Self::Ru => Some("Отключено"),
             }
+        } else if mihomo_running && item.blocked_by_fail_closed {
+            match self {
+                Self::ZhCn => Some("已阻断"),
+                Self::ZhTw => Some("已阻斷"),
+                Self::En => Some("Blocked"),
+                Self::Ru => Some("Заблокировано"),
+            }
         } else if !mihomo_running || !item.listening {
             match self {
                 Self::ZhCn => Some("未运行"),
@@ -486,24 +493,36 @@ impl TrayRuntimeState {
             .iter()
             .map(|p| (custom_proxy_mihomo_name(p.id), p.name.clone()))
             .collect();
-        let runtime_listening: HashMap<Uuid, bool> = status
+        let runtime_by_id: HashMap<Uuid, &antlane_common::CustomListenerRuntimeStatus> = status
             .mihomo
             .custom_listeners_runtime
             .iter()
-            .map(|rt| (rt.id, rt.listening))
+            .map(|rt| (rt.id, rt))
             .collect();
         self.custom_listeners = status
             .config
             .custom_listeners
             .iter()
-            .map(|cfg| MinimalCustomListenerItem {
-                id: cfg.id,
-                name: cfg.name.clone(),
-                protocol: cfg.protocol,
-                port: cfg.port,
-                listen_scope: cfg.listen_scope,
-                enabled: cfg.enabled,
-                listening: runtime_listening.get(&cfg.id).copied().unwrap_or(false),
+            .map(|cfg| {
+                let rt = runtime_by_id.get(&cfg.id).copied();
+                let listening = status.mihomo.running
+                    && cfg.enabled
+                    && rt.is_some_and(|r| {
+                        custom_listener_runtime_matches_config(cfg.listen_scope, cfg.port, r)
+                    });
+                let blocked_by_fail_closed = status.mihomo.running
+                    && cfg.enabled
+                    && rt.is_some_and(|r| r.blocked_by_fail_closed);
+                MinimalCustomListenerItem {
+                    id: cfg.id,
+                    name: cfg.name.clone(),
+                    protocol: cfg.protocol,
+                    port: cfg.port,
+                    listen_scope: cfg.listen_scope,
+                    enabled: cfg.enabled,
+                    listening,
+                    blocked_by_fail_closed,
+                }
             })
             .collect();
         self.active_preset_id = status.active_preset_id;
@@ -1270,6 +1289,18 @@ fn format_custom_inbound_copy_url(protocol: InboundListenerProtocol, port: u16) 
     }
 }
 
+fn is_custom_inbound_copy_enabled(
+    state: &TrayRuntimeState,
+    item: &MinimalCustomListenerItem,
+) -> bool {
+    state.service_online
+        && state.mihomo_running
+        && item.enabled
+        && item.listening
+        && !item.blocked_by_fail_closed
+        && item.port > 0
+}
+
 fn mode_menu_item_id(
     mode: MihomoMode,
     active_preset_id: Uuid,
@@ -1466,7 +1497,7 @@ fn build_tray_menu(
         let mut inbound_items = Vec::with_capacity(state.custom_listeners.len());
         for item in &state.custom_listeners {
             let label = locale.inbound_item_label(item, state.mihomo_running);
-            let enabled = state.service_online && item.enabled && item.port > 0;
+            let enabled = is_custom_inbound_copy_enabled(state, item);
             inbound_items.push(MenuItem::with_id(
                 app,
                 custom_inbound_menu_item_id(item.id),
@@ -2235,22 +2266,20 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             id if parse_custom_inbound_menu_item_id(id).is_some() => {
                 if let Some(listener_id) = parse_custom_inbound_menu_item_id(id) {
                     let state = app.state::<AppLifecycleState>().runtime_snapshot();
-                    if state.service_online {
-                        if let Some(item) = state
-                            .custom_listeners
-                            .iter()
-                            .find(|l| l.id == listener_id && l.enabled && l.port > 0)
-                        {
-                            let addr = format_custom_inbound_copy_url(item.protocol, item.port);
-                            if copy_text_to_windows_clipboard(&addr) {
-                                app_log::info(&format!(
-                                    "Copied custom inbound address {addr} from tray"
-                                ));
-                            } else {
-                                app_log::warn(&format!(
-                                    "Failed to copy custom inbound address {addr} from tray"
-                                ));
-                            }
+                    if let Some(item) = state
+                        .custom_listeners
+                        .iter()
+                        .find(|l| l.id == listener_id && is_custom_inbound_copy_enabled(&state, l))
+                    {
+                        let addr = format_custom_inbound_copy_url(item.protocol, item.port);
+                        if copy_text_to_windows_clipboard(&addr) {
+                            app_log::info(&format!(
+                                "Copied custom inbound address {addr} from tray"
+                            ));
+                        } else {
+                            app_log::warn(&format!(
+                                "Failed to copy custom inbound address {addr} from tray"
+                            ));
                         }
                     }
                 }
@@ -3543,6 +3572,7 @@ mod tests {
             listen_scope: InboundListenScope::Lan,
             enabled: true,
             listening: true,
+            blocked_by_fail_closed: false,
         };
         let label_en = AppLocale::En.inbound_item_label(&lan_running, true);
         assert!(label_en.contains("SOCKS5 :10808 · LAN"));
@@ -3576,7 +3606,7 @@ mod tests {
 
         let disabled = MinimalCustomListenerItem {
             enabled: false,
-            ..stopped
+            ..stopped.clone()
         };
         assert_eq!(
             AppLocale::ZhCn.inbound_item_label(&disabled, true),
@@ -3594,6 +3624,72 @@ mod tests {
             AppLocale::Ru.inbound_item_label(&disabled, true),
             "Local (Mixed :10808) — Отключено"
         );
+
+        let blocked = MinimalCustomListenerItem {
+            enabled: true,
+            listening: true,
+            blocked_by_fail_closed: true,
+            ..stopped
+        };
+        assert_eq!(
+            AppLocale::ZhCn.inbound_item_label(&blocked, true),
+            "Local (Mixed :10808) — 已阻断"
+        );
+        assert_eq!(
+            AppLocale::ZhTw.inbound_item_label(&blocked, true),
+            "Local (Mixed :10808) — 已阻斷"
+        );
+        assert_eq!(
+            AppLocale::En.inbound_item_label(&blocked, true),
+            "Local (Mixed :10808) — Blocked"
+        );
+        assert_eq!(
+            AppLocale::Ru.inbound_item_label(&blocked, true),
+            "Local (Mixed :10808) — Заблокировано"
+        );
+
+        // Disabled takes precedence over blocked, and stopped core takes precedence over blocked.
+        let disabled_and_blocked = MinimalCustomListenerItem {
+            enabled: false,
+            ..blocked.clone()
+        };
+        assert_eq!(
+            AppLocale::En.inbound_item_label(&disabled_and_blocked, true),
+            "Local (Mixed :10808) — Disabled"
+        );
+        assert_eq!(
+            AppLocale::En.inbound_item_label(&blocked, false),
+            "Local (Mixed :10808) — Stopped"
+        );
+
+        let online_state = TrayRuntimeState {
+            service_online: true,
+            mihomo_running: true,
+            ..Default::default()
+        };
+        assert!(is_custom_inbound_copy_enabled(&online_state, &lan_running));
+        assert!(!is_custom_inbound_copy_enabled(&online_state, &blocked));
+        assert!(!is_custom_inbound_copy_enabled(
+            &online_state,
+            &MinimalCustomListenerItem {
+                listening: false,
+                ..lan_running.clone()
+            }
+        ));
+        assert!(!is_custom_inbound_copy_enabled(
+            &online_state,
+            &MinimalCustomListenerItem {
+                port: 0,
+                ..lan_running.clone()
+            }
+        ));
+        assert!(!is_custom_inbound_copy_enabled(
+            &TrayRuntimeState {
+                mihomo_running: false,
+                ..online_state
+            },
+            &lan_running
+        ));
     }
 
     #[test]
@@ -3670,10 +3766,12 @@ mod tests {
                 fail_closed: false,
             },
         ];
+        engine_status.mihomo.running = true;
         engine_status.mihomo.custom_listeners_runtime = vec![
             antlane_common::CustomListenerRuntimeStatus {
                 id: id_a,
                 listening: true,
+                listen_addr: Some("127.0.0.1:10808".to_string()),
                 ..Default::default()
             },
         ];
@@ -3681,8 +3779,40 @@ mod tests {
         state.apply_engine_status(AppLocale::En, &engine_status);
         assert_eq!(state.custom_listeners.len(), 2);
         assert!(state.custom_listeners[0].listening);
+        assert!(!state.custom_listeners[0].blocked_by_fail_closed);
         assert!(!state.custom_listeners[1].listening);
+        assert!(!state.custom_listeners[1].blocked_by_fail_closed);
         assert_eq!(state.custom_listeners[1].listen_scope, InboundListenScope::Lan);
+
+        // Hot-reload port mismatch yields listening == false; blocked_by_fail_closed propagates.
+        engine_status.mihomo.custom_listeners_runtime = vec![
+            antlane_common::CustomListenerRuntimeStatus {
+                id: id_a,
+                listening: true,
+                listen_addr: Some("127.0.0.1:18080".to_string()),
+                blocked_by_fail_closed: true,
+                ..Default::default()
+            },
+            antlane_common::CustomListenerRuntimeStatus {
+                id: id_b,
+                listening: true,
+                listen_addr: Some("0.0.0.0:8080".to_string()),
+                blocked_by_fail_closed: true,
+                ..Default::default()
+            },
+        ];
+        state.apply_engine_status(AppLocale::En, &engine_status);
+        assert!(!state.custom_listeners[0].listening);
+        assert!(state.custom_listeners[0].blocked_by_fail_closed);
+        // Disabled listener stays non-listening and non-blocked in runtime view.
+        assert!(!state.custom_listeners[1].listening);
+        assert!(!state.custom_listeners[1].blocked_by_fail_closed);
+
+        // Stopped core clears listening and blocked_by_fail_closed.
+        engine_status.mihomo.running = false;
+        state.apply_engine_status(AppLocale::En, &engine_status);
+        assert!(!state.custom_listeners[0].listening);
+        assert!(!state.custom_listeners[0].blocked_by_fail_closed);
 
         // Stale minimal status (rev 4 < 5) must NOT overwrite custom_listeners.
         let stale_minimal = MinimalEngineStatus {
@@ -3705,6 +3835,7 @@ mod tests {
             listen_scope: InboundListenScope::Loopback,
             enabled: true,
             listening: true,
+            blocked_by_fail_closed: false,
         };
         let newer_minimal = MinimalEngineStatus {
             service_running: true,

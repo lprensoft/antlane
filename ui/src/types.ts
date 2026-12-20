@@ -835,6 +835,7 @@ export interface MinimalCustomListenerItem {
   listen_scope: InboundListenScope;
   enabled: boolean;
   listening: boolean;
+  blocked_by_fail_closed?: boolean;
 }
 
 export interface MinimalEngineStatus {

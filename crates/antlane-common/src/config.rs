@@ -689,6 +689,23 @@ pub struct CustomListenerRuntimeStatus {
     pub last_error: Option<String>,
 }
 
+/// Returns whether a runtime status entry is actively listening on the exact configured scope and port.
+pub fn custom_listener_runtime_matches_config(
+    listen_scope: InboundListenScope,
+    port: u16,
+    rt: &CustomListenerRuntimeStatus,
+) -> bool {
+    if port == 0 || !rt.listening {
+        return false;
+    }
+    let expected_ip = match listen_scope {
+        InboundListenScope::Loopback => "127.0.0.1",
+        InboundListenScope::Lan => "0.0.0.0",
+    };
+    let expected_addr = format!("{expected_ip}:{port}");
+    rt.listen_addr.as_deref().map(str::trim) == Some(expected_addr.as_str())
+}
+
 /// Credential-redacted custom inbound listener summary exposed to standard-user sessions.
 /// Never contains `username` or `password`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1580,5 +1597,64 @@ mod tests {
             ..parsed
         };
         assert!(both_auth.to_redacted().has_auth);
+    }
+
+    #[test]
+    fn custom_listener_runtime_matches_config_checks_flag_scope_and_port() {
+        let id = Uuid::new_v4();
+        let make_rt = |listening: bool, addr: Option<&str>| CustomListenerRuntimeStatus {
+            id,
+            listening,
+            listen_addr: addr.map(str::to_string),
+            ..CustomListenerRuntimeStatus::default()
+        };
+
+        // Matching loopback & LAN
+        assert!(custom_listener_runtime_matches_config(
+            InboundListenScope::Loopback,
+            18080,
+            &make_rt(true, Some("127.0.0.1:18080"))
+        ));
+        assert!(custom_listener_runtime_matches_config(
+            InboundListenScope::Loopback,
+            18080,
+            &make_rt(true, Some("  127.0.0.1:18080  "))
+        ));
+        assert!(custom_listener_runtime_matches_config(
+            InboundListenScope::Lan,
+            18080,
+            &make_rt(true, Some("0.0.0.0:18080"))
+        ));
+
+        // Mismatched port
+        assert!(!custom_listener_runtime_matches_config(
+            InboundListenScope::Loopback,
+            28080,
+            &make_rt(true, Some("127.0.0.1:18080"))
+        ));
+
+        // Mismatched scope
+        assert!(!custom_listener_runtime_matches_config(
+            InboundListenScope::Lan,
+            7891,
+            &make_rt(true, Some("127.0.0.1:7891"))
+        ));
+
+        // Not listening, missing addr, or port 0
+        assert!(!custom_listener_runtime_matches_config(
+            InboundListenScope::Loopback,
+            18080,
+            &make_rt(false, Some("127.0.0.1:18080"))
+        ));
+        assert!(!custom_listener_runtime_matches_config(
+            InboundListenScope::Loopback,
+            18080,
+            &make_rt(true, None)
+        ));
+        assert!(!custom_listener_runtime_matches_config(
+            InboundListenScope::Loopback,
+            0,
+            &make_rt(true, Some("127.0.0.1:0"))
+        ));
     }
 }

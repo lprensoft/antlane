@@ -1087,6 +1087,8 @@ pub struct MinimalCustomListenerItem {
     pub listen_scope: InboundListenScope,
     pub enabled: bool,
     pub listening: bool,
+    #[serde(default)]
+    pub blocked_by_fail_closed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2908,6 +2910,21 @@ mod tests {
         assert!(legacy.custom_listeners.is_empty());
 
         let item_id = Uuid::new_v4();
+        let legacy_item_json = format!(
+            r#"{{
+                "id": "{item_id}",
+                "name": "Legacy",
+                "protocol": "mixed",
+                "port": 18081,
+                "listen_scope": "loopback",
+                "enabled": true,
+                "listening": false
+            }}"#
+        );
+        let legacy_item: MinimalCustomListenerItem =
+            serde_json::from_str(&legacy_item_json).unwrap();
+        assert!(!legacy_item.blocked_by_fail_closed);
+
         let item = MinimalCustomListenerItem {
             id: item_id,
             name: "Dev SOCKS".to_string(),
@@ -2916,6 +2933,7 @@ mod tests {
             listen_scope: InboundListenScope::Lan,
             enabled: true,
             listening: true,
+            blocked_by_fail_closed: true,
         };
         let status = MinimalEngineStatus {
             custom_listeners: vec![item.clone()],
@@ -2927,5 +2945,6 @@ mod tests {
         assert!(!encoded.contains("\"target_override\""));
         let decoded: MinimalEngineStatus = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.custom_listeners, vec![item]);
+        assert!(decoded.custom_listeners[0].blocked_by_fail_closed);
     }
 }

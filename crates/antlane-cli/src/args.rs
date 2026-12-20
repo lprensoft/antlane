@@ -688,13 +688,14 @@ antlane inbound — 查询 Antlane 本地入站代理监听状态与地址（只
 
 用法:
   antlane inbound list [--json]        列出主 Mixed 端口、WSL 2 端口与自定义入站监听（可输出 JSON）
-  antlane inbound url <NAME_OR_ID>     输出指定入站监听的本地代理 URL（支持 mixed、wsl、自定义名称或 UUID）
+  antlane inbound url <NAME_OR_ID>     输出指定入站监听的本地代理 URL（支持 mixed、wsl、builtin:mixed、builtin:wsl、自定义名称或 UUID）
   antlane inbound --help               显示此帮助信息
 
 说明:
   - 本命令仅通过只读用户状态通道查询，普通用户与管理员均可使用；
   - 输出严格脱敏，不包含任何入站监听用户名或密码；
   - `inbound url` 仅在内置内核运行且目标监听启用并处于监听状态时返回 0 并输出纯 URL，便于脚本调用（例如 `curl -x \"$(antlane inbound url mixed)\"`）；
+  - 若自定义监听名称与内置别名（mixed / wsl）重名，请使用 `builtin:mixed` / `builtin:wsl` 指定内置端口，或直接传入自定义监听 UUID；
   - 若自定义监听名称包含空格，请用引号包裹（例如 `antlane inbound url \"Dev HTTP\"`）；若存在重名冲突，请直接传入 UUID。"
 }
 
