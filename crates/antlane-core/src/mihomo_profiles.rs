@@ -581,6 +581,44 @@ fn check_loopback_port_allowed(url: &reqwest::Url, blocked_ports: &[u16]) -> Res
     Ok(())
 }
 
+pub(crate) fn is_clash_profile_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "proxies"
+            | "proxy-providers"
+            | "proxy-groups"
+            | "rules"
+            | "rule-providers"
+            | "sub-rules"
+            | "listeners"
+            | "port"
+            | "socks-port"
+            | "redir-port"
+            | "tproxy-port"
+            | "mixed-port"
+            | "allow-lan"
+            | "bind-address"
+            | "mode"
+            | "log-level"
+            | "ipv6"
+            | "external-controller"
+            | "dns"
+            | "tun"
+            | "hosts"
+            | "sniffer"
+            | "profile"
+            | "geodata-mode"
+            | "geo-auto-update"
+            | "find-process-mode"
+            | "unified-delay"
+            | "tcp-concurrent"
+            | "global-client-fingerprint"
+            | "ntp"
+            | "experimental"
+            | "tunnels"
+    )
+}
+
 pub fn parse_remote_subscription_content(raw_body: &str) -> Result<String> {
     let normalized = raw_body.trim_start_matches('\u{feff}');
     if normalized.trim().is_empty() {
@@ -589,12 +627,20 @@ pub fn parse_remote_subscription_content(raw_body: &str) -> Result<String> {
 
     let yaml_result = serde_yaml::from_str::<serde_yaml::Value>(normalized);
     if let Ok(serde_yaml::Value::Mapping(ref map)) = yaml_result {
-        let looks_like_uri_mapping = map.keys().any(|k| {
+        let has_clash_keys = map
+            .keys()
+            .any(|k| k.as_str().map(is_clash_profile_key).unwrap_or(false));
+        let has_uri_mapping_key = map.keys().any(|k| {
             k.as_str()
                 .map(crate::mihomo_uri::is_supported_share_uri_line)
                 .unwrap_or(false)
         });
-        if !looks_like_uri_mapping {
+        let has_standalone_uri_lines = normalized
+            .lines()
+            .any(crate::mihomo_uri::is_supported_share_uri_line);
+        if (has_clash_keys && !has_uri_mapping_key)
+            || (!has_uri_mapping_key && !has_standalone_uri_lines)
+        {
             return Ok(normalized.to_string());
         }
     }
@@ -1186,6 +1232,108 @@ mod tests {
             assert!(!err.contains("暂不支持纯 Base64"), "stale error message: {err}");
             assert!(!err.contains("TOP_SECRET_PASS"), "secret leaked in error: {err}");
         }
+    }
+
+    #[test]
+    fn remote_subscription_rejects_error_pages_and_broken_yaml_with_embedded_uris() {
+        use base64::engine::general_purpose::STANDARD as B64_STD;
+        use base64::Engine as _;
+
+        // P1: HTML error page containing a valid example URI must be rejected
+        let html_with_uri = "<html>\n<pre>\nsocks5://example.org:1080#Demo\n</pre>\n</html>";
+        assert!(
+            parse_remote_subscription_content(html_with_uri).is_err(),
+            "HTML error page with embedded URI must be rejected"
+        );
+
+        // P1: Base64-encoded HTML containing a valid URI must also be rejected
+        let b64_html_with_uri = B64_STD.encode(html_with_uri.as_bytes());
+        assert!(
+            parse_remote_subscription_content(&b64_html_with_uri).is_err(),
+            "Base64 HTML error page with embedded URI must be rejected"
+        );
+
+        // P1: Broken Clash YAML containing an embedded share URI must be rejected
+        let broken_yaml_with_uri =
+            "proxies:\n  - name: broken\n    server: [unclosed\nsocks5://example.org:1080#Demo";
+        assert!(
+            parse_remote_subscription_content(broken_yaml_with_uri).is_err(),
+            "broken Clash YAML with embedded URI must be rejected"
+        );
+
+        // P1: Plaintext prose/error notice with many non-URI lines and 1 example link must be rejected
+        let prose_with_uri = "Service temporarily unavailable.\n\
+                              Please check your subscription token.\n\
+                              If the problem persists, contact support.\n\
+                              Example link format:\n\
+                              Note: links must be imported separately.\n\
+                              Error code: SUB-503\n\
+                              socks5://example.org:1080#Demo";
+        assert!(
+            parse_remote_subscription_content(prose_with_uri).is_err(),
+            "prose error response with example URI must be rejected"
+        );
+
+        // P1: JSON-like error payload with an embedded share URI must be rejected
+        let json_with_uri = "{\n  \"error\": \"invalid token\",\n  socks5://example.org:1080#Demo\n}";
+        assert!(
+            parse_remote_subscription_content(json_with_uri).is_err(),
+            "JSON error response with embedded URI must be rejected"
+        );
+
+        // P2: Plaintext node list with non-Clash header and indented URIs must convert instead of passing through as YAML
+        let notice_uri_list =
+            "notice: valid for 30 days\n  socks5://example.org:1080#Demo\n  socks5://example.net:1080#Demo2";
+        let yaml_probe: serde_yaml::Value = serde_yaml::from_str(notice_uri_list).unwrap();
+        assert!(
+            matches!(yaml_probe, serde_yaml::Value::Mapping(_)),
+            "reproducer must parse as YAML Mapping to verify P2 guard"
+        );
+        let converted_notice = parse_remote_subscription_content(notice_uri_list).unwrap();
+        let parsed_notice: serde_yaml::Value = serde_yaml::from_str(&converted_notice).unwrap();
+        let notice_proxies = parsed_notice.get("proxies").unwrap().as_sequence().unwrap();
+        assert_eq!(notice_proxies.len(), 2);
+        assert_eq!(
+            notice_proxies[0].get("name").and_then(|v| v.as_str()),
+            Some("Demo")
+        );
+        assert_eq!(
+            notice_proxies[1].get("name").and_then(|v| v.as_str()),
+            Some("Demo2")
+        );
+        assert_eq!(
+            parsed_notice
+                .get("proxy-groups")
+                .unwrap()
+                .as_sequence()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(parsed_notice.get("rules").unwrap().as_sequence().is_some());
+
+        // Real Clash YAML using proxy-providers (without proxies) must still pass through unchanged
+        let provider_yaml = "proxy-providers:\n  airport:\n    type: http\n    url: https://example.com/p.yaml\n    path: ./p.yaml\n";
+        assert_eq!(
+            parse_remote_subscription_content(provider_yaml).unwrap(),
+            provider_yaml
+        );
+
+        // Base64 list with metadata lines, comments, and unsupported scheme still succeeds
+        let meta_b64 = B64_STD.encode(
+            "# Subscription comment\n\
+             STATUS=OK\n\
+             REMARKS=TestSub\n\
+             ssr://unsupported-sample\n\
+             socks5://example.org:1080#Valid1"
+                .as_bytes(),
+        );
+        let converted_meta = parse_remote_subscription_content(&meta_b64).unwrap();
+        let parsed_meta: serde_yaml::Value = serde_yaml::from_str(&converted_meta).unwrap();
+        assert_eq!(
+            parsed_meta.get("proxies").unwrap().as_sequence().unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]

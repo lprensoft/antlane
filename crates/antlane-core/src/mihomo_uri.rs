@@ -690,7 +690,7 @@ fn parse_single_share_uri(line: &str) -> Result<(String, Mapping)> {
 /// Parses one or more newline-separated proxy share URIs (or a Base64 bundle of URIs)
 /// into a standalone Clash/mihomo profile YAML string and returns `(yaml, node_count)`.
 pub fn parse_share_links_to_yaml(raw_input: &str) -> Result<(String, usize)> {
-    parse_share_links_to_yaml_with_limits(raw_input, MAX_SHARE_INPUT_BYTES, MAX_SHARE_NODES)
+    parse_share_links_to_yaml_with_limits(raw_input, MAX_SHARE_INPUT_BYTES, MAX_SHARE_NODES, false)
 }
 
 /// Parses a remote subscription payload containing newline-separated proxy share URIs
@@ -700,13 +700,132 @@ pub fn parse_remote_share_links_to_yaml(raw_input: &str) -> Result<(String, usiz
         raw_input,
         crate::mihomo_profiles::MAX_SUBSCRIPTION_YAML_BYTES,
         MAX_REMOTE_SHARE_NODES,
+        true,
     )
+}
+
+fn is_uri_shaped_line(line: &str) -> bool {
+    let trimmed = line.trim_start_matches('\u{feff}').trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme.len() <= 24
+        && !rest.trim().is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn is_html_or_xml_line(line: &str) -> bool {
+    line.starts_with("<!")
+        || line.starts_with("<?")
+        || (line.starts_with("</") && line.contains('>'))
+        || (line.starts_with('<')
+            && line.as_bytes().get(1).is_some_and(|b| b.is_ascii_alphabetic())
+            && line.contains('>'))
+}
+
+fn has_unbalanced_brackets(line: &str) -> bool {
+    let mut square = 0i32;
+    let mut curly = 0i32;
+    for b in line.bytes() {
+        match b {
+            b'[' => square += 1,
+            b']' => {
+                square -= 1;
+                if square < 0 {
+                    return true;
+                }
+            }
+            b'{' => curly += 1,
+            b'}' => {
+                curly -= 1;
+                if curly < 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    square != 0 || curly != 0
+}
+
+fn is_clash_yaml_structure_line(line: &str) -> bool {
+    if line == "---" || line == "..." {
+        return true;
+    }
+    if line.strip_prefix("- ").is_some_and(|rest| rest.contains(':')) {
+        return true;
+    }
+    if line.split_once(':').is_some_and(|(key, rest)| {
+        crate::mihomo_profiles::is_clash_profile_key(key)
+            && (rest.is_empty() || rest.starts_with([' ', '\t']))
+    }) {
+        return true;
+    }
+    has_unbalanced_brackets(line)
+}
+
+fn validate_remote_share_uri_document(expanded: &str, from_base64: bool) -> Result<()> {
+    let mut first_non_empty: Option<&str> = None;
+    let mut uri_lines = 0usize;
+    let mut supported_uri_lines = 0usize;
+    let mut non_uri_lines = 0usize;
+
+    for raw_line in expanded.lines() {
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() {
+            continue;
+        }
+        if first_non_empty.is_none() {
+            first_non_empty = Some(line);
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if is_uri_shaped_line(line) {
+            uri_lines += 1;
+            if is_supported_share_uri_line(line) {
+                supported_uri_lines += 1;
+            }
+        } else {
+            if is_html_or_xml_line(line) {
+                bail!("订阅内容包含 HTML/XML 标记，不是有效的节点列表");
+            }
+            if is_clash_yaml_structure_line(line) {
+                bail!("订阅内容疑似损坏的 Clash/mihomo YAML，已拒绝按分享链接降级解析");
+            }
+            non_uri_lines += 1;
+        }
+    }
+
+    if first_non_empty
+        .is_some_and(|l| !is_uri_shaped_line(l) && (l.starts_with('{') || l.starts_with('[')))
+    {
+        bail!("订阅内容疑似 JSON 响应，不是有效的节点列表");
+    }
+    if supported_uri_lines == 0 {
+        bail!("未识别到有效代理分享链接（支持 vless://, vmess://, ss://, trojan://, hysteria2://, tuic://, socks5://）");
+    }
+
+    let ok_non_uri = if from_base64 {
+        non_uri_lines <= uri_lines || non_uri_lines <= 3
+    } else {
+        non_uri_lines <= uri_lines && non_uri_lines <= 5
+    };
+    if !ok_non_uri {
+        bail!("订阅内容包含过多非节点文本行，已拒绝按节点列表解析");
+    }
+    Ok(())
 }
 
 fn parse_share_links_to_yaml_with_limits(
     raw_input: &str,
     max_input_bytes: usize,
     max_nodes: usize,
+    strict_remote_document: bool,
 ) -> Result<(String, usize)> {
     if raw_input.len() > max_input_bytes {
         bail!(
@@ -719,19 +838,29 @@ fn parse_share_links_to_yaml_with_limits(
         bail!("分享链接内容不能为空");
     }
 
-    let expanded = if trimmed.lines().any(|l| l.trim_start_matches('\u{feff}').trim().contains("://")) {
-        trimmed.to_string()
+    let (expanded, from_base64) = if trimmed
+        .lines()
+        .any(|l| l.trim_start_matches('\u{feff}').trim().contains("://"))
+    {
+        (trimmed.to_string(), false)
     } else if let Some(decoded_bytes) = decode_base64_flexible(trimmed) {
         let decoded_raw = String::from_utf8(decoded_bytes)
             .map_err(|_| anyhow!("Base64 内容解码后不是有效 UTF-8 文本"))?;
         let decoded = decoded_raw.trim_start_matches('\u{feff}').to_string();
-        if !decoded.lines().any(|l| l.trim_start_matches('\u{feff}').trim().contains("://")) {
+        if !decoded
+            .lines()
+            .any(|l| l.trim_start_matches('\u{feff}').trim().contains("://"))
+        {
             bail!("未识别到有效代理分享链接（支持 vless://, vmess://, ss://, trojan://, hysteria2://, tuic://, socks5://）");
         }
-        decoded
+        (decoded, true)
     } else {
         bail!("未识别到有效代理分享链接（支持 vless://, vmess://, ss://, trojan://, hysteria2://, tuic://, socks5://）");
     };
+
+    if strict_remote_document {
+        validate_remote_share_uri_document(&expanded, from_base64)?;
+    }
 
     let mut proxies_seq: Vec<Value> = Vec::new();
     let mut node_names: Vec<Value> = Vec::new();
@@ -748,6 +877,7 @@ fn parse_share_links_to_yaml_with_limits(
     .into_iter()
     .map(str::to_string)
     .collect();
+    let mut next_suffix_by_base_lower: HashMap<String, usize> = HashMap::new();
     let mut first_err: Option<String> = None;
 
     for raw_line in expanded.lines() {
@@ -765,13 +895,21 @@ fn parse_share_links_to_yaml_with_limits(
                 } else {
                     base_name
                 };
-                let mut unique = base_clean.clone();
-                let mut suffix = 2usize;
-                while used_names_lower.contains(&unique.to_ascii_lowercase()) {
-                    unique = format!("{base_clean} ({suffix})");
-                    suffix += 1;
-                }
-                used_names_lower.insert(unique.to_ascii_lowercase());
+                let base_lower = base_clean.to_ascii_lowercase();
+                let (unique, unique_lower) = if !used_names_lower.contains(&base_lower) {
+                    (base_clean, base_lower)
+                } else {
+                    let next_suffix = next_suffix_by_base_lower.entry(base_lower).or_insert(2);
+                    loop {
+                        let candidate = format!("{base_clean} ({})", *next_suffix);
+                        let candidate_lower = candidate.to_ascii_lowercase();
+                        *next_suffix += 1;
+                        if !used_names_lower.contains(&candidate_lower) {
+                            break (candidate, candidate_lower);
+                        }
+                    }
+                };
+                used_names_lower.insert(unique_lower);
                 proxy_map.insert(Value::String("name".into()), Value::String(unique.clone()));
                 node_names.push(Value::String(unique));
                 proxies_seq.push(Value::Mapping(proxy_map));
@@ -1088,6 +1226,58 @@ mod tests {
         assert_eq!(remote_count, 300);
         let parsed: Value = serde_yaml::from_str(&remote_yaml).unwrap();
         assert_eq!(parsed.get("proxies").unwrap().as_sequence().unwrap().len(), 300);
+    }
+
+    #[test]
+    fn deduplicates_2048_same_name_nodes_and_handles_explicit_collisions_and_angle_brackets() {
+        // 2048 duplicate-name nodes (P3 regression)
+        let dup_nodes: String = (0..MAX_REMOTE_SHARE_NODES)
+            .map(|i| format!("socks5://127.0.0.1:{}#Dup", 10000 + i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (dup_yaml, dup_count) = parse_remote_share_links_to_yaml(&dup_nodes).unwrap();
+        assert_eq!(dup_count, MAX_REMOTE_SHARE_NODES);
+        let parsed_dup: Value = serde_yaml::from_str(&dup_yaml).unwrap();
+        let dup_proxies = parsed_dup.get("proxies").unwrap().as_sequence().unwrap();
+        assert_eq!(dup_proxies.len(), MAX_REMOTE_SHARE_NODES);
+        assert_eq!(dup_proxies[0].get("name").and_then(|v| v.as_str()), Some("Dup"));
+        for (i, proxy) in dup_proxies.iter().enumerate().skip(1) {
+            let expected = format!("Dup ({})", i + 1);
+            assert_eq!(
+                proxy.get("name").and_then(|v| v.as_str()),
+                Some(expected.as_str())
+            );
+        }
+
+        // Explicit pre-existing suffix collision & case-insensitive dedup
+        let collision_nodes = "socks5://127.0.0.1:1080#Dup\n\
+                               socks5://127.0.0.1:1081#Dup (2)\n\
+                               socks5://127.0.0.1:1082#Dup\n\
+                               socks5://127.0.0.1:1083#dup";
+        let (col_yaml, col_count) = parse_remote_share_links_to_yaml(collision_nodes).unwrap();
+        assert_eq!(col_count, 4);
+        let parsed_col: Value = serde_yaml::from_str(&col_yaml).unwrap();
+        let col_names: Vec<&str> = parsed_col
+            .get("proxies")
+            .unwrap()
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|p| p.get("name").and_then(|v| v.as_str()).unwrap())
+            .collect();
+        assert_eq!(col_names, vec!["Dup", "Dup (2)", "Dup (3)", "dup (4)"]);
+
+        // Angle brackets in #fragment must NOT be falsely rejected as HTML
+        let angle_uri = "vless://11111111-1111-1111-1111-111111111111@1.0.0.1:443?security=tls&sni=example.com#<HK> Node";
+        let (angle_yaml, angle_count) = parse_remote_share_links_to_yaml(angle_uri).unwrap();
+        assert_eq!(angle_count, 1);
+        let parsed_angle: Value = serde_yaml::from_str(&angle_yaml).unwrap();
+        assert_eq!(
+            parsed_angle.get("proxies").unwrap().as_sequence().unwrap()[0]
+                .get("name")
+                .and_then(|v| v.as_str()),
+            Some("<HK> Node")
+        );
     }
 
     fn encode_test_b64(bytes: &[u8]) -> String {
