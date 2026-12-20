@@ -1,7 +1,9 @@
 use crate::engine::{harden_program_data_dir, harden_program_data_path};
 use crate::mihomo::{
-    ensure_regular_non_reparse_file, replace_file_atomic_win, replace_file_atomic_win_async,
+    ensure_regular_non_reparse_file, is_transient_win_fs_error, remove_file_if_present_async,
+    remove_file_if_present_sync, replace_file_atomic_win, replace_file_atomic_win_async,
     validate_path_no_reparse_ancestors, verify_mihomo_binary_version, TempFileCleanupGuard,
+    WINDOWS_TRANSIENT_READ_RETRY_DELAYS_MS,
 };
 use crate::mihomo_profiles::{format_reqwest_error_sanitized, now_unix_ms};
 use antlane_common::{MihomoCoreChannel, MihomoCoreUpdateTarget, MihomoManagedCoreInfo};
@@ -444,9 +446,26 @@ pub fn load_pending_managed_core_tx(home_dir: &Path) -> Result<Option<ManagedCor
     let core_dir = managed_core_dir(home_dir);
     validate_path_no_reparse_ancestors(&core_dir)?;
     ensure_regular_non_reparse_file(&pending_path)?;
-    let text = fs::read_to_string(&pending_path).with_context(|| {
-        format!("读取托管内核未完成事务标记失败: {}", pending_path.display())
-    })?;
+    let mut read_attempt = 0usize;
+    let text = loop {
+        match fs::read_to_string(&pending_path) {
+            Ok(text) => break text,
+            Err(e)
+                if is_transient_win_fs_error(&e)
+                    && read_attempt < WINDOWS_TRANSIENT_READ_RETRY_DELAYS_MS.len() =>
+            {
+                std::thread::sleep(Duration::from_millis(
+                    WINDOWS_TRANSIENT_READ_RETRY_DELAYS_MS[read_attempt],
+                ));
+                read_attempt += 1;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("读取托管内核未完成事务标记失败: {}", pending_path.display())
+                });
+            }
+        }
+    };
     let tx: ManagedCorePendingTx = serde_json::from_str(&text).with_context(|| {
         format!("解析托管内核未完成事务标记失败: {}", pending_path.display())
     })?;
@@ -473,17 +492,28 @@ pub fn load_pending_managed_core_tx(home_dir: &Path) -> Result<Option<ManagedCor
     Ok(Some(tx))
 }
 
-/// Removes `core-tx-pending.json` if present.
+/// Removes `core-tx-pending.json` if present, retrying transient Windows file locks.
 pub fn clear_pending_managed_core_tx(home_dir: &Path) -> Result<()> {
     let pending_path = managed_core_tx_pending_path(home_dir);
-    match fs::remove_file(&pending_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(anyhow!(
+    remove_file_if_present_sync(&pending_path).map_err(|e| {
+        anyhow!(
             "清理托管内核事务标记失败 ({}): {e}",
             pending_path.display()
-        )),
-    }
+        )
+    })
+}
+
+/// Removes `core-tx-pending.json` if present without blocking Tokio workers on retry.
+pub async fn clear_pending_managed_core_tx_async(home_dir: &Path) -> Result<()> {
+    let pending_path = managed_core_tx_pending_path(home_dir);
+    remove_file_if_present_async(&pending_path)
+        .await
+        .map_err(|e| {
+            anyhow!(
+                "清理托管内核事务标记失败 ({}): {e}",
+                pending_path.display()
+            )
+        })
 }
 
 /// Validates that a URL belongs strictly to official MetaCubeX/mihomo GitHub release origins.

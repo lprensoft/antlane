@@ -819,19 +819,47 @@ fn to_extended_win_wide(path: &Path) -> std::io::Result<Vec<u16>> {
     Ok(extended)
 }
 
+fn to_extended_win_path(path: &Path) -> std::io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    let wide = to_extended_win_wide(path)?;
+    let trimmed_len = wide.len().saturating_sub(1);
+    Ok(PathBuf::from(OsString::from_wide(&wide[..trimmed_len])))
+}
+
 const WINDOWS_ERROR_ACCESS_DENIED: i32 = 5;
 const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
-const WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS: &[u64] = &[15, 30, 60, 100, 150, 200, 250];
+const WINDOWS_ERROR_LOCK_VIOLATION: i32 = 33;
+pub(crate) const WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS: &[u64] =
+    &[15, 30, 60, 100, 150, 250, 400, 500, 500, 500];
+pub(crate) const WINDOWS_TRANSIENT_REMOVE_RETRY_DELAYS_MS: &[u64] =
+    &[15, 30, 60, 100, 150, 250, 400, 500];
+pub(crate) const WINDOWS_TRANSIENT_READ_RETRY_DELAYS_MS: &[u64] = &[15, 30, 60, 100, 150, 250];
 const WINDOWS_TRANSIENT_SPAWN_RETRY_DELAYS_MS: &[u64] = &[15, 30, 60, 100, 150];
 
-fn is_transient_win_replace_error(err: &std::io::Error) -> bool {
+pub(crate) fn is_transient_win_fs_error(err: &std::io::Error) -> bool {
     matches!(
         err.raw_os_error(),
-        Some(WINDOWS_ERROR_SHARING_VIOLATION) | Some(WINDOWS_ERROR_ACCESS_DENIED)
+        Some(WINDOWS_ERROR_SHARING_VIOLATION)
+            | Some(WINDOWS_ERROR_ACCESS_DENIED)
+            | Some(WINDOWS_ERROR_LOCK_VIOLATION)
     )
 }
 
+fn is_transient_win_replace_error(err: &std::io::Error) -> bool {
+    is_transient_win_fs_error(err)
+}
+
 fn replace_file_atomic_win_once(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let src_ext = to_extended_win_path(src)?;
+    let dest_ext = to_extended_win_path(dest)?;
+    match fs::rename(&src_ext, &dest_ext) {
+        Ok(()) => return Ok(()),
+        Err(e) if is_transient_win_fs_error(&e) || e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(e);
+        }
+        Err(_) => {}
+    }
     let src_w = to_extended_win_wide(src)?;
     let dest_w = to_extended_win_wide(dest)?;
     let ok = unsafe { MoveFileExW(src_w.as_ptr(), dest_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
@@ -891,6 +919,72 @@ async fn rename_file_with_transient_retry_async(src: &Path, dest: &Path) -> std:
             Ok(()) => return Ok(()),
             Err(e)
                 if is_transient_win_replace_error(&e)
+                    && attempt < WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS.len() =>
+            {
+                tokio::time::sleep(Duration::from_millis(
+                    WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS[attempt],
+                ))
+                .await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub(crate) fn remove_file_if_present_sync(path: &Path) -> std::io::Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e)
+                if is_transient_win_fs_error(&e)
+                    && attempt < WINDOWS_TRANSIENT_REMOVE_RETRY_DELAYS_MS.len() =>
+            {
+                std::thread::sleep(Duration::from_millis(
+                    WINDOWS_TRANSIENT_REMOVE_RETRY_DELAYS_MS[attempt],
+                ));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub(crate) async fn remove_file_if_present_async(path: &Path) -> std::io::Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e)
+                if is_transient_win_fs_error(&e)
+                    && attempt < WINDOWS_TRANSIENT_REMOVE_RETRY_DELAYS_MS.len() =>
+            {
+                tokio::time::sleep(Duration::from_millis(
+                    WINDOWS_TRANSIENT_REMOVE_RETRY_DELAYS_MS[attempt],
+                ))
+                .await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn copy_file_with_transient_retry_async(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        let src_owned = src.to_path_buf();
+        let dest_owned = dest.to_path_buf();
+        let copy_res = tokio::task::spawn_blocking(move || fs::copy(&src_owned, &dest_owned))
+            .await
+            .map_err(std::io::Error::other)?;
+        match copy_res {
+            Ok(_) => return Ok(()),
+            Err(e)
+                if is_transient_win_fs_error(&e)
                     && attempt < WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS.len() =>
             {
                 tokio::time::sleep(Duration::from_millis(
@@ -11367,14 +11461,6 @@ impl ManagedCoreRollbackReport {
     }
 }
 
-fn remove_file_if_present(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(anyhow!("{e}")),
-    }
-}
-
 async fn restore_file_from_backup(bak: &Path, dest: &Path) -> Result<()> {
     ensure_regular_non_reparse_file(bak)?;
     if fs::symlink_metadata(dest).is_ok() {
@@ -11395,8 +11481,8 @@ async fn restore_file_from_backup(bak: &Path, dest: &Path) -> Result<()> {
         .parent()
         .map(|p| p.join(&tmp_name))
         .unwrap_or_else(|| PathBuf::from(&tmp_name));
-    fs::copy(bak, &tmp)?;
     let mut tmp_guard = TempFileCleanupGuard::new(tmp.clone());
+    copy_file_with_transient_retry_async(bak, &tmp).await?;
     harden_program_data_path(&tmp);
     if let Err(e) = replace_file_atomic_win_async(&tmp, dest).await {
         return Err(anyhow!("{e}"));
@@ -12028,7 +12114,10 @@ impl MihomoManager {
             } else {
                 bak_paths.push(bak_path);
             }
-        } else if let Err(e) = remove_file_if_present(&managed_exe) {
+        } else if let Err(e) = remove_file_if_present_async(&managed_exe)
+            .await
+            .map_err(|e| anyhow!("{e}"))
+        {
             errors.push(format!("清理未确认托管内核文件失败: {e}"));
         }
 
@@ -12039,7 +12128,10 @@ impl MihomoManager {
             } else {
                 bak_paths.push(bak_path);
             }
-        } else if let Err(e) = remove_file_if_present(&managed_manifest) {
+        } else if let Err(e) = remove_file_if_present_async(&managed_manifest)
+            .await
+            .map_err(|e| anyhow!("{e}"))
+        {
             errors.push(format!("清理未确认托管内核清单失败: {e}"));
         }
 
@@ -12052,7 +12144,10 @@ impl MihomoManager {
                 } else {
                     bak_paths.push(bak_path);
                 }
-            } else if let Err(e) = remove_file_if_present(&alias_dest) {
+            } else if let Err(e) = remove_file_if_present_async(&alias_dest)
+                .await
+                .map_err(|e| anyhow!("{e}"))
+            {
                 errors.push(format!("清理未确认改名内核副本失败: {e}"));
             }
         }
@@ -12070,7 +12165,9 @@ impl MihomoManager {
             bail!(msg);
         }
 
-        if let Err(e) = crate::mihomo_updater::clear_pending_managed_core_tx(&self.home_dir) {
+        if let Err(e) =
+            crate::mihomo_updater::clear_pending_managed_core_tx_async(&self.home_dir).await
+        {
             self.set_managed_core_tx_state(ManagedCoreTxState::RecoveryPending);
             let msg = format!(
                 "已恢复原托管内核文件，但清理未完成事务标记失败（已保留备份与待恢复状态）：{e}"
@@ -12172,8 +12269,12 @@ impl MihomoManager {
             self.stop_locked().await;
         }
 
-        remove_file_if_present(&managed_exe)?;
-        remove_file_if_present(&managed_manifest)?;
+        remove_file_if_present_async(&managed_exe)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        remove_file_if_present_async(&managed_manifest)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
 
         if let Some(ref stale_name) = tx_alias_norm {
             if active_alias.as_deref() != Some(stale_name.as_str())
@@ -12182,7 +12283,9 @@ impl MihomoManager {
                 let stale_path = self.bundled_alias_binary_path(stale_name);
                 if fs::symlink_metadata(&stale_path).is_ok() {
                     ensure_regular_non_reparse_file(&stale_path)?;
-                    remove_file_if_present(&stale_path)?;
+                    remove_file_if_present_async(&stale_path)
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?;
                 }
             }
         }
@@ -12222,7 +12325,7 @@ impl MihomoManager {
             bail!("启动恢复强制恢复事务后仍检测到残留托管内核文件");
         }
 
-        crate::mihomo_updater::clear_pending_managed_core_tx(&self.home_dir)?;
+        crate::mihomo_updater::clear_pending_managed_core_tx_async(&self.home_dir).await?;
         self.set_managed_core_tx_state(ManagedCoreTxState::Idle);
         {
             let mut err_guard = self.last_error.write().unwrap();
@@ -20831,7 +20934,10 @@ impl MihomoManager {
             return Err(err);
         }
 
-        if let Err(e) = self.finalize_managed_core_tx_commit(&backups, "更新托管内核") {
+        if let Err(e) = self
+            .finalize_managed_core_tx_commit(&backups, "更新托管内核")
+            .await
+        {
             tx_guard.finish_recovery_pending();
             return Err(e);
         }
@@ -20954,13 +21060,16 @@ impl MihomoManager {
             self.stop_locked().await;
         }
 
-        let remove_res: Result<()> = (|| {
-            remove_file_if_present(&backups.managed_exe)
+        let remove_res: Result<()> = async {
+            remove_file_if_present_async(&backups.managed_exe)
+                .await
                 .map_err(|e| anyhow!("移除托管内核文件失败: {e}"))?;
-            remove_file_if_present(&backups.managed_manifest)
+            remove_file_if_present_async(&backups.managed_manifest)
+                .await
                 .map_err(|e| anyhow!("移除托管内核清单失败: {e}"))?;
             Ok(())
-        })();
+        }
+        .await;
 
         crate::mihomo_updater::invalidate_managed_core_verification_cache(&self.home_dir);
         self.invalidate_bundled_alias_sync_cache();
@@ -21065,7 +21174,10 @@ impl MihomoManager {
             return Err(final_err);
         }
 
-        if let Err(e) = self.finalize_managed_core_tx_commit(&backups, "恢复内置内核") {
+        if let Err(e) = self
+            .finalize_managed_core_tx_commit(&backups, "恢复内置内核")
+            .await
+        {
             tx_guard.finish_recovery_pending();
             return Err(e);
         }
@@ -21118,12 +21230,14 @@ impl MihomoManager {
         Ok(())
     }
 
-    fn finalize_managed_core_tx_commit(
+    async fn finalize_managed_core_tx_commit(
         &self,
         backups: &ManagedCoreTxBackups,
         op_desc: &str,
     ) -> Result<()> {
-        if let Err(e) = crate::mihomo_updater::clear_pending_managed_core_tx(&self.home_dir) {
+        if let Err(e) =
+            crate::mihomo_updater::clear_pending_managed_core_tx_async(&self.home_dir).await
+        {
             self.set_managed_core_tx_state(ManagedCoreTxState::RecoveryPending);
             let msg = format!(
                 "{op_desc}已完成，但清理未完成事务标记失败（已保留原内核备份与待恢复状态，请解除文件占用后重试或执行恢复内置版）: {e}"
@@ -21343,7 +21457,9 @@ impl MihomoManager {
                     let stale_path = self.bundled_alias_binary_path(stale_name);
                     if fs::symlink_metadata(&stale_path).is_ok() {
                         ensure_regular_non_reparse_file(&stale_path)?;
-                        remove_file_if_present(&stale_path)?;
+                        remove_file_if_present_async(&stale_path)
+                            .await
+                            .map_err(|e| anyhow!("{e}"))?;
                     }
                 }
             }
@@ -21411,7 +21527,9 @@ impl MihomoManager {
             bail!(msg);
         }
 
-        if let Err(e) = crate::mihomo_updater::clear_pending_managed_core_tx(&self.home_dir) {
+        if let Err(e) =
+            crate::mihomo_updater::clear_pending_managed_core_tx_async(&self.home_dir).await
+        {
             tx_guard.finish_recovery_pending();
             let msg = format!(
                 "已隔离异常文件并启动内置内核，但清理强制恢复事务标记失败（已保持待恢复状态）: {e}"
@@ -21533,7 +21651,10 @@ impl MihomoManager {
             if let Err(e) = restore_file_from_backup(&backups.bak_exe, &backups.managed_exe).await {
                 report.file_errors.push(format!("恢复托管内核文件失败: {e}"));
             }
-        } else if let Err(e) = remove_file_if_present(&backups.managed_exe) {
+        } else if let Err(e) = remove_file_if_present_async(&backups.managed_exe)
+            .await
+            .map_err(|e| anyhow!("{e}"))
+        {
             report.file_errors.push(format!("清理新增托管内核文件失败: {e}"));
         }
 
@@ -21543,7 +21664,10 @@ impl MihomoManager {
             {
                 report.file_errors.push(format!("恢复托管内核清单失败: {e}"));
             }
-        } else if let Err(e) = remove_file_if_present(&backups.managed_manifest) {
+        } else if let Err(e) = remove_file_if_present_async(&backups.managed_manifest)
+            .await
+            .map_err(|e| anyhow!("{e}"))
+        {
             report.file_errors.push(format!("清理新增托管内核清单失败: {e}"));
         }
 
@@ -21578,7 +21702,10 @@ impl MihomoManager {
                         {
                             report.file_errors.push(format!("重新同步改名内核副本失败: {e}"));
                         }
-                    } else if let Err(e) = remove_file_if_present(alias_dest) {
+                    } else if let Err(e) = remove_file_if_present_async(alias_dest)
+                        .await
+                        .map_err(|e| anyhow!("{e}"))
+                    {
                         report.file_errors.push(format!("清理改名内核副本失败: {e}"));
                     }
                 }
@@ -21603,7 +21730,10 @@ impl MihomoManager {
         }
 
         if report.is_fully_recovered() {
-            if let Err(e) = self.finalize_managed_core_tx_commit(backups, "回滚托管内核") {
+            if let Err(e) = self
+                .finalize_managed_core_tx_commit(backups, "回滚托管内核")
+                .await
+            {
                 report
                     .file_errors
                     .push(format!("清理未完成事务标记失败: {e}"));
@@ -51102,6 +51232,203 @@ rules:
     }
 
     #[tokio::test]
+    async fn replace_file_atomic_win_async_overwrites_shared_delete_reader_immediately() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_replace_posix_sem_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("candidate.exe.tmp");
+        let dest = dir.join("managed-core.exe");
+        fs::write(&dest, b"OLD_CORE").unwrap();
+        let reader_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(&dest)
+            .unwrap();
+        fs::write(&src, b"NEW_CORE").unwrap();
+
+        let started = Instant::now();
+        replace_file_atomic_win_async(&src, &dest)
+            .await
+            .expect("replace_file_atomic_win_async must overwrite dest held with FILE_SHARE_DELETE");
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "shared-delete overwrite should succeed immediately via POSIX rename semantics: {:?}",
+            started.elapsed()
+        );
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"NEW_CORE");
+        drop(reader_handle);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn clear_pending_tx_and_remove_async_retry_transient_locks_and_surface_persistent_lock()
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_async_remove_retry_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let home_dir = dir.join("mihomo");
+        let core_dir = crate::mihomo_updater::managed_core_dir(&home_dir);
+        fs::create_dir_all(&core_dir).unwrap();
+
+        // 1) remove_file_if_present_async retries transient exclusive lock without blocking runtime
+        let target = core_dir.join("stale.bin");
+        fs::write(&target, b"STALE").unwrap();
+        let lock_target = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+        let timer_start = Instant::now();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            timer_start.elapsed()
+        });
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(lock_target);
+        });
+        remove_file_if_present_async(&target)
+            .await
+            .expect("remove_file_if_present_async should retry transient lock");
+        releaser.await.unwrap();
+        let timer_elapsed = timer.await.unwrap();
+        assert!(
+            timer_elapsed < Duration::from_millis(180),
+            "remove_file_if_present_async blocked current_thread runtime: timer={timer_elapsed:?}"
+        );
+        assert!(!target.exists());
+
+        // 2) clear_pending_managed_core_tx_async retries transient exclusive lock without blocking
+        let tx = crate::mihomo_updater::ManagedCorePendingTx {
+            schema_version: 1,
+            op: "apply".to_string(),
+            bak_exe: None,
+            bak_manifest: None,
+            bak_alias: None,
+            alias_name: None,
+            created_at_ms: 1_700_000_000_000,
+        };
+        crate::mihomo_updater::save_pending_managed_core_tx(&home_dir, &tx).unwrap();
+        let pending_path = crate::mihomo_updater::managed_core_tx_pending_path(&home_dir);
+        let lock_pending = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&pending_path)
+            .unwrap();
+        let timer_start = Instant::now();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            timer_start.elapsed()
+        });
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(lock_pending);
+        });
+        crate::mihomo_updater::clear_pending_managed_core_tx_async(&home_dir)
+            .await
+            .expect("clear_pending_managed_core_tx_async should retry transient lock");
+        releaser.await.unwrap();
+        let timer_elapsed = timer.await.unwrap();
+        assert!(
+            timer_elapsed < Duration::from_millis(180),
+            "clear_pending_managed_core_tx_async blocked current_thread runtime: timer={timer_elapsed:?}"
+        );
+        assert!(!pending_path.exists());
+
+        // 3) Persistent lock must still fail on both helpers.
+        fs::write(&target, b"PERSISTENT").unwrap();
+        let persistent_target = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+        assert!(remove_file_if_present_async(&target).await.is_err());
+        drop(persistent_target);
+
+        crate::mihomo_updater::save_pending_managed_core_tx(&home_dir, &tx).unwrap();
+        let persistent_pending = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&pending_path)
+            .unwrap();
+        assert!(
+            crate::mihomo_updater::clear_pending_managed_core_tx_async(&home_dir)
+                .await
+                .is_err()
+        );
+        drop(persistent_pending);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn restore_file_from_backup_retries_transient_lock_on_backup_source() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_restore_bak_lock_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let bak = dir.join("mihomo.exe.bak");
+        let dest = dir.join("mihomo.exe");
+        fs::write(&bak, b"RESTORED_FROM_LOCKED_BAK").unwrap();
+        fs::write(&dest, b"STALE_DEST").unwrap();
+
+        let lock_bak = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&bak)
+            .unwrap();
+        let timer_start = Instant::now();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            timer_start.elapsed()
+        });
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(lock_bak);
+        });
+        restore_file_from_backup(&bak, &dest)
+            .await
+            .expect("restore_file_from_backup should retry transient lock on backup source");
+        releaser.await.unwrap();
+        let timer_elapsed = timer.await.unwrap();
+        assert!(
+            timer_elapsed < Duration::from_millis(180),
+            "restore_file_from_backup blocked current_thread runtime: timer={timer_elapsed:?}"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"RESTORED_FROM_LOCKED_BAK");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn sync_bundled_alias_cancellation_during_manifest_retry_cleans_up_unrecorded_target_and_allows_retry()
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -56750,8 +57077,15 @@ proxies:
         assert!(!mgr2.reconcile_watchdog(false).await);
 
         mgr2.reconcile_managed_core_on_startup().await;
-        assert!(!pending_path.exists());
-        assert!(!mgr2.status().await.core_recovery_pending);
+        let last_err = mgr2.status().await.last_error;
+        assert!(
+            !pending_path.exists(),
+            "pending marker should be cleared after startup recovery; last_error={last_err:?}"
+        );
+        assert!(
+            !mgr2.status().await.core_recovery_pending,
+            "core_recovery_pending should be cleared after startup recovery; last_error={last_err:?}"
+        );
         let leftover_baks: Vec<_> = fs::read_dir(&core_dir)
             .unwrap()
             .filter_map(|e| e.ok())
