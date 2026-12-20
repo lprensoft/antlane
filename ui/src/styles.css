@@ -1351,6 +1351,7 @@ textarea,
   border-radius: 10px;
   overflow: hidden;
   background: var(--pane-bg);
+  flex-shrink: 0;
 }
 
 .form-toggles .setting-row {
@@ -3494,6 +3495,10 @@ tbody tr:hover td {
   color: var(--text-secondary);
   overflow-y: auto;
   min-height: 0;
+}
+
+.modal-body > * {
+  flex-shrink: 0;
 }
 
 .modal-form {
@@ -7577,15 +7582,6 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-}
-
-.inbound-scope-segmented {
-  width: 100%;
-  display: flex;
-}
-
-.inbound-scope-segmented > .segmented-btn {
-  flex: 1;
 }
 
 .inbound-form-grid {
