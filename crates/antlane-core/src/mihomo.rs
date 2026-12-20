@@ -11069,6 +11069,7 @@ pub struct MihomoManager {
     published_mixed_firewall_synced: AtomicBool,
     published_mixed_firewall_error: RwLock<Option<String>>,
     lan_firewall_rules_installed: AtomicBool,
+    lan_firewall_sync_lock: AsyncMutex<()>,
     published_telemetry: Arc<RwLock<MihomoTelemetry>>,
     telemetry_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     last_error: RwLock<Option<String>>,
@@ -11551,6 +11552,7 @@ impl MihomoManager {
             published_mixed_firewall_synced: AtomicBool::new(false),
             published_mixed_firewall_error: RwLock::new(None),
             lan_firewall_rules_installed: AtomicBool::new(false),
+            lan_firewall_sync_lock: AsyncMutex::new(()),
             published_telemetry: Arc::new(RwLock::new(MihomoTelemetry::default())),
             telemetry_tasks: Mutex::new(Vec::new()),
             last_error: RwLock::new(initial_last_error),
@@ -12717,6 +12719,10 @@ impl MihomoManager {
     pub fn set_lan_firewall_rules_installed(&self, installed: bool) {
         self.lan_firewall_rules_installed
             .store(installed, Ordering::Release);
+    }
+
+    pub async fn lock_lan_firewall_sync(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lan_firewall_sync_lock.lock().await
     }
 
     #[cfg(test)]

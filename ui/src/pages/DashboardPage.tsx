@@ -716,6 +716,7 @@ export function DashboardPage({
         ? { tone: "danger" as const, label: t("dash.defaultPolicyBlockBadge") }
         : { tone: "accent" as const, label: t("dash.defaultPolicyDirectBadge") };
 
+  const mixedRuntimeReported = mihomo?.mixed_port !== undefined;
   const mixedRuntimeActivePort =
     !serviceOffline && mihomo?.running && (mihomo.mixed_port ?? 0) > 0
       ? (mihomo.mixed_port ?? null)
@@ -732,29 +733,42 @@ export function DashboardPage({
     mixedRuntimeActivePort &&
       (!mixedEnabled || mixedRuntimeAddr !== mixedExpectedAddr),
   );
+  const mixedNotListening = Boolean(
+    !serviceOffline &&
+      mihomo?.running &&
+      mixedEnabled &&
+      mixedRuntimeReported &&
+      !mixedRuntimeActivePort,
+  );
   const mixedSuffix =
-    !serviceOffline && mihomo?.running && mixedEnabled
+    !serviceOffline &&
+    mihomo?.running &&
+    mixedEnabled &&
+    !mixedNotListening &&
+    !mixedDrift
       ? t("dash.heroMixedSuffix", { port: mihomo.mixed_port ?? mixedPort })
       : "";
   const mixedHintText =
     mixedDrift && mixedRuntimeAddr
       ? t("dash.mixedDriftHint", { addr: mixedRuntimeAddr })
-      : !mixedEnabled
-        ? t(mixedAllowLan ? "dash.mixedOffLanHint" : "dash.mixedOffHint", {
-            port: mixedPort,
-          })
-        : mihomo?.running
-          ? t(mixedAllowLan ? "dash.mixedOnLanHint" : "dash.mixedOnHint", {
-              port: mihomo.mixed_port ?? mixedPort,
+      : mixedNotListening
+        ? t("dash.mixedNotListeningHint", { port: mixedPort })
+        : !mixedEnabled
+          ? t(mixedAllowLan ? "dash.mixedOffLanHint" : "dash.mixedOffHint", {
+              port: mixedPort,
             })
-          : t(
-              mixedAllowLan
-                ? "dash.mixedPendingLanHint"
-                : "dash.mixedPendingHint",
-              {
-                port: mixedPort,
-              },
-            );
+          : mihomo?.running
+            ? t(mixedAllowLan ? "dash.mixedOnLanHint" : "dash.mixedOnHint", {
+                port: mihomo.mixed_port ?? mixedPort,
+              })
+            : t(
+                mixedAllowLan
+                  ? "dash.mixedPendingLanHint"
+                  : "dash.mixedPendingHint",
+                {
+                  port: mixedPort,
+                },
+              );
 
   const heroTitle = serviceOffline
     ? t("dash.heroOfflineTitle")

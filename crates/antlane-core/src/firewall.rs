@@ -368,11 +368,37 @@ where
     Ok(())
 }
 
+fn is_netsh_rule_not_found(outcome: &NetshOutcome) -> bool {
+    if outcome.exit_code != Some(1) {
+        return false;
+    }
+    let detail = outcome.detail.to_lowercase();
+    [
+        "no rules match",
+        "没有与指定标准相匹配的规则",
+        "没有与指定条件匹配的规则",
+        "沒有符合指定準則的規則",
+        "沒有符合指定條件的規則",
+        "нет правил, соответствующих",
+        "指定された条件に一致する規則はありません",
+        "지정한 조건과 일치하는 규칙이 없습니다",
+        "keine regeln entsprechen",
+        "aucune règle ne correspond",
+        "ninguna regla coincide",
+        "nenhuma regra corresponde",
+        "nessuna regola corrisponde",
+        "żadne reguły nie pasują",
+    ]
+    .iter()
+    .any(|needle| detail.contains(needle))
+}
+
 fn remove_custom_listeners_lan_inbound_rules_with<F>(mut runner: F) -> Result<bool>
 where
     F: FnMut(&[String]) -> Result<NetshOutcome>,
 {
     let mut removed_any = false;
+    let mut errors: Vec<String> = Vec::new();
     for rule_name in [
         CUSTOM_LISTENERS_LAN_TCP_FIREWALL_RULE_NAME,
         CUSTOM_LISTENERS_LAN_UDP_FIREWALL_RULE_NAME,
@@ -380,12 +406,29 @@ where
         let outcome = runner(&build_delete_custom_listeners_rule_args(rule_name))?;
         if outcome.success {
             removed_any = true;
-        } else {
+        } else if is_netsh_rule_not_found(&outcome) {
             debug!(
                 "netsh advfirewall delete custom listener rule '{}' returned {:?}: {}",
                 rule_name, outcome.exit_code, outcome.detail
             );
+        } else {
+            let code = outcome
+                .exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".into());
+            let detail = if outcome.detail.is_empty() {
+                "no output".to_string()
+            } else {
+                outcome.detail
+            };
+            errors.push(format!("'{rule_name}' (exit={code}): {detail}"));
         }
+    }
+    if !errors.is_empty() {
+        return Err(anyhow!(
+            "netsh advfirewall delete custom listener rule failed: {}",
+            errors.join("; ")
+        ));
     }
     Ok(removed_any)
 }
@@ -1086,29 +1129,69 @@ mod tests {
         assert!(err.to_string().contains("exit=5"));
         assert!(err.to_string().contains("Access is denied."));
 
-        // Remove maps any deleted rule to true and all missing to false.
+        // Remove maps any deleted rule to true and all missing (including localized) to false.
         let mut removed = Vec::new();
         assert!(remove_custom_listeners_lan_inbound_rules_with(|args| {
             removed.push(args.to_vec());
-            Ok(NetshOutcome {
-                success: args
-                    .iter()
-                    .any(|a| a == "name=Antlane Custom Inbound Listeners (UDP)"),
-                exit_code: Some(0),
-                detail: String::new(),
-            })
+            let is_udp = args
+                .iter()
+                .any(|a| a == "name=Antlane Custom Inbound Listeners (UDP)");
+            if is_udp {
+                Ok(NetshOutcome {
+                    success: true,
+                    exit_code: Some(0),
+                    detail: "Ok.".into(),
+                })
+            } else {
+                Ok(NetshOutcome {
+                    success: false,
+                    exit_code: Some(1),
+                    detail: "No rules match the specified criteria.".into(),
+                })
+            }
         })
         .unwrap());
         assert_eq!(removed.len(), 2);
 
-        assert!(!remove_custom_listeners_lan_inbound_rules_with(|_| {
-            Ok(NetshOutcome {
-                success: false,
-                exit_code: Some(1),
-                detail: "No rules match".into(),
+        for missing_msg in [
+            "No rules match",
+            "没有与指定标准相匹配的规则。",
+            "Нет правил, соответствующих заданным условиям.",
+        ] {
+            assert!(!remove_custom_listeners_lan_inbound_rules_with(|_| {
+                Ok(NetshOutcome {
+                    success: false,
+                    exit_code: Some(1),
+                    detail: missing_msg.into(),
+                })
             })
+            .unwrap());
+        }
+
+        // Partial delete failure still attempts both rules and returns Err.
+        let mut attempted = Vec::new();
+        let partial_err = remove_custom_listeners_lan_inbound_rules_with(|args| {
+            attempted.push(args.to_vec());
+            let is_udp = args
+                .iter()
+                .any(|a| a == "name=Antlane Custom Inbound Listeners (UDP)");
+            if is_udp {
+                Ok(NetshOutcome {
+                    success: false,
+                    exit_code: Some(1),
+                    detail: "Access is denied.".into(),
+                })
+            } else {
+                Ok(NetshOutcome {
+                    success: true,
+                    exit_code: Some(0),
+                    detail: "Ok.".into(),
+                })
+            }
         })
-        .unwrap());
+        .unwrap_err();
+        assert_eq!(attempted.len(), 2);
+        assert!(partial_err.to_string().contains("Access is denied."));
     }
 
     #[test]

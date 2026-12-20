@@ -842,6 +842,50 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       ),
     );
 
+    // Core running with mixed_port_enabled=true but mixed_port=null shows not-listening hint instead of listening.
+    const notListeningStatus = makeStatus();
+    notListeningStatus.mihomo.mixed_port = null;
+    const notListeningHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: notListeningStatus,
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        isElevated: true,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        protectState: "on",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        onProbeExitIp: () => {},
+        onCancelExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(
+      notListeningHtml.includes(t("dash.mixedNotListeningHint", { port: 7897 })),
+      "DashboardPage must show not-listening hint when mixed_port is null",
+    );
+    assert.ok(
+      !notListeningHtml.includes(t("dash.mixedOnHint", { port: 7897 })),
+      "DashboardPage must not claim Mixed is listening when mixed_port is null",
+    );
+    assert.ok(
+      !notListeningHtml.includes(t("dash.heroMixedSuffix", { port: 7897 })),
+      "DashboardPage hero must omit listening suffix when mixed_port is null",
+    );
+
     // Paused state suppresses stale status.live_apps so stopped engine never displays active lanes
     const pausedWithStaleLiveHtml = renderToStaticMarkup(
       React.createElement(mod.DashboardPage, {
