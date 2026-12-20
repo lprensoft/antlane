@@ -754,9 +754,15 @@ export function RulesPage({
 
   const listenerHasAuth = (entry: CustomListenerConfig): boolean =>
     Boolean(
-      (entry.username && entry.username.length > 0) ||
-        (entry.password && entry.password.length > 0) ||
+      (entry.username?.trim() && entry.password) ||
         customListenerAuthIdSet.has(entry.id.toLowerCase()),
+    );
+
+  const listenerHasIncompleteAuth = (entry: CustomListenerConfig): boolean =>
+    Boolean(
+      entry.username?.trim() &&
+        !entry.password &&
+        !customListenerAuthIdSet.has(entry.id.toLowerCase()),
     );
 
   const inboundTargetOptions = useMemo<SelectOption[]>(() => {
@@ -979,7 +985,15 @@ export function RulesPage({
     const passVal = inboundPassword;
     const hasUser = userVal.length > 0;
     const hasPass = passVal.length > 0;
-    if (hasUser !== hasPass) {
+    const preservingExistingAuth = Boolean(
+      editingInboundId &&
+        customListenerAuthIdSet.has(editingInboundId.toLowerCase()),
+    );
+    if (!hasUser && hasPass) {
+      setInboundModalError(t("rules.inboundErrAuthPassNoUser"));
+      return;
+    }
+    if (hasUser && !hasPass && !preservingExistingAuth && inboundEnabledDraft) {
       setInboundModalError(t("rules.inboundErrAuthPair"));
       return;
     }
@@ -3414,6 +3428,7 @@ export function RulesPage({
                   entry.listen_scope === "lan" ? "0.0.0.0" : "127.0.0.1";
                 const addrLabel = rt?.listen_addr ?? `${listenIp}:${entry.port}`;
                 const hasAuth = listenerHasAuth(entry);
+                const hasIncompleteAuth = listenerHasIncompleteAuth(entry);
                 const isLan = entry.listen_scope === "lan";
                 const firewallWarn = Boolean(
                   entry.enabled &&
@@ -3423,21 +3438,26 @@ export function RulesPage({
                     rt?.firewall_rule_synced === false,
                 );
                 const hasWarn = Boolean(
-                  entry.enabled &&
-                    (rt?.target_stale ||
-                      rt?.blocked_by_fail_closed ||
-                      firewallWarn ||
-                      rt?.last_error),
+                  hasIncompleteAuth ||
+                    (entry.enabled &&
+                      (rt?.target_stale ||
+                        rt?.blocked_by_fail_closed ||
+                        firewallWarn ||
+                        rt?.last_error)),
                 );
-                const iconTone = !entry.enabled
-                  ? "neutral"
-                  : rt?.blocked_by_fail_closed || rt?.last_error
-                    ? "danger"
-                    : hasWarn
+                const iconTone = rt?.last_error
+                  ? "danger"
+                  : !entry.enabled
+                    ? hasIncompleteAuth
                       ? "warn"
-                      : rt?.listening
-                        ? "accent"
-                        : "neutral";
+                      : "neutral"
+                    : rt?.blocked_by_fail_closed
+                      ? "danger"
+                      : hasWarn
+                        ? "warn"
+                        : rt?.listening
+                          ? "accent"
+                          : "neutral";
                 const rowPending = inboundRowPendingId === entry.id;
                 const targetLabel = formatInboundTargetLabel(entry.target_override);
                 const copyUrl = buildInboundCopyUrl(entry);
@@ -3465,6 +3485,11 @@ export function RulesPage({
                             <Badge tone="accent" className="inbound-auth-badge">
                               <LockIcon width={11} height={11} />
                               <span>{t("rules.inboundAuthBadge")}</span>
+                            </Badge>
+                          )}
+                          {hasIncompleteAuth && (
+                            <Badge tone="warn">
+                              {t("rules.inboundAuthIncompleteBadge")}
                             </Badge>
                           )}
                           <Badge tone="neutral">{targetLabel}</Badge>
@@ -3505,6 +3530,11 @@ export function RulesPage({
                       }
                       description={
                         <>
+                          {hasIncompleteAuth && (
+                            <div className="setting-hint-warn">
+                              {t("rules.inboundAuthIncompleteHint")}
+                            </div>
+                          )}
                           {firewallWarn && (
                             <div className="setting-hint-warn">
                               {t("rules.inboundFirewallWarn")}

@@ -650,8 +650,12 @@ pub struct CustomListenerConfig {
 impl CustomListenerConfig {
     /// Converts this listener config into a credential-redacted summary safe for standard users.
     pub fn to_redacted(&self) -> RedactedCustomListenerInfo {
-        let has_auth = self.username.as_deref().is_some_and(|s| !s.is_empty())
-            || self.password.as_deref().is_some_and(|s| !s.is_empty());
+        let has_user = self
+            .username
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_pass = self.password.as_deref().is_some_and(|s| !s.is_empty());
+        let has_auth = has_user && has_pass;
         RedactedCustomListenerInfo {
             id: self.id,
             name: self.name.clone(),
@@ -1545,8 +1549,36 @@ mod tests {
         let empty_auth = CustomListenerConfig {
             username: Some(String::new()),
             password: Some(String::new()),
-            ..parsed
+            ..parsed.clone()
         };
         assert!(!empty_auth.to_redacted().has_auth);
+
+        let whitespace_user_with_pass = CustomListenerConfig {
+            username: Some("   ".to_string()),
+            password: Some("p".to_string()),
+            ..parsed.clone()
+        };
+        assert!(!whitespace_user_with_pass.to_redacted().has_auth);
+
+        let user_only = CustomListenerConfig {
+            username: Some("u".to_string()),
+            password: None,
+            ..parsed.clone()
+        };
+        assert!(!user_only.to_redacted().has_auth);
+
+        let pass_only = CustomListenerConfig {
+            username: None,
+            password: Some("p".to_string()),
+            ..parsed.clone()
+        };
+        assert!(!pass_only.to_redacted().has_auth);
+
+        let both_auth = CustomListenerConfig {
+            username: Some("u".to_string()),
+            password: Some("p".to_string()),
+            ..parsed
+        };
+        assert!(both_auth.to_redacted().has_auth);
     }
 }

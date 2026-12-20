@@ -2397,8 +2397,7 @@ pub fn prepare_backup_import(
                 );
             }
             let lower = target.to_ascii_lowercase();
-            if target.eq_ignore_ascii_case("REJECT")
-                || target.eq_ignore_ascii_case("PASS")
+            if target.eq_ignore_ascii_case("PASS")
                 || target.eq_ignore_ascii_case("COMPATIBLE")
                 || target.eq_ignore_ascii_case(antlane_common::WSL_PROXY_LISTENER_NAME)
                 || target.eq_ignore_ascii_case(SYSTEM_UPDATER_LISTENER_NAME)
@@ -2420,14 +2419,25 @@ pub fn prepare_backup_import(
                     );
                 };
                 if !valid_proxy_ids.contains(&custom_id) {
-                    listener.target_override = None;
-                    warnings.push(BackupWarning {
-                        code: "custom_listener_target_cleared".into(),
-                        message: format!(
-                            "自定义入站监听器「{}」引用的独立代理不存在，已重置为跟随规则",
-                            listener.name
-                        ),
-                    });
+                    if listener.fail_closed {
+                        listener.enabled = false;
+                        warnings.push(BackupWarning {
+                            code: "custom_listener_target_missing_disabled".into(),
+                            message: format!(
+                                "自定义入站监听器「{}」引用的独立代理不存在，为保持严格防串线已保留目标并自动禁用，请重新选择出口后再启用",
+                                listener.name
+                            ),
+                        });
+                    } else {
+                        listener.target_override = None;
+                        warnings.push(BackupWarning {
+                            code: "custom_listener_target_cleared".into(),
+                            message: format!(
+                                "自定义入站监听器「{}」引用的独立代理不存在，已重置为跟随规则",
+                                listener.name
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -5434,5 +5444,90 @@ mod tests {
             .filter(|w| w.code == "custom_listener_port_reassigned")
             .count();
         assert_eq!(reassigned_count, 4);
+    }
+
+    #[test]
+    fn backup_custom_listeners_fail_closed_missing_target_and_reject_target() {
+        let missing_proxy_id = Uuid::new_v4();
+        let missing_target = custom_proxy_mihomo_name(missing_proxy_id);
+        let l_fail_closed = Uuid::new_v4();
+        let l_normal = Uuid::new_v4();
+        let l_reject = Uuid::new_v4();
+
+        let (mut app, mihomo, profiles, ui) = sample_configs();
+        app.custom_listeners = vec![
+            CustomListenerConfig {
+                id: l_fail_closed,
+                name: "StrictMissing".to_string(),
+                enabled: true,
+                protocol: antlane_common::InboundListenerProtocol::Mixed,
+                port: 10901,
+                listen_scope: antlane_common::InboundListenScope::Loopback,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: Some(missing_target.clone()),
+                bypass_lan: true,
+                fail_closed: true,
+            },
+            CustomListenerConfig {
+                id: l_normal,
+                name: "NormalMissing".to_string(),
+                enabled: true,
+                protocol: antlane_common::InboundListenerProtocol::Socks5,
+                port: 10902,
+                listen_scope: antlane_common::InboundListenScope::Loopback,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: Some(missing_target.clone()),
+                bypass_lan: true,
+                fail_closed: false,
+            },
+            CustomListenerConfig {
+                id: l_reject,
+                name: "ExplicitReject".to_string(),
+                enabled: true,
+                protocol: antlane_common::InboundListenerProtocol::Http,
+                port: 10903,
+                listen_scope: antlane_common::InboundListenScope::Loopback,
+                udp: false,
+                username: None,
+                password: None,
+                target_override: Some("REJECT".to_string()),
+                bypass_lan: true,
+                fail_closed: true,
+            },
+        ];
+
+        let exported =
+            build_backup_json(&app, &mihomo, Some(profiles), None, Some(ui), false, None).unwrap();
+        let prepared = prepare_backup_import(&exported, None, 19081, &[], None).unwrap();
+        assert_eq!(prepared.app_config.custom_listeners.len(), 3);
+
+        let strict_res = &prepared.app_config.custom_listeners[0];
+        assert_eq!(strict_res.id, l_fail_closed);
+        assert_eq!(strict_res.target_override.as_deref(), Some(missing_target.as_str()));
+        assert!(!strict_res.enabled);
+        assert!(prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "custom_listener_target_missing_disabled"));
+
+        let normal_res = &prepared.app_config.custom_listeners[1];
+        assert_eq!(normal_res.id, l_normal);
+        assert_eq!(normal_res.target_override, None);
+        assert!(normal_res.enabled);
+        assert!(prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "custom_listener_target_cleared"));
+
+        let reject_res = &prepared.app_config.custom_listeners[2];
+        assert_eq!(reject_res.id, l_reject);
+        assert_eq!(reject_res.target_override.as_deref(), Some("REJECT"));
+        assert!(reject_res.enabled);
     }
 }

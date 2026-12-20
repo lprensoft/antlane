@@ -1302,6 +1302,20 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
                 bypass_lan: true,
                 fail_closed: true,
               },
+              {
+                id: "22222222-2222-4222-8222-222222222222",
+                name: "Backup Inbound",
+                enabled: false,
+                protocol: "http",
+                port: 7902,
+                listen_scope: "loopback",
+                udp: false,
+                username: "alice",
+                password: null,
+                target_override: null,
+                bypass_lan: true,
+                fail_closed: false,
+              },
             ],
           },
           custom_listener_auth_ids: ["11111111-1111-4111-8111-111111111111"],
@@ -1315,6 +1329,15 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
                 target_stale: false,
                 blocked_by_fail_closed: false,
                 firewall_rule_synced: false,
+              },
+              {
+                id: "22222222-2222-4222-8222-222222222222",
+                listening: false,
+                listen_addr: null,
+                target_stale: false,
+                blocked_by_fail_closed: false,
+                firewall_rule_synced: false,
+                last_error: "DPAPI decrypt failed",
               },
             ],
           },
@@ -1349,6 +1372,13 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(inboundsHtml.includes("已启用认证"));
     assert.ok(inboundsHtml.includes("防串线"));
     assert.ok(inboundsHtml.includes("防火墙未同步"));
+    const backupRow =
+      inboundsHtml.match(/Backup Inbound[\s\S]*?<\/div><\/div><\/div>/)?.[0] ??
+      inboundsHtml.slice(inboundsHtml.indexOf("Backup Inbound"));
+    assert.ok(!backupRow.includes("已启用认证"));
+    assert.ok(backupRow.includes("缺少密码"));
+    assert.ok(backupRow.includes("已配置用户名但缺少密码"));
+    assert.ok(backupRow.includes("DPAPI decrypt failed"));
 
     const trafficHtml = renderToStaticMarkup(
       React.createElement(mod.TrafficStatsPage, {
