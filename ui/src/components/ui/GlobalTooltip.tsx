@@ -205,6 +205,7 @@ export interface GlobalTooltipControllerDeps {
   win: Window;
   tooltipId: string;
   onActiveChange: (active: ActiveTooltipState | null) => void;
+  onReposition?: () => void;
   now?: () => number;
   setTimeoutFn?: (cb: () => void, delay?: number) => number;
   clearTimeoutFn?: (id: number) => void;
@@ -270,6 +271,7 @@ export function createGlobalTooltipController(
       : () => null);
 
   let active: ActiveTooltipState | null = null;
+  let activeSource: "pointer" | "focus" | null = null;
   let hoveredEl: Element | null = null;
   let describedEl: Element | null = null;
   let suppressedEl: Element | null = null;
@@ -277,6 +279,7 @@ export function createGlobalTooltipController(
   let observer: ObserverLike | null = null;
   let showTimer: number | null = null;
   let moveRaf: number | null = null;
+  let repositionRaf: number | null = null;
   let lastPointer: { x: number; y: number } | null = null;
   let lastHiddenAt: number | null = null;
   let seq = 0;
@@ -286,6 +289,30 @@ export function createGlobalTooltipController(
       clearTimeoutFn(showTimer);
       showTimer = null;
     }
+  };
+
+  const cancelMoveRaf = () => {
+    if (moveRaf !== null) {
+      cancelAnimationFrameFn(moveRaf);
+      moveRaf = null;
+    }
+  };
+
+  const cancelRepositionRaf = () => {
+    if (repositionRaf !== null) {
+      cancelAnimationFrameFn(repositionRaf);
+      repositionRaf = null;
+    }
+  };
+
+  const scheduleReposition = () => {
+    if (!deps.onReposition || repositionRaf !== null) return;
+    repositionRaf = requestAnimationFrameFn(() => {
+      repositionRaf = null;
+      if (active && active.el.isConnected) {
+        deps.onReposition?.();
+      }
+    });
   };
 
   const disconnectObserver = () => {
@@ -375,6 +402,9 @@ export function createGlobalTooltipController(
     options?: { resetWarm?: boolean; clearHovered?: boolean },
   ) => {
     clearShowTimer();
+    cancelMoveRaf();
+    cancelRepositionRaf();
+    activeSource = null;
     detachDescribedBy();
     const hadVisible = active !== null;
     if (hadVisible) {
@@ -465,7 +495,11 @@ export function createGlobalTooltipController(
     attachObserver(el);
   };
 
-  const showForTarget = (el: Element, customDelay?: number) => {
+  const showForTarget = (
+    el: Element,
+    source: "pointer" | "focus",
+    customDelay?: number,
+  ) => {
     if (hoveredEl === el && active?.el === el) {
       return;
     }
@@ -485,6 +519,7 @@ export function createGlobalTooltipController(
     clearShowTimer();
     stashNativeTitle(el);
     hoveredEl = el;
+    activeSource = source;
 
     const delay =
       customDelay !== undefined
@@ -534,7 +569,7 @@ export function createGlobalTooltipController(
       return;
     }
     if (suppressedEl === resolved) return;
-    showForTarget(resolved);
+    showForTarget(resolved, "pointer");
   };
 
   const onPointerOver = (event: PointerEvent) => {
@@ -583,7 +618,8 @@ export function createGlobalTooltipController(
     if (!targetEl || !matchesFocusVisible(targetEl)) return;
     const resolved = findTooltipTarget(targetEl);
     if (!resolved || suppressedEl === resolved) return;
-    showForTarget(resolved, 0);
+    cancelMoveRaf();
+    showForTarget(resolved, "focus", 0);
   };
 
   const onFocusOut = (event: FocusEvent) => {
@@ -595,10 +631,22 @@ export function createGlobalTooltipController(
   };
 
   const onScroll = () => {
+    if (activeSource === "focus" && active !== null) {
+      if (!active.el.isConnected) {
+        hideImmediate(true, { resetWarm: true });
+      } else {
+        scheduleReposition();
+      }
+      return;
+    }
     hideImmediate(true, { resetWarm: true });
   };
 
   const onResize = () => {
+    if (activeSource === "focus" && active !== null && active.el.isConnected) {
+      scheduleReposition();
+      return;
+    }
     hideImmediate(true);
   };
 
@@ -608,6 +656,10 @@ export function createGlobalTooltipController(
 
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Escape") {
+      const current = hoveredEl ?? active?.el ?? null;
+      if (current) {
+        suppressedEl = current;
+      }
       hideImmediate(true);
     } else {
       suppressedEl = null;
@@ -631,10 +683,9 @@ export function createGlobalTooltipController(
     hide: () => hideImmediate(true),
     destroy: () => {
       clearShowTimer();
-      if (moveRaf !== null) {
-        cancelAnimationFrameFn(moveRaf);
-        moveRaf = null;
-      }
+      cancelMoveRaf();
+      cancelRepositionRaf();
+      activeSource = null;
       detachDescribedBy();
       restoreStashedTitle();
       active = null;
@@ -666,6 +717,7 @@ export function GlobalTooltip() {
   const tooltipId = useId();
   const [active, setActive] = useState<ActiveTooltipState | null>(null);
   const [position, setPosition] = useState<TooltipPosition | null>(null);
+  const [repositionTick, setRepositionTick] = useState(0);
 
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<GlobalTooltipController | null>(null);
@@ -682,6 +734,9 @@ export function GlobalTooltip() {
       onActiveChange: (next) => {
         setPosition(null);
         setActive(next);
+      },
+      onReposition: () => {
+        setRepositionTick((tick) => tick + 1);
       },
     });
     controllerRef.current = controller;
@@ -711,7 +766,7 @@ export function GlobalTooltip() {
       active.placement,
     );
     setPosition(next);
-  }, [active?.el, active?.text, active?.placement, active?.seq]);
+  }, [active?.el, active?.text, active?.placement, active?.seq, repositionTick]);
 
   if (typeof document === "undefined" || !active) {
     return null;

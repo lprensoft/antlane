@@ -251,10 +251,11 @@ function createFakeDom() {
   };
 }
 
-function createHarness(tooltipId = "tip-1") {
+function createHarness(tooltipId = "tip-1", options = {}) {
   const clock = createFakeClock();
   const dom = createFakeDom();
   let active = null;
+  let repositionCount = 0;
   const activeHistory = [];
 
   const controller = mod.createGlobalTooltipController({
@@ -265,13 +266,16 @@ function createHarness(tooltipId = "tip-1") {
       active = next;
       activeHistory.push(next);
     },
+    onReposition: () => {
+      repositionCount += 1;
+    },
     now: clock.now,
     setTimeoutFn: clock.setTimeoutFn,
     clearTimeoutFn: clock.clearTimeoutFn,
     requestAnimationFrameFn: clock.requestAnimationFrameFn,
     cancelAnimationFrameFn: clock.cancelAnimationFrameFn,
     MutationObserverCtor: dom.FakeMutationObserver,
-    elementFromPoint: () => null,
+    elementFromPoint: options.elementFromPoint ?? (() => null),
   });
 
   return {
@@ -279,6 +283,7 @@ function createHarness(tooltipId = "tip-1") {
     dom,
     controller,
     getActive: () => active,
+    getRepositionCount: () => repositionCount,
     activeHistory,
   };
 }
@@ -668,6 +673,130 @@ describe("GlobalTooltip DOM interactions", () => {
     assert.equal(h.getActive(), null);
     assert.equal(btn.getAttribute("title"), "最大化");
     assert.equal(btn.hasAttribute("aria-describedby"), false);
+
+    h.controller.destroy();
+  });
+
+  it("keeps focus tooltip alive and coalesces reposition on scroll while hiding pointer tooltip on scroll", () => {
+    const h = createHarness("tip-1");
+    const focusedBtn = h.dom.createElement(
+      {
+        "aria-describedby": "existing-hint",
+        title: "错误详情",
+      },
+      { focusVisible: true },
+    );
+
+    h.dom.doc.dispatch("focusin", { target: focusedBtn });
+    assert.equal(h.getActive()?.text, "错误详情");
+    assert.equal(focusedBtn.getAttribute("title"), "");
+    assert.equal(
+      focusedBtn.getAttribute("aria-describedby"),
+      "existing-hint tip-1",
+    );
+
+    // Simulate multiple scroll events from browser auto-scroll
+    h.dom.win.dispatch("scroll");
+    h.dom.win.dispatch("scroll");
+    h.dom.win.dispatch("scroll");
+
+    assert.equal(h.getActive()?.text, "错误详情");
+    assert.equal(focusedBtn.getAttribute("title"), "");
+    assert.equal(
+      focusedBtn.getAttribute("aria-describedby"),
+      "existing-hint tip-1",
+    );
+    assert.equal(h.getRepositionCount(), 0);
+
+    h.clock.advanceBy(16);
+    assert.equal(h.getRepositionCount(), 1);
+    assert.equal(h.getActive()?.text, "错误详情");
+
+    h.dom.doc.dispatch("focusout", {
+      target: focusedBtn,
+      relatedTarget: null,
+    });
+    assert.equal(h.getActive(), null);
+    assert.equal(focusedBtn.getAttribute("title"), "错误详情");
+    assert.equal(focusedBtn.getAttribute("aria-describedby"), "existing-hint");
+
+    // Pointer-hovered tooltip still hides immediately on scroll
+    const hoveredBtn = h.dom.createElement({ title: "最大化" });
+    h.dom.doc.dispatch("pointerover", {
+      target: hoveredBtn,
+      pointerType: "mouse",
+    });
+    h.clock.advanceBy(mod.DEFAULT_TOOLTIP_DELAY_MS);
+    assert.equal(h.getActive()?.text, "最大化");
+    assert.equal(hoveredBtn.getAttribute("aria-describedby"), "tip-1");
+
+    h.dom.win.dispatch("scroll");
+    assert.equal(h.getActive(), null);
+    assert.equal(hoveredBtn.getAttribute("title"), "最大化");
+    assert.equal(hoveredBtn.hasAttribute("aria-describedby"), false);
+
+    h.clock.advanceBy(16);
+    assert.equal(h.getRepositionCount(), 1);
+
+    h.controller.destroy();
+  });
+
+  it("cancels queued pointermove rAF on Escape and suppresses target until pointer leaves", () => {
+    let hitEl = null;
+    const h = createHarness("tip-1", {
+      elementFromPoint: () => hitEl,
+    });
+    const btnA = h.dom.createElement({ title: "最小化" });
+    hitEl = btnA;
+
+    h.dom.doc.dispatch("pointerover", { target: btnA, pointerType: "mouse" });
+    h.clock.advanceBy(mod.DEFAULT_TOOLTIP_DELAY_MS);
+    assert.equal(h.getActive()?.text, "最小化");
+    assert.equal(btnA.getAttribute("title"), "");
+
+    // Queue pointermove rAF, then press Escape before the rAF runs
+    h.dom.doc.dispatch("pointermove", {
+      clientX: 10,
+      clientY: 10,
+      pointerType: "mouse",
+    });
+    h.dom.win.dispatch("keydown", { key: "Escape" });
+
+    assert.equal(h.getActive(), null);
+    assert.equal(btnA.getAttribute("title"), "最小化");
+
+    // Queued rAF must not re-open tooltip
+    h.clock.advanceBy(16 + 400);
+    assert.equal(h.getActive(), null);
+
+    // Further pointermove inside btnA stays suppressed
+    h.dom.doc.dispatch("pointermove", {
+      clientX: 12,
+      clientY: 12,
+      pointerType: "mouse",
+    });
+    h.clock.advanceBy(16 + 400);
+    assert.equal(h.getActive(), null);
+
+    // Leaving btnA clears suppression
+    hitEl = null;
+    h.dom.doc.dispatch("pointermove", {
+      clientX: 200,
+      clientY: 200,
+      pointerType: "mouse",
+    });
+    h.clock.advanceBy(16);
+    assert.equal(h.getActive(), null);
+
+    // Re-entering btnA shows tooltip normally again
+    hitEl = btnA;
+    h.dom.doc.dispatch("pointermove", {
+      clientX: 10,
+      clientY: 10,
+      pointerType: "mouse",
+    });
+    h.clock.advanceBy(16 + mod.DEFAULT_TOOLTIP_DELAY_MS);
+    assert.equal(h.getActive()?.text, "最小化");
 
     h.controller.destroy();
   });
