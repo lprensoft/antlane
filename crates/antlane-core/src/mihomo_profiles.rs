@@ -619,6 +619,23 @@ pub(crate) fn is_clash_profile_key(key: &str) -> bool {
     )
 }
 
+fn has_clash_subscription_section(map: &serde_yaml::Mapping) -> bool {
+    map.iter().any(|(k, v)| {
+        let Some(key) = k.as_str() else {
+            return false;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "proxies" | "proxy-groups" | "rules" | "listeners" => {
+                matches!(v, serde_yaml::Value::Sequence(_) | serde_yaml::Value::Null)
+            }
+            "proxy-providers" | "rule-providers" | "sub-rules" => {
+                matches!(v, serde_yaml::Value::Mapping(_) | serde_yaml::Value::Null)
+            }
+            _ => false,
+        }
+    })
+}
+
 pub fn parse_remote_subscription_content(raw_body: &str) -> Result<String> {
     let normalized = raw_body.trim_start_matches('\u{feff}');
     if normalized.trim().is_empty() {
@@ -627,20 +644,12 @@ pub fn parse_remote_subscription_content(raw_body: &str) -> Result<String> {
 
     let yaml_result = serde_yaml::from_str::<serde_yaml::Value>(normalized);
     if let Ok(serde_yaml::Value::Mapping(ref map)) = yaml_result {
-        let has_clash_keys = map
-            .keys()
-            .any(|k| k.as_str().map(is_clash_profile_key).unwrap_or(false));
         let has_uri_mapping_key = map.keys().any(|k| {
             k.as_str()
                 .map(crate::mihomo_uri::is_supported_share_uri_line)
                 .unwrap_or(false)
         });
-        let has_standalone_uri_lines = normalized
-            .lines()
-            .any(crate::mihomo_uri::is_supported_share_uri_line);
-        if (has_clash_keys && !has_uri_mapping_key)
-            || (!has_uri_mapping_key && !has_standalone_uri_lines)
-        {
+        if has_clash_subscription_section(map) && !has_uri_mapping_key {
             return Ok(normalized.to_string());
         }
     }
@@ -1281,6 +1290,65 @@ mod tests {
             "JSON error response with embedded URI must be rejected"
         );
 
+        // P1: Valid JSON / non-Clash YAML error responses (with or without URI) must be rejected
+        let valid_json_err_cases = [
+            r#"{"error":"invalid token","example":"socks5://example.org:1080#Demo"}"#,
+            r#"{"code":401,"message":"token expired"}"#,
+            r#"{"error":"expired","rules":"please renew"}"#,
+            "{}",
+            "error: invalid token",
+        ];
+        for bad_json in valid_json_err_cases {
+            assert!(
+                parse_remote_subscription_content(bad_json).is_err(),
+                "non-Clash JSON/YAML error response must be rejected: {bad_json}"
+            );
+        }
+
+        // P2: Expiration prose header + URI must be rejected in BOTH plaintext and Base64 forms
+        let expired_prose = "Subscription expired. Example:\nsocks5://example.org:1080#Demo";
+        assert!(
+            parse_remote_subscription_content(expired_prose).is_err(),
+            "plaintext expiration prompt with URI must be rejected"
+        );
+        let expired_prose_b64 = B64_STD.encode(expired_prose.as_bytes());
+        assert!(
+            parse_remote_subscription_content(&expired_prose_b64).is_err(),
+            "Base64 expiration prompt with URI must be rejected"
+        );
+
+        // P2: Error key header + URI must be rejected in BOTH plaintext and Base64 forms
+        for err_hdr in [
+            "error: token expired\nsocks5://example.org:1080#Demo",
+            "ERROR=expired\nsocks5://example.org:1080#Demo",
+        ] {
+            assert!(
+                parse_remote_subscription_content(err_hdr).is_err(),
+                "plaintext error header with URI must be rejected: {err_hdr}"
+            );
+            assert!(
+                parse_remote_subscription_content(&B64_STD.encode(err_hdr.as_bytes())).is_err(),
+                "Base64 error header with URI must be rejected: {err_hdr}"
+            );
+        }
+
+        // P2: Structured metadata lines (STATUS=/REMARKS=) + URI must succeed in BOTH plaintext and Base64 forms
+        let meta_plain = "STATUS=OK\nREMARKS=TestSub\nsocks5://example.org:1080#Valid1";
+        for meta_input in [
+            meta_plain.to_string(),
+            B64_STD.encode(meta_plain.as_bytes()),
+        ] {
+            let converted = parse_remote_subscription_content(&meta_input)
+                .expect("structured metadata node list should succeed");
+            let parsed: serde_yaml::Value = serde_yaml::from_str(&converted).unwrap();
+            let proxies = parsed.get("proxies").unwrap().as_sequence().unwrap();
+            assert_eq!(proxies.len(), 1);
+            assert_eq!(
+                proxies[0].get("name").and_then(|v| v.as_str()),
+                Some("Valid1")
+            );
+        }
+
         // P2: Plaintext node list with non-Clash header and indented URIs must convert instead of passing through as YAML
         let notice_uri_list =
             "notice: valid for 30 days\n  socks5://example.org:1080#Demo\n  socks5://example.net:1080#Demo2";
@@ -1289,28 +1357,33 @@ mod tests {
             matches!(yaml_probe, serde_yaml::Value::Mapping(_)),
             "reproducer must parse as YAML Mapping to verify P2 guard"
         );
-        let converted_notice = parse_remote_subscription_content(notice_uri_list).unwrap();
-        let parsed_notice: serde_yaml::Value = serde_yaml::from_str(&converted_notice).unwrap();
-        let notice_proxies = parsed_notice.get("proxies").unwrap().as_sequence().unwrap();
-        assert_eq!(notice_proxies.len(), 2);
-        assert_eq!(
-            notice_proxies[0].get("name").and_then(|v| v.as_str()),
-            Some("Demo")
-        );
-        assert_eq!(
-            notice_proxies[1].get("name").and_then(|v| v.as_str()),
-            Some("Demo2")
-        );
-        assert_eq!(
-            parsed_notice
-                .get("proxy-groups")
-                .unwrap()
-                .as_sequence()
-                .unwrap()
-                .len(),
-            2
-        );
-        assert!(parsed_notice.get("rules").unwrap().as_sequence().is_some());
+        for notice_input in [
+            notice_uri_list.to_string(),
+            B64_STD.encode(notice_uri_list.as_bytes()),
+        ] {
+            let converted_notice = parse_remote_subscription_content(&notice_input).unwrap();
+            let parsed_notice: serde_yaml::Value = serde_yaml::from_str(&converted_notice).unwrap();
+            let notice_proxies = parsed_notice.get("proxies").unwrap().as_sequence().unwrap();
+            assert_eq!(notice_proxies.len(), 2);
+            assert_eq!(
+                notice_proxies[0].get("name").and_then(|v| v.as_str()),
+                Some("Demo")
+            );
+            assert_eq!(
+                notice_proxies[1].get("name").and_then(|v| v.as_str()),
+                Some("Demo2")
+            );
+            assert_eq!(
+                parsed_notice
+                    .get("proxy-groups")
+                    .unwrap()
+                    .as_sequence()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert!(parsed_notice.get("rules").unwrap().as_sequence().is_some());
+        }
 
         // Real Clash YAML using proxy-providers (without proxies) must still pass through unchanged
         let provider_yaml = "proxy-providers:\n  airport:\n    type: http\n    url: https://example.com/p.yaml\n    path: ./p.yaml\n";

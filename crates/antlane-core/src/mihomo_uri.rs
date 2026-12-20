@@ -768,54 +768,90 @@ fn is_clash_yaml_structure_line(line: &str) -> bool {
     has_unbalanced_brackets(line)
 }
 
-fn validate_remote_share_uri_document(expanded: &str, from_base64: bool) -> Result<()> {
-    let mut first_non_empty: Option<&str> = None;
-    let mut uri_lines = 0usize;
+const MAX_REMOTE_METADATA_LINES: usize = 8;
+
+fn is_valid_metadata_key(raw_key: &str) -> bool {
+    let key = raw_key.trim();
+    if key.is_empty()
+        || key.len() > 32
+        || !key.as_bytes()[0].is_ascii_alphabetic()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return false;
+    }
+    if crate::mihomo_profiles::is_clash_profile_key(key) {
+        return false;
+    }
+    !matches!(
+        key.to_ascii_lowercase().as_str(),
+        "error"
+            | "err"
+            | "errno"
+            | "exception"
+            | "detail"
+            | "reason"
+            | "traceback"
+            | "stack"
+            | "warning"
+            | "fail"
+            | "failed"
+            | "failure"
+    )
+}
+
+fn is_subscription_metadata_line(line: &str) -> bool {
+    if (line.contains('<') && line.contains('>')) || has_unbalanced_brackets(line) {
+        return false;
+    }
+    if line
+        .split_once('=')
+        .is_some_and(|(key, val)| is_valid_metadata_key(key) && !val.trim().is_empty())
+    {
+        return true;
+    }
+    line.split_once(':').is_some_and(|(key, val)| {
+        let trimmed_val = val.trim();
+        is_valid_metadata_key(key) && !trimmed_val.is_empty() && !trimmed_val.ends_with(':')
+    })
+}
+
+fn validate_remote_share_uri_document(expanded: &str) -> Result<()> {
     let mut supported_uri_lines = 0usize;
-    let mut non_uri_lines = 0usize;
+    let mut metadata_lines = 0usize;
 
     for raw_line in expanded.lines() {
         let line = raw_line.trim_start_matches('\u{feff}').trim();
-        if line.is_empty() {
-            continue;
-        }
-        if first_non_empty.is_none() {
-            first_non_empty = Some(line);
-        }
-        if line.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if is_uri_shaped_line(line) {
-            uri_lines += 1;
             if is_supported_share_uri_line(line) {
                 supported_uri_lines += 1;
             }
+            continue;
+        }
+        if line.starts_with('{') || line.starts_with('[') {
+            bail!("订阅内容疑似 JSON 响应，不是有效的节点列表");
+        }
+        if is_html_or_xml_line(line) {
+            bail!("订阅内容包含 HTML/XML 标记，不是有效的节点列表");
+        }
+        if is_clash_yaml_structure_line(line) {
+            bail!("订阅内容疑似损坏的 Clash/mihomo YAML，已拒绝按分享链接降级解析");
+        }
+        if is_subscription_metadata_line(line) {
+            metadata_lines += 1;
         } else {
-            if is_html_or_xml_line(line) {
-                bail!("订阅内容包含 HTML/XML 标记，不是有效的节点列表");
-            }
-            if is_clash_yaml_structure_line(line) {
-                bail!("订阅内容疑似损坏的 Clash/mihomo YAML，已拒绝按分享链接降级解析");
-            }
-            non_uri_lines += 1;
+            bail!("订阅内容包含无法识别的非节点文本行，已拒绝按节点列表解析");
         }
     }
 
-    if first_non_empty
-        .is_some_and(|l| !is_uri_shaped_line(l) && (l.starts_with('{') || l.starts_with('[')))
-    {
-        bail!("订阅内容疑似 JSON 响应，不是有效的节点列表");
-    }
     if supported_uri_lines == 0 {
         bail!("未识别到有效代理分享链接（支持 vless://, vmess://, ss://, trojan://, hysteria2://, tuic://, socks5://）");
     }
-
-    let ok_non_uri = if from_base64 {
-        non_uri_lines <= uri_lines || non_uri_lines <= 3
-    } else {
-        non_uri_lines <= uri_lines && non_uri_lines <= 5
-    };
-    if !ok_non_uri {
+    if metadata_lines > MAX_REMOTE_METADATA_LINES {
         bail!("订阅内容包含过多非节点文本行，已拒绝按节点列表解析");
     }
     Ok(())
@@ -838,11 +874,11 @@ fn parse_share_links_to_yaml_with_limits(
         bail!("分享链接内容不能为空");
     }
 
-    let (expanded, from_base64) = if trimmed
+    let expanded = if trimmed
         .lines()
         .any(|l| l.trim_start_matches('\u{feff}').trim().contains("://"))
     {
-        (trimmed.to_string(), false)
+        trimmed.to_string()
     } else if let Some(decoded_bytes) = decode_base64_flexible(trimmed) {
         let decoded_raw = String::from_utf8(decoded_bytes)
             .map_err(|_| anyhow!("Base64 内容解码后不是有效 UTF-8 文本"))?;
@@ -853,13 +889,13 @@ fn parse_share_links_to_yaml_with_limits(
         {
             bail!("未识别到有效代理分享链接（支持 vless://, vmess://, ss://, trojan://, hysteria2://, tuic://, socks5://）");
         }
-        (decoded, true)
+        decoded
     } else {
         bail!("未识别到有效代理分享链接（支持 vless://, vmess://, ss://, trojan://, hysteria2://, tuic://, socks5://）");
     };
 
     if strict_remote_document {
-        validate_remote_share_uri_document(&expanded, from_base64)?;
+        validate_remote_share_uri_document(&expanded)?;
     }
 
     let mut proxies_seq: Vec<Value> = Vec::new();
