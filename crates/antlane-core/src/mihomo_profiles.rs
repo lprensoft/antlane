@@ -619,6 +619,158 @@ pub(crate) fn is_clash_profile_key(key: &str) -> bool {
     )
 }
 
+pub(crate) fn is_error_code_int(n: i64) -> bool {
+    !(n == 0 || (200..300).contains(&n))
+}
+
+pub(crate) fn is_error_code_text(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return true;
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        return is_error_code_int(n);
+    }
+    !matches!(s.as_str(), "ok" | "success" | "succeeded")
+}
+
+pub(crate) fn is_falsy_bool_text(raw: &str) -> bool {
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes" | "ok"
+    )
+}
+
+pub(crate) fn is_error_status_text(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return true;
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        return is_error_code_int(n);
+    }
+    let mut first_token = true;
+    for tok in s.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if first_token {
+            first_token = false;
+            if tok.parse::<i64>().is_ok_and(is_error_code_int) {
+                return true;
+            }
+        }
+        if matches!(
+            tok,
+            "error"
+                | "err"
+                | "fail"
+                | "failed"
+                | "failure"
+                | "expired"
+                | "invalid"
+                | "denied"
+                | "forbidden"
+                | "unauthorized"
+                | "disabled"
+                | "suspended"
+                | "banned"
+                | "blocked"
+                | "rejected"
+                | "unavailable"
+                | "false"
+                | "bad"
+                | "timeout"
+        ) {
+            return true;
+        }
+    }
+    const ZH_ERR_WORDS: &[&str] = &[
+        "错误", "失败", "过期", "失效", "无效", "拒绝", "禁止", "未授权", "禁用", "封禁",
+    ];
+    ZH_ERR_WORDS.iter().any(|w| s.contains(w))
+}
+
+pub(crate) fn is_error_message_text(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    for tok in s.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(
+            tok,
+            "error"
+                | "err"
+                | "fail"
+                | "failed"
+                | "failure"
+                | "expired"
+                | "invalid"
+                | "unauthorized"
+                | "forbidden"
+                | "denied"
+                | "unavailable"
+                | "banned"
+                | "suspended"
+                | "blocked"
+                | "rejected"
+                | "token"
+                | "exception"
+                | "timeout"
+        ) {
+            return true;
+        }
+    }
+    const PHRASES: &[&str] = &[
+        "not found",
+        "bad request",
+        "access denied",
+        "错误",
+        "失败",
+        "过期",
+        "失效",
+        "无效",
+        "拒绝",
+        "禁止",
+        "未授权",
+        "不存在",
+        "禁用",
+        "封禁",
+    ];
+    PHRASES.iter().any(|p| s.contains(p))
+}
+
+fn mapping_indicates_api_error(map: &serde_yaml::Mapping) -> bool {
+    map.iter().any(|(k, v)| {
+        let Some(raw_key) = k.as_str() else {
+            return false;
+        };
+        match raw_key.trim().to_ascii_lowercase().as_str() {
+            "error" | "err" | "exception" | "failure" => match v {
+                serde_yaml::Value::Null | serde_yaml::Value::Bool(false) => false,
+                serde_yaml::Value::String(s) => !s.trim().is_empty(),
+                _ => true,
+            },
+            "success" | "ok" => {
+                v == &serde_yaml::Value::Bool(false)
+                    || v.as_i64() == Some(0)
+                    || v.as_str().is_some_and(is_falsy_bool_text)
+            }
+            "code" | "status_code" | "status-code" | "http_code" | "http-code" | "errcode"
+            | "errno" | "retcode" => {
+                v.as_i64().is_some_and(is_error_code_int)
+                    || v.as_str().is_some_and(is_error_code_text)
+            }
+            "status" | "state" => {
+                v == &serde_yaml::Value::Bool(false)
+                    || v.as_i64().is_some_and(is_error_code_int)
+                    || v.as_str().is_some_and(is_error_status_text)
+            }
+            "message" | "msg" | "detail" | "reason" => {
+                v.as_str().is_some_and(is_error_message_text)
+            }
+            _ => false,
+        }
+    })
+}
+
 fn has_clash_subscription_section(map: &serde_yaml::Mapping) -> bool {
     map.iter().any(|(k, v)| {
         let Some(key) = k.as_str() else {
@@ -626,10 +778,10 @@ fn has_clash_subscription_section(map: &serde_yaml::Mapping) -> bool {
         };
         match key.trim().to_ascii_lowercase().as_str() {
             "proxies" | "proxy-groups" | "rules" | "listeners" => {
-                matches!(v, serde_yaml::Value::Sequence(_) | serde_yaml::Value::Null)
+                matches!(v, serde_yaml::Value::Sequence(seq) if !seq.is_empty())
             }
             "proxy-providers" | "rule-providers" | "sub-rules" => {
-                matches!(v, serde_yaml::Value::Mapping(_) | serde_yaml::Value::Null)
+                matches!(v, serde_yaml::Value::Mapping(m) if !m.is_empty())
             }
             _ => false,
         }
@@ -642,15 +794,24 @@ pub fn parse_remote_subscription_content(raw_body: &str) -> Result<String> {
         bail!("订阅响应内容为空");
     }
 
-    let yaml_result = serde_yaml::from_str::<serde_yaml::Value>(normalized);
-    if let Ok(serde_yaml::Value::Mapping(ref map)) = yaml_result {
-        let has_uri_mapping_key = map.keys().any(|k| {
-            k.as_str()
-                .map(crate::mihomo_uri::is_supported_share_uri_line)
-                .unwrap_or(false)
-        });
-        if has_clash_subscription_section(map) && !has_uri_mapping_key {
-            return Ok(normalized.to_string());
+    let mut yaml_result = serde_yaml::from_str::<serde_yaml::Value>(normalized);
+    if let Ok(ref mut yaml_val) = yaml_result {
+        let merged_map = yaml_val
+            .apply_merge()
+            .ok()
+            .and_then(|()| yaml_val.as_mapping());
+        if let Some(map) = merged_map {
+            let has_uri_mapping_key = map.keys().any(|k| {
+                k.as_str()
+                    .map(crate::mihomo_uri::is_supported_share_uri_line)
+                    .unwrap_or(false)
+            });
+            if mapping_indicates_api_error(map) {
+                bail!("订阅服务器返回了错误响应，不是有效的 Clash/mihomo YAML 或节点列表");
+            }
+            if has_clash_subscription_section(map) && !has_uri_mapping_key {
+                return Ok(normalized.to_string());
+            }
         }
     }
 
@@ -1321,6 +1482,9 @@ mod tests {
         for err_hdr in [
             "error: token expired\nsocks5://example.org:1080#Demo",
             "ERROR=expired\nsocks5://example.org:1080#Demo",
+            "STATUS=ERROR\nMESSAGE=Subscription expired\nsocks5://example.org:1080#Demo",
+            "code: 401\nmessage: token expired\nsocks5://example.org:1080#Demo",
+            "success: false\nsocks5://example.org:1080#Demo",
         ] {
             assert!(
                 parse_remote_subscription_content(err_hdr).is_err(),
@@ -1332,22 +1496,51 @@ mod tests {
             );
         }
 
-        // P2: Structured metadata lines (STATUS=/REMARKS=) + URI must succeed in BOTH plaintext and Base64 forms
-        let meta_plain = "STATUS=OK\nREMARKS=TestSub\nsocks5://example.org:1080#Valid1";
-        for meta_input in [
-            meta_plain.to_string(),
-            B64_STD.encode(meta_plain.as_bytes()),
+        // P2: Structured metadata lines (STATUS=OK / REMARKS= / emoji status) + URI must succeed in BOTH forms
+        for meta_plain in [
+            "STATUS=OK\nREMARKS=TestSub\nsocks5://example.org:1080#Valid1",
+            "STATUS=🚀 剩余流量: 100GB\nsocks5://example.org:1080#Valid1",
         ] {
-            let converted = parse_remote_subscription_content(&meta_input)
-                .expect("structured metadata node list should succeed");
-            let parsed: serde_yaml::Value = serde_yaml::from_str(&converted).unwrap();
-            let proxies = parsed.get("proxies").unwrap().as_sequence().unwrap();
-            assert_eq!(proxies.len(), 1);
-            assert_eq!(
-                proxies[0].get("name").and_then(|v| v.as_str()),
-                Some("Valid1")
+            for meta_input in [
+                meta_plain.to_string(),
+                B64_STD.encode(meta_plain.as_bytes()),
+            ] {
+                let converted = parse_remote_subscription_content(&meta_input)
+                    .expect("structured metadata node list should succeed");
+                let parsed: serde_yaml::Value = serde_yaml::from_str(&converted).unwrap();
+                let proxies = parsed.get("proxies").unwrap().as_sequence().unwrap();
+                assert_eq!(proxies.len(), 1);
+                assert_eq!(
+                    proxies[0].get("name").and_then(|v| v.as_str()),
+                    Some("Valid1")
+                );
+            }
+        }
+
+        // P2: YAML merge keys (<<: *base) must be accepted and return original YAML unchanged
+        let merge_yaml = "defaults: &base\n  proxies:\n    - {name: Example, type: socks5, server: example.org, port: 1080}\n  rules:\n    - MATCH,Example\n<<: *base\n";
+        assert_eq!(
+            parse_remote_subscription_content(merge_yaml).unwrap(),
+            merge_yaml
+        );
+
+        // P2: API error payloads containing null or empty Clash fields must be rejected
+        for empty_err_json in [
+            r#"{"code":401,"message":"expired","proxies":null}"#,
+            r#"{"error":"invalid token","proxies":[]}"#,
+        ] {
+            assert!(
+                parse_remote_subscription_content(empty_err_json).is_err(),
+                "API error JSON with empty/null Clash field must be rejected: {empty_err_json}"
             );
         }
+
+        // Rules-only Clash YAML must still pass through unchanged
+        let rules_only_yaml = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n";
+        assert_eq!(
+            parse_remote_subscription_content(rules_only_yaml).unwrap(),
+            rules_only_yaml
+        );
 
         // P2: Plaintext node list with non-Clash header and indented URIs must convert instead of passing through as YAML
         let notice_uri_list =

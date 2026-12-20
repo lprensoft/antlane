@@ -787,6 +787,9 @@ fn is_valid_metadata_key(raw_key: &str) -> bool {
     !matches!(
         key.to_ascii_lowercase().as_str(),
         "error"
+            | "error_code"
+            | "error-code"
+            | "errcode"
             | "err"
             | "errno"
             | "exception"
@@ -801,19 +804,34 @@ fn is_valid_metadata_key(raw_key: &str) -> bool {
     )
 }
 
+fn is_valid_metadata_pair(raw_key: &str, raw_val: &str) -> bool {
+    if !is_valid_metadata_key(raw_key) || raw_val.trim().is_empty() {
+        return false;
+    }
+    match raw_key.trim().to_ascii_lowercase().as_str() {
+        "status" | "state" => !crate::mihomo_profiles::is_error_status_text(raw_val),
+        "code" | "status_code" | "status-code" | "http_code" | "http-code" | "ret" | "retcode" => {
+            !crate::mihomo_profiles::is_error_code_text(raw_val)
+        }
+        "success" | "ok" => !crate::mihomo_profiles::is_falsy_bool_text(raw_val),
+        "message" | "msg" => !crate::mihomo_profiles::is_error_message_text(raw_val),
+        _ => true,
+    }
+}
+
 fn is_subscription_metadata_line(line: &str) -> bool {
     if (line.contains('<') && line.contains('>')) || has_unbalanced_brackets(line) {
         return false;
     }
     if line
         .split_once('=')
-        .is_some_and(|(key, val)| is_valid_metadata_key(key) && !val.trim().is_empty())
+        .is_some_and(|(key, val)| is_valid_metadata_pair(key, val))
     {
         return true;
     }
     line.split_once(':').is_some_and(|(key, val)| {
         let trimmed_val = val.trim();
-        is_valid_metadata_key(key) && !trimmed_val.is_empty() && !trimmed_val.ends_with(':')
+        is_valid_metadata_pair(key, trimmed_val) && !trimmed_val.ends_with(':')
     })
 }
 
