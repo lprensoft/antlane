@@ -430,8 +430,7 @@ pub async fn save_pending_managed_core_tx_async(
     Ok(())
 }
 
-/// Loads `core-tx-pending.json` if present, propagating read/parse/security errors.
-pub fn load_pending_managed_core_tx(home_dir: &Path) -> Result<Option<ManagedCorePendingTx>> {
+fn prepare_pending_managed_core_tx_read(home_dir: &Path) -> Result<Option<PathBuf>> {
     let pending_path = managed_core_tx_pending_path(home_dir);
     match fs::symlink_metadata(&pending_path) {
         Ok(_) => {}
@@ -446,27 +445,11 @@ pub fn load_pending_managed_core_tx(home_dir: &Path) -> Result<Option<ManagedCor
     let core_dir = managed_core_dir(home_dir);
     validate_path_no_reparse_ancestors(&core_dir)?;
     ensure_regular_non_reparse_file(&pending_path)?;
-    let mut read_attempt = 0usize;
-    let text = loop {
-        match fs::read_to_string(&pending_path) {
-            Ok(text) => break text,
-            Err(e)
-                if is_transient_win_fs_error(&e)
-                    && read_attempt < WINDOWS_TRANSIENT_READ_RETRY_DELAYS_MS.len() =>
-            {
-                std::thread::sleep(Duration::from_millis(
-                    WINDOWS_TRANSIENT_READ_RETRY_DELAYS_MS[read_attempt],
-                ));
-                read_attempt += 1;
-            }
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("读取托管内核未完成事务标记失败: {}", pending_path.display())
-                });
-            }
-        }
-    };
-    let tx: ManagedCorePendingTx = serde_json::from_str(&text).with_context(|| {
+    Ok(Some(pending_path))
+}
+
+fn parse_pending_managed_core_tx(pending_path: &Path, text: &str) -> Result<ManagedCorePendingTx> {
+    let tx: ManagedCorePendingTx = serde_json::from_str(text).with_context(|| {
         format!("解析托管内核未完成事务标记失败: {}", pending_path.display())
     })?;
     if tx.schema_version != 1 {
@@ -489,7 +472,66 @@ pub fn load_pending_managed_core_tx(home_dir: &Path) -> Result<Option<ManagedCor
             bail!("托管内核事务标记包含非法文件名: {fname}");
         }
     }
-    Ok(Some(tx))
+    Ok(tx)
+}
+
+/// Loads `core-tx-pending.json` if present, propagating read/parse/security errors.
+pub fn load_pending_managed_core_tx(home_dir: &Path) -> Result<Option<ManagedCorePendingTx>> {
+    let Some(pending_path) = prepare_pending_managed_core_tx_read(home_dir)? else {
+        return Ok(None);
+    };
+    let mut read_attempt = 0usize;
+    let text = loop {
+        match fs::read_to_string(&pending_path) {
+            Ok(text) => break text,
+            Err(e)
+                if is_transient_win_fs_error(&e)
+                    && read_attempt < WINDOWS_TRANSIENT_READ_RETRY_DELAYS_MS.len() =>
+            {
+                std::thread::sleep(Duration::from_millis(
+                    WINDOWS_TRANSIENT_READ_RETRY_DELAYS_MS[read_attempt],
+                ));
+                read_attempt += 1;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("读取托管内核未完成事务标记失败: {}", pending_path.display())
+                });
+            }
+        }
+    };
+    Ok(Some(parse_pending_managed_core_tx(&pending_path, &text)?))
+}
+
+/// Loads `core-tx-pending.json` if present without blocking Tokio workers on transient lock retries.
+pub async fn load_pending_managed_core_tx_async(
+    home_dir: &Path,
+) -> Result<Option<ManagedCorePendingTx>> {
+    let Some(pending_path) = prepare_pending_managed_core_tx_read(home_dir)? else {
+        return Ok(None);
+    };
+    let mut read_attempt = 0usize;
+    let text = loop {
+        match fs::read_to_string(&pending_path) {
+            Ok(text) => break text,
+            Err(e)
+                if is_transient_win_fs_error(&e)
+                    && read_attempt < WINDOWS_TRANSIENT_READ_RETRY_DELAYS_MS.len() =>
+            {
+                tokio::time::sleep(Duration::from_millis(
+                    WINDOWS_TRANSIENT_READ_RETRY_DELAYS_MS[read_attempt],
+                ))
+                .await;
+                read_attempt += 1;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("读取托管内核未完成事务标记失败: {}", pending_path.display())
+                });
+            }
+        }
+    };
+    Ok(Some(parse_pending_managed_core_tx(&pending_path, &text)?))
 }
 
 /// Removes `core-tx-pending.json` if present, retrying transient Windows file locks.

@@ -973,16 +973,22 @@ pub(crate) async fn remove_file_if_present_async(path: &Path) -> std::io::Result
     }
 }
 
-async fn copy_file_with_transient_retry_async(src: &Path, dest: &Path) -> std::io::Result<()> {
+async fn copy_file_to_temp_with_transient_retry_async(
+    src: &Path,
+    dest: &Path,
+) -> std::io::Result<TempFileCleanupGuard> {
     let mut attempt = 0usize;
     loop {
         let src_owned = src.to_path_buf();
         let dest_owned = dest.to_path_buf();
-        let copy_res = tokio::task::spawn_blocking(move || fs::copy(&src_owned, &dest_owned))
-            .await
-            .map_err(std::io::Error::other)?;
+        let copy_res = tokio::task::spawn_blocking(move || {
+            let guard = TempFileCleanupGuard::new(dest_owned.clone());
+            fs::copy(&src_owned, &dest_owned).map(|_| guard)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
         match copy_res {
-            Ok(_) => return Ok(()),
+            Ok(guard) => return Ok(guard),
             Err(e)
                 if is_transient_win_fs_error(&e)
                     && attempt < WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS.len() =>
@@ -11481,8 +11487,7 @@ async fn restore_file_from_backup(bak: &Path, dest: &Path) -> Result<()> {
         .parent()
         .map(|p| p.join(&tmp_name))
         .unwrap_or_else(|| PathBuf::from(&tmp_name));
-    let mut tmp_guard = TempFileCleanupGuard::new(tmp.clone());
-    copy_file_with_transient_retry_async(bak, &tmp).await?;
+    let mut tmp_guard = copy_file_to_temp_with_transient_retry_async(bak, &tmp).await?;
     harden_program_data_path(&tmp);
     if let Err(e) = replace_file_atomic_win_async(&tmp, dest).await {
         return Err(anyhow!("{e}"));
@@ -12060,7 +12065,9 @@ impl MihomoManager {
     }
 
     async fn recover_pending_managed_core_tx_locked(&self) -> Result<bool> {
-        let Some(tx) = crate::mihomo_updater::load_pending_managed_core_tx(&self.home_dir)? else {
+        let Some(tx) =
+            crate::mihomo_updater::load_pending_managed_core_tx_async(&self.home_dir).await?
+        else {
             self.set_managed_core_tx_state(ManagedCoreTxState::Idle);
             return Ok(false);
         };
@@ -12351,7 +12358,7 @@ impl MihomoManager {
         bundled_source: Option<&Path>,
     ) {
         let _life = self.lifecycle_lock.lock().await;
-        match crate::mihomo_updater::load_pending_managed_core_tx(&self.home_dir) {
+        match crate::mihomo_updater::load_pending_managed_core_tx_async(&self.home_dir).await {
             Ok(Some(tx)) if tx.op == "force_reset" => {
                 match self
                     .recover_pending_force_reset_on_startup_locked(&tx, bundled_source)
@@ -21300,7 +21307,8 @@ impl MihomoManager {
         let managed_exe = crate::mihomo_updater::managed_core_binary_path(&self.home_dir);
         let managed_manifest = crate::mihomo_updater::managed_core_manifest_path(&self.home_dir);
         let existing_pending_tx =
-            crate::mihomo_updater::load_pending_managed_core_tx(&self.home_dir)
+            crate::mihomo_updater::load_pending_managed_core_tx_async(&self.home_dir)
+                .await
                 .ok()
                 .flatten();
         let alias_name = normalize_bundled_binary_name(cfg.bundled_binary_name.as_deref())?;
@@ -51424,6 +51432,143 @@ rules:
             "restore_file_from_backup blocked current_thread runtime: timer={timer_elapsed:?}"
         );
         assert_eq!(fs::read(&dest).unwrap(), b"RESTORED_FROM_LOCKED_BAK");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn load_pending_managed_core_tx_async_retries_transient_lock_without_blocking_current_thread_runtime()
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_load_pending_tx_async_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let home_dir = dir.join("mihomo");
+        let tx = crate::mihomo_updater::ManagedCorePendingTx {
+            schema_version: 1,
+            op: "apply".to_string(),
+            bak_exe: None,
+            bak_manifest: None,
+            bak_alias: None,
+            alias_name: None,
+            created_at_ms: 1_700_000_000_000,
+        };
+        crate::mihomo_updater::save_pending_managed_core_tx(&home_dir, &tx).unwrap();
+        let pending_path = crate::mihomo_updater::managed_core_tx_pending_path(&home_dir);
+
+        let lock_pending = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&pending_path)
+            .unwrap();
+        let timer_start = Instant::now();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            timer_start.elapsed()
+        });
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(lock_pending);
+        });
+        let loaded = crate::mihomo_updater::load_pending_managed_core_tx_async(&home_dir)
+            .await
+            .expect("load_pending_managed_core_tx_async should retry transient lock")
+            .expect("pending tx should exist");
+        releaser.await.unwrap();
+        let timer_elapsed = timer.await.unwrap();
+        assert_eq!(loaded.op, "apply");
+        assert!(
+            timer_elapsed < Duration::from_millis(180),
+            "load_pending_managed_core_tx_async blocked current_thread runtime: timer={timer_elapsed:?}"
+        );
+
+        let persistent_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&pending_path)
+            .unwrap();
+        assert!(
+            crate::mihomo_updater::load_pending_managed_core_tx_async(&home_dir)
+                .await
+                .is_err(),
+            "persistent exclusive lock must still fail"
+        );
+        drop(persistent_lock);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_file_from_backup_cancellation_while_copy_queued_cleans_up_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_restore_cancel_queued_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let bak = dir.join("mihomo.exe.bak");
+        let dest = dir.join("mihomo.exe");
+        fs::write(&bak, b"NEW_BACKUP_BYTES").unwrap();
+        fs::write(&dest, b"ORIG_DEST_BYTES").unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            });
+            started_rx.recv().unwrap();
+
+            let mut fut = Box::pin(restore_file_from_backup(&bak, &dest));
+            tokio::select! {
+                biased;
+                res = &mut fut => panic!("restore_file_from_backup unexpectedly completed while blocking pool was full: {res:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+            drop(fut);
+
+            let tmp_count_before = fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .count();
+            assert_eq!(
+                tmp_count_before, 0,
+                "no temp file should exist before the queued copy runs"
+            );
+
+            let drain = tokio::task::spawn_blocking(|| ());
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            drain.await.unwrap();
+
+            let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                leftover_tmps.is_empty(),
+                "queued copy temp files must be cleaned up when restore future is cancelled: {leftover_tmps:?}"
+            );
+            assert_eq!(fs::read(&dest).unwrap(), b"ORIG_DEST_BYTES");
+        });
 
         let _ = fs::remove_dir_all(&dir);
     }
