@@ -6507,28 +6507,31 @@ impl AntlaneEngine {
                 }
             }
         } else {
-            match tokio::task::spawn_blocking(move || {
+            let _fw_guard = match tokio::task::spawn_blocking(move || {
                 let res = fw.remove_lan_rules();
                 (fw_guard, res)
             })
             .await
             {
-                Ok((_fw_guard, Ok(_))) => {
+                Ok((guard, Ok(_))) => {
                     self.mihomo.set_lan_firewall_rules_installed(false);
+                    Some(guard)
                 }
-                Ok((_fw_guard, Err(e))) => {
+                Ok((guard, Err(e))) => {
                     warn!(
                         "Failed removing inbound listener LAN firewall rules: {}",
                         e
                     );
+                    Some(guard)
                 }
                 Err(e) => {
                     warn!(
                         "Failed joining inbound listener LAN firewall removal task: {}",
                         e
                     );
+                    None
                 }
-            }
+            };
             self.mihomo.set_custom_listeners_firewall_status_for_signature(
                 None,
                 Vec::new(),
@@ -28654,17 +28657,20 @@ rules:
         });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !shutdown_task.is_finished(),
-            "shutdown must wait for aborted task's in-flight ensure_lan_rules to release the owned lock"
-        );
+        let finished_while_blocked = shutdown_task.is_finished();
 
-        // Release the blocking ensure_lan_rules call; shutdown must now run remove_lan_rules after it.
+        // Always release the blocking ensure_lan_rules call before asserting so a regression
+        // can never deadlock the test or Tokio runtime shutdown.
         let exit_wait = Arc::clone(&exit_barrier);
         tokio::task::spawn_blocking(move || exit_wait.wait())
             .await
             .unwrap();
-        shutdown_task.await.unwrap();
+        let shutdown_res = shutdown_task.await;
+        shutdown_res.unwrap();
+        assert!(
+            !finished_while_blocked,
+            "shutdown must wait for aborted task's in-flight ensure_lan_rules to release the owned lock"
+        );
 
         let (ensure_count, remove_after) = match engine.custom_listeners_fw.as_ref() {
             CustomListenersFirewallBackend::Mock {

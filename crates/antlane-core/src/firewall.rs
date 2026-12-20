@@ -1,8 +1,10 @@
 use anyhow::{anyhow, bail, Context, Result};
+use std::ffi::c_void;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::ptr;
 use std::time::{Duration, Instant};
 use tracing::debug;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -307,14 +309,16 @@ fn build_add_custom_listeners_rule_args(
     ])
 }
 
-fn ensure_custom_listeners_lan_inbound_rules_with<F>(
+fn ensure_custom_listeners_lan_inbound_rules_with<F, E>(
     mihomo_exe: &Path,
     tcp_ports: &[u16],
     udp_ports: &[u16],
     mut runner: F,
+    mut rule_exists: E,
 ) -> Result<()>
 where
     F: FnMut(&[String]) -> Result<NetshOutcome>,
+    E: FnMut(&str) -> Result<bool>,
 {
     // Validate executable path and build add arguments before deleting any existing rules.
     let _ = validate_firewall_program_path(mihomo_exe)?;
@@ -335,7 +339,7 @@ where
         )?)
     };
 
-    let _ = remove_custom_listeners_lan_inbound_rules_with(&mut runner)?;
+    let _ = remove_custom_listeners_lan_inbound_rules_with(&mut runner, &mut rule_exists)?;
 
     for args in [tcp_args, udp_args].into_iter().flatten() {
         let outcome = runner(&args)?;
@@ -357,34 +361,190 @@ where
     Ok(())
 }
 
-fn is_netsh_rule_not_found(outcome: &NetshOutcome) -> bool {
-    if outcome.exit_code != Some(1) {
-        return false;
-    }
-    let detail = outcome.detail.to_lowercase();
-    [
-        "no rules match",
-        "没有与指定标准相匹配的规则",
-        "没有与指定条件匹配的规则",
-        "沒有符合指定準則的規則",
-        "沒有符合指定條件的規則",
-        "нет правил, соответствующих",
-        "指定された条件に一致する規則はありません",
-        "지정한 조건과 일치하는 규칙이 없습니다",
-        "keine regeln entsprechen",
-        "aucune règle ne correspond",
-        "ninguna regla coincide",
-        "nenhuma regra corresponde",
-        "nessuna regola corrisponde",
-        "żadne reguły nie pasują",
-    ]
-    .iter()
-    .any(|needle| detail.contains(needle))
+#[repr(C)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
 }
 
-fn remove_custom_listeners_lan_inbound_rules_with<F>(mut runner: F) -> Result<bool>
+// {E2B3C97F-6AE1-41AC-817A-F6F92166D7DD}
+const CLSID_NET_FW_POLICY2: Guid = Guid {
+    data1: 0xE2B3_C97F,
+    data2: 0x6AE1,
+    data3: 0x41AC,
+    data4: [0x81, 0x7A, 0xF6, 0xF9, 0x21, 0x66, 0xD7, 0xDD],
+};
+
+// {98325047-C671-4174-8D81-DEFCD3F03186}
+const IID_INET_FW_POLICY2: Guid = Guid {
+    data1: 0x9832_5047,
+    data2: 0xC671,
+    data3: 0x4174,
+    data4: [0x8D, 0x81, 0xDE, 0xFC, 0xD3, 0xF0, 0x31, 0x86],
+};
+
+const COINIT_MULTITHREADED: u32 = 0x0;
+const CLSCTX_INPROC_SERVER: u32 = 0x1;
+const S_OK: i32 = 0;
+const S_FALSE: i32 = 1;
+const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        rclsid: *const Guid,
+        p_unk_outer: *mut c_void,
+        dw_cls_context: u32,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> i32;
+}
+
+#[link(name = "oleaut32")]
+extern "system" {
+    fn SysAllocStringLen(str_in: *const u16, ui: u32) -> *mut u16;
+    fn SysFreeString(bstr_string: *mut u16);
+}
+
+struct ComInitGuard {
+    should_uninit: bool,
+}
+
+impl ComInitGuard {
+    fn init() -> Result<Self> {
+        let hr = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(anyhow!("CoInitializeEx failed: HRESULT 0x{:08X}", hr as u32))
+        }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct ComPtr(*mut c_void);
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let vtbl = *(self.0 as *const *const usize);
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*vtbl.add(2));
+                release(self.0);
+            }
+        }
+    }
+}
+
+struct Bstr(*mut u16);
+
+impl Bstr {
+    fn from_str(s: &str) -> Result<Self> {
+        let utf16: Vec<u16> = s.encode_utf16().collect();
+        let len = u32::try_from(utf16.len()).context("BSTR length overflow")?;
+        let ptr = unsafe { SysAllocStringLen(utf16.as_ptr(), len) };
+        if ptr.is_null() {
+            bail!("SysAllocStringLen returned null");
+        }
+        Ok(Self(ptr))
+    }
+}
+
+impl Drop for Bstr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { SysFreeString(self.0) };
+        }
+    }
+}
+
+/// Checks whether a Windows Firewall rule exists by exact name via the COM `INetFwPolicy2` API.
+/// Returns `Ok(false)` strictly when `INetFwRules::Item` returns `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)`.
+fn win_firewall_rule_exists(rule_name: &str) -> Result<bool> {
+    let _com = ComInitGuard::init()?;
+
+    let mut policy_raw: *mut c_void = ptr::null_mut();
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_NET_FW_POLICY2,
+            ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_INET_FW_POLICY2,
+            &mut policy_raw,
+        )
+    };
+    if hr < 0 || policy_raw.is_null() {
+        bail!(
+            "CoCreateInstance(NetFwPolicy2) failed: HRESULT 0x{:08X}",
+            hr as u32
+        );
+    }
+    let policy = ComPtr(policy_raw);
+
+    // INetFwPolicy2::get_Rules is vtable slot 18 (3 IUnknown + 4 IDispatch + 11 policy props).
+    let mut rules_raw: *mut c_void = ptr::null_mut();
+    let hr = unsafe {
+        let vtbl = *(policy.0 as *const *const usize);
+        let get_rules: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*vtbl.add(18));
+        get_rules(policy.0, &mut rules_raw)
+    };
+    if hr < 0 || rules_raw.is_null() {
+        bail!(
+            "INetFwPolicy2::get_Rules failed: HRESULT 0x{:08X}",
+            hr as u32
+        );
+    }
+    let rules = ComPtr(rules_raw);
+
+    let bstr_name = Bstr::from_str(rule_name)?;
+    // INetFwRules::Item is vtable slot 10 (3 IUnknown + 4 IDispatch + get_Count + Add + Remove).
+    let mut item_raw: *mut c_void = ptr::null_mut();
+    let hr = unsafe {
+        let vtbl = *(rules.0 as *const *const usize);
+        let item: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*vtbl.add(10));
+        item(rules.0, bstr_name.0, &mut item_raw)
+    };
+    let _item = ComPtr(item_raw);
+    if hr == S_OK {
+        Ok(true)
+    } else if hr == HRESULT_FILE_NOT_FOUND {
+        Ok(false)
+    } else {
+        Err(anyhow!(
+            "INetFwRules::Item('{rule_name}') failed: HRESULT 0x{:08X}",
+            hr as u32
+        ))
+    }
+}
+
+fn remove_custom_listeners_lan_inbound_rules_with<F, E>(
+    mut runner: F,
+    mut rule_exists: E,
+) -> Result<bool>
 where
     F: FnMut(&[String]) -> Result<NetshOutcome>,
+    E: FnMut(&str) -> Result<bool>,
 {
     let mut removed_any = false;
     let mut errors: Vec<String> = Vec::new();
@@ -395,22 +555,34 @@ where
         let outcome = runner(&build_delete_custom_listeners_rule_args(rule_name))?;
         if outcome.success {
             removed_any = true;
-        } else if is_netsh_rule_not_found(&outcome) {
-            debug!(
-                "netsh advfirewall delete custom listener rule '{}' returned {:?}: {}",
-                rule_name, outcome.exit_code, outcome.detail
-            );
+            continue;
+        }
+        let code = outcome
+            .exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "unknown".into());
+        let detail = if outcome.detail.is_empty() {
+            "no output".to_string()
         } else {
-            let code = outcome
-                .exit_code
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "unknown".into());
-            let detail = if outcome.detail.is_empty() {
-                "no output".to_string()
-            } else {
-                outcome.detail
-            };
-            errors.push(format!("'{rule_name}' (exit={code}): {detail}"));
+            outcome.detail
+        };
+        match rule_exists(rule_name) {
+            Ok(false) => {
+                debug!(
+                    "netsh advfirewall delete custom listener rule '{}' returned exit={}: {} (confirmed absent via Windows Firewall API)",
+                    rule_name, code, detail
+                );
+            }
+            Ok(true) => {
+                errors.push(format!(
+                    "'{rule_name}' still exists after delete (exit={code}): {detail}"
+                ));
+            }
+            Err(probe_err) => {
+                errors.push(format!(
+                    "'{rule_name}' delete failed (exit={code}): {detail}; existence check failed: {probe_err}"
+                ));
+            }
         }
     }
     if !errors.is_empty() {
@@ -652,12 +824,18 @@ pub fn ensure_custom_listeners_lan_inbound_rules(
     tcp_ports: &[u16],
     udp_ports: &[u16],
 ) -> Result<()> {
-    ensure_custom_listeners_lan_inbound_rules_with(mihomo_exe, tcp_ports, udp_ports, run_netsh)
+    ensure_custom_listeners_lan_inbound_rules_with(
+        mihomo_exe,
+        tcp_ports,
+        udp_ports,
+        run_netsh,
+        win_firewall_rule_exists,
+    )
 }
 
 /// Removes managed custom inbound listener LAN firewall rules.
 pub fn remove_custom_listeners_lan_inbound_rules() -> Result<bool> {
-    remove_custom_listeners_lan_inbound_rules_with(run_netsh)
+    remove_custom_listeners_lan_inbound_rules_with(run_netsh, win_firewall_rule_exists)
 }
 
 #[cfg(test)]
@@ -1027,8 +1205,14 @@ mod tests {
     }
 
     #[test]
+    fn win_firewall_rule_exists_returns_false_for_missing_rule() {
+        let probe_name = "Antlane-Nonexistent-Rule-Probe-9f8e7d6c-5b4a-3210";
+        assert!(!win_firewall_rule_exists(probe_name).unwrap());
+    }
+
+    #[test]
     fn ensure_and_remove_custom_listeners_rules_handle_cleanup_and_errors() {
-        // Both TCP & UDP populated: deletes both then adds both.
+        // Both TCP & UDP populated: deletes both (confirmed absent even with arbitrary locale text) then adds both.
         let mut calls: Vec<Vec<String>> = Vec::new();
         ensure_custom_listeners_lan_inbound_rules_with(
             Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
@@ -1041,14 +1225,15 @@ mod tests {
                     success: !is_delete,
                     exit_code: Some(if is_delete { 1 } else { 0 }),
                     detail: if is_delete {
-                        "No rules match the specified criteria.".into()
+                        "Unknown locale missing-rule message.".into()
                     } else {
                         "Ok.".into()
                     },
                 })
             },
+            |_| Ok(false),
         )
-        .expect("ensure with TCP and UDP should succeed");
+        .expect("ensure with TCP and UDP should succeed when COM reports rules absent");
         assert_eq!(calls.len(), 4);
         assert!(calls[0]
             .iter()
@@ -1072,13 +1257,16 @@ mod tests {
                 Ok(NetshOutcome {
                     success: false,
                     exit_code: Some(1),
-                    detail: "No rules match".into(),
+                    detail: "Localized missing-rule text".into(),
                 })
             },
+            |_| Ok(false),
         )
         .expect("empty ports should clean up existing rules only");
         assert_eq!(cleanup_calls.len(), 2);
-        assert!(cleanup_calls.iter().all(|c| c.get(2).map(String::as_str) == Some("delete")));
+        assert!(cleanup_calls
+            .iter()
+            .all(|c| c.get(2).map(String::as_str) == Some("delete")));
 
         // Invalid executable fails before any netsh delete runs.
         let mut invalid_called = false;
@@ -1094,6 +1282,7 @@ mod tests {
                     detail: String::new(),
                 })
             },
+            |_| Ok(false),
         )
         .is_err());
         assert!(!invalid_called);
@@ -1118,13 +1307,13 @@ mod tests {
                     })
                 }
             },
+            |_| Ok(false),
         )
         .unwrap_err();
         assert!(err.to_string().contains("exit=5"));
         assert!(err.to_string().contains("Access is denied."));
 
-        // Pre-cleanup delete failure (e.g. old UDP rule denied while switching to TCP-only)
-        // must abort before adding any new rule.
+        // Pre-cleanup delete failure where the old UDP rule still exists must abort before add.
         let mut add_called = false;
         let pre_err = ensure_custom_listeners_lan_inbound_rules_with(
             Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
@@ -1156,74 +1345,96 @@ mod tests {
                     })
                 }
             },
+            |rule_name| Ok(rule_name == CUSTOM_LISTENERS_LAN_UDP_FIREWALL_RULE_NAME),
         )
         .unwrap_err();
-        assert!(!add_called, "ensure must not add rules if pre-cleanup delete fails");
+        assert!(
+            !add_called,
+            "ensure must not add rules if pre-cleanup delete leaves a rule present"
+        );
+        assert!(pre_err.to_string().contains("still exists"));
         assert!(pre_err.to_string().contains("Access is denied."));
 
-        // Remove maps any deleted rule to true and all missing (including localized) to false.
+        // Remove maps any deleted rule to true and all absent rules (any locale text) to false.
         let mut removed = Vec::new();
-        assert!(remove_custom_listeners_lan_inbound_rules_with(|args| {
-            removed.push(args.to_vec());
-            let is_udp = args
-                .iter()
-                .any(|a| a == "name=Antlane Custom Inbound Listeners (UDP)");
-            if is_udp {
-                Ok(NetshOutcome {
-                    success: true,
-                    exit_code: Some(0),
-                    detail: "Ok.".into(),
-                })
-            } else {
-                Ok(NetshOutcome {
-                    success: false,
-                    exit_code: Some(1),
-                    detail: "No rules match the specified criteria.".into(),
-                })
-            }
-        })
+        assert!(remove_custom_listeners_lan_inbound_rules_with(
+            |args| {
+                removed.push(args.to_vec());
+                let is_udp = args
+                    .iter()
+                    .any(|a| a == "name=Antlane Custom Inbound Listeners (UDP)");
+                if is_udp {
+                    Ok(NetshOutcome {
+                        success: true,
+                        exit_code: Some(0),
+                        detail: "Ok.".into(),
+                    })
+                } else {
+                    Ok(NetshOutcome {
+                        success: false,
+                        exit_code: Some(1),
+                        detail: "Any unrecognized locale message".into(),
+                    })
+                }
+            },
+            |_| Ok(false),
+        )
         .unwrap());
         assert_eq!(removed.len(), 2);
 
-        for missing_msg in [
-            "No rules match",
-            "没有与指定标准相匹配的规则。",
-            "Нет правил, соответствующих заданным условиям.",
-        ] {
-            assert!(!remove_custom_listeners_lan_inbound_rules_with(|_| {
+        assert!(!remove_custom_listeners_lan_inbound_rules_with(
+            |_| {
                 Ok(NetshOutcome {
                     success: false,
                     exit_code: Some(1),
-                    detail: missing_msg.into(),
+                    detail: "Localized missing message".into(),
                 })
-            })
-            .unwrap());
-        }
+            },
+            |_| Ok(false),
+        )
+        .unwrap());
 
-        // Partial delete failure still attempts both rules and returns Err.
+        // Partial delete failure where UDP still exists attempts both rules and returns Err.
         let mut attempted = Vec::new();
-        let partial_err = remove_custom_listeners_lan_inbound_rules_with(|args| {
-            attempted.push(args.to_vec());
-            let is_udp = args
-                .iter()
-                .any(|a| a == "name=Antlane Custom Inbound Listeners (UDP)");
-            if is_udp {
-                Ok(NetshOutcome {
-                    success: false,
-                    exit_code: Some(1),
-                    detail: "Access is denied.".into(),
-                })
-            } else {
-                Ok(NetshOutcome {
-                    success: true,
-                    exit_code: Some(0),
-                    detail: "Ok.".into(),
-                })
-            }
-        })
+        let partial_err = remove_custom_listeners_lan_inbound_rules_with(
+            |args| {
+                attempted.push(args.to_vec());
+                let is_udp = args
+                    .iter()
+                    .any(|a| a == "name=Antlane Custom Inbound Listeners (UDP)");
+                if is_udp {
+                    Ok(NetshOutcome {
+                        success: false,
+                        exit_code: Some(1),
+                        detail: "Access is denied.".into(),
+                    })
+                } else {
+                    Ok(NetshOutcome {
+                        success: true,
+                        exit_code: Some(0),
+                        detail: "Ok.".into(),
+                    })
+                }
+            },
+            |rule_name| Ok(rule_name == CUSTOM_LISTENERS_LAN_UDP_FIREWALL_RULE_NAME),
+        )
         .unwrap_err();
         assert_eq!(attempted.len(), 2);
         assert!(partial_err.to_string().contains("Access is denied."));
+
+        // Existence probe failure fails closed.
+        let probe_err = remove_custom_listeners_lan_inbound_rules_with(
+            |_| {
+                Ok(NetshOutcome {
+                    success: false,
+                    exit_code: Some(1),
+                    detail: "Delete returned non-zero".into(),
+                })
+            },
+            |_| Err(anyhow!("COM unavailable")),
+        )
+        .unwrap_err();
+        assert!(probe_err.to_string().contains("COM unavailable"));
     }
 
     #[test]
