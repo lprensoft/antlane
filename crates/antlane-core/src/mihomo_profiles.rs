@@ -581,6 +581,49 @@ fn check_loopback_port_allowed(url: &reqwest::Url, blocked_ports: &[u16]) -> Res
     Ok(())
 }
 
+pub fn parse_remote_subscription_content(raw_body: &str) -> Result<String> {
+    let normalized = raw_body.trim_start_matches('\u{feff}');
+    if normalized.trim().is_empty() {
+        bail!("订阅响应内容为空");
+    }
+
+    let yaml_result = serde_yaml::from_str::<serde_yaml::Value>(normalized);
+    if let Ok(serde_yaml::Value::Mapping(ref map)) = yaml_result {
+        let looks_like_uri_mapping = map.keys().any(|k| {
+            k.as_str()
+                .map(crate::mihomo_uri::is_supported_share_uri_line)
+                .unwrap_or(false)
+        });
+        if !looks_like_uri_mapping {
+            return Ok(normalized.to_string());
+        }
+    }
+
+    match crate::mihomo_uri::parse_remote_share_links_to_yaml(normalized) {
+        Ok((converted_yaml, _node_count)) => {
+            if converted_yaml.len() > MAX_SUBSCRIPTION_YAML_BYTES {
+                bail!("转换后的订阅配置体积超过 6 MB 安全上限");
+            }
+            Ok(converted_yaml)
+        }
+        Err(uri_err) => {
+            let has_supported_uri_line = normalized
+                .lines()
+                .any(crate::mihomo_uri::is_supported_share_uri_line);
+            if let Err(yaml_err) = yaml_result {
+                if !has_supported_uri_line {
+                    return Err(anyhow!(
+                        "订阅内容既不是有效的 Clash/mihomo YAML，也不是有效的 Base64/分享链接节点列表（YAML 解析失败: {yaml_err}）"
+                    ));
+                }
+            }
+            Err(anyhow!(
+                "订阅内容既不是有效的 Clash/mihomo YAML，也不是有效的 Base64/分享链接节点列表（{uri_err}）"
+            ))
+        }
+    }
+}
+
 pub async fn fetch_remote_subscription(
     url: &str,
     user_agent: Option<&str>,
@@ -689,14 +732,9 @@ pub async fn fetch_remote_subscription(
         buf.extend_from_slice(&chunk);
     }
 
-    let yaml_content =
+    let raw_body =
         String::from_utf8(buf).map_err(|_| anyhow!("订阅响应内容不是有效的 UTF-8 文本"))?;
-    let parsed_yaml: serde_yaml::Value = serde_yaml::from_str(&yaml_content).map_err(|e| {
-        anyhow!("订阅内容不是有效的 Clash/mihomo YAML（暂不支持纯 Base64 节点列表，请提供 Clash 订阅格式）: {e}")
-    })?;
-    if !matches!(parsed_yaml, serde_yaml::Value::Mapping(_)) {
-        bail!("订阅配置文件顶层必须是 YAML Mapping 对象（暂不支持纯 Base64 节点列表）");
-    }
+    let yaml_content = parse_remote_subscription_content(&raw_body)?;
 
     Ok(FetchedSubscription {
         yaml_content,
@@ -1054,5 +1092,152 @@ mod tests {
         assert_eq!(migrated, legacy_yaml);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_subscription_parser_accepts_yaml_base64_and_plaintext_uri_lists() {
+        use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
+        use base64::Engine as _;
+
+        // 1. Clash/mihomo YAML Mapping (with and without UTF-8 BOM)
+        let yaml_plain = "proxies:\n  - name: p1\n    type: socks5\n    server: 1.1.1.1\n    port: 1080\n";
+        assert_eq!(parse_remote_subscription_content(yaml_plain).unwrap(), yaml_plain);
+        let yaml_bom = format!("\u{feff}{yaml_plain}");
+        assert_eq!(parse_remote_subscription_content(&yaml_bom).unwrap(), yaml_plain);
+
+        // 2. Base64-encoded multi-protocol node list (wrapped standard, URL-safe unpadded, and inner BOM)
+        let ss_creds = B64_STD.encode(b"aes-256-gcm:secret-pass");
+        let node_list = format!(
+            "vless://11111111-1111-1111-1111-111111111111@vless.example.com:443?security=tls&sni=example.com#VLESS-1\n\
+             ss://{ss_creds}@ss.example.com:8388#SS-1\n\
+             trojan://tpass@trojan.example.com:443?sni=trojan.example.com#Trojan-1"
+        );
+        let std_b64 = B64_STD.encode(node_list.as_bytes());
+        let wrapped_b64: String = std_b64
+            .as_bytes()
+            .chunks(40)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let converted_wrapped = parse_remote_subscription_content(&wrapped_b64).unwrap();
+        let parsed_wrapped: serde_yaml::Value = serde_yaml::from_str(&converted_wrapped).unwrap();
+        assert_eq!(
+            parsed_wrapped.get("proxies").unwrap().as_sequence().unwrap().len(),
+            3
+        );
+        assert_eq!(
+            parsed_wrapped.get("proxy-groups").unwrap().as_sequence().unwrap().len(),
+            2
+        );
+        assert!(parsed_wrapped.get("rules").unwrap().as_sequence().is_some());
+
+        let url_safe_b64 = B64_URL.encode(format!("\u{feff}{node_list}").as_bytes());
+        let converted_url_safe = parse_remote_subscription_content(&url_safe_b64).unwrap();
+        let parsed_url_safe: serde_yaml::Value = serde_yaml::from_str(&converted_url_safe).unwrap();
+        assert_eq!(
+            parsed_url_safe.get("proxies").unwrap().as_sequence().unwrap().len(),
+            3
+        );
+
+        // 3. Plaintext share-URI node list where `#name` contains `: ` (otherwise parsed as YAML Mapping)
+        let tricky_uri = "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=tls&sni=example.com#HK: Node 1";
+        let yaml_probe: serde_yaml::Value = serde_yaml::from_str(tricky_uri).unwrap();
+        assert!(
+            matches!(yaml_probe, serde_yaml::Value::Mapping(_)),
+            "test vector must parse as YAML Mapping to verify the guard"
+        );
+        let converted_tricky = parse_remote_subscription_content(tricky_uri).unwrap();
+        let parsed_tricky: serde_yaml::Value = serde_yaml::from_str(&converted_tricky).unwrap();
+        let tricky_proxies = parsed_tricky.get("proxies").unwrap().as_sequence().unwrap();
+        assert_eq!(tricky_proxies.len(), 1);
+        assert_eq!(
+            tricky_proxies[0].get("name").and_then(|v| v.as_str()),
+            Some("HK: Node 1")
+        );
+
+        // 4. Mixed valid nodes + unsupported/info line skips the unsupported line
+        let mixed_list = format!(
+            "unsupported://notice-line\n\
+             {node_list}\n\
+             # comment line"
+        );
+        let mixed_b64 = B64_STD.encode(mixed_list.as_bytes());
+        let converted_mixed = parse_remote_subscription_content(&mixed_b64).unwrap();
+        let parsed_mixed: serde_yaml::Value = serde_yaml::from_str(&converted_mixed).unwrap();
+        assert_eq!(
+            parsed_mixed.get("proxies").unwrap().as_sequence().unwrap().len(),
+            3
+        );
+
+        // 5. Invalid inputs fail cleanly without outdated text or secret leakage
+        let secret_uri_b64 = B64_STD.encode(b"trojan://TOP_SECRET_PASS");
+        let invalid_cases = [
+            "",
+            "   \r\n\t ",
+            "<html><body>404 Not Found</body></html>",
+            "proxies: [unclosed",
+            &B64_STD.encode(b"hello world, not a node list"),
+            &secret_uri_b64,
+        ];
+        for bad in invalid_cases {
+            let err = parse_remote_subscription_content(bad)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("暂不支持纯 Base64"), "stale error message: {err}");
+            assert!(!err.contains("TOP_SECRET_PASS"), "secret leaked in error: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_remote_subscription_converts_base64_and_preserves_headers() {
+        use base64::engine::general_purpose::STANDARD as B64_STD;
+        use base64::Engine as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let body_text = "socks5://127.0.0.1:1080#NodeA\ntrojan://pass@example.com:443?sni=example.com#NodeB";
+        let body_b64 = B64_STD.encode(body_text.as_bytes());
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = socket.read(&mut req_buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: text/plain; charset=utf-8\r\n\
+                 Content-Length: {}\r\n\
+                 Subscription-Userinfo: upload=1024; download=2048; total=1048576; expire=1798761600\r\n\
+                 Profile-Update-Interval: 12\r\n\
+                 Content-Disposition: attachment; filename=\"Base64Sub.yaml\"\r\n\
+                 Connection: close\r\n\
+                 \r\n\
+                 {}",
+                body_b64.len(),
+                body_b64
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let url = format!("http://127.0.0.1:{}/sub", addr.port());
+        let fetched = fetch_remote_subscription(&url, None, None, &[])
+            .await
+            .expect("Base64 remote subscription should succeed");
+        server.await.unwrap();
+
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&fetched.yaml_content).unwrap();
+        let proxies = parsed.get("proxies").unwrap().as_sequence().unwrap();
+        assert_eq!(proxies.len(), 2);
+        assert_eq!(proxies[0].get("name").and_then(|v| v.as_str()), Some("NodeA"));
+        assert_eq!(proxies[1].get("name").and_then(|v| v.as_str()), Some("NodeB"));
+        assert_eq!(fetched.suggested_name.as_deref(), Some("Base64Sub.yaml"));
+        assert_eq!(fetched.update_interval_minutes, Some(720));
+        let info = fetched.subscription_info.expect("should preserve subscription info");
+        assert_eq!(info.upload, 1024);
+        assert_eq!(info.download, 2048);
+        assert_eq!(info.total, 1_048_576);
+        assert_eq!(info.expire, Some(1_798_761_600));
     }
 }

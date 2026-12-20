@@ -645,6 +645,7 @@ export function ProfilesPage({
                         : t("profiles.urlPlaceholder")
                     }
                   />
+                  <div className="inline-hint">{t("profiles.urlFormatHint")}</div>
                 </div>
 
                 <div className="field">

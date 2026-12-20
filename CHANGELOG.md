@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [Unreleased]
+
+### 中文说明
+
+#### 新增
+
+- **远程订阅支持 Base64 与分享链接节点列表**：HTTP/HTTPS 远程订阅在新增及手动/定时刷新时，除 Clash/mihomo YAML 外，现已支持自动识别并转换返回 Base64 编码或明文分享链接节点列表的订阅地址（支持常见 `vless://`、`vmess://`、`ss://`、`trojan://`、`hysteria2://`、`tuic://`、`socks5://` 协议，单次远程订阅最多解析 2048 个节点并保留流量用量、到期时间与更新间隔等响应头信息），并同步清理过时的“暂不支持纯 Base64 节点列表”错误提示与订阅弹窗说明。
+
+---
+
+### English
+
+#### Added
+
+- **Base64 and Share-URI Support for Remote Subscriptions**: Remote HTTP/HTTPS subscriptions (on add as well as manual and scheduled refresh) now automatically detect and convert Base64-encoded and plaintext proxy share-URI node lists in addition to Clash/mihomo YAML (supporting `vless://`, `vmess://`, `ss://`, `trojan://`, `hysteria2://`, `tuic://`, and `socks5://`, up to 2,048 nodes per remote subscription while preserving `Subscription-Userinfo`, update interval, and profile metadata headers). Removed outdated error messages claiming pure Base64 node lists are unsupported and synced the subscription dialog hint.
+
+---
+
 ## [1.1.0] - 2026-12-20
 
 ### 中文说明

@@ -4,6 +4,26 @@ use std::collections::{HashMap, HashSet};
 
 const MAX_SHARE_INPUT_BYTES: usize = 512 * 1024;
 const MAX_SHARE_NODES: usize = 256;
+pub const MAX_REMOTE_SHARE_NODES: usize = 2048;
+
+pub fn is_supported_share_uri_line(line: &str) -> bool {
+    let trimmed = line.trim_start_matches('\u{feff}').trim();
+    let Some((scheme, _)) = trimmed.split_once("://") else {
+        return false;
+    };
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "vless" | "vmess" | "ss" | "trojan" | "hysteria2" | "hy2" | "tuic" | "socks5" | "socks"
+    )
+}
+
+fn format_input_limit(bytes: usize) -> String {
+    if bytes.is_multiple_of(1024 * 1024) {
+        format!("{} MB", bytes / (1024 * 1024))
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
 
 fn decode_base64_flexible(raw: &str) -> Option<Vec<u8>> {
     let cleaned: Vec<u8> = raw
@@ -670,20 +690,42 @@ fn parse_single_share_uri(line: &str) -> Result<(String, Mapping)> {
 /// Parses one or more newline-separated proxy share URIs (or a Base64 bundle of URIs)
 /// into a standalone Clash/mihomo profile YAML string and returns `(yaml, node_count)`.
 pub fn parse_share_links_to_yaml(raw_input: &str) -> Result<(String, usize)> {
-    if raw_input.len() > MAX_SHARE_INPUT_BYTES {
-        bail!("分享链接内容超出大小限制（最大 512 KB）");
+    parse_share_links_to_yaml_with_limits(raw_input, MAX_SHARE_INPUT_BYTES, MAX_SHARE_NODES)
+}
+
+/// Parses a remote subscription payload containing newline-separated proxy share URIs
+/// (or a Base64 bundle of URIs) using the remote subscription size limit and a higher node cap.
+pub fn parse_remote_share_links_to_yaml(raw_input: &str) -> Result<(String, usize)> {
+    parse_share_links_to_yaml_with_limits(
+        raw_input,
+        crate::mihomo_profiles::MAX_SUBSCRIPTION_YAML_BYTES,
+        MAX_REMOTE_SHARE_NODES,
+    )
+}
+
+fn parse_share_links_to_yaml_with_limits(
+    raw_input: &str,
+    max_input_bytes: usize,
+    max_nodes: usize,
+) -> Result<(String, usize)> {
+    if raw_input.len() > max_input_bytes {
+        bail!(
+            "分享链接内容超出大小限制（最大 {}）",
+            format_input_limit(max_input_bytes)
+        );
     }
-    let trimmed = raw_input.trim();
+    let trimmed = raw_input.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         bail!("分享链接内容不能为空");
     }
 
-    let expanded = if trimmed.lines().any(|l| l.trim().contains("://")) {
+    let expanded = if trimmed.lines().any(|l| l.trim_start_matches('\u{feff}').trim().contains("://")) {
         trimmed.to_string()
     } else if let Some(decoded_bytes) = decode_base64_flexible(trimmed) {
-        let decoded = String::from_utf8(decoded_bytes)
+        let decoded_raw = String::from_utf8(decoded_bytes)
             .map_err(|_| anyhow!("Base64 内容解码后不是有效 UTF-8 文本"))?;
-        if !decoded.lines().any(|l| l.trim().contains("://")) {
+        let decoded = decoded_raw.trim_start_matches('\u{feff}').to_string();
+        if !decoded.lines().any(|l| l.trim_start_matches('\u{feff}').trim().contains("://")) {
             bail!("未识别到有效代理分享链接（支持 vless://, vmess://, ss://, trojan://, hysteria2://, tuic://, socks5://）");
         }
         decoded
@@ -709,14 +751,14 @@ pub fn parse_share_links_to_yaml(raw_input: &str) -> Result<(String, usize)> {
     let mut first_err: Option<String> = None;
 
     for raw_line in expanded.lines() {
-        let line = raw_line.trim();
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         match parse_single_share_uri(line) {
             Ok((base_name, mut proxy_map)) => {
-                if proxies_seq.len() >= MAX_SHARE_NODES {
-                    bail!("单次最多导入 {MAX_SHARE_NODES} 个节点");
+                if proxies_seq.len() >= max_nodes {
+                    bail!("单次最多导入 {max_nodes} 个节点");
                 }
                 let base_clean = if base_name.is_empty() {
                     format!("Node-{}", proxies_seq.len() + 1)
@@ -991,6 +1033,61 @@ mod tests {
             "mihomo -t rejected generated URI YAML: stdout={stdout} stderr={stderr}"
         );
         println!("URI_GENERATED_YAML_MIHOMO_TEST_PASSED nodes={count}");
+    }
+
+    #[test]
+    fn recognizes_supported_share_uri_lines_and_handles_bom_and_remote_limits() {
+        for line in [
+            "vless://11111111-1111-1111-1111-111111111111@1.0.0.1:443#N1",
+            "VLESS://11111111-1111-1111-1111-111111111111@1.0.0.1:443#N2",
+            "\u{feff}vmess://e30=",
+            "ss://YWVzLTI1Ni1nY206cGFzcw==@1.0.0.1:8388#SS",
+            "trojan://pass@1.0.0.1:443#T",
+            "hysteria2://pass@1.0.0.1:443#H1",
+            "hy2://pass@1.0.0.1:443#H2",
+            "tuic://11111111-1111-1111-1111-111111111111:pass@1.0.0.1:443#TU",
+            "socks5://1.0.0.1:1080#S5",
+            "SOCKS://1.0.0.1:1080#S",
+        ] {
+            assert!(is_supported_share_uri_line(line), "should match: {line}");
+        }
+        for line in [
+            "http://example.com/sub",
+            "https://example.com/sub",
+            "proxies:",
+            "mixed-port: 7890",
+            "not-a-uri",
+            "",
+        ] {
+            assert!(!is_supported_share_uri_line(line), "should reject: {line}");
+        }
+
+        // UTF-8 BOM on raw plaintext and inside Base64 payload
+        let raw_with_bom = "\u{feff}socks5://127.0.0.1:1080#BomRaw\n\u{feff}trojan://pass@1.1.1.1:443#BomLine";
+        let (_, raw_count) = parse_share_links_to_yaml(raw_with_bom).unwrap();
+        assert_eq!(raw_count, 2);
+
+        let b64_with_inner_bom = format!(
+            "\u{feff}{}",
+            encode_test_b64("\u{feff}socks5://127.0.0.1:1080#InnerBom\ntrojan://pass@1.1.1.1:443#Inner2".as_bytes())
+        );
+        let (_, b64_count) = parse_share_links_to_yaml(&b64_with_inner_bom).unwrap();
+        assert_eq!(b64_count, 2);
+
+        // Remote limit allows > 256 nodes while manual import still caps at 256
+        let many_nodes: String = (0..300)
+            .map(|i| format!("socks5://127.0.0.1:{}#Node-{i}", 10000 + i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let manual_err = parse_share_links_to_yaml(&many_nodes)
+            .unwrap_err()
+            .to_string();
+        assert!(manual_err.contains("256"), "expected 256 limit error, got: {manual_err}");
+
+        let (remote_yaml, remote_count) = parse_remote_share_links_to_yaml(&many_nodes).unwrap();
+        assert_eq!(remote_count, 300);
+        let parsed: Value = serde_yaml::from_str(&remote_yaml).unwrap();
+        assert_eq!(parsed.get("proxies").unwrap().as_sequence().unwrap().len(), 300);
     }
 
     fn encode_test_b64(bytes: &[u8]) -> String {
