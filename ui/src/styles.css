@@ -1590,6 +1590,21 @@ textarea,
   opacity: 1;
 }
 
+.app-tooltip.is-occluded {
+  visibility: visible;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  border: 0;
+  box-shadow: none;
+  animation: none !important;
+}
+
 .app-tooltip.is-positioned[data-placement="bottom"] {
   animation: app-tooltip-in-bottom 110ms ease-out;
 }

@@ -28,6 +28,7 @@ export interface ActiveTooltipState {
   text: string;
   placement: TooltipPlacement;
   seq: number;
+  occluded: boolean;
 }
 
 export const DEFAULT_TOOLTIP_DELAY_MS = 380;
@@ -200,6 +201,22 @@ type ObserverCtorLike = new (
   callback: (records: Array<{ attributeName?: string | null }>) => void,
 ) => ObserverLike;
 
+interface IntersectionEntryLike {
+  target?: Element;
+  isIntersecting: boolean;
+  intersectionRatio?: number;
+}
+
+interface IntersectionObserverLike {
+  observe(target: Element): void;
+  disconnect(): void;
+}
+
+type IntersectionObserverCtorLike = new (
+  callback: (entries: IntersectionEntryLike[]) => void,
+  options?: IntersectionObserverInit,
+) => IntersectionObserverLike;
+
 export interface GlobalTooltipControllerDeps {
   doc: Document;
   win: Window;
@@ -212,6 +229,7 @@ export interface GlobalTooltipControllerDeps {
   requestAnimationFrameFn?: (cb: FrameRequestCallback) => number;
   cancelAnimationFrameFn?: (id: number) => void;
   MutationObserverCtor?: ObserverCtorLike;
+  IntersectionObserverCtor?: IntersectionObserverCtorLike;
   elementFromPoint?: (x: number, y: number) => Element | null;
 }
 
@@ -264,6 +282,11 @@ export function createGlobalTooltipController(
     (typeof MutationObserver !== "undefined"
       ? (MutationObserver as unknown as ObserverCtorLike)
       : undefined);
+  const IntersectionObserverCtor: IntersectionObserverCtorLike | undefined =
+    deps.IntersectionObserverCtor ??
+    (typeof IntersectionObserver !== "undefined"
+      ? (IntersectionObserver as unknown as IntersectionObserverCtorLike)
+      : undefined);
   const elementFromPoint =
     deps.elementFromPoint ??
     (typeof doc.elementFromPoint === "function"
@@ -277,6 +300,7 @@ export function createGlobalTooltipController(
   let suppressedEl: Element | null = null;
   let stashed: StashedTitle | null = null;
   let observer: ObserverLike | null = null;
+  let intersectionObserver: IntersectionObserverLike | null = null;
   let showTimer: number | null = null;
   let moveRaf: number | null = null;
   let repositionRaf: number | null = null;
@@ -309,7 +333,7 @@ export function createGlobalTooltipController(
     if (!deps.onReposition || repositionRaf !== null) return;
     repositionRaf = requestAnimationFrameFn(() => {
       repositionRaf = null;
-      if (active && active.el.isConnected) {
+      if (active && !active.occluded && active.el.isConnected) {
         deps.onReposition?.();
       }
     });
@@ -320,6 +344,41 @@ export function createGlobalTooltipController(
       observer.disconnect();
       observer = null;
     }
+  };
+
+  const disconnectIntersectionObserver = () => {
+    if (intersectionObserver) {
+      intersectionObserver.disconnect();
+      intersectionObserver = null;
+    }
+  };
+
+  const attachIntersectionObserver = (el: Element) => {
+    disconnectIntersectionObserver();
+    if (!IntersectionObserverCtor) return;
+    const nextObserver = new IntersectionObserverCtor(
+      (entries) => {
+        let latest: IntersectionEntryLike | null = null;
+        for (const entry of entries) {
+          if (!entry.target || entry.target === el) {
+            latest = entry;
+          }
+        }
+        if (!latest) return;
+        const isVisible =
+          latest.isIntersecting &&
+          (latest.intersectionRatio === undefined ||
+            latest.intersectionRatio > 0);
+        const nextOccluded = !isVisible;
+        if (active && active.el === el && active.occluded !== nextOccluded) {
+          active = { ...active, occluded: nextOccluded };
+          onActiveChange(active);
+        }
+      },
+      { root: null, threshold: 0 },
+    );
+    nextObserver.observe(el);
+    intersectionObserver = nextObserver;
   };
 
   const detachDescribedBy = () => {
@@ -404,6 +463,7 @@ export function createGlobalTooltipController(
     clearShowTimer();
     cancelMoveRaf();
     cancelRepositionRaf();
+    disconnectIntersectionObserver();
     activeSource = null;
     detachDescribedBy();
     const hadVisible = active !== null;
@@ -468,6 +528,7 @@ export function createGlobalTooltipController(
               el.getAttribute("data-tooltip-placement"),
             ),
             seq: ++seq,
+            occluded: active.occluded,
           };
           active = nextActive;
           onActiveChange(nextActive);
@@ -501,6 +562,10 @@ export function createGlobalTooltipController(
     customDelay?: number,
   ) => {
     if (hoveredEl === el && active?.el === el) {
+      if (source === "focus" && activeSource !== "focus") {
+        activeSource = "focus";
+        attachIntersectionObserver(el);
+      }
       return;
     }
 
@@ -547,8 +612,12 @@ export function createGlobalTooltipController(
         text: latestText,
         placement,
         seq: ++seq,
+        occluded: false,
       };
       active = nextActive;
+      if (activeSource === "focus") {
+        attachIntersectionObserver(el);
+      }
       onActiveChange(nextActive);
     };
 
@@ -685,6 +754,7 @@ export function createGlobalTooltipController(
       clearShowTimer();
       cancelMoveRaf();
       cancelRepositionRaf();
+      disconnectIntersectionObserver();
       activeSource = null;
       detachDescribedBy();
       restoreStashedTitle();
@@ -748,7 +818,7 @@ export function GlobalTooltip() {
   }, [tooltipId]);
 
   useLayoutEffect(() => {
-    if (!active || !tooltipRef.current) return;
+    if (!active || active.occluded || !tooltipRef.current) return;
     if (!active.el.isConnected) {
       controllerRef.current?.hide();
       return;
@@ -766,11 +836,24 @@ export function GlobalTooltip() {
       active.placement,
     );
     setPosition(next);
-  }, [active?.el, active?.text, active?.placement, active?.seq, repositionTick]);
+  }, [
+    active?.el,
+    active?.text,
+    active?.placement,
+    active?.seq,
+    active?.occluded,
+    repositionTick,
+  ]);
 
   if (typeof document === "undefined" || !active) {
     return null;
   }
+
+  const tooltipClassName = active.occluded
+    ? "app-tooltip is-occluded"
+    : position
+      ? "app-tooltip is-positioned"
+      : "app-tooltip";
 
   return createPortal(
     <div
@@ -778,11 +861,11 @@ export function GlobalTooltip() {
       key={active.seq}
       ref={tooltipRef}
       role="tooltip"
-      className={position ? "app-tooltip is-positioned" : "app-tooltip"}
+      className={tooltipClassName}
       data-placement={position ? position.placement : active.placement}
       style={{
-        top: position ? position.top : 0,
-        left: position ? position.left : 0,
+        top: !active.occluded && position ? position.top : 0,
+        left: !active.occluded && position ? position.left : 0,
       }}
     >
       {active.text}

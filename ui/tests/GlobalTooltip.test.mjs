@@ -143,6 +143,7 @@ function createEventTarget() {
 
 function createFakeDom() {
   const observers = new Set();
+  const intersectionObservers = new Set();
 
   class FakeMutationObserver {
     constructor(callback) {
@@ -186,6 +187,28 @@ function createFakeDom() {
     }
   }
 
+  class FakeIntersectionObserver {
+    constructor(callback) {
+      this._callback = callback;
+      this._target = null;
+    }
+
+    observe(target) {
+      this._target = target;
+      intersectionObservers.add(this);
+    }
+
+    disconnect() {
+      this._target = null;
+      intersectionObservers.delete(this);
+    }
+
+    _notify(el, isIntersecting, intersectionRatio) {
+      if (this._target !== el) return;
+      this._callback([{ target: el, isIntersecting, intersectionRatio }]);
+    }
+  }
+
   const notifyAttributeMutation = (el, attributeName) => {
     for (const obs of observers) {
       obs._enqueue(el, attributeName);
@@ -195,6 +218,12 @@ function createFakeDom() {
   const flushMutations = () => {
     for (const obs of [...observers]) {
       obs._flush();
+    }
+  };
+
+  const setIntersection = (el, isIntersecting, intersectionRatio = isIntersecting ? 1 : 0) => {
+    for (const obs of [...intersectionObservers]) {
+      obs._notify(el, isIntersecting, intersectionRatio);
     }
   };
 
@@ -247,7 +276,9 @@ function createFakeDom() {
     win,
     createElement,
     FakeMutationObserver,
+    FakeIntersectionObserver,
     flushMutations,
+    setIntersection,
   };
 }
 
@@ -275,6 +306,7 @@ function createHarness(tooltipId = "tip-1", options = {}) {
     requestAnimationFrameFn: clock.requestAnimationFrameFn,
     cancelAnimationFrameFn: clock.cancelAnimationFrameFn,
     MutationObserverCtor: dom.FakeMutationObserver,
+    IntersectionObserverCtor: dom.FakeIntersectionObserver,
     elementFromPoint: options.elementFromPoint ?? (() => null),
   });
 
@@ -797,6 +829,80 @@ describe("GlobalTooltip DOM interactions", () => {
     });
     h.clock.advanceBy(16 + mod.DEFAULT_TOOLTIP_DELAY_MS);
     assert.equal(h.getActive()?.text, "最小化");
+
+    h.controller.destroy();
+  });
+
+  it("occludes focused tooltip visually when scrolled out of container while keeping aria-describedby", () => {
+    const h = createHarness("tip-1");
+    const btn = h.dom.createElement(
+      {
+        "aria-describedby": "existing-hint",
+        title: "错误详情",
+      },
+      { focusVisible: true },
+    );
+
+    h.dom.doc.dispatch("focusin", { target: btn });
+    assert.equal(h.getActive()?.text, "错误详情");
+    assert.equal(h.getActive()?.occluded, false);
+    assert.equal(btn.getAttribute("aria-describedby"), "existing-hint tip-1");
+    assert.equal(btn.getAttribute("title"), "");
+
+    // Clipped out of scroll container
+    h.dom.setIntersection(btn, false, 0);
+    assert.equal(h.getActive()?.occluded, true);
+    assert.equal(h.getActive()?.text, "错误详情");
+    assert.equal(btn.getAttribute("aria-describedby"), "existing-hint tip-1");
+    assert.equal(btn.getAttribute("title"), "");
+
+    // Scrolling while occluded does not schedule reposition
+    h.dom.win.dispatch("scroll");
+    h.clock.advanceBy(16);
+    assert.equal(h.getRepositionCount(), 0);
+
+    // Scrolled back into view restores visibility
+    h.dom.setIntersection(btn, true, 1);
+    assert.equal(h.getActive()?.occluded, false);
+
+    h.dom.doc.dispatch("focusout", { target: btn, relatedTarget: null });
+    assert.equal(h.getActive(), null);
+    assert.equal(btn.getAttribute("aria-describedby"), "existing-hint");
+    assert.equal(btn.getAttribute("title"), "错误详情");
+
+    h.controller.destroy();
+  });
+
+  it("upgrades activeSource from pointer to focus on same element and observes intersection", () => {
+    const h = createHarness("tip-1");
+    const btn = h.dom.createElement(
+      {
+        "aria-describedby": "existing-hint",
+        title: "详情",
+      },
+      { focusVisible: true },
+    );
+
+    // First hover with mouse to display tooltip
+    h.dom.doc.dispatch("pointerover", { target: btn, pointerType: "mouse" });
+    h.clock.advanceBy(mod.DEFAULT_TOOLTIP_DELAY_MS);
+    assert.equal(h.getActive()?.text, "详情");
+    assert.equal(btn.getAttribute("aria-describedby"), "existing-hint tip-1");
+
+    // Focus the same element via keyboard
+    h.dom.doc.dispatch("focusin", { target: btn });
+
+    // Scrolling must keep the tooltip alive and reposition instead of hiding
+    h.dom.win.dispatch("scroll");
+    h.clock.advanceBy(16);
+    assert.equal(h.getActive()?.text, "详情");
+    assert.equal(btn.getAttribute("aria-describedby"), "existing-hint tip-1");
+    assert.equal(btn.getAttribute("title"), "");
+    assert.equal(h.getRepositionCount(), 1);
+
+    // IntersectionObserver was attached during the upgrade
+    h.dom.setIntersection(btn, false, 0);
+    assert.equal(h.getActive()?.occluded, true);
 
     h.controller.destroy();
   });
