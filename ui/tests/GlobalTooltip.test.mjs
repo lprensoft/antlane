@@ -27,6 +27,7 @@ before(async () => {
         export { renderToStaticMarkup } from "react-dom/server";
         export {
           GlobalTooltip,
+          createGlobalTooltipController,
           DEFAULT_TOOLTIP_DELAY_MS,
           WARM_TOOLTIP_DELAY_MS,
           WARM_TOOLTIP_WINDOW_MS,
@@ -35,6 +36,8 @@ before(async () => {
           normalizeTooltipText,
           parseTooltipPlacement,
           resolveTooltipDelay,
+          addDescribedByToken,
+          removeDescribedByToken,
           computeTooltipPosition,
         } from "./src/components/ui/GlobalTooltip.tsx";
       `,
@@ -58,6 +61,227 @@ after(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function createFakeClock() {
+  let now = 1000;
+  let nextId = 1;
+  const tasks = new Map();
+
+  const setTimeoutFn = (cb, delay = 0) => {
+    const id = nextId++;
+    tasks.set(id, { id, runAt: now + Math.max(0, delay), cb });
+    return id;
+  };
+
+  const clearTimeoutFn = (id) => {
+    tasks.delete(id);
+  };
+
+  const requestAnimationFrameFn = (cb) => setTimeoutFn(() => cb(now), 16);
+  const cancelAnimationFrameFn = (id) => clearTimeoutFn(id);
+
+  const advanceBy = (ms) => {
+    const target = now + ms;
+    while (true) {
+      let earliest = null;
+      for (const t of tasks.values()) {
+        if (t.runAt <= target && (!earliest || t.runAt < earliest.runAt)) {
+          earliest = t;
+        }
+      }
+      if (!earliest) break;
+      tasks.delete(earliest.id);
+      now = earliest.runAt;
+      earliest.cb();
+    }
+    now = target;
+  };
+
+  return {
+    now: () => now,
+    setTimeoutFn,
+    clearTimeoutFn,
+    requestAnimationFrameFn,
+    cancelAnimationFrameFn,
+    advanceBy,
+  };
+}
+
+function createEventTarget() {
+  const listeners = new Map();
+
+  const keyFor = (type, capture) => `${type}:${capture ? "1" : "0"}`;
+
+  return {
+    addEventListener(type, listener, options) {
+      const capture =
+        typeof options === "boolean" ? options : Boolean(options?.capture);
+      const key = keyFor(type, capture);
+      if (!listeners.has(key)) listeners.set(key, []);
+      listeners.get(key).push(listener);
+    },
+    removeEventListener(type, listener, options) {
+      const capture =
+        typeof options === "boolean" ? options : Boolean(options?.capture);
+      const key = keyFor(type, capture);
+      const list = listeners.get(key);
+      if (!list) return;
+      const idx = list.indexOf(listener);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatch(type, event = {}) {
+      for (const capture of [true, false]) {
+        const list = listeners.get(keyFor(type, capture));
+        if (!list) continue;
+        for (const fn of [...list]) {
+          fn(event);
+        }
+      }
+    },
+  };
+}
+
+function createFakeDom() {
+  const observers = new Set();
+
+  class FakeMutationObserver {
+    constructor(callback) {
+      this._callback = callback;
+      this._target = null;
+      this._filter = null;
+      this._records = [];
+    }
+
+    observe(target, options = {}) {
+      this._target = target;
+      this._filter = options.attributeFilter
+        ? new Set(options.attributeFilter)
+        : null;
+      observers.add(this);
+    }
+
+    disconnect() {
+      this._target = null;
+      this._filter = null;
+      this._records = [];
+      observers.delete(this);
+    }
+
+    takeRecords() {
+      const out = this._records;
+      this._records = [];
+      return out;
+    }
+
+    _enqueue(target, attributeName) {
+      if (this._target !== target) return;
+      if (this._filter && !this._filter.has(attributeName)) return;
+      this._records.push({ attributeName });
+    }
+
+    _flush() {
+      if (this._records.length === 0) return;
+      const batch = this.takeRecords();
+      this._callback(batch);
+    }
+  }
+
+  const notifyAttributeMutation = (el, attributeName) => {
+    for (const obs of observers) {
+      obs._enqueue(el, attributeName);
+    }
+  };
+
+  const flushMutations = () => {
+    for (const obs of [...observers]) {
+      obs._flush();
+    }
+  };
+
+  const createElement = (attrs = {}, opts = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1,
+      isConnected: opts.isConnected ?? true,
+      parentElement: opts.parentElement ?? null,
+      focusVisible: opts.focusVisible ?? false,
+      children: [],
+      hasAttribute(name) {
+        return map.has(name);
+      },
+      getAttribute(name) {
+        return map.has(name) ? map.get(name) : null;
+      },
+      setAttribute(name, value) {
+        map.set(name, String(value));
+        notifyAttributeMutation(el, name);
+      },
+      removeAttribute(name) {
+        if (!map.has(name)) return;
+        map.delete(name);
+        notifyAttributeMutation(el, name);
+      },
+      contains(node) {
+        let cur = node;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement ?? null;
+        }
+        return false;
+      },
+      matches(selector) {
+        if (selector === ":focus-visible") {
+          return Boolean(el.focusVisible);
+        }
+        return false;
+      },
+    };
+    return el;
+  };
+
+  const doc = createEventTarget();
+  const win = createEventTarget();
+
+  return {
+    doc,
+    win,
+    createElement,
+    FakeMutationObserver,
+    flushMutations,
+  };
+}
+
+function createHarness(tooltipId = "tip-1") {
+  const clock = createFakeClock();
+  const dom = createFakeDom();
+  let active = null;
+  const activeHistory = [];
+
+  const controller = mod.createGlobalTooltipController({
+    doc: dom.doc,
+    win: dom.win,
+    tooltipId,
+    onActiveChange: (next) => {
+      active = next;
+      activeHistory.push(next);
+    },
+    now: clock.now,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    requestAnimationFrameFn: clock.requestAnimationFrameFn,
+    cancelAnimationFrameFn: clock.cancelAnimationFrameFn,
+    MutationObserverCtor: dom.FakeMutationObserver,
+    elementFromPoint: () => null,
+  });
+
+  return {
+    clock,
+    dom,
+    controller,
+    getActive: () => active,
+    activeHistory,
+  };
+}
 
 describe("normalizeTooltipText", () => {
   it("trims non-empty strings and rejects empty or nullish values", () => {
@@ -83,16 +307,25 @@ describe("parseTooltipPlacement", () => {
 
 describe("resolveTooltipDelay", () => {
   it("returns default delay when cold or outside warm window", () => {
-    assert.equal(mod.resolveTooltipDelay(1000, null), mod.DEFAULT_TOOLTIP_DELAY_MS);
+    assert.equal(
+      mod.resolveTooltipDelay(1000, null),
+      mod.DEFAULT_TOOLTIP_DELAY_MS,
+    );
     assert.equal(
       mod.resolveTooltipDelay(1000 + mod.WARM_TOOLTIP_WINDOW_MS + 1, 1000),
       mod.DEFAULT_TOOLTIP_DELAY_MS,
     );
-    assert.equal(mod.resolveTooltipDelay(900, 1000), mod.DEFAULT_TOOLTIP_DELAY_MS);
+    assert.equal(
+      mod.resolveTooltipDelay(900, 1000),
+      mod.DEFAULT_TOOLTIP_DELAY_MS,
+    );
   });
 
   it("returns warm delay within warm window", () => {
-    assert.equal(mod.resolveTooltipDelay(1000, 1000), mod.WARM_TOOLTIP_DELAY_MS);
+    assert.equal(
+      mod.resolveTooltipDelay(1000, 1000),
+      mod.WARM_TOOLTIP_DELAY_MS,
+    );
     assert.equal(
       mod.resolveTooltipDelay(1000 + mod.WARM_TOOLTIP_WINDOW_MS, 1000),
       mod.WARM_TOOLTIP_DELAY_MS,
@@ -103,8 +336,42 @@ describe("resolveTooltipDelay", () => {
     assert.equal(mod.resolveTooltipDelay(1000, null, "0"), 0);
     assert.equal(mod.resolveTooltipDelay(1000, 950, 0), 0);
     assert.equal(mod.resolveTooltipDelay(1000, 950, "250"), 250);
-    assert.equal(mod.resolveTooltipDelay(1000, null, "-10"), mod.DEFAULT_TOOLTIP_DELAY_MS);
-    assert.equal(mod.resolveTooltipDelay(1000, null, "abc"), mod.DEFAULT_TOOLTIP_DELAY_MS);
+    assert.equal(
+      mod.resolveTooltipDelay(1000, null, "-10"),
+      mod.DEFAULT_TOOLTIP_DELAY_MS,
+    );
+    assert.equal(
+      mod.resolveTooltipDelay(1000, null, "abc"),
+      mod.DEFAULT_TOOLTIP_DELAY_MS,
+    );
+  });
+});
+
+describe("aria-describedby token helpers", () => {
+  it("adds tokens cleanly without duplicates", () => {
+    assert.equal(mod.addDescribedByToken(null, "tip-1"), "tip-1");
+    assert.equal(mod.addDescribedByToken("   ", "tip-1"), "tip-1");
+    assert.equal(
+      mod.addDescribedByToken("existing-hint", "tip-1"),
+      "existing-hint tip-1",
+    );
+    assert.equal(
+      mod.addDescribedByToken("existing-hint tip-1", "tip-1"),
+      "existing-hint tip-1",
+    );
+  });
+
+  it("removes only the specified token and returns null when empty", () => {
+    assert.equal(mod.removeDescribedByToken(null, "tip-1"), null);
+    assert.equal(mod.removeDescribedByToken("tip-1", "tip-1"), null);
+    assert.equal(
+      mod.removeDescribedByToken("existing-hint tip-1 extra", "tip-1"),
+      "existing-hint extra",
+    );
+    assert.equal(
+      mod.removeDescribedByToken("existing-hint", "tip-1"),
+      "existing-hint",
+    );
   });
 });
 
@@ -197,6 +464,212 @@ describe("computeTooltipPosition", () => {
     );
     assert.equal(flippedRight.placement, "right");
     assert.equal(flippedRight.left, 50 + mod.DEFAULT_TOOLTIP_GAP);
+  });
+});
+
+describe("GlobalTooltip DOM interactions", () => {
+  it("suppresses title with empty string and does not restore externally removed title", () => {
+    const h = createHarness();
+    const el = h.dom.createElement({ title: "Profile A · Node 1" });
+
+    h.dom.doc.dispatch("pointerover", { target: el, pointerType: "mouse" });
+    assert.equal(el.hasAttribute("title"), true);
+    assert.equal(el.getAttribute("title"), "");
+
+    h.clock.advanceBy(mod.DEFAULT_TOOLTIP_DELAY_MS);
+    assert.equal(h.getActive()?.text, "Profile A · Node 1");
+
+    // External React update: title={undefined} removes attribute
+    el.removeAttribute("title");
+    h.dom.flushMutations();
+    assert.equal(h.getActive(), null);
+
+    h.dom.doc.dispatch("pointerout", {
+      target: el,
+      relatedTarget: null,
+      pointerType: "mouse",
+    });
+    assert.equal(el.hasAttribute("title"), false);
+
+    h.controller.destroy();
+  });
+
+  it("does not restore old title after external clear to empty string", () => {
+    const h = createHarness();
+    const el = h.dom.createElement({ title: "Profile A · Node 1" });
+
+    h.dom.doc.dispatch("pointerover", { target: el, pointerType: "mouse" });
+    h.clock.advanceBy(mod.DEFAULT_TOOLTIP_DELAY_MS);
+    assert.equal(h.getActive()?.text, "Profile A · Node 1");
+
+    // External clear to empty string
+    el.setAttribute("title", "");
+    h.dom.flushMutations();
+    assert.equal(h.getActive(), null);
+
+    h.dom.doc.dispatch("pointerout", {
+      target: el,
+      relatedTarget: null,
+      pointerType: "mouse",
+    });
+    assert.equal(el.getAttribute("title"), "");
+
+    h.controller.destroy();
+  });
+
+  it("updates live tooltip text on external title change and restores the new value", () => {
+    const h = createHarness();
+    const el = h.dom.createElement({ title: "Profile A · Node 1" });
+
+    h.dom.doc.dispatch("pointerover", { target: el, pointerType: "mouse" });
+    h.clock.advanceBy(mod.DEFAULT_TOOLTIP_DELAY_MS);
+    assert.equal(h.getActive()?.text, "Profile A · Node 1");
+
+    el.setAttribute("title", "Profile B · Node 2");
+    h.dom.flushMutations();
+    assert.equal(h.getActive()?.text, "Profile B · Node 2");
+    assert.equal(el.getAttribute("title"), "");
+
+    h.dom.doc.dispatch("pointerout", {
+      target: el,
+      relatedTarget: null,
+      pointerType: "mouse",
+    });
+    assert.equal(h.getActive(), null);
+    assert.equal(el.getAttribute("title"), "Profile B · Node 2");
+
+    h.controller.destroy();
+  });
+
+  it("hides button A immediately and warm-switches to button B after 80ms", () => {
+    const h = createHarness();
+    const btnA = h.dom.createElement({ title: "最小化" });
+    const btnB = h.dom.createElement({ title: "最大化" });
+
+    h.dom.doc.dispatch("pointerover", { target: btnA, pointerType: "mouse" });
+    h.clock.advanceBy(mod.DEFAULT_TOOLTIP_DELAY_MS);
+    assert.equal(h.getActive()?.text, "最小化");
+    assert.equal(btnA.getAttribute("title"), "");
+
+    // Direct transition from A to B
+    h.dom.doc.dispatch("pointerout", {
+      target: btnA,
+      relatedTarget: btnB,
+      pointerType: "mouse",
+    });
+    h.dom.doc.dispatch("pointerover", { target: btnB, pointerType: "mouse" });
+
+    // Immediately hidden; A's title restored, B's title suppressed
+    assert.equal(h.getActive(), null);
+    assert.equal(btnA.getAttribute("title"), "最小化");
+    assert.equal(btnB.getAttribute("title"), "");
+
+    // Still hidden just before warm delay
+    h.clock.advanceBy(mod.WARM_TOOLTIP_DELAY_MS - 1);
+    assert.equal(h.getActive(), null);
+
+    // Appears at exactly 80ms (well before 150ms / 380ms)
+    h.clock.advanceBy(1);
+    assert.equal(h.getActive()?.text, "最大化");
+
+    h.controller.destroy();
+  });
+
+  it("uses full cold delay when sweeping across A to B before A became visible", () => {
+    const h = createHarness();
+    const btnA = h.dom.createElement({ title: "最小化" });
+    const btnB = h.dom.createElement({ title: "最大化" });
+
+    h.dom.doc.dispatch("pointerover", { target: btnA, pointerType: "mouse" });
+    h.clock.advanceBy(50);
+    assert.equal(h.getActive(), null);
+
+    h.dom.doc.dispatch("pointerout", {
+      target: btnA,
+      relatedTarget: btnB,
+      pointerType: "mouse",
+    });
+    h.dom.doc.dispatch("pointerover", { target: btnB, pointerType: "mouse" });
+
+    h.clock.advanceBy(mod.WARM_TOOLTIP_DELAY_MS);
+    assert.equal(h.getActive(), null);
+
+    h.clock.advanceBy(mod.DEFAULT_TOOLTIP_DELAY_MS - mod.WARM_TOOLTIP_DELAY_MS);
+    assert.equal(h.getActive()?.text, "最大化");
+
+    h.controller.destroy();
+  });
+
+  it("links aria-describedby on keyboard focus while preserving existing descriptions", () => {
+    const h = createHarness("tip-1");
+    const btnWithDesc = h.dom.createElement(
+      {
+        "aria-label": "详情",
+        "aria-describedby": "existing-hint",
+        title: "连接失败: ETIMEDOUT",
+      },
+      { focusVisible: true },
+    );
+
+    h.dom.doc.dispatch("focusin", { target: btnWithDesc });
+    assert.equal(h.getActive()?.text, "连接失败: ETIMEDOUT");
+    assert.equal(btnWithDesc.getAttribute("title"), "");
+    assert.equal(
+      btnWithDesc.getAttribute("aria-describedby"),
+      "existing-hint tip-1",
+    );
+
+    h.dom.doc.dispatch("focusout", {
+      target: btnWithDesc,
+      relatedTarget: null,
+    });
+    assert.equal(h.getActive(), null);
+    assert.equal(btnWithDesc.getAttribute("title"), "连接失败: ETIMEDOUT");
+    assert.equal(btnWithDesc.getAttribute("aria-describedby"), "existing-hint");
+
+    // Button without pre-existing aria-describedby
+    const btnPlain = h.dom.createElement(
+      { title: "关闭" },
+      { focusVisible: true },
+    );
+    h.dom.doc.dispatch("focusin", { target: btnPlain });
+    assert.equal(btnPlain.getAttribute("aria-describedby"), "tip-1");
+
+    h.dom.doc.dispatch("focusout", { target: btnPlain, relatedTarget: null });
+    assert.equal(btnPlain.hasAttribute("aria-describedby"), false);
+    assert.equal(btnPlain.getAttribute("title"), "关闭");
+
+    // Direct focus switch A -> B cleans up A immediately
+    h.dom.doc.dispatch("focusin", { target: btnWithDesc });
+    assert.equal(
+      btnWithDesc.getAttribute("aria-describedby"),
+      "existing-hint tip-1",
+    );
+    h.dom.doc.dispatch("focusin", { target: btnPlain });
+    assert.equal(btnWithDesc.getAttribute("aria-describedby"), "existing-hint");
+    assert.equal(btnWithDesc.getAttribute("title"), "连接失败: ETIMEDOUT");
+    assert.equal(btnPlain.getAttribute("aria-describedby"), "tip-1");
+    assert.equal(h.getActive()?.text, "关闭");
+
+    h.controller.destroy();
+  });
+
+  it("restores title and removes aria-describedby synchronously on pointerdown", () => {
+    const h = createHarness("tip-1");
+    const btn = h.dom.createElement({ title: "最大化" });
+
+    h.dom.doc.dispatch("pointerover", { target: btn, pointerType: "mouse" });
+    h.clock.advanceBy(mod.DEFAULT_TOOLTIP_DELAY_MS);
+    assert.equal(h.getActive()?.text, "最大化");
+    assert.equal(btn.getAttribute("title"), "");
+    assert.equal(btn.getAttribute("aria-describedby"), "tip-1");
+
+    h.dom.doc.dispatch("pointerdown", { target: btn });
+    assert.equal(h.getActive(), null);
+    assert.equal(btn.getAttribute("title"), "最大化");
+    assert.equal(btn.hasAttribute("aria-describedby"), false);
+
+    h.controller.destroy();
   });
 });
 

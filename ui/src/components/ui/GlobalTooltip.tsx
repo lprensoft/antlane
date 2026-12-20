@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 export type TooltipPlacement = "bottom" | "top" | "left" | "right";
@@ -21,6 +21,13 @@ export interface TooltipPosition {
   top: number;
   left: number;
   placement: TooltipPlacement;
+}
+
+export interface ActiveTooltipState {
+  el: Element;
+  text: string;
+  placement: TooltipPlacement;
+  seq: number;
 }
 
 export const DEFAULT_TOOLTIP_DELAY_MS = 380;
@@ -58,7 +65,11 @@ export function resolveTooltipDelay(
   lastHiddenAt: number | null,
   customDelayRaw?: string | number | null,
 ): number {
-  if (customDelayRaw !== undefined && customDelayRaw !== null && customDelayRaw !== "") {
+  if (
+    customDelayRaw !== undefined &&
+    customDelayRaw !== null &&
+    customDelayRaw !== ""
+  ) {
     const parsed =
       typeof customDelayRaw === "number"
         ? customDelayRaw
@@ -75,6 +86,29 @@ export function resolveTooltipDelay(
     return WARM_TOOLTIP_DELAY_MS;
   }
   return DEFAULT_TOOLTIP_DELAY_MS;
+}
+
+export function addDescribedByToken(
+  existing: string | null,
+  token: string,
+): string {
+  const tokens = (existing ?? "")
+    .split(/\s+/)
+    .filter((part) => part.length > 0);
+  if (!tokens.includes(token)) {
+    tokens.push(token);
+  }
+  return tokens.join(" ");
+}
+
+export function removeDescribedByToken(
+  existing: string | null,
+  token: string,
+): string | null {
+  const tokens = (existing ?? "")
+    .split(/\s+/)
+    .filter((part) => part.length > 0 && part !== token);
+  return tokens.length > 0 ? tokens.join(" ") : null;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -141,22 +175,64 @@ export function computeTooltipPosition(
   }
 
   return {
-    top: Math.round(clamp(rawTop, margin, viewport.height - tooltip.height - margin)),
-    left: Math.round(clamp(rawLeft, margin, viewport.width - tooltip.width - margin)),
+    top: Math.round(
+      clamp(rawTop, margin, viewport.height - tooltip.height - margin),
+    ),
+    left: Math.round(
+      clamp(rawLeft, margin, viewport.width - tooltip.width - margin),
+    ),
     placement,
   };
-}
-
-interface ActiveTooltipState {
-  el: Element;
-  text: string;
-  placement: TooltipPlacement;
-  seq: number;
 }
 
 interface StashedTitle {
   el: Element;
   title: string;
+}
+
+interface ObserverLike {
+  observe(target: Node, options?: MutationObserverInit): void;
+  disconnect(): void;
+  takeRecords(): Array<{ attributeName?: string | null }>;
+}
+
+type ObserverCtorLike = new (
+  callback: (records: Array<{ attributeName?: string | null }>) => void,
+) => ObserverLike;
+
+export interface GlobalTooltipControllerDeps {
+  doc: Document;
+  win: Window;
+  tooltipId: string;
+  onActiveChange: (active: ActiveTooltipState | null) => void;
+  now?: () => number;
+  setTimeoutFn?: (cb: () => void, delay?: number) => number;
+  clearTimeoutFn?: (id: number) => void;
+  requestAnimationFrameFn?: (cb: FrameRequestCallback) => number;
+  cancelAnimationFrameFn?: (id: number) => void;
+  MutationObserverCtor?: ObserverCtorLike;
+  elementFromPoint?: (x: number, y: number) => Element | null;
+}
+
+export interface GlobalTooltipController {
+  destroy: () => void;
+  hide: () => void;
+}
+
+function isNodeLike(value: unknown): value is Node {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { nodeType?: unknown }).nodeType === "number"
+  );
+}
+
+function isElementLike(value: unknown): value is Element {
+  return (
+    isNodeLike(value) &&
+    value.nodeType === 1 &&
+    typeof (value as { getAttribute?: unknown }).getAttribute === "function"
+  );
 }
 
 function matchesFocusVisible(el: Element): boolean {
@@ -167,367 +243,464 @@ function matchesFocusVisible(el: Element): boolean {
   }
 }
 
+export function createGlobalTooltipController(
+  deps: GlobalTooltipControllerDeps,
+): GlobalTooltipController {
+  const { doc, win, tooltipId, onActiveChange } = deps;
+  const now = deps.now ?? Date.now;
+  const setTimeoutFn =
+    deps.setTimeoutFn ?? ((cb: () => void, delay?: number) => win.setTimeout(cb, delay));
+  const clearTimeoutFn =
+    deps.clearTimeoutFn ?? ((id: number) => win.clearTimeout(id));
+  const requestAnimationFrameFn =
+    deps.requestAnimationFrameFn ??
+    ((cb: FrameRequestCallback) => win.requestAnimationFrame(cb));
+  const cancelAnimationFrameFn =
+    deps.cancelAnimationFrameFn ??
+    ((id: number) => win.cancelAnimationFrame(id));
+  const MutationObserverCtor: ObserverCtorLike | undefined =
+    deps.MutationObserverCtor ??
+    (typeof MutationObserver !== "undefined"
+      ? (MutationObserver as unknown as ObserverCtorLike)
+      : undefined);
+  const elementFromPoint =
+    deps.elementFromPoint ??
+    (typeof doc.elementFromPoint === "function"
+      ? doc.elementFromPoint.bind(doc)
+      : () => null);
+
+  let active: ActiveTooltipState | null = null;
+  let hoveredEl: Element | null = null;
+  let describedEl: Element | null = null;
+  let suppressedEl: Element | null = null;
+  let stashed: StashedTitle | null = null;
+  let observer: ObserverLike | null = null;
+  let showTimer: number | null = null;
+  let moveRaf: number | null = null;
+  let lastPointer: { x: number; y: number } | null = null;
+  let lastHiddenAt: number | null = null;
+  let seq = 0;
+
+  const clearShowTimer = () => {
+    if (showTimer !== null) {
+      clearTimeoutFn(showTimer);
+      showTimer = null;
+    }
+  };
+
+  const disconnectObserver = () => {
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+  };
+
+  const detachDescribedBy = () => {
+    const el = describedEl;
+    if (!el) return;
+    describedEl = null;
+    if (!el.isConnected) return;
+    const cleaned = removeDescribedByToken(
+      el.getAttribute("aria-describedby"),
+      tooltipId,
+    );
+    if (cleaned === null) {
+      el.removeAttribute("aria-describedby");
+    } else {
+      el.setAttribute("aria-describedby", cleaned);
+    }
+  };
+
+  const attachDescribedBy = (el: Element) => {
+    if (describedEl === el) return;
+    detachDescribedBy();
+    if (!el.isConnected) return;
+    const next = addDescribedByToken(
+      el.getAttribute("aria-describedby"),
+      tooltipId,
+    );
+    el.setAttribute("aria-describedby", next);
+    describedEl = el;
+  };
+
+  const restoreStashedTitle = () => {
+    disconnectObserver();
+    const currentStash = stashed;
+    if (!currentStash) return;
+    stashed = null;
+    // Restore only if our empty suppression sentinel is still intact.
+    // External removal (`null`) or replacement (non-empty) must win.
+    if (
+      currentStash.el.isConnected &&
+      currentStash.el.getAttribute("title") === ""
+    ) {
+      currentStash.el.setAttribute("title", currentStash.title);
+    }
+  };
+
+  const readTooltipText = (el: Element): string | null => {
+    const explicit = normalizeTooltipText(el.getAttribute("data-tooltip"));
+    if (explicit !== null) return explicit;
+    if (stashed?.el === el) {
+      return normalizeTooltipText(stashed.title);
+    }
+    return normalizeTooltipText(el.getAttribute("title"));
+  };
+
+  const findTooltipTarget = (node: EventTarget | null): Element | null => {
+    let current: Element | null = isElementLike(node)
+      ? node
+      : isNodeLike(node)
+        ? node.parentElement
+        : null;
+    while (current) {
+      if (current.getAttribute("data-tooltip-ignore") === "true") {
+        current = current.parentElement;
+        continue;
+      }
+      if (
+        normalizeTooltipText(current.getAttribute("data-tooltip")) !== null ||
+        normalizeTooltipText(current.getAttribute("title")) !== null ||
+        stashed?.el === current
+      ) {
+        return current;
+      }
+      current = current.parentElement;
+    }
+    return null;
+  };
+
+  const hideImmediate = (
+    restoreTitle: boolean,
+    options?: { resetWarm?: boolean; clearHovered?: boolean },
+  ) => {
+    clearShowTimer();
+    detachDescribedBy();
+    const hadVisible = active !== null;
+    if (hadVisible) {
+      lastHiddenAt = options?.resetWarm ? null : now();
+      active = null;
+      onActiveChange(null);
+    } else if (options?.resetWarm) {
+      lastHiddenAt = null;
+    }
+    if (options?.clearHovered !== false) {
+      hoveredEl = null;
+    }
+    if (restoreTitle) {
+      restoreStashedTitle();
+    } else if (options?.clearHovered !== false) {
+      disconnectObserver();
+      stashed = null;
+    }
+  };
+
+  const attachObserver = (el: Element) => {
+    disconnectObserver();
+    if (!MutationObserverCtor) return;
+    const nextObserver = new MutationObserverCtor((records) => {
+      const titleMutated = records.some((r) => r.attributeName === "title");
+      const dataTooltipMutated = records.some(
+        (r) => r.attributeName === "data-tooltip",
+      );
+
+      if (titleMutated) {
+        if (!el.hasAttribute("title")) {
+          // External removal (e.g., React set title={undefined})
+          if (stashed?.el === el) {
+            stashed = null;
+          }
+        } else {
+          const freshTitle = normalizeTooltipText(el.getAttribute("title"));
+          if (freshTitle === null) {
+            // External clear (e.g., title="" or whitespace)
+            if (stashed?.el === el) {
+              stashed = null;
+            }
+          } else {
+            // External update to a new title string
+            stashed = { el, title: freshTitle };
+            el.setAttribute("title", "");
+            nextObserver.takeRecords();
+          }
+        }
+      }
+
+      if (titleMutated || dataTooltipMutated) {
+        const latestText = readTooltipText(el);
+        if (latestText === null) {
+          hideImmediate(false);
+        } else if (active?.el === el && active.text !== latestText) {
+          const nextActive: ActiveTooltipState = {
+            el,
+            text: latestText,
+            placement: parseTooltipPlacement(
+              el.getAttribute("data-tooltip-placement"),
+            ),
+            seq: ++seq,
+          };
+          active = nextActive;
+          onActiveChange(nextActive);
+        }
+      }
+    });
+    nextObserver.observe(el, {
+      attributes: true,
+      attributeFilter: ["title", "data-tooltip"],
+    });
+    observer = nextObserver;
+  };
+
+  const stashNativeTitle = (el: Element) => {
+    if (stashed?.el !== el) {
+      restoreStashedTitle();
+    }
+    const rawTitle = normalizeTooltipText(el.getAttribute("title"));
+    if (rawTitle !== null) {
+      stashed = { el, title: rawTitle };
+      // Suppress via empty string before observing so external removal or
+      // clearing can be detected distinctly from our suppression sentinel.
+      el.setAttribute("title", "");
+    }
+    attachObserver(el);
+  };
+
+  const showForTarget = (el: Element, customDelay?: number) => {
+    if (hoveredEl === el && active?.el === el) {
+      return;
+    }
+
+    if (
+      (hoveredEl !== null && hoveredEl !== el) ||
+      (active !== null && active.el !== el)
+    ) {
+      hideImmediate(true);
+    }
+
+    const text = readTooltipText(el);
+    if (text === null) {
+      return;
+    }
+
+    clearShowTimer();
+    stashNativeTitle(el);
+    hoveredEl = el;
+
+    const delay =
+      customDelay !== undefined
+        ? customDelay
+        : resolveTooltipDelay(
+            now(),
+            lastHiddenAt,
+            el.getAttribute("data-tooltip-delay"),
+          );
+
+    const triggerShow = () => {
+      showTimer = null;
+      if (!el.isConnected || hoveredEl !== el) return;
+      const latestText = readTooltipText(el);
+      if (latestText === null) {
+        hideImmediate(false);
+        return;
+      }
+      const placement = parseTooltipPlacement(
+        el.getAttribute("data-tooltip-placement"),
+      );
+      attachDescribedBy(el);
+      const nextActive: ActiveTooltipState = {
+        el,
+        text: latestText,
+        placement,
+        seq: ++seq,
+      };
+      active = nextActive;
+      onActiveChange(nextActive);
+    };
+
+    if (delay <= 0) {
+      triggerShow();
+    } else {
+      showTimer = setTimeoutFn(triggerShow, delay);
+    }
+  };
+
+  const syncPointerTarget = (resolved: Element | null) => {
+    if (suppressedEl && suppressedEl !== resolved) {
+      suppressedEl = null;
+    }
+    if (resolved === hoveredEl) return;
+    if (!resolved) {
+      hideImmediate(true);
+      return;
+    }
+    if (suppressedEl === resolved) return;
+    showForTarget(resolved);
+  };
+
+  const onPointerOver = (event: PointerEvent) => {
+    if (event.pointerType === "touch") return;
+    const target = findTooltipTarget(event.target);
+    syncPointerTarget(target);
+  };
+
+  const onPointerOut = (event: PointerEvent) => {
+    if (event.pointerType === "touch") return;
+    const current = hoveredEl;
+    if (!current) return;
+    const related = event.relatedTarget;
+    if (isNodeLike(related) && current.contains(related)) {
+      return;
+    }
+    const nextTarget = findTooltipTarget(related);
+    if (nextTarget === current) return;
+    syncPointerTarget(nextTarget);
+  };
+
+  const onPointerMove = (event: PointerEvent) => {
+    if (event.pointerType === "touch") return;
+    lastPointer = { x: event.clientX, y: event.clientY };
+    if (moveRaf !== null) return;
+    moveRaf = requestAnimationFrameFn(() => {
+      moveRaf = null;
+      const pt = lastPointer;
+      if (!pt) return;
+      const hit = elementFromPoint(pt.x, pt.y);
+      const resolved = findTooltipTarget(hit);
+      syncPointerTarget(resolved);
+    });
+  };
+
+  const onPointerDown = () => {
+    const current = hoveredEl ?? active?.el ?? null;
+    if (current) {
+      suppressedEl = current;
+    }
+    hideImmediate(true);
+  };
+
+  const onFocusIn = (event: FocusEvent) => {
+    const targetEl = isElementLike(event.target) ? event.target : null;
+    if (!targetEl || !matchesFocusVisible(targetEl)) return;
+    const resolved = findTooltipTarget(targetEl);
+    if (!resolved || suppressedEl === resolved) return;
+    showForTarget(resolved, 0);
+  };
+
+  const onFocusOut = (event: FocusEvent) => {
+    const current = hoveredEl ?? active?.el ?? null;
+    if (!current) return;
+    const related = event.relatedTarget;
+    if (isNodeLike(related) && current.contains(related)) return;
+    hideImmediate(true);
+  };
+
+  const onScroll = () => {
+    hideImmediate(true, { resetWarm: true });
+  };
+
+  const onResize = () => {
+    hideImmediate(true);
+  };
+
+  const onWindowBlur = () => {
+    hideImmediate(true);
+  };
+
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Escape") {
+      hideImmediate(true);
+    } else {
+      suppressedEl = null;
+    }
+  };
+
+  doc.addEventListener("pointerover", onPointerOver as EventListener, true);
+  doc.addEventListener("pointerout", onPointerOut as EventListener, true);
+  doc.addEventListener("pointermove", onPointerMove as EventListener, {
+    passive: true,
+  });
+  doc.addEventListener("pointerdown", onPointerDown, true);
+  doc.addEventListener("focusin", onFocusIn as EventListener, true);
+  doc.addEventListener("focusout", onFocusOut as EventListener, true);
+  win.addEventListener("scroll", onScroll, { capture: true, passive: true });
+  win.addEventListener("resize", onResize);
+  win.addEventListener("blur", onWindowBlur);
+  win.addEventListener("keydown", onKeyDown as EventListener, true);
+
+  return {
+    hide: () => hideImmediate(true),
+    destroy: () => {
+      clearShowTimer();
+      if (moveRaf !== null) {
+        cancelAnimationFrameFn(moveRaf);
+        moveRaf = null;
+      }
+      detachDescribedBy();
+      restoreStashedTitle();
+      active = null;
+      hoveredEl = null;
+      suppressedEl = null;
+      doc.removeEventListener(
+        "pointerover",
+        onPointerOver as EventListener,
+        true,
+      );
+      doc.removeEventListener(
+        "pointerout",
+        onPointerOut as EventListener,
+        true,
+      );
+      doc.removeEventListener("pointermove", onPointerMove as EventListener);
+      doc.removeEventListener("pointerdown", onPointerDown, true);
+      doc.removeEventListener("focusin", onFocusIn as EventListener, true);
+      doc.removeEventListener("focusout", onFocusOut as EventListener, true);
+      win.removeEventListener("scroll", onScroll, true);
+      win.removeEventListener("resize", onResize);
+      win.removeEventListener("blur", onWindowBlur);
+      win.removeEventListener("keydown", onKeyDown as EventListener, true);
+    },
+  };
+}
+
 export function GlobalTooltip() {
+  const tooltipId = useId();
   const [active, setActive] = useState<ActiveTooltipState | null>(null);
   const [position, setPosition] = useState<TooltipPosition | null>(null);
 
   const tooltipRef = useRef<HTMLDivElement | null>(null);
-  const activeRef = useRef<ActiveTooltipState | null>(null);
-  const hoveredElRef = useRef<Element | null>(null);
-  const suppressedElRef = useRef<Element | null>(null);
-  const stashedRef = useRef<StashedTitle | null>(null);
-  const isMutatingSelfRef = useRef(false);
-  const observerRef = useRef<MutationObserver | null>(null);
-  const showTimerRef = useRef<number | null>(null);
-  const moveRafRef = useRef<number | null>(null);
-  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
-  const lastHiddenAtRef = useRef<number | null>(null);
-  const seqRef = useRef(0);
-
-  activeRef.current = active;
+  const controllerRef = useRef<GlobalTooltipController | null>(null);
 
   useEffect(() => {
     if (typeof document === "undefined" || typeof window === "undefined") {
       return;
     }
 
-    const clearShowTimer = () => {
-      if (showTimerRef.current !== null) {
-        window.clearTimeout(showTimerRef.current);
-        showTimerRef.current = null;
-      }
-    };
-
-    const disconnectObserver = () => {
-      if (observerRef.current) {
-        observerRef.current.disconnect();
-        observerRef.current = null;
-      }
-    };
-
-    const restoreStashedTitle = () => {
-      disconnectObserver();
-      const stashed = stashedRef.current;
-      if (!stashed) return;
-      stashedRef.current = null;
-      if (stashed.el.isConnected && !stashed.el.hasAttribute("title")) {
-        isMutatingSelfRef.current = true;
-        try {
-          stashed.el.setAttribute("title", stashed.title);
-        } finally {
-          isMutatingSelfRef.current = false;
-        }
-      }
-    };
-
-    const readTooltipText = (el: Element): string | null => {
-      const explicit = normalizeTooltipText(el.getAttribute("data-tooltip"));
-      if (explicit !== null) return explicit;
-      if (stashedRef.current?.el === el) {
-        return normalizeTooltipText(stashedRef.current.title);
-      }
-      return normalizeTooltipText(el.getAttribute("title"));
-    };
-
-    const findTooltipTarget = (node: EventTarget | null): Element | null => {
-      let current: Element | null =
-        node instanceof Element
-          ? node
-          : node instanceof Node
-            ? node.parentElement
-            : null;
-      while (current) {
-        if (current.getAttribute("data-tooltip-ignore") === "true") {
-          current = current.parentElement;
-          continue;
-        }
-        if (
-          normalizeTooltipText(current.getAttribute("data-tooltip")) !== null ||
-          normalizeTooltipText(current.getAttribute("title")) !== null ||
-          stashedRef.current?.el === current
-        ) {
-          return current;
-        }
-        current = current.parentElement;
-      }
-      return null;
-    };
-
-    const hideImmediate = (
-      restoreTitle: boolean,
-      options?: { resetWarm?: boolean; clearHovered?: boolean },
-    ) => {
-      clearShowTimer();
-      const hadVisible = activeRef.current !== null;
-      if (hadVisible) {
-        lastHiddenAtRef.current = options?.resetWarm ? null : Date.now();
-        activeRef.current = null;
-        setActive(null);
+    const controller = createGlobalTooltipController({
+      doc: document,
+      win: window,
+      tooltipId,
+      onActiveChange: (next) => {
         setPosition(null);
-      } else if (options?.resetWarm) {
-        lastHiddenAtRef.current = null;
-      }
-      if (options?.clearHovered !== false) {
-        hoveredElRef.current = null;
-      }
-      if (restoreTitle) {
-        restoreStashedTitle();
-      }
-    };
-
-    const attachObserver = (el: Element) => {
-      disconnectObserver();
-      if (typeof MutationObserver === "undefined") return;
-      const observer = new MutationObserver(() => {
-        if (isMutatingSelfRef.current) return;
-        const explicit = normalizeTooltipText(el.getAttribute("data-tooltip"));
-        const freshTitle = normalizeTooltipText(el.getAttribute("title"));
-
-        if (freshTitle !== null && explicit === null) {
-          stashedRef.current = { el, title: freshTitle };
-          isMutatingSelfRef.current = true;
-          try {
-            el.removeAttribute("title");
-          } finally {
-            isMutatingSelfRef.current = false;
-          }
-          if (activeRef.current?.el === el) {
-            const nextSeq = ++seqRef.current;
-            setActive({
-              el,
-              text: freshTitle,
-              placement: parseTooltipPlacement(
-                el.getAttribute("data-tooltip-placement"),
-              ),
-              seq: nextSeq,
-            });
-          }
-          return;
-        }
-
-        if (explicit !== null) {
-          if (activeRef.current?.el === el) {
-            const nextSeq = ++seqRef.current;
-            setActive({
-              el,
-              text: explicit,
-              placement: parseTooltipPlacement(
-                el.getAttribute("data-tooltip-placement"),
-              ),
-              seq: nextSeq,
-            });
-          }
-          return;
-        }
-
-        if (stashedRef.current?.el !== el) {
-          hideImmediate(false, { clearHovered: false });
-        }
-      });
-      observer.observe(el, {
-        attributes: true,
-        attributeFilter: ["title", "data-tooltip"],
-      });
-      observerRef.current = observer;
-    };
-
-    const stashNativeTitle = (el: Element) => {
-      if (stashedRef.current?.el !== el) {
-        restoreStashedTitle();
-      }
-      const explicit = normalizeTooltipText(el.getAttribute("data-tooltip"));
-      if (explicit === null) {
-        const rawTitle = normalizeTooltipText(el.getAttribute("title"));
-        if (rawTitle !== null) {
-          stashedRef.current = { el, title: rawTitle };
-          isMutatingSelfRef.current = true;
-          try {
-            el.removeAttribute("title");
-          } finally {
-            isMutatingSelfRef.current = false;
-          }
-        }
-      }
-      attachObserver(el);
-    };
-
-    const showForTarget = (el: Element, customDelay?: number) => {
-      const text = readTooltipText(el);
-      if (text === null) {
-        hideImmediate(true);
-        return;
-      }
-
-      if (hoveredElRef.current === el && activeRef.current?.el === el) {
-        return;
-      }
-
-      clearShowTimer();
-      stashNativeTitle(el);
-      hoveredElRef.current = el;
-
-      const delay =
-        customDelay !== undefined
-          ? customDelay
-          : resolveTooltipDelay(
-              Date.now(),
-              lastHiddenAtRef.current,
-              el.getAttribute("data-tooltip-delay"),
-            );
-
-      const triggerShow = () => {
-        showTimerRef.current = null;
-        if (!el.isConnected || hoveredElRef.current !== el) return;
-        const latestText = readTooltipText(el);
-        if (latestText === null) {
-          hideImmediate(true);
-          return;
-        }
-        const placement = parseTooltipPlacement(
-          el.getAttribute("data-tooltip-placement"),
-        );
-        const nextSeq = ++seqRef.current;
-        setPosition(null);
-        setActive({ el, text: latestText, placement, seq: nextSeq });
-      };
-
-      if (delay <= 0) {
-        triggerShow();
-      } else {
-        showTimerRef.current = window.setTimeout(triggerShow, delay);
-      }
-    };
-
-    const syncPointerTarget = (resolved: Element | null) => {
-      if (suppressedElRef.current && suppressedElRef.current !== resolved) {
-        suppressedElRef.current = null;
-      }
-      if (resolved === hoveredElRef.current) return;
-      if (!resolved) {
-        hideImmediate(true);
-        return;
-      }
-      if (suppressedElRef.current === resolved) return;
-      showForTarget(resolved);
-    };
-
-    const onPointerOver = (event: PointerEvent) => {
-      if (event.pointerType === "touch") return;
-      const target = findTooltipTarget(event.target);
-      syncPointerTarget(target);
-    };
-
-    const onPointerOut = (event: PointerEvent) => {
-      if (event.pointerType === "touch") return;
-      const current = hoveredElRef.current;
-      if (!current) return;
-      const related = event.relatedTarget;
-      if (related instanceof Node && current.contains(related)) {
-        return;
-      }
-      const nextTarget = findTooltipTarget(related);
-      if (nextTarget === current) return;
-      syncPointerTarget(nextTarget);
-    };
-
-    const onPointerMove = (event: PointerEvent) => {
-      if (event.pointerType === "touch") return;
-      lastPointerRef.current = { x: event.clientX, y: event.clientY };
-      if (moveRafRef.current !== null) return;
-      moveRafRef.current = window.requestAnimationFrame(() => {
-        moveRafRef.current = null;
-        const pt = lastPointerRef.current;
-        if (!pt) return;
-        const hit = document.elementFromPoint(pt.x, pt.y);
-        const resolved = findTooltipTarget(hit);
-        syncPointerTarget(resolved);
-      });
-    };
-
-    const onPointerDown = () => {
-      const current = hoveredElRef.current ?? activeRef.current?.el ?? null;
-      if (current) {
-        suppressedElRef.current = current;
-      }
-      hideImmediate(true);
-    };
-
-    const onFocusIn = (event: FocusEvent) => {
-      const targetEl = event.target instanceof Element ? event.target : null;
-      if (!targetEl || !matchesFocusVisible(targetEl)) return;
-      const resolved = findTooltipTarget(targetEl);
-      if (!resolved) return;
-      showForTarget(resolved, WARM_TOOLTIP_DELAY_MS);
-    };
-
-    const onFocusOut = (event: FocusEvent) => {
-      const current = hoveredElRef.current ?? activeRef.current?.el ?? null;
-      if (!current) return;
-      const related = event.relatedTarget;
-      if (related instanceof Node && current.contains(related)) return;
-      hideImmediate(true);
-    };
-
-    const onScroll = () => {
-      hideImmediate(true, { resetWarm: true });
-    };
-
-    const onResize = () => {
-      hideImmediate(true);
-    };
-
-    const onWindowBlur = () => {
-      hideImmediate(true);
-    };
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        hideImmediate(true);
-      }
-    };
-
-    document.addEventListener("pointerover", onPointerOver, true);
-    document.addEventListener("pointerout", onPointerOut, true);
-    document.addEventListener("pointermove", onPointerMove, { passive: true });
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("focusin", onFocusIn, true);
-    document.addEventListener("focusout", onFocusOut, true);
-    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
-    window.addEventListener("resize", onResize);
-    window.addEventListener("blur", onWindowBlur);
-    window.addEventListener("keydown", onKeyDown, true);
+        setActive(next);
+      },
+    });
+    controllerRef.current = controller;
 
     return () => {
-      clearShowTimer();
-      if (moveRafRef.current !== null) {
-        window.cancelAnimationFrame(moveRafRef.current);
-        moveRafRef.current = null;
-      }
-      restoreStashedTitle();
-      document.removeEventListener("pointerover", onPointerOver, true);
-      document.removeEventListener("pointerout", onPointerOut, true);
-      document.removeEventListener("pointermove", onPointerMove);
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("focusin", onFocusIn, true);
-      document.removeEventListener("focusout", onFocusOut, true);
-      window.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", onResize);
-      window.removeEventListener("blur", onWindowBlur);
-      window.removeEventListener("keydown", onKeyDown, true);
+      controllerRef.current = null;
+      controller.destroy();
     };
-  }, []);
+  }, [tooltipId]);
 
   useLayoutEffect(() => {
     if (!active || !tooltipRef.current) return;
     if (!active.el.isConnected) {
-      setActive(null);
-      setPosition(null);
+      controllerRef.current?.hide();
       return;
     }
     const anchorRect = active.el.getBoundingClientRect();
     if (anchorRect.width === 0 && anchorRect.height === 0) {
-      setActive(null);
-      setPosition(null);
+      controllerRef.current?.hide();
       return;
     }
     const tipRect = tooltipRef.current.getBoundingClientRect();
@@ -546,6 +719,7 @@ export function GlobalTooltip() {
 
   return createPortal(
     <div
+      id={tooltipId}
       key={active.seq}
       ref={tooltipRef}
       role="tooltip"
