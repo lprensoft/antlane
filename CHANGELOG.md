@@ -7,13 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
-## [Unreleased]
+## [1.2.0] - 2026-12-20
 
 ### 中文说明
 
 #### 新增
 
-- **远程订阅支持 Base64 与分享链接节点列表**：HTTP/HTTPS 远程订阅在新增及手动/定时刷新时，除 Clash/mihomo YAML 外，现已支持自动识别并转换返回 Base64 编码或明文分享链接节点列表的订阅地址（支持常见 `vless://`、`vmess://`、`ss://`、`trojan://`、`hysteria2://`、`tuic://`、`socks5://` 协议，单次远程订阅最多解析 2048 个节点并保留流量用量、到期时间与更新间隔等响应头信息），并同步清理过时的“暂不支持纯 Base64 节点列表”错误提示与订阅弹窗说明。
+- **托管自定义本地代理入口**：支持新增并统一管理最多 16 个自定义本地代理入口（`Mixed` / `SOCKS5` / `HTTP`），可独立配置仅本机或局域网监听、可选用户名密码认证、UDP 转发、局域网直连绕过、固定出口覆盖与故障阻断保护，热重载时校验协议与配置指纹。开放局域网监听时自动通过 Windows 防火墙接口同步入站规则（卸载时自动清理）；同步接入连接日志、流量统计、配置备份还原、系统托盘「本地入口」子菜单（一键复制代理地址与跳转管理）以及命令行 `antlane inbound list [--json]` 与 `antlane inbound url <名称或UUID>`。
+- **默认 Mixed 端口支持局域网监听与防火墙联动**：为内置默认 Mixed 端口新增独立的局域网访问开关，贯穿设置页、仪表盘、本地入口页、系统托盘（显示 `LAN` 标记）、命令行与配置备份；开关变更或端口调整时自动创建、校验并清理对应的 Windows 防火墙规则，在规则不同步时向界面与命令行提示状态漂移。
+- **远程订阅支持 Base64 与分享链接节点列表**：HTTP/HTTPS 远程订阅在新增及手动/定时刷新时，除 Clash/mihomo YAML（含 YAML 合并键）外，现已支持自动识别并转换返回 Base64 编码或明文分享链接节点列表的订阅地址（支持常见 `vless://`、`vmess://`、`ss://`、`trojan://`、`hysteria2://`、`tuic://`、`socks5://` 协议，单次远程订阅最多解析 2048 个节点并保留流量用量、到期时间与更新间隔等响应头信息），自动拒绝非订阅 JSON 或异常状态错误页，并同步更新订阅弹窗说明。
+
+#### 变更
+
+- **全局主题化圆角悬停提示**：将桌面端原生的浏览器默认文字提示统一替换为跟随应用主题令牌的自定义圆角提示框，支持键盘焦点辅助访问、按 `Escape` 关闭、平滑切换目标以及锚点滚出可视区域后自动隐藏。
+- **系统托盘多行状态提示**：将系统托盘图标的悬停提示由单行长文本重构为紧凑的 2 至 3 行结构（依次展示运行状态与权限模式、当前配置方案与内核模式、以及已开启的 Mixed 端口；离线与启动阶段统一为 2 行），在四套语言下依据 Windows 127 个 UTF-16 字符上限动态分配方案名展示预算，尽可能保留完整方案名且不截断端口信息。
 
 ---
 
@@ -21,7 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Added
 
-- **Base64 and Share-URI Support for Remote Subscriptions**: Remote HTTP/HTTPS subscriptions (on add as well as manual and scheduled refresh) now automatically detect and convert Base64-encoded and plaintext proxy share-URI node lists in addition to Clash/mihomo YAML (supporting `vless://`, `vmess://`, `ss://`, `trojan://`, `hysteria2://`, `tuic://`, and `socks5://`, up to 2,048 nodes per remote subscription while preserving `Subscription-Userinfo`, update interval, and profile metadata headers). Removed outdated error messages claiming pure Base64 node lists are unsupported and synced the subscription dialog hint.
+- **Managed Custom Local Inbound Listeners**: Adds unified management for up to 16 custom local proxy listeners (`Mixed` / `SOCKS5` / `HTTP`) with per-listener localhost or LAN scope, optional username/password authentication, UDP forwarding, LAN bypass, fixed exit target override, fail-closed protection, and hot-reload protocol/config fingerprint verification. Automatically synchronizes Windows Firewall inbound rules for LAN listeners (with cleanup on uninstall), and integrates with Connection Logs, Traffic Statistics, config backup/restore, the **Local Inbounds** system tray submenu (one-click copy URL and jump to management), and CLI commands (`antlane inbound list [--json]` and `antlane inbound url <name|UUID>`).
+- **LAN Access & Automatic Firewall Sync for Default Mixed Port**: Adds an independent Allow LAN toggle for the default built-in Mixed port across Settings, Dashboard, Local Inbounds, the system tray (with a `LAN` indicator), CLI, and backups. Automatically creates, verifies (via the Windows Firewall COM API), and removes matching Windows Firewall rules when LAN access or the port changes, surfacing firewall sync drift directly in the UI and CLI.
+- **Base64 and Share-URI Support for Remote Subscriptions**: Remote HTTP/HTTPS subscriptions (on add as well as manual and scheduled refresh) now automatically detect and convert Base64-encoded and plaintext proxy share-URI node lists in addition to Clash/mihomo YAML (including YAML merge keys), supporting `vless://`, `vmess://`, `ss://`, `trojan://`, `hysteria2://`, `tuic://`, and `socks5://` (up to 2,048 nodes per remote subscription while preserving `Subscription-Userinfo`, update interval, and profile metadata headers). Rejects non-Clash JSON and error-status payloads cleanly and updates the subscription dialog hint.
+
+#### Changed
+
+- **Custom Themed Global Tooltips**: Replaces native browser `title` hover tooltips across the desktop UI with a unified rounded-rectangle tooltip styled with app theme tokens, supporting keyboard focus accessibility, `Escape` dismissal, smooth target transitions, and automatic occlusion when anchored controls scroll out of view.
+- **Compact Multi-Line System Tray Tooltip**: Refactors the system tray icon hover tooltip from a single long line into a compact 2–3 line layout across all four locales (engine status & privilege level, active preset & core mode, and Mixed port when active; 2 lines when offline or starting), dynamically budgeting preset name width against Windows's 127 UTF-16 code unit limit to preserve longer preset names without truncating the port line.
 
 ---
 
