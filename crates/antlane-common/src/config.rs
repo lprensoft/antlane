@@ -440,6 +440,8 @@ pub struct MihomoConfig {
     #[serde(default = "default_mixed_port")]
     pub mixed_port: u16,
     #[serde(default)]
+    pub mixed_allow_lan: bool,
+    #[serde(default)]
     pub mixed_default_policy: MixedDefaultPolicy,
     #[serde(default)]
     pub active_profile_id: Option<Uuid>,
@@ -471,6 +473,7 @@ impl Default for MihomoConfig {
             log_level: MihomoLogLevel::Info,
             mixed_port_enabled: false,
             mixed_port: default_mixed_port(),
+            mixed_allow_lan: false,
             mixed_default_policy: MixedDefaultPolicy::Rule,
             active_profile_id: None,
             active_profile_name: None,

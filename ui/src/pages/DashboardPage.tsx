@@ -643,7 +643,9 @@ export function DashboardPage({
     mihomo?.running && (mihomoHealth ? mihomoHealth.healthy : false),
   );
   const mixedEnabled = Boolean(mihomoCfg?.mixed_port_enabled);
+  const mixedAllowLan = Boolean(mihomoCfg?.mixed_allow_lan);
   const mixedPort = mihomoCfg?.mixed_port ?? 7897;
+  const mixedToggleLocked = mixedAllowLan && !mixedEnabled && adminUnavailable;
   const mihomoMode: MihomoMode = mihomoCfg?.mode ?? "rule";
   const activeProfileName = mihomo?.active_profile_name ?? null;
   const activeNodeName =
@@ -719,10 +721,16 @@ export function DashboardPage({
       ? t("dash.heroMixedSuffix", { port: mihomo.mixed_port ?? mixedPort })
       : "";
   const mixedHintText = !mixedEnabled
-    ? t("dash.mixedOffHint", { port: mixedPort })
+    ? t(mixedAllowLan ? "dash.mixedOffLanHint" : "dash.mixedOffHint", {
+        port: mixedPort,
+      })
     : mihomo?.running
-      ? t("dash.mixedOnHint", { port: mihomo.mixed_port ?? mixedPort })
-      : t("dash.mixedPendingHint", { port: mixedPort });
+      ? t(mixedAllowLan ? "dash.mixedOnLanHint" : "dash.mixedOnHint", {
+          port: mihomo.mixed_port ?? mixedPort,
+        })
+      : t(mixedAllowLan ? "dash.mixedPendingLanHint" : "dash.mixedPendingHint", {
+          port: mixedPort,
+        });
 
   const heroTitle = serviceOffline
     ? t("dash.heroOfflineTitle")
@@ -1514,15 +1522,22 @@ export function DashboardPage({
             <div className="dash-kv-row" title={mixedHintText}>
               <span className="dash-kv-key">
                 {t("dash.mixedPortSwitchLabel", { port: mixedPort })}
+                {mixedAllowLan ? " · LAN" : ""}
               </span>
               <span className="dash-kv-val">
                 <ToggleSwitch
                   size="sm"
                   checked={mixedEnabled}
-                  disabled={serviceOffline || !mihomoCfg || mihomoPending}
+                  disabled={
+                    serviceOffline || !mihomoCfg || mihomoPending || mixedToggleLocked
+                  }
                   onChange={(next) => onSaveMihomoPatch({ mixed_port_enabled: next })}
                   ariaLabel={t("settings.mihomoMixedAria")}
-                  title={mixedHintText}
+                  title={
+                    mixedToggleLocked
+                      ? t("settings.mihomoMixedPortLanAdminTip")
+                      : mixedHintText
+                  }
                 />
               </span>
             </div>

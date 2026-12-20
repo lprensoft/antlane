@@ -1116,6 +1116,7 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                 "log_level",
                 "mixed_port_enabled",
                 "mixed_port",
+                "mixed_allow_lan",
                 "mixed_default_policy",
                 "active_profile_id",
                 "active_profile_name",
@@ -5529,5 +5530,44 @@ mod tests {
         assert_eq!(reject_res.id, l_reject);
         assert_eq!(reject_res.target_override.as_deref(), Some("REJECT"));
         assert!(reject_res.enabled);
+    }
+
+    #[test]
+    fn backup_round_trips_mixed_allow_lan_without_unknown_key_warning() {
+        let (app_cfg, mut mihomo_cfg, snap, prefs) = sample_configs();
+        mihomo_cfg.mixed_port_enabled = true;
+        mihomo_cfg.mixed_port = 7897;
+        mihomo_cfg.mixed_allow_lan = true;
+
+        let json = build_backup_json(
+            &app_cfg,
+            &mihomo_cfg,
+            Some(snap),
+            None,
+            Some(prefs),
+            false,
+            None,
+        )
+        .unwrap();
+        let prepared = prepare_backup_import(&json, None, 19080, &[], None).unwrap();
+        assert!(prepared.mihomo_config.mixed_allow_lan);
+        assert!(!prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("mixed_allow_lan")));
+
+        // Legacy backup without mixed_allow_lan defaults to false.
+        let mut val: Value = serde_json::from_str(&json).unwrap();
+        if let Some(mcfg) = val
+            .get_mut("payload")
+            .and_then(|p| p.get_mut("mihomo_config"))
+            .and_then(Value::as_object_mut)
+        {
+            mcfg.remove("mixed_allow_lan");
+        }
+        let legacy_json = serde_json::to_string(&val).unwrap();
+        let legacy_prepared = prepare_backup_import(&legacy_json, None, 19080, &[], None).unwrap();
+        assert!(!legacy_prepared.mihomo_config.mixed_allow_lan);
     }
 }

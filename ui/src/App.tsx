@@ -1862,6 +1862,7 @@ export default function App() {
       log_level: "info",
       mixed_port_enabled: false,
       mixed_port: 7897,
+      mixed_allow_lan: false,
       mixed_default_policy: "rule",
       active_profile_id: null,
       active_profile_name: null,
@@ -1881,17 +1882,24 @@ export default function App() {
     setMihomoPending(true);
     const token = tokenOverride ?? getCurrentPresetToken();
     try {
+      const currentCfg = currentMihomoConfig();
+      const touchesProtectedMixed =
+        Boolean(currentCfg.mixed_allow_lan) &&
+        ((patch.mixed_port !== undefined && patch.mixed_port !== currentCfg.mixed_port) ||
+          (patch.mixed_port_enabled === true && !currentCfg.mixed_port_enabled));
       const touchesAdminField =
         "enabled" in patch ||
         "custom_binary_path" in patch ||
         "bundled_binary_name" in patch ||
+        "mixed_allow_lan" in patch ||
+        touchesProtectedMixed ||
         "dns" in patch ||
         "log_level" in patch;
       if (touchesAdminField) {
         const touchesBundledAlias = "bundled_binary_name" in patch;
         await api.saveMihomoConfig(
           {
-            ...currentMihomoConfig(),
+            ...currentCfg,
             ...patch,
           },
           touchesBundledAlias,
@@ -3024,7 +3032,7 @@ export default function App() {
                       {minimalStatus.mihomo_enabled &&
                       minimalStatus.mixed_port_enabled &&
                       minimalStatus.mixed_port
-                        ? `127.0.0.1:${minimalStatus.mixed_port}`
+                        ? `${minimalStatus.mixed_allow_lan ? "0.0.0.0" : "127.0.0.1"}:${minimalStatus.mixed_port}`
                         : t("readOnly.stateDisabled")}
                     </Badge>
                   </div>

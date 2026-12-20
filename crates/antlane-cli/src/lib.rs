@@ -689,8 +689,12 @@ pub struct CliMixedInboundSummary {
     pub enabled: bool,
     pub listening: bool,
     pub port: u16,
+    pub listen_scope: String,
     pub listen_addr: Option<String>,
     pub url: Option<String>,
+    pub config_syncing: bool,
+    pub firewall_rule_synced: bool,
+    pub firewall_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -775,15 +779,58 @@ impl CliInboundListSnapshot {
 
         let mixed_active_port = status.mihomo.mixed_port.filter(|&p| p > 0);
         let mixed_enabled = status.mihomo.mixed_port_enabled;
-        let mixed_listening = mihomo_running && mixed_enabled && mixed_active_port.is_some();
-        let mixed_port = mixed_active_port.unwrap_or(status.mihomo.configured_mixed_port);
+        let mixed_allow_lan = status.mihomo.mixed_allow_lan;
+        let mixed_listen_scope = if mixed_allow_lan { "lan" } else { "loopback" };
+        let configured_mixed_port = status.mihomo.configured_mixed_port;
+        let mixed_port = mixed_active_port.unwrap_or(configured_mixed_port);
+        let expected_mixed_addr = format!(
+            "{}:{configured_mixed_port}",
+            if mixed_allow_lan {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            }
+        );
+        let raw_mixed_listening = mihomo_running && mixed_enabled && mixed_active_port.is_some();
+        let actual_mixed_addr = raw_mixed_listening.then(|| {
+            status
+                .mihomo
+                .mixed_listen_addr
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}:{mixed_port}",
+                        if mixed_allow_lan {
+                            "0.0.0.0"
+                        } else {
+                            "127.0.0.1"
+                        }
+                    )
+                })
+        });
+        let mixed_runtime_matches = raw_mixed_listening
+            && actual_mixed_addr.as_deref() == Some(expected_mixed_addr.as_str());
+        let mixed_config_syncing = raw_mixed_listening && !mixed_runtime_matches;
+        let mixed_listening = raw_mixed_listening && mixed_runtime_matches;
+        let mixed_fw_synced =
+            mixed_listening && mixed_allow_lan && status.mihomo.mixed_firewall_rule_synced;
+        let mixed_fw_error = if mixed_config_syncing || !mixed_allow_lan || !mixed_listening {
+            None
+        } else {
+            status.mihomo.mixed_firewall_error.clone()
+        };
         let mixed = CliMixedInboundSummary {
             enabled: mixed_enabled,
             listening: mixed_listening,
             port: mixed_port,
-            listen_addr: mixed_listening.then(|| format!("127.0.0.1:{mixed_port}")),
+            listen_scope: mixed_listen_scope.to_string(),
+            listen_addr: actual_mixed_addr,
             url: mixed_listening
                 .then(|| format_proxy_url(InboundListenerProtocol::Mixed, mixed_port)),
+            config_syncing: mixed_config_syncing,
+            firewall_rule_synced: mixed_fw_synced,
+            firewall_error: mixed_fw_error,
         };
 
         let wsl_active_port = status.wsl_status.active_port.filter(|&p| p > 0);
@@ -888,8 +935,12 @@ impl CliInboundListSnapshot {
                 "enabled": self.mixed.enabled,
                 "listening": self.mixed.listening,
                 "port": self.mixed.port,
+                "listen_scope": self.mixed.listen_scope,
                 "listen_addr": self.mixed.listen_addr,
                 "url": self.mixed.url,
+                "config_syncing": self.mixed.config_syncing,
+                "firewall_rule_synced": self.mixed.firewall_rule_synced,
+                "firewall_error": self.mixed.firewall_error,
             },
             "wsl": {
                 "enabled": self.wsl.enabled,
@@ -969,11 +1020,12 @@ pub fn format_inbound_list(snapshot: &CliInboundListSnapshot) -> String {
         snapshot.mixed.enabled,
         snapshot.mixed.listening,
         false,
-        false,
+        snapshot.mixed.config_syncing,
     );
-    let mut mixed_parts = vec![format!(
-        "{mixed_marker} mixed (主 Mixed 端口) | {mixed_state}"
-    )];
+    let mut mixed_parts = vec![
+        format!("{mixed_marker} mixed (主 Mixed 端口) | {mixed_state}"),
+        format!("mixed / {}", snapshot.mixed.listen_scope),
+    ];
     if let Some(addr) = &snapshot.mixed.listen_addr {
         mixed_parts.push(addr.clone());
     } else if snapshot.mixed.port > 0 {
@@ -981,6 +1033,19 @@ pub fn format_inbound_list(snapshot: &CliInboundListSnapshot) -> String {
     }
     if let Some(url) = &snapshot.mixed.url {
         mixed_parts.push(url.clone());
+    }
+    if snapshot.mixed.listen_scope == "lan"
+        && snapshot.mixed.listening
+        && !snapshot.mixed.config_syncing
+    {
+        mixed_parts.push(if snapshot.mixed.firewall_rule_synced {
+            "防火墙已同步".to_string()
+        } else {
+            "防火墙未同步".to_string()
+        });
+    }
+    if let Some(err) = &snapshot.mixed.firewall_error {
+        mixed_parts.push(format!("错误: {err}"));
     }
     lines.push(mixed_parts.join(" | "));
 
@@ -1601,7 +1666,7 @@ mod tests {
         assert!(text.contains("内置内核: 运行中"));
         assert!(text.contains("模式: rule"));
         assert!(text.contains("自定义监听: 4 个"));
-        assert!(text.contains("* mixed (主 Mixed 端口) | 监听中 | 127.0.0.1:7890 | http://127.0.0.1:7890"));
+        assert!(text.contains("* mixed (主 Mixed 端口) | 监听中 | mixed / loopback | 127.0.0.1:7890 | http://127.0.0.1:7890"));
         assert!(text.contains("* wsl (WSL 2 端口) | 监听中 | 模式: port | 172.24.0.1:7898, 127.0.0.1:7898 | http://127.0.0.1:7898 | 目标失效"));
         assert!(text.contains(&format!("* Dev HTTP ({dev_http_id}) | 监听中 | http / loopback | 127.0.0.1:17890 | http://127.0.0.1:17890 | 认证 | 分流: HK Auto | 防泄漏")));
         assert!(text.contains("socks5h://127.0.0.1:17891"));
@@ -2127,5 +2192,42 @@ mod tests {
         assert!(!stopped_summary.listening);
         assert_eq!(stopped_summary.last_error.as_deref(), Some("startup failed"));
         assert!(text.contains("startup failed"));
+    }
+
+    #[test]
+    fn inbound_list_reports_mixed_lan_addr_firewall_and_hides_stale_state_while_syncing() {
+        let mut status = UserEngineStatus::default();
+        status.mihomo.running = true;
+        status.mihomo.mode = MihomoMode::Rule;
+        status.mihomo.mixed_port_enabled = true;
+        status.mihomo.configured_mixed_port = 7897;
+        status.mihomo.mixed_port = Some(7897);
+        status.mihomo.mixed_allow_lan = true;
+        status.mihomo.mixed_listen_addr = Some("0.0.0.0:7897".to_string());
+        status.mihomo.mixed_firewall_rule_synced = true;
+
+        let snap = CliInboundListSnapshot::from_user_status(&status);
+        assert_eq!(snap.mixed.listen_scope, "lan");
+        assert_eq!(snap.mixed.listen_addr.as_deref(), Some("0.0.0.0:7897"));
+        assert_eq!(snap.mixed.url.as_deref(), Some("http://127.0.0.1:7897"));
+        assert!(!snap.mixed.config_syncing);
+        assert!(snap.mixed.firewall_rule_synced);
+        let text = format_inbound_list(&snap);
+        assert!(text.contains("mixed / lan"));
+        assert!(text.contains("0.0.0.0:7897"));
+        assert!(text.contains("防火墙已同步"));
+
+        // While runtime is still bound to old loopback addr after enabling LAN, hide stale fw status.
+        status.mihomo.mixed_listen_addr = Some("127.0.0.1:7897".to_string());
+        status.mihomo.mixed_firewall_rule_synced = false;
+        status.mihomo.mixed_firewall_error = Some("stale fw err".to_string());
+        let syncing_snap = CliInboundListSnapshot::from_user_status(&status);
+        assert!(syncing_snap.mixed.config_syncing);
+        assert!(!syncing_snap.mixed.listening);
+        assert!(!syncing_snap.mixed.firewall_rule_synced);
+        assert_eq!(syncing_snap.mixed.firewall_error, None);
+        let syncing_text = format_inbound_list(&syncing_snap);
+        assert!(syncing_text.contains("重载中"));
+        assert!(!syncing_text.contains("stale fw err"));
     }
 }

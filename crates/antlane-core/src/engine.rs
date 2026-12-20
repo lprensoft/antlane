@@ -1398,15 +1398,20 @@ impl AntlaneEngine {
                 warn!("Initial WSL proxy runtime sync failed: {}", e);
             }
         }
+        let mihomo_startup_cfg = engine.mihomo.config();
+        let has_startup_mixed_lan = mihomo_startup_cfg.mixed_port_enabled
+            && mihomo_startup_cfg.mixed_allow_lan
+            && mihomo_startup_cfg.mixed_port > 0;
         if !config_load_failed
-            && engine
-                .state
-                .config
-                .read()
-                .unwrap()
-                .custom_listeners
-                .iter()
-                .any(|l| l.enabled && l.listen_scope == InboundListenScope::Lan)
+            && (has_startup_mixed_lan
+                || engine
+                    .state
+                    .config
+                    .read()
+                    .unwrap()
+                    .custom_listeners
+                    .iter()
+                    .any(|l| l.enabled && l.listen_scope == InboundListenScope::Lan))
         {
             engine.sync_custom_listeners_firewall_rules().await;
         }
@@ -3193,12 +3198,16 @@ impl AntlaneEngine {
                 runtime_config_generation: mihomo.runtime_config_generation,
                 profiles_count: mihomo.profiles_count,
                 mixed_port: mihomo.mixed_port,
+                mixed_listen_addr: mihomo.mixed_listen_addr,
+                mixed_firewall_rule_synced: mihomo.mixed_firewall_rule_synced,
+                mixed_firewall_error: mihomo.mixed_firewall_error,
                 internal_dns_ready: mihomo.internal_dns_ready,
                 last_error: mihomo.last_error,
                 telemetry: mihomo.telemetry,
                 mode: mihomo.config.mode,
                 mixed_port_enabled: mihomo.config.mixed_port_enabled,
                 configured_mixed_port: mihomo.config.mixed_port,
+                mixed_allow_lan: mihomo.config.mixed_allow_lan,
                 mixed_default_policy: mihomo.config.mixed_default_policy,
                 delay_test_url: mihomo.config.delay_test_url,
                 delay_test_timeout_ms: mihomo.config.delay_test_timeout_ms,
@@ -3280,6 +3289,7 @@ impl AntlaneEngine {
             mihomo_mode,
             mixed_port_enabled: mihomo.config.mixed_port_enabled,
             mixed_port: mihomo.mixed_port.or(Some(mihomo.config.mixed_port)),
+            mixed_allow_lan: mihomo.config.mixed_allow_lan,
             started_at_ms: self.started_at_ms,
             active_preset_id,
             active_preset_name,
@@ -6250,14 +6260,20 @@ impl AntlaneEngine {
                 warn!("Failed refreshing WSL runtime after mihomo change: {}", e);
             }
         }
-        let has_lan_or_synced = self
-            .state
-            .config
-            .read()
-            .unwrap()
-            .custom_listeners
-            .iter()
-            .any(|l| l.enabled && l.listen_scope == InboundListenScope::Lan)
+        let mihomo_cfg = self.mihomo.config();
+        let has_lan_or_synced = (mihomo_cfg.mixed_port_enabled
+            && mihomo_cfg.mixed_allow_lan
+            && mihomo_cfg.mixed_port > 0)
+            || self.mihomo.is_mixed_lan_firewall_synced()
+            || self.mihomo.has_mixed_firewall_error()
+            || self
+                .state
+                .config
+                .read()
+                .unwrap()
+                .custom_listeners
+                .iter()
+                .any(|l| l.enabled && l.listen_scope == InboundListenScope::Lan)
             || self
                 .mihomo
                 .custom_listeners_runtime()
@@ -6383,9 +6399,17 @@ impl AntlaneEngine {
 
     async fn sync_custom_listeners_firewall_rules(&self) {
         let listeners = self.state.config.read().unwrap().custom_listeners.clone();
+        let mihomo_cfg = self.mihomo.config();
+        let mixed_lan_active = mihomo_cfg.mixed_port_enabled
+            && mihomo_cfg.mixed_allow_lan
+            && mihomo_cfg.mixed_port > 0;
         let mut lan_ids = HashSet::new();
         let mut tcp_ports = Vec::new();
         let mut udp_ports = Vec::new();
+        if mixed_lan_active {
+            tcp_ports.push(mihomo_cfg.mixed_port);
+            udp_ports.push(mihomo_cfg.mixed_port);
+        }
         for l in &listeners {
             if l.enabled && l.listen_scope == InboundListenScope::Lan && l.port > 0 {
                 lan_ids.insert(l.id);
@@ -6400,7 +6424,7 @@ impl AntlaneEngine {
         if mihomo_running && (!tcp_ports.is_empty() || !udp_ports.is_empty()) {
             let Some(mihomo_exe) = self.mihomo.verified_wfp_exempt_binary_path() else {
                 let msg =
-                    "未找到已验证的内置内核可执行文件，无法同步自定义入站 LAN 防火墙规则"
+                    "未找到已验证的内置内核可执行文件，无法同步入站 LAN 防火墙规则"
                         .to_string();
                 warn!("{}", msg);
                 self.mihomo.set_custom_listeners_firewall_status_for_signature(
@@ -6408,6 +6432,8 @@ impl AntlaneEngine {
                     Vec::new(),
                     Vec::new(),
                     &HashSet::new(),
+                    mixed_lan_active,
+                    false,
                     Some(msg),
                 );
                 return;
@@ -6426,13 +6452,15 @@ impl AntlaneEngine {
                         tcp_sig,
                         udp_sig,
                         &lan_ids,
+                        mixed_lan_active,
+                        mixed_lan_active,
                         None,
                     );
                 }
                 Ok(Err(e)) => {
                     let msg = e.to_string();
                     warn!(
-                        "Failed syncing custom inbound listener LAN firewall rules: {}",
+                        "Failed syncing inbound listener LAN firewall rules: {}",
                         msg
                     );
                     self.mihomo.set_custom_listeners_firewall_status_for_signature(
@@ -6440,17 +6468,21 @@ impl AntlaneEngine {
                         Vec::new(),
                         Vec::new(),
                         &HashSet::new(),
+                        mixed_lan_active,
+                        false,
                         Some(msg),
                     );
                 }
                 Err(e) => {
-                    let msg = format!("自定义入站 LAN 防火墙同步任务失败: {e}");
+                    let msg = format!("入站 LAN 防火墙同步任务失败: {e}");
                     warn!("{}", msg);
                     self.mihomo.set_custom_listeners_firewall_status_for_signature(
                         None,
                         Vec::new(),
                         Vec::new(),
                         &HashSet::new(),
+                        mixed_lan_active,
+                        false,
                         Some(msg),
                     );
                 }
@@ -6458,7 +6490,7 @@ impl AntlaneEngine {
         } else {
             if let Ok(Err(e)) = tokio::task::spawn_blocking(move || fw.remove_lan_rules()).await {
                 warn!(
-                    "Failed removing custom inbound listener LAN firewall rules: {}",
+                    "Failed removing inbound listener LAN firewall rules: {}",
                     e
                 );
             }
@@ -6467,6 +6499,8 @@ impl AntlaneEngine {
                 Vec::new(),
                 Vec::new(),
                 &HashSet::new(),
+                false,
+                false,
                 None,
             );
         }
@@ -28175,6 +28209,90 @@ rules:
 
         socks_srv.await.unwrap();
         ctrl_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mixed_allow_lan_syncs_firewall_rules_and_user_status_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-mixed-lan-fw-engine-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let fake_exe = dir.join("mihomo.exe");
+        std::fs::write(&fake_exe, b"fake").unwrap();
+
+        let lan_cfg = MihomoConfig {
+            mixed_port_enabled: true,
+            mixed_port: 7897,
+            mixed_allow_lan: true,
+            ..MihomoConfig::default()
+        };
+        engine
+            .save_mihomo_config(lan_cfg.clone(), true)
+            .await
+            .unwrap();
+
+        // Simulate running mihomo runtime (save_mihomo_config with enabled=false clears published_pid).
+        engine.mihomo.set_published_mixed_runtime_for_test(
+            4242,
+            Some(fake_exe.clone()),
+            Some(7897),
+            Some("0.0.0.0:7897".to_string()),
+        );
+        engine.sync_custom_listeners_firewall_rules().await;
+
+        let (ensure_calls, _remove_calls) = match engine.custom_listeners_fw.as_ref() {
+            CustomListenersFirewallBackend::Mock {
+                ensure_calls,
+                remove_calls,
+                ..
+            } => (
+                ensure_calls.lock().unwrap().clone(),
+                remove_calls.load(Ordering::Relaxed),
+            ),
+            CustomListenersFirewallBackend::Live => panic!("expected mock backend"),
+        };
+        assert!(
+            ensure_calls
+                .iter()
+                .any(|(_, tcp, udp)| tcp.contains(&7897) && udp.contains(&7897)),
+            "expected default mixed port 7897 in mock LAN firewall ensure calls: {ensure_calls:?}"
+        );
+        let user_status = engine.get_user_status().await;
+        assert!(user_status.mihomo.mixed_allow_lan);
+        assert_eq!(
+            user_status.mihomo.mixed_listen_addr.as_deref(),
+            Some("0.0.0.0:7897")
+        );
+        assert!(user_status.mihomo.mixed_firewall_rule_synced);
+        let minimal_status = engine.get_minimal_status().await;
+        assert!(minimal_status.mixed_allow_lan);
+
+        // Standard user turns OFF mixed port -> removes LAN firewall rule.
+        engine
+            .save_user_mihomo_config(UserMihomoConfigPatch {
+                mixed_port_enabled: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let remove_calls = match engine.custom_listeners_fw.as_ref() {
+            CustomListenersFirewallBackend::Mock { remove_calls, .. } => {
+                remove_calls.load(Ordering::Relaxed)
+            }
+            CustomListenersFirewallBackend::Live => panic!("expected mock backend"),
+        };
+        assert!(remove_calls >= 1);
+        assert!(!engine.mihomo.is_mixed_lan_firewall_synced());
+
+        engine
+            .mihomo
+            .set_published_mixed_runtime_for_test(0, None, None, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

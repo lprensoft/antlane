@@ -223,6 +223,7 @@ export interface MihomoConfig {
   log_level?: MihomoLogLevel;
   mixed_port_enabled: boolean;
   mixed_port: number;
+  mixed_allow_lan?: boolean;
   mixed_default_policy: MixedDefaultPolicy;
   active_profile_id?: string | null;
   active_profile_name?: string | null;
@@ -386,6 +387,9 @@ export interface MihomoStatus {
   internal_dns_ready?: boolean;
   controller_port?: number | null;
   mixed_port?: number | null;
+  mixed_listen_addr?: string | null;
+  mixed_firewall_rule_synced?: boolean;
+  mixed_firewall_error?: string | null;
   last_error?: string | null;
   stale_rule_bindings?: string[];
   direct_blocked_rules?: RuleDirectBlockInfo[];
@@ -852,6 +856,7 @@ export interface MinimalEngineStatus {
   mihomo_mode: MihomoMode;
   mixed_port_enabled: boolean;
   mixed_port?: number | null;
+  mixed_allow_lan?: boolean;
   started_at_ms: number;
   active_preset_id?: string;
   active_preset_name?: string;
