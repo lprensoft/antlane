@@ -933,11 +933,19 @@ export function RulesPage({
     }
   };
 
-  const inboundHasDraftAuth =
-    (inboundUsername.trim().length > 0 && inboundPassword.length > 0) ||
-    (editingInboundHasAuth &&
-      inboundUsername.trim() === PASSWORD_MASK &&
-      inboundPassword === PASSWORD_MASK);
+  const preservingExistingAuth = Boolean(
+    editingInboundId &&
+      customListenerAuthIdSet.has(editingInboundId.toLowerCase()),
+  );
+  const resolvedDraftAuth = resolveInboundAuthPayload(
+    inboundUsername,
+    inboundPassword,
+    preservingExistingAuth,
+    PASSWORD_MASK,
+  );
+  const inboundHasDraftAuth = Boolean(
+    resolvedDraftAuth.username && resolvedDraftAuth.password,
+  );
 
   const handleSaveInboundModal = async () => {
     if (adminUnavailable || inboundSaving) return;
@@ -982,14 +990,8 @@ export function RulesPage({
       }
     }
 
-    const userVal = inboundUsername.trim();
-    const passVal = inboundPassword;
-    const hasUser = userVal.length > 0;
-    const hasPass = passVal.length > 0;
-    const preservingExistingAuth = Boolean(
-      editingInboundId &&
-        customListenerAuthIdSet.has(editingInboundId.toLowerCase()),
-    );
+    const hasUser = Boolean(resolvedDraftAuth.username);
+    const hasPass = Boolean(resolvedDraftAuth.password);
     if (!hasUser && hasPass) {
       setInboundModalError(t("rules.inboundErrAuthPassNoUser"));
       return;
@@ -1003,13 +1005,6 @@ export function RulesPage({
       return;
     }
 
-    const authPayload = resolveInboundAuthPayload(
-      inboundUsername,
-      inboundPassword,
-      preservingExistingAuth,
-      PASSWORD_MASK,
-    );
-
     const nextItem: CustomListenerConfig = {
       id: editingInboundId ?? crypto.randomUUID(),
       name: trimmedName,
@@ -1018,8 +1013,8 @@ export function RulesPage({
       port: parsedPort,
       listen_scope: inboundScope,
       udp: inboundProtocol === "http" ? false : inboundUdp,
-      username: authPayload.username,
-      password: authPayload.password,
+      username: resolvedDraftAuth.username,
+      password: resolvedDraftAuth.password,
       target_override: inboundTarget.trim() ? inboundTarget.trim() : null,
       bypass_lan: inboundBypassLan,
       fail_closed: inboundFailClosed,

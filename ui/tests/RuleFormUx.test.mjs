@@ -595,4 +595,11 @@ describe("resolveInboundAuthPayload", () => {
       { username: "alice", password: null },
     );
   });
+
+  it("matches LAN no-auth draft completeness for kept username vs cleared credentials", () => {
+    const kept = resolveInboundAuthPayload("alice", "", true, PASSWORD_MASK);
+    const cleared = resolveInboundAuthPayload("", "", true, PASSWORD_MASK);
+    assert.equal(Boolean(kept.username && kept.password), true);
+    assert.equal(Boolean(cleared.username && cleared.password), false);
+  });
 });
