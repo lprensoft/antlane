@@ -44,21 +44,23 @@ use antlane_common::{
     new_run_session_id, normalize_and_validate_direct_bypass_config, parse_custom_proxy_mihomo_name,
     AiServiceProbeResult, AppConfig, AppRule, AutomationConfig, AutomationRuntimeSummary,
     BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning,
-    ConfigPreset, ConfigPresetInput, ConnectionEvent, DefaultAppPolicy, DiagnosticsSnapshot,
-    DirectBypassConfig, DnsProxyScope, EngineStatus, ExitIpInfo, GeoAssetInfo,
-    GroupSelectionsState, MatchMode, MihomoConfig, MihomoCoreChannel, MihomoCoreSource,
-    MihomoCoreUpdateCheckResult, MihomoCoreUpdatePhase, MihomoCoreUpdateProgress,
-    MihomoCoreUpdateTarget, MihomoDnsConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
-    MihomoProxyProviderInfo, MihomoRuleItem, MihomoRuleProviderInfo, MinimalEngineStatus,
-    MinimalPresetItem, PresetRegistry, PresetRegistrySnapshot, PresetSaveResult, PresetSummary,
-    PresetSwitchResult, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RoutingTemplate,
-    RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleDirectBlockInfo, RuleSaveResult,
-    RunSessionPolicy, RunningProcessInfo, SubscriptionRoutingSummary, SystemUpdaterProxyConfig,
-    TrafficBucketWindow, TrafficStatsSnapshot, UserEngineStatus, UserMihomoConfigPatch,
-    UserMihomoStatus, UserProxyInfo, WfpFilterRecord, WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID,
-    CUSTOM_PROXY_MIHOMO_PREFIX, DEFAULT_POLICY_RULE_ID, DEFAULT_PRESET_ID, MAX_PRESETS,
-    MAX_PRESET_NAME_CHARS, MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID,
-    TRAFFIC_MIXED_PORT_KEY,
+    ConfigPreset, ConfigPresetInput, ConnectionEvent, CustomListenerConfig, DefaultAppPolicy,
+    DiagnosticsSnapshot, DirectBypassConfig, DnsProxyScope, EngineStatus, ExitIpInfo,
+    GeoAssetInfo, GroupSelectionsState, InboundListenScope, InboundListenerProtocol, MatchMode,
+    MihomoConfig, MihomoCoreChannel, MihomoCoreSource, MihomoCoreUpdateCheckResult,
+    MihomoCoreUpdatePhase, MihomoCoreUpdateProgress, MihomoCoreUpdateTarget, MihomoDnsConfig,
+    MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem,
+    MihomoRuleProviderInfo, MinimalEngineStatus, MinimalPresetItem, PresetRegistry,
+    PresetRegistrySnapshot, PresetSaveResult, PresetSummary, PresetSwitchResult,
+    ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RedactedCustomListenerInfo,
+    RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleDirectBlockInfo,
+    RuleSaveResult, RunSessionPolicy, RunningProcessInfo, SubscriptionRoutingSummary,
+    SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot, UserEngineStatus,
+    UserMihomoConfigPatch, UserMihomoStatus, UserProxyInfo, WfpFilterRecord, WslProxyConfig,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_LISTENER_PREFIX, CUSTOM_PROXY_MIHOMO_PREFIX,
+    DEFAULT_POLICY_RULE_ID, DEFAULT_PRESET_ID, MAX_PRESETS, MAX_PRESET_NAME_CHARS,
+    MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID, TRAFFIC_MIXED_PORT_KEY,
+    parse_custom_listener_mihomo_name, traffic_custom_listener_key,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -447,6 +449,86 @@ enum WfpSyncBackend {
     },
 }
 
+enum CustomListenersFirewallBackend {
+    Live,
+    Mock {
+        ensure_calls: Mutex<Vec<(PathBuf, Vec<u16>, Vec<u16>)>>,
+        remove_calls: AtomicU64,
+        wsl_remove_calls: AtomicU64,
+        next_error: RwLock<Option<String>>,
+    },
+}
+
+impl CustomListenersFirewallBackend {
+    fn mock() -> Self {
+        Self::Mock {
+            ensure_calls: Mutex::new(Vec::new()),
+            remove_calls: AtomicU64::new(0),
+            wsl_remove_calls: AtomicU64::new(0),
+            next_error: RwLock::new(None),
+        }
+    }
+
+    fn ensure_lan_rules(
+        &self,
+        mihomo_exe: &Path,
+        tcp_ports: &[u16],
+        udp_ports: &[u16],
+    ) -> Result<()> {
+        match self {
+            Self::Live => crate::firewall::ensure_custom_listeners_lan_inbound_rules(
+                mihomo_exe,
+                tcp_ports,
+                udp_ports,
+            ),
+            Self::Mock {
+                ensure_calls,
+                next_error,
+                ..
+            } => {
+                if let Some(err) = next_error.write().unwrap().take() {
+                    return Err(anyhow!(err));
+                }
+                ensure_calls.lock().unwrap().push((
+                    mihomo_exe.to_path_buf(),
+                    tcp_ports.to_vec(),
+                    udp_ports.to_vec(),
+                ));
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_lan_rules(&self) -> Result<bool> {
+        match self {
+            Self::Live => crate::firewall::remove_custom_listeners_lan_inbound_rules(),
+            Self::Mock {
+                remove_calls,
+                next_error,
+                ..
+            } => {
+                if let Some(err) = next_error.write().unwrap().take() {
+                    return Err(anyhow!(err));
+                }
+                remove_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
+        }
+    }
+
+    fn remove_wsl_rules(&self) -> Result<bool> {
+        match self {
+            Self::Live => crate::firewall::remove_wsl_mixed_inbound_rules(),
+            Self::Mock {
+                wsl_remove_calls, ..
+            } => {
+                wsl_remove_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(false)
+            }
+        }
+    }
+}
+
 pub struct AntlaneEngine {
     config_path: PathBuf,
     state: Arc<SharedInterceptorState>,
@@ -462,6 +544,7 @@ pub struct AntlaneEngine {
     interceptor: AsyncMutex<Option<WinDivertInterceptor>>,
     wfp: AsyncMutex<Option<WfpManager>>,
     wfp_sync_backend: WfpSyncBackend,
+    custom_listeners_fw: Arc<CustomListenersFirewallBackend>,
     wfp_active: Arc<std::sync::atomic::AtomicBool>,
     persistent_rules: Arc<std::sync::atomic::AtomicUsize>,
     wfp_error: RwLock<Option<String>>,
@@ -836,16 +919,22 @@ impl AntlaneEngine {
 
     pub async fn start(config_path: Option<PathBuf>) -> Result<Arc<Self>> {
         let config_path = config_path.unwrap_or_else(Self::default_config_path);
-        let (mut config, mut config_error, has_dpapi_decrypt_failure) =
+        let (mut config, mut config_error, has_dpapi_decrypt_failure, dpapi_failed_custom_listener_errors) =
             match load_config_state_with_recovery(&config_path) {
-                ConfigLoadState::NotFound => (AppConfig::default(), None, false),
+                ConfigLoadState::NotFound => (AppConfig::default(), None, false, HashMap::new()),
                 ConfigLoadState::Loaded {
                     config,
                     has_dpapi_decrypt_failure,
-                } => (config, None, has_dpapi_decrypt_failure),
+                    dpapi_failed_custom_listener_errors,
+                } => (
+                    config,
+                    None,
+                    has_dpapi_decrypt_failure,
+                    dpapi_failed_custom_listener_errors,
+                ),
                 ConfigLoadState::Failed(err) => {
                     error!("{err}");
-                    (AppConfig::default(), Some(err), false)
+                    (AppConfig::default(), Some(err), false, HashMap::new())
                 }
             };
         let initial_config_load_failed = config_error.is_some();
@@ -922,6 +1011,9 @@ impl AntlaneEngine {
         let events = Arc::new(RingEventSink::new(1000));
         let event_sink: Arc<dyn EventSink> = events.clone();
         let traffic_stats = TrafficStatsCollector::load_or_new(traffic_stats_path(&config_path));
+        traffic_stats.update_custom_listener_names(custom_listener_names_map(
+            &config.custom_listeners,
+        ));
 
         let initial_health = HashMap::new();
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
@@ -1161,6 +1253,8 @@ impl AntlaneEngine {
             initial_wsl_listen_ips,
             initial_wsl_env.resolved_mode,
         );
+        mihomo.set_initial_custom_listeners(config.custom_listeners.clone());
+        mihomo.set_custom_listener_load_errors(dpapi_failed_custom_listener_errors);
         if resuming_emergency_unlock {
             // Startup emergency WFP unlock was already executed above; do not start sidecar locks.
         } else if config_load_failed {
@@ -1257,6 +1351,7 @@ impl AntlaneEngine {
             interceptor: AsyncMutex::new(interceptor_opt),
             wfp: AsyncMutex::new(wfp_opt),
             wfp_sync_backend: WfpSyncBackend::Live,
+            custom_listeners_fw: Arc::new(CustomListenersFirewallBackend::Live),
             wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(wfp_active)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(persistent_count)),
             wfp_error: RwLock::new(initial_wfp_error),
@@ -1302,6 +1397,18 @@ impl AntlaneEngine {
                 warn!("Initial WSL proxy runtime sync failed: {}", e);
             }
         }
+        if !config_load_failed
+            && engine
+                .state
+                .config
+                .read()
+                .unwrap()
+                .custom_listeners
+                .iter()
+                .any(|l| l.enabled && l.listen_scope == InboundListenScope::Lan)
+        {
+            engine.sync_custom_listeners_firewall_rules().await;
+        }
         Ok(engine)
     }
 
@@ -1321,15 +1428,25 @@ impl AntlaneEngine {
         config_path: PathBuf,
         defer_committed_journal_removal: bool,
     ) -> (Arc<Self>, Option<StartupJournalRecoveryKind>) {
-        let (mut config, mut initial_config_error, has_dpapi_decrypt_failure) =
-            match load_config_state_with_recovery(&config_path) {
-                ConfigLoadState::Loaded {
-                    config,
-                    has_dpapi_decrypt_failure,
-                } => (config, None, has_dpapi_decrypt_failure),
-                ConfigLoadState::NotFound => (AppConfig::default(), None, false),
-                ConfigLoadState::Failed(err) => (AppConfig::default(), Some(err), false),
-            };
+        let (
+            mut config,
+            mut initial_config_error,
+            has_dpapi_decrypt_failure,
+            dpapi_failed_custom_listener_errors,
+        ) = match load_config_state_with_recovery(&config_path) {
+            ConfigLoadState::Loaded {
+                config,
+                has_dpapi_decrypt_failure,
+                dpapi_failed_custom_listener_errors,
+            } => (
+                config,
+                None,
+                has_dpapi_decrypt_failure,
+                dpapi_failed_custom_listener_errors,
+            ),
+            ConfigLoadState::NotFound => (AppConfig::default(), None, false, HashMap::new()),
+            ConfigLoadState::Failed(err) => (AppConfig::default(), Some(err), false, HashMap::new()),
+        };
         let mihomo_pid = Arc::new(AtomicU32::new(0));
         let mihomo = MihomoManager::new(&config_path, Arc::clone(&mihomo_pid));
         let startup_presets = startup_reconcile_config_and_presets(
@@ -1352,6 +1469,8 @@ impl AntlaneEngine {
             Vec::new(),
             antlane_common::ipc::WslNetworkMode::NotDetected,
         );
+        mihomo.set_initial_custom_listeners(config.custom_listeners.clone());
+        mihomo.set_custom_listener_load_errors(dpapi_failed_custom_listener_errors);
 
         let process_tree = Arc::new(ProcessTreeTracker::new());
         process_tree.set_block_ipv6_on_proxy(config.block_ipv6_on_proxy);
@@ -1403,11 +1522,15 @@ impl AntlaneEngine {
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
 
+        let traffic_stats = TrafficStatsCollector::new_in_memory();
+        traffic_stats.update_custom_listener_names(custom_listener_names_map(
+            &state.config.read().unwrap().custom_listeners,
+        ));
         let engine = Arc::new(Self {
             config_path,
             state,
             mihomo,
-            traffic_stats: TrafficStatsCollector::new_in_memory(),
+            traffic_stats,
             events,
             windivert_loaded: AtomicBool::new(false),
             windivert_error: RwLock::new(None),
@@ -1417,6 +1540,7 @@ impl AntlaneEngine {
             wfp_sync_backend: WfpSyncBackend::Mock {
                 next_error: RwLock::new(None),
             },
+            custom_listeners_fw: Arc::new(CustomListenersFirewallBackend::mock()),
             wfp_active: Arc::new(AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -1718,7 +1842,9 @@ impl AntlaneEngine {
 
                 if let Some((port, secret)) = controller {
                     let wsl_mixed_port_active = eng5.mihomo.runtime_wsl_mixed_port().is_some();
-                    let mixed_listener_active = mixed_port_enabled || wsl_mixed_port_active;
+                    let custom_listeners_active = eng5.mihomo.has_active_custom_listeners();
+                    let mixed_listener_active =
+                        mixed_port_enabled || wsl_mixed_port_active || custom_listeners_active;
                     if !mixed_listener_active {
                         eng5.traffic_stats.clear_mixed_poll_failure_if_idle();
                     }
@@ -1726,7 +1852,7 @@ impl AntlaneEngine {
                         ticks,
                         eng5.traffic_stats.has_active_flows(),
                         mixed_port_enabled,
-                        wsl_mixed_port_active,
+                        wsl_mixed_port_active || custom_listeners_active,
                         eng5.traffic_stats.has_active_mixed_conns(),
                         || eng5.traffic_stats.has_unconfirmed_active_flows(),
                     ) {
@@ -2812,6 +2938,17 @@ impl AntlaneEngine {
         };
 
         let engine_enabled = cfg.engine_enabled;
+        let custom_listener_auth_ids: Vec<Uuid> = cfg
+            .custom_listeners
+            .iter()
+            .filter(|l| {
+                l.username
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    && l.password.as_deref().is_some_and(|s| !s.is_empty())
+            })
+            .map(|l| l.id)
+            .collect();
         let redacted_cfg = redact_config_passwords(cfg);
         let health = self.state.health.read().unwrap().clone();
         let wfp_filters = self.wfp_filters.read().unwrap().clone();
@@ -2864,6 +3001,7 @@ impl AntlaneEngine {
             total_proxied: Some(total_proxied),
             total_blocked: Some(total_blocked),
             privileged_proxy_ids,
+            custom_listener_auth_ids,
             user_scoped: false,
             detected_default_gateways,
             config: redacted_cfg,
@@ -2953,6 +3091,11 @@ impl AntlaneEngine {
         let wsl_proxy_port = cfg_snapshot.wsl_proxy.port;
         let wsl_proxy_port_enabled = cfg_snapshot.wsl_proxy.port_enabled;
         let wsl_proxy_bypass_lan = cfg_snapshot.wsl_proxy.bypass_lan;
+        let custom_listeners: Vec<RedactedCustomListenerInfo> = cfg_snapshot
+            .custom_listeners
+            .iter()
+            .map(CustomListenerConfig::to_redacted)
+            .collect();
         let raw_proxies = cfg_snapshot.proxies;
 
         let proxies: Vec<UserProxyInfo> = raw_proxies
@@ -3033,6 +3176,7 @@ impl AntlaneEngine {
             wsl_proxy_port_enabled,
             wsl_proxy_bypass_lan,
             wsl_status,
+            custom_listeners,
             mihomo: UserMihomoStatus {
                 enabled: mihomo.enabled,
                 running: mihomo.running,
@@ -3070,6 +3214,7 @@ impl AntlaneEngine {
                 bundled_version: mihomo.bundled_version,
                 core_recovery_pending: mihomo.core_recovery_pending,
                 log_level: mihomo.config.log_level,
+                custom_listeners_runtime: mihomo.custom_listeners_runtime,
             },
             active_preset_id,
             active_preset_name,
@@ -3152,6 +3297,7 @@ impl AntlaneEngine {
                     .metadata
                     .inbound_name
                     .starts_with(antlane_common::WSL_MIXED_LISTENER_PREFIX)
+                || parse_custom_listener_mihomo_name(&conn.metadata.inbound_name).is_some()
             {
                 current_mixed_ids.insert(conn.id.clone());
                 pending_mixed.push(conn);
@@ -3167,7 +3313,18 @@ impl AntlaneEngine {
                 .collect()
         };
 
+        let custom_listener_names = if new_conns
+            .iter()
+            .any(|c| parse_custom_listener_mihomo_name(&c.metadata.inbound_name).is_some())
+        {
+            custom_listener_names_map(&self.state.config.read().unwrap().custom_listeners)
+        } else {
+            HashMap::new()
+        };
+
         for conn in new_conns {
+            let custom_listener_id =
+                parse_custom_listener_mihomo_name(&conn.metadata.inbound_name);
             let is_wsl = conn
                 .metadata
                 .inbound_name
@@ -3194,7 +3351,16 @@ impl AntlaneEngine {
             } else {
                 ("direct", Some("DIRECT".to_string()))
             };
-            let (process_name, rule_name) = if is_wsl {
+            let (process_name, rule_name) = if let Some(listener_id) = custom_listener_id {
+                let key = traffic_custom_listener_key(listener_id);
+                let label = custom_listener_names
+                    .get(&listener_id)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| key.clone());
+                (key, Some(label))
+            } else if is_wsl {
                 ("WSL 2".to_string(), Some("WSL 代理".to_string()))
             } else {
                 (TRAFFIC_MIXED_PORT_KEY.to_string(), rule_name)
@@ -3628,6 +3794,9 @@ impl AntlaneEngine {
                     || target
                         .to_ascii_lowercase()
                         .starts_with(antlane_common::WSL_MIXED_LISTENER_PREFIX)
+                    || target
+                        .to_ascii_lowercase()
+                        .starts_with(CUSTOM_LISTENER_PREFIX)
                 {
                     return Err(anyhow!("WSL 代理不能指定保留目标 '{}'", target));
                 }
@@ -3667,6 +3836,17 @@ impl AntlaneEngine {
                     return Err(anyhow!(
                         "WSL 混合端口 {} 与已配置的本机独立代理服务器端口冲突，请更换端口以防流量死循环",
                         next.port
+                    ));
+                }
+                if let Some(conflict) = cfg
+                    .custom_listeners
+                    .iter()
+                    .find(|l| l.enabled && l.port == next.port)
+                {
+                    return Err(anyhow!(
+                        "WSL 混合端口 {} 与已启用的自定义入站监听器「{}」端口冲突，请更换端口",
+                        next.port,
+                        conflict.name
                     ));
                 }
             }
@@ -4053,6 +4233,18 @@ impl AntlaneEngine {
                 let (all_wsl_custom_protected, wsl_reachable_ids) =
                     self.mihomo.collect_wsl_reachable_custom_proxy_ids(&cfg.wsl_proxy);
                 if existing_match {
+                    if let Some(listener) = cfg.custom_listeners.iter().find(|l| {
+                        l.enabled
+                            && l.target_override
+                                .as_deref()
+                                .and_then(parse_custom_proxy_mihomo_name)
+                                == Some(proxy.id)
+                    }) {
+                        return Err(anyhow!(
+                            "该独立代理正被自定义入站监听器「{}」引用，非管理员模式禁止修改，请以管理员身份重启 Antlane 后修改",
+                            listener.name
+                        ));
+                    }
                     if let Some(reason) =
                         proxy_referenced_by_privileged_policy(&cfg, proxy.id, "修改")
                     {
@@ -4222,6 +4414,18 @@ impl AntlaneEngine {
         ) = {
             let cfg = self.state.config.read().unwrap();
             if !caller_elevated {
+                if let Some(listener) = cfg.custom_listeners.iter().find(|l| {
+                    l.enabled
+                        && l.target_override
+                            .as_deref()
+                            .and_then(parse_custom_proxy_mihomo_name)
+                            == Some(proxy_id)
+                }) {
+                    return Err(anyhow!(
+                        "该独立代理正被自定义入站监听器「{}」引用，非管理员模式禁止删除，请以管理员身份重启 Antlane 后删除",
+                        listener.name
+                    ));
+                }
                 if let Some(reason) = proxy_referenced_by_privileged_policy(&cfg, proxy_id, "删除")
                 {
                     return Err(anyhow!(reason));
@@ -4308,6 +4512,18 @@ impl AntlaneEngine {
             {
                 return Err(anyhow!(
                     "无法删除该代理：「系统应用更新通道」正在引用它，请先在「设置」中更改出站目标"
+                ));
+            }
+            if let Some(listener) = cfg.custom_listeners.iter().find(|l| {
+                l.enabled
+                    && l.target_override
+                        .as_deref()
+                        .and_then(parse_custom_proxy_mihomo_name)
+                        == Some(proxy_id)
+            }) {
+                return Err(anyhow!(
+                    "无法删除该代理：自定义入站监听器「{}」正在引用它，请先更改或删除对应监听器",
+                    listener.name
                 ));
             }
             if cfg
@@ -6025,6 +6241,226 @@ impl AntlaneEngine {
             if let Err(e) = self.refresh_wsl_status().await {
                 warn!("Failed refreshing WSL runtime after mihomo change: {}", e);
             }
+        }
+        let has_lan_or_synced = self
+            .state
+            .config
+            .read()
+            .unwrap()
+            .custom_listeners
+            .iter()
+            .any(|l| l.enabled && l.listen_scope == InboundListenScope::Lan)
+            || self
+                .mihomo
+                .custom_listeners_runtime()
+                .iter()
+                .any(|st| st.firewall_rule_synced);
+        if has_lan_or_synced {
+            self.sync_custom_listeners_firewall_rules().await;
+        }
+    }
+
+    pub async fn save_custom_listeners(
+        &self,
+        listeners: Vec<CustomListenerConfig>,
+    ) -> Result<()> {
+        self.save_custom_listeners_with_reload(listeners, |block_ipv6| {
+            self.mihomo.reload_if_running(block_ipv6)
+        })
+        .await
+    }
+
+    async fn save_custom_listeners_with_reload<F, Fut>(
+        &self,
+        mut listeners: Vec<CustomListenerConfig>,
+        reload_fn: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(bool) -> Fut,
+        Fut: std::future::Future<Output = Result<bool>>,
+    {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
+        let relay_port = self
+            .interceptor
+            .lock()
+            .await
+            .as_ref()
+            .map(|i| i.relay_port())
+            .unwrap_or(DEFAULT_RELAY_PORT);
+
+        let (prev_listeners, wsl_cfg, custom_proxies, block_ipv6) = {
+            let cfg = self.state.config.read().unwrap();
+            resolve_custom_listener_masked_passwords(&mut listeners, &cfg.custom_listeners)?;
+            (
+                cfg.custom_listeners.clone(),
+                cfg.wsl_proxy.clone(),
+                cfg.proxies.clone(),
+                cfg.block_ipv6_on_proxy,
+            )
+        };
+        let mihomo_cfg = self.mihomo.config();
+        let normalized = crate::mihomo::normalize_and_validate_custom_listeners(
+            &listeners,
+            &mihomo_cfg,
+            &wsl_cfg,
+            &custom_proxies,
+        )?;
+        let internal_blocked = self.mihomo.blocked_internal_loopback_ports();
+        for l in &normalized {
+            if !l.enabled {
+                continue;
+            }
+            if l.port == relay_port {
+                return Err(anyhow!(
+                    "自定义入站监听器「{}」端口 {} 不能与透明代理中继端口冲突",
+                    l.name,
+                    l.port
+                ));
+            }
+            if internal_blocked.contains(&l.port) {
+                return Err(anyhow!(
+                    "自定义入站监听器「{}」端口 {} 不能与内置内核内部监听端口冲突",
+                    l.name,
+                    l.port
+                ));
+            }
+        }
+
+        {
+            let mut cfg = self.state.config.write().unwrap();
+            cfg.custom_listeners = normalized.clone();
+            if let Err(e) = save_config(&self.config_path, &cfg) {
+                cfg.custom_listeners = prev_listeners;
+                return Err(e);
+            }
+        }
+
+        self.mihomo
+            .set_custom_listeners_without_pruning(normalized.clone());
+        match reload_fn(block_ipv6).await {
+            Ok(reloaded) => {
+                if reloaded {
+                    self.sync_mihomo_runtime_to_state().await;
+                }
+                self.mihomo.prune_custom_listeners_state();
+                for l in &normalized {
+                    let has_user = l
+                        .username
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let has_pass = l.password.as_deref().is_some_and(|s| !s.is_empty());
+                    if has_user == has_pass {
+                        self.mihomo.clear_custom_listener_load_error(l.id);
+                    }
+                }
+                self.traffic_stats
+                    .update_custom_listener_names(custom_listener_names_map(&normalized));
+                self.sync_custom_listeners_firewall_rules().await;
+                self.state.clear_caches();
+                Ok(())
+            }
+            Err(e) => {
+                {
+                    let mut cfg = self.state.config.write().unwrap();
+                    cfg.custom_listeners = prev_listeners.clone();
+                    let _ = save_config(&self.config_path, &cfg);
+                }
+                self.mihomo
+                    .set_custom_listeners_without_pruning(prev_listeners);
+                Err(e)
+            }
+        }
+    }
+
+    async fn sync_custom_listeners_firewall_rules(&self) {
+        let listeners = self.state.config.read().unwrap().custom_listeners.clone();
+        let mut lan_ids = HashSet::new();
+        let mut tcp_ports = Vec::new();
+        let mut udp_ports = Vec::new();
+        for l in &listeners {
+            if l.enabled && l.listen_scope == InboundListenScope::Lan && l.port > 0 {
+                lan_ids.insert(l.id);
+                tcp_ports.push(l.port);
+                if l.protocol != InboundListenerProtocol::Http && l.udp {
+                    udp_ports.push(l.port);
+                }
+            }
+        }
+        let mihomo_running = self.mihomo.runtime_pid() != 0;
+        let fw = Arc::clone(&self.custom_listeners_fw);
+        if mihomo_running && (!tcp_ports.is_empty() || !udp_ports.is_empty()) {
+            let Some(mihomo_exe) = self.mihomo.verified_wfp_exempt_binary_path() else {
+                let msg =
+                    "未找到已验证的内置内核可执行文件，无法同步自定义入站 LAN 防火墙规则"
+                        .to_string();
+                warn!("{}", msg);
+                self.mihomo.set_custom_listeners_firewall_status_for_signature(
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    &HashSet::new(),
+                    Some(msg),
+                );
+                return;
+            };
+            let exe_sig = mihomo_exe.clone();
+            let tcp_sig = tcp_ports.clone();
+            let udp_sig = udp_ports.clone();
+            match tokio::task::spawn_blocking(move || {
+                fw.ensure_lan_rules(&mihomo_exe, &tcp_ports, &udp_ports)
+            })
+            .await
+            {
+                Ok(Ok(())) => {
+                    self.mihomo.set_custom_listeners_firewall_status_for_signature(
+                        Some(exe_sig),
+                        tcp_sig,
+                        udp_sig,
+                        &lan_ids,
+                        None,
+                    );
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    warn!(
+                        "Failed syncing custom inbound listener LAN firewall rules: {}",
+                        msg
+                    );
+                    self.mihomo.set_custom_listeners_firewall_status_for_signature(
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        &HashSet::new(),
+                        Some(msg),
+                    );
+                }
+                Err(e) => {
+                    let msg = format!("自定义入站 LAN 防火墙同步任务失败: {e}");
+                    warn!("{}", msg);
+                    self.mihomo.set_custom_listeners_firewall_status_for_signature(
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        &HashSet::new(),
+                        Some(msg),
+                    );
+                }
+            }
+        } else {
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || fw.remove_lan_rules()).await {
+                warn!(
+                    "Failed removing custom inbound listener LAN firewall rules: {}",
+                    e
+                );
+            }
+            self.mihomo.set_custom_listeners_firewall_status_for_signature(
+                None,
+                Vec::new(),
+                Vec::new(),
+                &HashSet::new(),
+                None,
+            );
         }
     }
 
@@ -9596,6 +10032,7 @@ impl AntlaneEngine {
                 prepared.app_config.system_updater.clone(),
                 prepared.app_config.default_proxy_id,
                 prepared.app_config.wsl_proxy.clone(),
+                prepared.app_config.custom_listeners.clone(),
                 prepared.app_config.block_ipv6_on_proxy,
                 prev_app_config.block_ipv6_on_proxy,
             )
@@ -9607,6 +10044,10 @@ impl AntlaneEngine {
             }
             Err(e) => {
                 self.sync_mihomo_runtime_to_state().await;
+                self.traffic_stats.update_custom_listener_names(
+                    custom_listener_names_map(&self.state.config.read().unwrap().custom_listeners),
+                );
+                self.sync_custom_listeners_firewall_rules().await;
                 let mihomo_rollback_incomplete = active_journal.mihomo_rollback_incomplete
                     || e.downcast_ref::<MihomoBackupRestoreError>()
                         .is_some_and(|m| m.rollback_incomplete);
@@ -9729,6 +10170,8 @@ impl AntlaneEngine {
                     ) {
                         Ok(snap) => {
                             self.mihomo
+                                .set_custom_listeners(prev_app_config.custom_listeners.clone());
+                            self.mihomo
                                 .rollback_from_pre_import_snapshot_locked(
                                     &mihomo_life_guard,
                                     &self.config_path,
@@ -9750,6 +10193,10 @@ impl AntlaneEngine {
                 None => Err(anyhow!("恢复日志缺少导入前 Mihomo 磁盘快照，无法自动回滚")),
             };
             self.sync_mihomo_runtime_to_state().await;
+            self.traffic_stats.update_custom_listener_names(
+                custom_listener_names_map(&prev_app_config.custom_listeners),
+            );
+            self.sync_custom_listeners_firewall_rules().await;
 
             let mihomo_rollback_incomplete =
                 active_journal.mihomo_rollback_incomplete || mihomo_rollback_res.is_err();
@@ -9880,6 +10327,11 @@ impl AntlaneEngine {
         drop(mihomo_life_guard);
         self.sync_mihomo_runtime_to_state().await;
         let _ = self.refresh_wsl_status().await;
+        self.mihomo.set_custom_listener_load_errors(HashMap::new());
+        self.traffic_stats.update_custom_listener_names(
+            custom_listener_names_map(&self.state.config.read().unwrap().custom_listeners),
+        );
+        self.sync_custom_listeners_firewall_rules().await;
         let _ = self.flush_dns_cache();
 
         if let Err(rm_err) = remove_pending_backup_import_journal(&journal_path) {
@@ -10030,7 +10482,10 @@ impl AntlaneEngine {
             interceptor.stop();
         }
         self.windivert_loaded.store(false, Ordering::Release);
-        let _ = tokio::task::spawn_blocking(crate::firewall::remove_wsl_mixed_inbound_rules).await;
+        let fw = Arc::clone(&self.custom_listeners_fw);
+        let _ = tokio::task::spawn_blocking(move || fw.remove_wsl_rules()).await;
+        let fw = Arc::clone(&self.custom_listeners_fw);
+        let _ = tokio::task::spawn_blocking(move || fw.remove_lan_rules()).await;
         *self.state.wsl.firewall_signature.write().unwrap() = None;
         if let Err(e) = self.traffic_stats.flush_now() {
             warn!("Traffic stats flush on shutdown failed: {}", e);
@@ -10189,6 +10644,18 @@ pub(crate) fn collect_privileged_proxy_ids(cfg: &AppConfig) -> HashSet<Uuid> {
             ) {
                 ids.insert(active_fallback_id);
             }
+        }
+    }
+    for listener in &cfg.custom_listeners {
+        if !listener.enabled {
+            continue;
+        }
+        if let Some(id) = listener
+            .target_override
+            .as_deref()
+            .and_then(parse_custom_proxy_mihomo_name)
+        {
+            ids.insert(id);
         }
     }
     ids
@@ -11731,6 +12198,7 @@ enum ConfigLoadState {
     Loaded {
         config: AppConfig,
         has_dpapi_decrypt_failure: bool,
+        dpapi_failed_custom_listener_errors: HashMap<Uuid, String>,
     },
     Failed(String),
 }
@@ -11751,6 +12219,7 @@ fn load_config_state(path: &Path) -> ConfigLoadState {
         Ok(text) => match serde_json::from_str::<AppConfig>(&text) {
             Ok(mut cfg) => {
                 let mut has_dpapi_decrypt_failure = false;
+                let mut dpapi_failed_custom_listener_errors = HashMap::new();
                 for proxy in &mut cfg.proxies {
                     if let Some(stored) = proxy.password.as_deref() {
                         if stored.starts_with("dpapi:") {
@@ -11762,9 +12231,27 @@ fn load_config_state(path: &Path) -> ConfigLoadState {
                         }
                     }
                 }
+                for listener in &mut cfg.custom_listeners {
+                    if let Some(stored) = listener.password.as_deref() {
+                        if stored.starts_with("dpapi:") {
+                            let decrypted = dpapi_decrypt_local_machine(stored);
+                            if decrypted.is_none() {
+                                has_dpapi_decrypt_failure = true;
+                                listener.enabled = false;
+                                dpapi_failed_custom_listener_errors.insert(
+                                    listener.id,
+                                    "认证密码解密失败，已自动禁用该入口以防无认证暴露，请重新填写密码后启用"
+                                        .to_string(),
+                                );
+                            }
+                            listener.password = decrypted;
+                        }
+                    }
+                }
                 ConfigLoadState::Loaded {
                     config: cfg,
                     has_dpapi_decrypt_failure,
+                    dpapi_failed_custom_listener_errors,
                 }
             }
             Err(e) => ConfigLoadState::Failed(format!("解析配置文件 {} 失败: {}", path.display(), e)),
@@ -11785,7 +12272,56 @@ fn redact_config_passwords(mut cfg: AppConfig) -> AppConfig {
             proxy.password = Some(PASSWORD_MASK.to_string());
         }
     }
+    for listener in &mut cfg.custom_listeners {
+        if listener
+            .password
+            .as_deref()
+            .map(|p| !p.is_empty())
+            .unwrap_or(false)
+        {
+            listener.password = Some(PASSWORD_MASK.to_string());
+        }
+    }
     cfg
+}
+
+fn custom_listener_names_map(listeners: &[CustomListenerConfig]) -> HashMap<Uuid, String> {
+    listeners
+        .iter()
+        .map(|l| (l.id, l.name.clone()))
+        .collect()
+}
+
+fn resolve_custom_listener_masked_passwords(
+    incoming: &mut [CustomListenerConfig],
+    existing: &[CustomListenerConfig],
+) -> Result<()> {
+    for item in incoming.iter_mut() {
+        if item.password.as_deref() == Some(PASSWORD_MASK) {
+            let has_username = item
+                .username
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if !has_username {
+                item.password = None;
+                continue;
+            }
+            let found = existing
+                .iter()
+                .find(|l| l.id == item.id)
+                .and_then(|l| l.password.as_deref())
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "未找到入站监听器「{}」原有的密码凭据，请重新输入密码",
+                        item.name.trim()
+                    )
+                })?;
+            item.password = Some(found.to_string());
+        }
+    }
+    Ok(())
 }
 
 fn proxy_endpoint_identity_matches(a: &ProxyServerConfig, b: &ProxyServerConfig) -> bool {
@@ -12200,6 +12736,13 @@ fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
         if let Some(plain) = proxy.password.as_deref().filter(|p| !p.is_empty()) {
             if !plain.starts_with("dpapi:") {
                 proxy.password = Some(dpapi_encrypt_local_machine(plain)?);
+            }
+        }
+    }
+    for listener in &mut disk_cfg.custom_listeners {
+        if let Some(plain) = listener.password.as_deref().filter(|p| !p.is_empty()) {
+            if !plain.starts_with("dpapi:") {
+                listener.password = Some(dpapi_encrypt_local_machine(plain)?);
             }
         }
     }
@@ -12644,6 +13187,7 @@ mod tests {
             wfp_sync_backend: WfpSyncBackend::Mock {
                 next_error: RwLock::new(None),
             },
+            custom_listeners_fw: Arc::new(CustomListenersFirewallBackend::mock()),
             wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -14160,6 +14704,7 @@ mod tests {
             wfp_sync_backend: WfpSyncBackend::Mock {
                 next_error: RwLock::new(None),
             },
+            custom_listeners_fw: Arc::new(CustomListenersFirewallBackend::mock()),
             wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -14457,6 +15002,7 @@ mod tests {
             wfp_sync_backend: WfpSyncBackend::Mock {
                 next_error: RwLock::new(None),
             },
+            custom_listeners_fw: Arc::new(CustomListenersFirewallBackend::mock()),
             wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -14701,6 +15247,7 @@ mod tests {
             wfp_sync_backend: WfpSyncBackend::Mock {
                 next_error: RwLock::new(None),
             },
+            custom_listeners_fw: Arc::new(CustomListenersFirewallBackend::mock()),
             wfp_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -14833,6 +15380,7 @@ mod tests {
             wfp_sync_backend: WfpSyncBackend::Mock {
                 next_error: RwLock::new(None),
             },
+            custom_listeners_fw: Arc::new(CustomListenersFirewallBackend::mock()),
             wfp_active: Arc::new(AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -14984,6 +15532,7 @@ mod tests {
             wfp_sync_backend: WfpSyncBackend::Mock {
                 next_error: RwLock::new(None),
             },
+            custom_listeners_fw: Arc::new(CustomListenersFirewallBackend::mock()),
             wfp_active: Arc::new(AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -15222,6 +15771,7 @@ mod tests {
             wfp_sync_backend: WfpSyncBackend::Mock {
                 next_error: RwLock::new(None),
             },
+            custom_listeners_fw: Arc::new(CustomListenersFirewallBackend::mock()),
             wfp_active: Arc::new(AtomicBool::new(true)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(2)),
             wfp_error: RwLock::new(Some(r"WFP failed at C:\Secret\bin.exe".into())),
@@ -15567,6 +16117,7 @@ rules:
             wfp_sync_backend: WfpSyncBackend::Mock {
                 next_error: RwLock::new(None),
             },
+            custom_listeners_fw: Arc::new(CustomListenersFirewallBackend::mock()),
             wfp_active: Arc::new(AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -15707,6 +16258,7 @@ rules:
             wfp_sync_backend: WfpSyncBackend::Mock {
                 next_error: RwLock::new(None),
             },
+            custom_listeners_fw: Arc::new(CustomListenersFirewallBackend::mock()),
             wfp_active: Arc::new(AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             wfp_error: RwLock::new(None),
@@ -15944,6 +16496,7 @@ rules:
             wfp_sync_backend: WfpSyncBackend::Mock {
                 next_error: RwLock::new(None),
             },
+            custom_listeners_fw: Arc::new(CustomListenersFirewallBackend::mock()),
             wfp_active: Arc::new(AtomicBool::new(false)),
             persistent_rules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wfp_error: RwLock::new(None),
@@ -17971,6 +18524,708 @@ rules:
         mihomo.mixed_port_enabled = false;
         mihomo.mixed_port = 17898;
         assert!(engine.validate_wsl_mixed_port_collision(&mihomo).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_listeners_dpapi_round_trip_mask_preservation_and_status_redaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-custom-in-dpapi-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+
+        let auth_id = Uuid::new_v4();
+        let open_id = Uuid::new_v4();
+        let auth_listener = CustomListenerConfig {
+            id: auth_id,
+            name: "LAN Auth".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Mixed,
+            port: 18901,
+            listen_scope: InboundListenScope::Lan,
+            udp: true,
+            username: Some("alice".into()),
+            password: Some("s3cr3t-inbound-pw".into()),
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        };
+        let open_listener = CustomListenerConfig {
+            id: open_id,
+            name: "Local Open".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Socks5,
+            port: 18902,
+            listen_scope: InboundListenScope::Loopback,
+            udp: true,
+            username: None,
+            password: None,
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        };
+
+        engine
+            .save_custom_listeners(vec![auth_listener.clone(), open_listener.clone()])
+            .await
+            .unwrap();
+
+        // Disk JSON must store DPAPI ciphertext, never plaintext.
+        let disk_raw = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!disk_raw.contains("s3cr3t-inbound-pw"));
+        let disk_cfg: AppConfig = serde_json::from_str(&disk_raw).unwrap();
+        assert!(disk_cfg.custom_listeners[0]
+            .password
+            .as_deref()
+            .is_some_and(|p| p.starts_with("dpapi:")));
+
+        // load_config_state decrypts cleanly.
+        match load_config_state(&cfg_path) {
+            ConfigLoadState::Loaded {
+                config,
+                has_dpapi_decrypt_failure,
+                ..
+            } => {
+                assert!(!has_dpapi_decrypt_failure);
+                assert_eq!(
+                    config.custom_listeners[0].password.as_deref(),
+                    Some("s3cr3t-inbound-pw")
+                );
+            }
+            other => panic!("expected Loaded state, got {other:?}"),
+        }
+
+        // Admin status masks password and populates custom_listener_auth_ids.
+        let admin_status = engine.get_status().await;
+        assert_eq!(admin_status.custom_listener_auth_ids, vec![auth_id]);
+        assert_eq!(
+            admin_status.config.custom_listeners[0].password.as_deref(),
+            Some(PASSWORD_MASK)
+        );
+        assert_eq!(
+            admin_status.config.custom_listeners[0].username.as_deref(),
+            Some("alice")
+        );
+        assert!(admin_status.config.custom_listeners[1].password.is_none());
+
+        // User status redacts both username and password and reports has_auth cleanly.
+        let user_status = engine.get_user_status().await;
+        let user_json = serde_json::to_string(&user_status).unwrap();
+        assert!(!user_json.contains("s3cr3t-inbound-pw"));
+        assert!(!user_json.contains("\"alice\""));
+        assert_eq!(user_status.custom_listeners.len(), 2);
+        assert!(user_status.custom_listeners[0].has_auth);
+        assert!(!user_status.custom_listeners[1].has_auth);
+
+        // Resaving with PASSWORD_MASK preserves decrypted plaintext password.
+        let mut keep_pw = auth_listener.clone();
+        keep_pw.name = "LAN Auth Renamed".into();
+        keep_pw.password = Some(PASSWORD_MASK.into());
+        engine.save_custom_listeners(vec![keep_pw]).await.unwrap();
+        assert_eq!(
+            engine.state.config.read().unwrap().custom_listeners[0]
+                .password
+                .as_deref(),
+            Some("s3cr3t-inbound-pw")
+        );
+
+        // Resaving with PASSWORD_MASK and empty/None username clears password.
+        let mut clear_user = auth_listener.clone();
+        clear_user.username = Some("   ".into());
+        clear_user.password = Some(PASSWORD_MASK.into());
+        engine.save_custom_listeners(vec![clear_user]).await.unwrap();
+        assert!(engine.state.config.read().unwrap().custom_listeners[0]
+            .username
+            .is_none());
+        assert!(engine.state.config.read().unwrap().custom_listeners[0]
+            .password
+            .is_none());
+
+        // Resaving with PASSWORD_MASK when no stored password exists fails clearly.
+        let mut missing_pw = auth_listener;
+        missing_pw.password = Some(PASSWORD_MASK.into());
+        assert!(engine.save_custom_listeners(vec![missing_pw]).await.is_err());
+
+        // Corrupted dpapi blob marks has_dpapi_decrypt_failure = true, forces enabled = false,
+        // records load_error, and excludes the listener from custom_listener_auth_ids.
+        let bad_cfg_path = dir.join("bad_dpapi.json");
+        let bad_id = Uuid::new_v4();
+        let bad_json = serde_json::json!({
+            "custom_listeners": [{
+                "id": bad_id,
+                "name": "BadDPAPI",
+                "enabled": true,
+                "port": 18909,
+                "username": "bob",
+                "password": "dpapi:not-valid-base64"
+            }]
+        });
+        std::fs::write(&bad_cfg_path, serde_json::to_string(&bad_json).unwrap()).unwrap();
+        match load_config_state(&bad_cfg_path) {
+            ConfigLoadState::Loaded {
+                config,
+                has_dpapi_decrypt_failure,
+                dpapi_failed_custom_listener_errors,
+            } => {
+                assert!(has_dpapi_decrypt_failure);
+                assert!(config.custom_listeners[0].password.is_none());
+                assert!(!config.custom_listeners[0].enabled);
+                assert!(dpapi_failed_custom_listener_errors
+                    .get(&bad_id)
+                    .is_some_and(|e| e.contains("解密失败")));
+            }
+            other => panic!("expected Loaded state with dpapi failure, got {other:?}"),
+        }
+        let bad_engine = AntlaneEngine::new_offline_for_test(bad_cfg_path);
+        let bad_admin_status = bad_engine.get_status().await;
+        assert!(!bad_admin_status.config.custom_listeners[0].enabled);
+        assert!(bad_admin_status.custom_listener_auth_ids.is_empty());
+        assert!(bad_admin_status
+            .mihomo
+            .custom_listeners_runtime
+            .iter()
+            .any(|st| st.id == bad_id
+                && !st.listening
+                && st.last_error.as_deref().is_some_and(|e| e.contains("解密失败"))));
+        let bad_user_status = bad_engine.get_user_status().await;
+        assert!(!bad_user_status.custom_listeners[0].has_auth);
+        assert!(bad_user_status
+            .mihomo
+            .custom_listeners_runtime
+            .iter()
+            .any(|st| st.id == bad_id && st.last_error.is_some()));
+
+        // P2-5: saving disabled listener with username-only is allowed and keeps load error;
+        // saving with valid paired auth clears the load error.
+        let mut keep_disabled_user_only = bad_admin_status.config.custom_listeners[0].clone();
+        keep_disabled_user_only.password = None;
+        bad_engine
+            .save_custom_listeners(vec![keep_disabled_user_only.clone()])
+            .await
+            .unwrap();
+        assert!(bad_engine
+            .get_status()
+            .await
+            .mihomo
+            .custom_listeners_runtime
+            .iter()
+            .any(|st| st.id == bad_id && st.last_error.is_some()));
+        let mut fixed_listener = keep_disabled_user_only;
+        fixed_listener.password = Some("restored-pw".into());
+        fixed_listener.enabled = true;
+        bad_engine
+            .save_custom_listeners(vec![fixed_listener])
+            .await
+            .unwrap();
+        let fixed_status = bad_engine.get_status().await;
+        assert_eq!(fixed_status.custom_listener_auth_ids, vec![bad_id]);
+        assert!(fixed_status
+            .mihomo
+            .custom_listeners_runtime
+            .iter()
+            .all(|st| st.id != bad_id || st.last_error.is_none()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_listeners_port_collisions_and_reload_rollback_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-custom-in-rollback-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+
+        let initial_id = Uuid::new_v4();
+        let initial = CustomListenerConfig {
+            id: initial_id,
+            name: "Initial".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Mixed,
+            port: 18910,
+            listen_scope: InboundListenScope::Loopback,
+            udp: true,
+            username: None,
+            password: None,
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        };
+        engine
+            .save_custom_listeners(vec![initial.clone()])
+            .await
+            .unwrap();
+
+        // save_wsl_proxy_config rejects collision with enabled custom listener port.
+        let mut wsl = antlane_common::WslProxyConfig::default();
+        wsl.enabled = true;
+        wsl.port = 18910;
+        let wsl_err = engine.save_wsl_proxy_config(wsl).await.unwrap_err();
+        assert!(
+            wsl_err.to_string().contains("Initial"),
+            "unexpected wsl collision error: {wsl_err}"
+        );
+
+        // Collision with relay_port is rejected.
+        let mut relay_conflict = initial.clone();
+        relay_conflict.port = DEFAULT_RELAY_PORT;
+        assert!(engine
+            .save_custom_listeners(vec![relay_conflict])
+            .await
+            .is_err());
+
+        // Collision with loopback custom proxy is rejected.
+        let loopback_proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Loopback".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 18915,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        engine.state.config.write().unwrap().proxies = vec![loopback_proxy];
+        let mut proxy_conflict = initial.clone();
+        proxy_conflict.port = 18915;
+        assert!(engine
+            .save_custom_listeners(vec![proxy_conflict])
+            .await
+            .is_err());
+
+        // Collision with enabled WSL proxy port is rejected.
+        engine.state.config.write().unwrap().wsl_proxy.enabled = true;
+        engine.state.config.write().unwrap().wsl_proxy.port = 18916;
+        let mut wsl_port_conflict = initial.clone();
+        wsl_port_conflict.port = 18916;
+        assert!(engine
+            .save_custom_listeners(vec![wsl_port_conflict])
+            .await
+            .is_err());
+
+        // Collision with enabled mihomo mixed_port is rejected.
+        let mixed_port = engine.mihomo.config().mixed_port;
+        if engine.mihomo.config().mixed_port_enabled && mixed_port > 0 {
+            let mut mixed_conflict = initial.clone();
+            mixed_conflict.port = mixed_port;
+            assert!(engine
+                .save_custom_listeners(vec![mixed_conflict])
+                .await
+                .is_err());
+        }
+
+        // Failed live reload rolls back memory, disk, and MihomoManager state.
+        let next = CustomListenerConfig {
+            id: Uuid::new_v4(),
+            name: "ShouldRollback".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Http,
+            port: 18920,
+            listen_scope: InboundListenScope::Loopback,
+            udp: false,
+            username: None,
+            password: None,
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        };
+        let err = engine
+            .save_custom_listeners_with_reload(vec![next], |_| async {
+                Err(anyhow!("port already bound"))
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("port already bound"));
+        assert_eq!(
+            engine.state.config.read().unwrap().custom_listeners,
+            vec![initial.clone()]
+        );
+        assert_eq!(engine.mihomo.custom_listeners(), vec![initial.clone()]);
+        let disk_after: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(disk_after.custom_listeners, vec![initial]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standard_user_custom_listener_outbound_guard_and_admin_delete_block() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-custom-in-guard-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let proxy_id = Uuid::new_v4();
+        let proxy = ProxyServerConfig {
+            id: proxy_id,
+            name: "CustomIn Outbound".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.40".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let listener = CustomListenerConfig {
+            id: Uuid::new_v4(),
+            name: "Office Proxy".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Mixed,
+            port: 18930,
+            listen_scope: InboundListenScope::Loopback,
+            udp: true,
+            username: None,
+            password: None,
+            target_override: Some(custom_proxy_mihomo_name(proxy_id)),
+            bypass_lan: true,
+            fail_closed: false,
+        };
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.proxies = vec![proxy.clone()];
+            cfg.custom_listeners = vec![listener];
+        }
+
+        assert!(engine
+            .collect_effective_privileged_proxy_ids(&engine.state.config.read().unwrap())
+            .contains(&proxy_id));
+        let user_del = engine
+            .delete_proxy_for_caller(proxy_id, false)
+            .await
+            .unwrap_err();
+        assert!(
+            user_del.to_string().contains("Office Proxy"),
+            "unexpected user delete error: {user_del}"
+        );
+        let user_mod = engine
+            .save_proxy_with_tls_policy_for_caller(proxy.clone(), false, false)
+            .await
+            .unwrap_err();
+        assert!(
+            user_mod.to_string().contains("Office Proxy"),
+            "unexpected user modify error: {user_mod}"
+        );
+        let admin_del = engine
+            .delete_proxy_for_caller(proxy_id, true)
+            .await
+            .unwrap_err();
+        assert!(
+            admin_del.to_string().contains("Office Proxy"),
+            "unexpected admin delete error: {admin_del}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ingest_mixed_port_connections_attributes_custom_listeners() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-custom-in-events-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let known_id = Uuid::new_v4();
+        let unknown_id = Uuid::new_v4();
+        engine.state.config.write().unwrap().custom_listeners = vec![CustomListenerConfig {
+            id: known_id,
+            name: "Dev Container".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Mixed,
+            port: 18940,
+            listen_scope: InboundListenScope::Loopback,
+            udp: true,
+            username: None,
+            password: None,
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        }];
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                crate::mihomo::MihomoConnectionItem {
+                    id: "cin-known".into(),
+                    upload: 100,
+                    download: 200,
+                    chains: vec!["HK-01".into()],
+                    metadata: crate::mihomo::MihomoConnectionMetadata {
+                        network: "tcp".into(),
+                        inbound_name: antlane_common::custom_listener_mihomo_name(known_id),
+                        host: "dev.example.com".into(),
+                        destination_ip: "198.51.100.70".into(),
+                        destination_port: Some(443),
+                        ..Default::default()
+                    },
+                },
+                crate::mihomo::MihomoConnectionItem {
+                    id: "cin-unknown".into(),
+                    upload: 10,
+                    download: 20,
+                    chains: vec!["DIRECT".into()],
+                    metadata: crate::mihomo::MihomoConnectionMetadata {
+                        network: "tcp".into(),
+                        inbound_name: antlane_common::custom_listener_mihomo_name(unknown_id),
+                        host: "fallback.example.com".into(),
+                        destination_ip: "198.51.100.71".into(),
+                        destination_port: Some(80),
+                        ..Default::default()
+                    },
+                },
+            ],
+        };
+        engine.ingest_mixed_port_connections(&snap, None, &[]);
+        engine.ingest_mixed_port_connections(&snap, None, &[]);
+
+        let known_key = traffic_custom_listener_key(known_id);
+        let unknown_key = traffic_custom_listener_key(unknown_id);
+        let user_events = engine.get_recent_events_for_caller(0, 100, false);
+        assert_eq!(user_events.len(), 2);
+        assert_eq!(user_events[0].process_name, known_key);
+        assert_eq!(user_events[0].rule_name.as_deref(), Some("Dev Container"));
+        assert_eq!(user_events[1].process_name, unknown_key);
+        assert_eq!(
+            user_events[1].rule_name.as_deref(),
+            Some(unknown_key.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_listeners_backup_restore_failure_preserves_previous_mihomo_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-custom-in-backup-rb-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let prev_listener = CustomListenerConfig {
+            id: Uuid::new_v4(),
+            name: "Prev Listener".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Mixed,
+            port: 18960,
+            listen_scope: InboundListenScope::Loopback,
+            udp: true,
+            username: None,
+            password: None,
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        };
+        let mut prev_cfg = AppConfig::default();
+        prev_cfg.custom_listeners = vec![prev_listener.clone()];
+        save_config(&cfg_path, &prev_cfg).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+
+        // Block profiles.json write so restore_from_backup_with_quic_locked fails and rolls back.
+        std::fs::create_dir_all(
+            crate::mihomo_profiles::registry_path(&crate::mihomo::mihomo_home_dir(&cfg_path))
+                .join("lock-entry"),
+        )
+        .unwrap();
+
+        let incoming_listener = CustomListenerConfig {
+            id: Uuid::new_v4(),
+            name: "Incoming Should Rollback".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Socks5,
+            port: 18961,
+            listen_scope: InboundListenScope::Loopback,
+            udp: true,
+            username: None,
+            password: None,
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        };
+        let mut incoming_cfg = AppConfig::default();
+        incoming_cfg.custom_listeners = vec![incoming_listener];
+        let pass = "TestBackupPass!123";
+        let raw_envelope = crate::backup::build_backup_json(
+            &incoming_cfg,
+            &MihomoConfig::default(),
+            Some((
+                crate::mihomo_profiles::MihomoProfileRegistry::default(),
+                HashMap::new(),
+            )),
+            None,
+            None,
+            true,
+            Some(pass),
+        )
+        .unwrap();
+
+        let err = engine
+            .import_backup(raw_envelope, Some(pass.to_string()))
+            .await;
+        assert!(err.is_err(), "blocked profiles.json must fail import_backup");
+        assert_eq!(engine.mihomo.custom_listeners(), vec![prev_listener.clone()]);
+        assert_eq!(
+            engine.state.config.read().unwrap().custom_listeners,
+            vec![prev_listener.clone()]
+        );
+        let disk_after: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(disk_after.custom_listeners, vec![prev_listener]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_listeners_offline_firewall_mock_records_calls_without_netsh() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-custom-in-fw-mock-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let lan_listener = CustomListenerConfig {
+            id: Uuid::new_v4(),
+            name: "LAN Mock".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Mixed,
+            port: 18970,
+            listen_scope: InboundListenScope::Lan,
+            udp: true,
+            username: Some("u".into()),
+            password: Some("p".into()),
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        };
+        engine
+            .save_custom_listeners(vec![lan_listener])
+            .await
+            .unwrap();
+        engine.shutdown().await;
+
+        let (ensure_count, remove_count, wsl_remove_count) =
+            match engine.custom_listeners_fw.as_ref() {
+                CustomListenersFirewallBackend::Mock {
+                    ensure_calls,
+                    remove_calls,
+                    wsl_remove_calls,
+                    ..
+                } => (
+                    ensure_calls.lock().unwrap().len(),
+                    remove_calls.load(Ordering::Relaxed),
+                    wsl_remove_calls.load(Ordering::Relaxed),
+                ),
+                CustomListenersFirewallBackend::Live => {
+                    panic!("offline test engine must use Mock firewall backend")
+                }
+            };
+        assert_eq!(ensure_count, 0, "mihomo is not running offline");
+        assert_eq!(
+            wsl_remove_count, 1,
+            "shutdown must invoke mock remove_wsl_rules instead of real netsh"
+        );
+        assert!(
+            remove_count >= 2,
+            "save_custom_listeners + shutdown must invoke mock remove_lan_rules, got {remove_count}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_listeners_failed_save_reload_defers_state_pruning_until_success() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-custom-in-defer-prune-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let errored_id = Uuid::new_v4();
+        let errored_listener = CustomListenerConfig {
+            id: errored_id,
+            name: "Errored Listener".into(),
+            enabled: false,
+            protocol: InboundListenerProtocol::Mixed,
+            port: 18980,
+            listen_scope: InboundListenScope::Loopback,
+            udp: true,
+            username: Some("alice".into()),
+            password: None,
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.custom_listeners = vec![errored_listener.clone()];
+        save_config(&cfg_path, &cfg).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let mut errs = HashMap::new();
+        errs.insert(errored_id, "DPAPI decrypt failed".to_string());
+        engine.mihomo.set_custom_listener_load_errors(errs);
+        assert!(engine
+            .mihomo
+            .custom_listeners_runtime()
+            .iter()
+            .any(|st| st.id == errored_id
+                && st.last_error.as_deref() == Some("DPAPI decrypt failed")));
+
+        // 1. Deleting the listener while reload fails must preserve load_errors and config.
+        let err = engine
+            .save_custom_listeners_with_reload(Vec::new(), |_| async {
+                Err(anyhow!("simulated reload failure"))
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated reload failure"));
+        assert_eq!(engine.mihomo.custom_listeners(), vec![errored_listener]);
+        assert!(
+            engine
+                .mihomo
+                .custom_listeners_runtime()
+                .iter()
+                .any(|st| st.id == errored_id
+                    && st.last_error.as_deref() == Some("DPAPI decrypt failed")),
+            "failed reload must not prune custom_listener_load_errors"
+        );
+
+        // 2. Deleting the listener when reload succeeds must prune load_errors cleanly.
+        engine
+            .save_custom_listeners_with_reload(Vec::new(), |_| async { Ok(true) })
+            .await
+            .unwrap();
+        assert!(engine.mihomo.custom_listeners().is_empty());
+        assert!(
+            engine
+                .mihomo
+                .custom_listeners_runtime()
+                .iter()
+                .all(|st| st.id != errored_id),
+            "successful reload must prune deleted listener load error"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

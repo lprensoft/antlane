@@ -10,6 +10,13 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 pub const RELAY_FIREWALL_RULE_NAME: &str = "Antlane Service Transparent Relay";
 pub const WSL_MIXED_TCP_FIREWALL_RULE_NAME: &str = "Antlane WSL Mixed Proxy (TCP)";
 pub const WSL_MIXED_UDP_FIREWALL_RULE_NAME: &str = "Antlane WSL Mixed Proxy (UDP)";
+pub const CUSTOM_LISTENERS_LAN_TCP_FIREWALL_RULE_NAME: &str =
+    "Antlane Custom Inbound Listeners (TCP)";
+pub const CUSTOM_LISTENERS_LAN_UDP_FIREWALL_RULE_NAME: &str =
+    "Antlane Custom Inbound Listeners (UDP)";
+
+const CUSTOM_LISTENERS_LAN_REMOTE_IP: &str =
+    "localsubnet,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10";
 
 const RELAY_FIREWALL_RULE_DESCRIPTION: &str =
     "Allows reflected local transparent proxy traffic for AntlaneService";
@@ -241,6 +248,148 @@ where
     Ok(removed_any)
 }
 
+fn normalize_custom_listener_ports(ports: &[u16]) -> Vec<u16> {
+    let mut normalized: Vec<u16> = ports.iter().copied().filter(|&p| p > 0).collect();
+    normalized.sort_unstable();
+    normalized.dedup();
+    normalized
+}
+
+fn build_delete_custom_listeners_rule_args(rule_name: &str) -> Vec<String> {
+    vec![
+        "advfirewall".into(),
+        "firewall".into(),
+        "delete".into(),
+        "rule".into(),
+        format!("name={rule_name}"),
+    ]
+}
+
+fn build_add_custom_listeners_rule_args(
+    mihomo_exe: &Path,
+    ports: &[u16],
+    protocol: &str,
+) -> Result<Vec<String>> {
+    let clean_exe = validate_firewall_program_path(mihomo_exe)?;
+    let normalized = normalize_custom_listener_ports(ports);
+    if normalized.is_empty() {
+        bail!("Custom inbound listener firewall rule requires at least one non-zero port");
+    }
+    let protocol = protocol.trim().to_ascii_uppercase();
+    if protocol != "TCP" && protocol != "UDP" {
+        bail!("Custom inbound listener firewall protocol must be TCP or UDP");
+    }
+    let rule_name = if protocol == "TCP" {
+        CUSTOM_LISTENERS_LAN_TCP_FIREWALL_RULE_NAME
+    } else {
+        CUSTOM_LISTENERS_LAN_UDP_FIREWALL_RULE_NAME
+    };
+    let port_csv = normalized
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(vec![
+        "advfirewall".into(),
+        "firewall".into(),
+        "add".into(),
+        "rule".into(),
+        format!("name={rule_name}"),
+        "dir=in".into(),
+        "action=allow".into(),
+        format!("program={clean_exe}"),
+        format!("protocol={protocol}"),
+        format!("localport={port_csv}"),
+        "profile=any".into(),
+        "enable=yes".into(),
+        format!("remoteip={CUSTOM_LISTENERS_LAN_REMOTE_IP}"),
+        "description=Allows LAN clients to reach Antlane custom inbound listeners".into(),
+    ])
+}
+
+fn ensure_custom_listeners_lan_inbound_rules_with<F>(
+    mihomo_exe: &Path,
+    tcp_ports: &[u16],
+    udp_ports: &[u16],
+    mut runner: F,
+) -> Result<()>
+where
+    F: FnMut(&[String]) -> Result<NetshOutcome>,
+{
+    // Validate executable path and build add arguments before deleting any existing rules.
+    let _ = validate_firewall_program_path(mihomo_exe)?;
+    let tcp_norm = normalize_custom_listener_ports(tcp_ports);
+    let udp_norm = normalize_custom_listener_ports(udp_ports);
+    let tcp_args = if tcp_norm.is_empty() {
+        None
+    } else {
+        Some(build_add_custom_listeners_rule_args(
+            mihomo_exe, &tcp_norm, "TCP",
+        )?)
+    };
+    let udp_args = if udp_norm.is_empty() {
+        None
+    } else {
+        Some(build_add_custom_listeners_rule_args(
+            mihomo_exe, &udp_norm, "UDP",
+        )?)
+    };
+
+    for rule_name in [
+        CUSTOM_LISTENERS_LAN_TCP_FIREWALL_RULE_NAME,
+        CUSTOM_LISTENERS_LAN_UDP_FIREWALL_RULE_NAME,
+    ] {
+        let outcome = runner(&build_delete_custom_listeners_rule_args(rule_name))?;
+        if !outcome.success {
+            debug!(
+                "Pre-cleanup delete of custom listener firewall rule '{}' returned {:?}: {}",
+                rule_name, outcome.exit_code, outcome.detail
+            );
+        }
+    }
+
+    for args in [tcp_args, udp_args].into_iter().flatten() {
+        let outcome = runner(&args)?;
+        if !outcome.success {
+            let code = outcome
+                .exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".into());
+            let detail = if outcome.detail.is_empty() {
+                "no output".to_string()
+            } else {
+                outcome.detail
+            };
+            return Err(anyhow!(
+                "netsh advfirewall add custom inbound listener rule failed (exit={code}): {detail}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn remove_custom_listeners_lan_inbound_rules_with<F>(mut runner: F) -> Result<bool>
+where
+    F: FnMut(&[String]) -> Result<NetshOutcome>,
+{
+    let mut removed_any = false;
+    for rule_name in [
+        CUSTOM_LISTENERS_LAN_TCP_FIREWALL_RULE_NAME,
+        CUSTOM_LISTENERS_LAN_UDP_FIREWALL_RULE_NAME,
+    ] {
+        let outcome = runner(&build_delete_custom_listeners_rule_args(rule_name))?;
+        if outcome.success {
+            removed_any = true;
+        } else {
+            debug!(
+                "netsh advfirewall delete custom listener rule '{}' returned {:?}: {}",
+                rule_name, outcome.exit_code, outcome.detail
+            );
+        }
+    }
+    Ok(removed_any)
+}
+
 fn build_add_relay_rule_args(exe_path: &Path, relay_port: u16) -> Result<Vec<String>> {
     if relay_port == 0 {
         bail!("Firewall relay port must be non-zero");
@@ -462,6 +611,21 @@ pub fn ensure_wsl_mixed_inbound_rules(
 /// Removes managed WSL mixed listener firewall rules.
 pub fn remove_wsl_mixed_inbound_rules() -> Result<bool> {
     remove_wsl_mixed_inbound_rules_with(run_netsh)
+}
+
+/// Ensures inbound LAN TCP/UDP firewall rules for managed custom inbound listeners.
+/// Always deletes existing rules first for idempotent cleanup; omits rules whose port list is empty.
+pub fn ensure_custom_listeners_lan_inbound_rules(
+    mihomo_exe: &Path,
+    tcp_ports: &[u16],
+    udp_ports: &[u16],
+) -> Result<()> {
+    ensure_custom_listeners_lan_inbound_rules_with(mihomo_exe, tcp_ports, udp_ports, run_netsh)
+}
+
+/// Removes managed custom inbound listener LAN firewall rules.
+pub fn remove_custom_listeners_lan_inbound_rules() -> Result<bool> {
+    remove_custom_listeners_lan_inbound_rules_with(run_netsh)
 }
 
 #[cfg(test)]
@@ -764,6 +928,187 @@ mod tests {
         .unwrap();
         assert!(ok);
         assert_eq!(removed.len(), 2);
+    }
+
+    #[test]
+    fn build_add_custom_listeners_rule_args_dedups_sorts_and_validates() {
+        let tcp = build_add_custom_listeners_rule_args(
+            Path::new(r"\\?\C:\Program Files\Antlane\mihomo.exe"),
+            &[10809, 0, 10808, 10809, 7899],
+            "TCP",
+        )
+        .expect("valid TCP custom listener args");
+        assert_eq!(
+            tcp,
+            vec![
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                "name=Antlane Custom Inbound Listeners (TCP)",
+                "dir=in",
+                "action=allow",
+                r"program=C:\Program Files\Antlane\mihomo.exe",
+                "protocol=TCP",
+                "localport=7899,10808,10809",
+                "profile=any",
+                "enable=yes",
+                "remoteip=localsubnet,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10",
+                "description=Allows LAN clients to reach Antlane custom inbound listeners",
+            ]
+        );
+
+        let udp = build_add_custom_listeners_rule_args(
+            Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+            &[10808, 10808],
+            "udp",
+        )
+        .expect("valid UDP custom listener args");
+        assert!(udp.contains(&"name=Antlane Custom Inbound Listeners (UDP)".to_string()));
+        assert!(udp.contains(&"protocol=UDP".to_string()));
+        assert!(udp.contains(&"localport=10808".to_string()));
+
+        assert!(build_add_custom_listeners_rule_args(
+            Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+            &[],
+            "TCP",
+        )
+        .is_err());
+        assert!(build_add_custom_listeners_rule_args(
+            Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+            &[0],
+            "TCP",
+        )
+        .is_err());
+        assert!(build_add_custom_listeners_rule_args(
+            Path::new(r"relative\mihomo.exe"),
+            &[10808],
+            "TCP",
+        )
+        .is_err());
+        assert!(build_add_custom_listeners_rule_args(
+            Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+            &[10808],
+            "ICMP",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ensure_and_remove_custom_listeners_rules_handle_cleanup_and_errors() {
+        // Both TCP & UDP populated: deletes both then adds both.
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        ensure_custom_listeners_lan_inbound_rules_with(
+            Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+            &[9002, 9001, 0, 9001],
+            &[9002],
+            |args| {
+                calls.push(args.to_vec());
+                Ok(NetshOutcome {
+                    success: !args.iter().any(|a| a == "delete"),
+                    exit_code: Some(0),
+                    detail: String::new(),
+                })
+            },
+        )
+        .expect("ensure with TCP and UDP should succeed");
+        assert_eq!(calls.len(), 4);
+        assert!(calls[0]
+            .iter()
+            .any(|a| a == "name=Antlane Custom Inbound Listeners (TCP)"));
+        assert!(calls[1]
+            .iter()
+            .any(|a| a == "name=Antlane Custom Inbound Listeners (UDP)"));
+        assert!(calls[2].iter().any(|a| a == "protocol=TCP"));
+        assert!(calls[2].iter().any(|a| a == "localport=9001,9002"));
+        assert!(calls[3].iter().any(|a| a == "protocol=UDP"));
+        assert!(calls[3].iter().any(|a| a == "localport=9002"));
+
+        // Empty port lists still clean up both existing rules without adding any.
+        let mut cleanup_calls: Vec<Vec<String>> = Vec::new();
+        ensure_custom_listeners_lan_inbound_rules_with(
+            Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+            &[],
+            &[0],
+            |args| {
+                cleanup_calls.push(args.to_vec());
+                Ok(NetshOutcome {
+                    success: false,
+                    exit_code: Some(1),
+                    detail: "No rules match".into(),
+                })
+            },
+        )
+        .expect("empty ports should clean up existing rules only");
+        assert_eq!(cleanup_calls.len(), 2);
+        assert!(cleanup_calls.iter().all(|c| c.get(2).map(String::as_str) == Some("delete")));
+
+        // Invalid executable fails before any netsh delete runs.
+        let mut invalid_called = false;
+        assert!(ensure_custom_listeners_lan_inbound_rules_with(
+            Path::new(r"relative\mihomo.exe"),
+            &[9001],
+            &[],
+            |_| {
+                invalid_called = true;
+                Ok(NetshOutcome {
+                    success: true,
+                    exit_code: Some(0),
+                    detail: String::new(),
+                })
+            },
+        )
+        .is_err());
+        assert!(!invalid_called);
+
+        // Add failure propagates exit code and detail.
+        let err = ensure_custom_listeners_lan_inbound_rules_with(
+            Path::new(r"C:\Program Files\Antlane\mihomo.exe"),
+            &[9001],
+            &[],
+            |args| {
+                if args.get(2).map(String::as_str) == Some("delete") {
+                    Ok(NetshOutcome {
+                        success: true,
+                        exit_code: Some(0),
+                        detail: String::new(),
+                    })
+                } else {
+                    Ok(NetshOutcome {
+                        success: false,
+                        exit_code: Some(5),
+                        detail: "Access is denied.".into(),
+                    })
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exit=5"));
+        assert!(err.to_string().contains("Access is denied."));
+
+        // Remove maps any deleted rule to true and all missing to false.
+        let mut removed = Vec::new();
+        assert!(remove_custom_listeners_lan_inbound_rules_with(|args| {
+            removed.push(args.to_vec());
+            Ok(NetshOutcome {
+                success: args
+                    .iter()
+                    .any(|a| a == "name=Antlane Custom Inbound Listeners (UDP)"),
+                exit_code: Some(0),
+                detail: String::new(),
+            })
+        })
+        .unwrap());
+        assert_eq!(removed.len(), 2);
+
+        assert!(!remove_custom_listeners_lan_inbound_rules_with(|_| {
+            Ok(NetshOutcome {
+                success: false,
+                exit_code: Some(1),
+                detail: "No rules match".into(),
+            })
+        })
+        .unwrap());
     }
 
     #[test]

@@ -12,6 +12,7 @@ import {
   createTargetPickTracker,
   deriveTargetDisplayName,
   detectCliTargetHint,
+  resolveInboundAuthPayload,
   shouldAutofillRuleName,
   type TargetPickTracker,
 } from "../ruleFormHelpers";
@@ -27,12 +28,19 @@ import {
 } from "../presetConflict";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
+  MAX_CUSTOM_LISTENERS,
+  PASSWORD_MASK,
   customProxyMihomoName,
   parseCustomProxyMihomoName,
   type AppRule,
+  type CustomListenerConfig,
+  type CustomListenerRuntimeStatus,
   type EngineStatus,
+  type InboundListenScope,
+  type InboundListenerProtocol,
   type InstalledAppInfo,
   type MatchMode,
+  type MihomoConfig,
   type MihomoProxiesSnapshot,
   type PresetConcurrencyToken,
   type ProxyServerConfig,
@@ -44,13 +52,16 @@ import {
 import {
   AlertIcon,
   CheckCircleIcon,
+  CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  CopyIcon,
   CpuIcon,
   DownloadIcon,
   EditIcon,
   FileIcon,
   FolderIcon,
+  GlobeIcon,
   InfoIcon,
   LockIcon,
   PlusIcon,
@@ -174,8 +185,12 @@ function formatPickerAliases(aliases: string[] | undefined, query: string): stri
   return extra > 0 ? `${head} (+${extra})` : head;
 }
 
+export type RulesSubTab = "apps" | "inbounds";
+
 interface RulesPageProps {
   status: EngineStatus | null;
+  rulesSubTab?: RulesSubTab;
+  onSubTabChange?: (tab: RulesSubTab) => void;
   serviceOffline: boolean;
   adminUnavailable: boolean;
   isElevated: boolean | null;
@@ -186,6 +201,8 @@ interface RulesPageProps {
   onConsumeOpenNewRule: () => void;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshStatus: (force?: boolean) => Promise<void>;
+  onSaveMihomoPatch?: (patch: Partial<MihomoConfig>) => Promise<boolean>;
+  mihomoPending?: boolean;
   ruleCoordinator: RuleMutationCoordinator;
   pendingRuleOps: Record<string, boolean>;
   onScrollTop: () => void;
@@ -220,6 +237,8 @@ function resolveBlockProtectionState(
 
 export function RulesPage({
   status,
+  rulesSubTab = "apps",
+  onSubTabChange = () => {},
   serviceOffline,
   adminUnavailable,
   isElevated,
@@ -230,6 +249,8 @@ export function RulesPage({
   onConsumeOpenNewRule,
   t,
   onRefreshStatus,
+  onSaveMihomoPatch = async () => false,
+  mihomoPending = false,
   ruleCoordinator,
   pendingRuleOps,
   onScrollTop,
@@ -244,7 +265,6 @@ export function RulesPage({
   const directBypassGroupRef = useRef<HTMLDivElement | null>(null);
   const wslGroupRef = useRef<HTMLDivElement | null>(null);
   const lanTargetsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const directBypassHighlightTimerRef = useRef<number | null>(null);
   const wslSavedNoticeTimerRef = useRef<number | null>(null);
   const ignoreStaleDirectBypassKeyRef = useRef<string | null>(null);
   const targetMenuAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -276,9 +296,8 @@ export function RulesPage({
   const [wslDraft, setWslDraft] = useState<WslProxyConfig | null>(null);
   const [wslPortInput, setWslPortInput] = useState("7898");
 
-  // Shared Direct Bypass Policy state
-  const [directBypassExpanded, setDirectBypassExpanded] = useState(false);
-  const [directBypassHighlight, setDirectBypassHighlight] = useState(false);
+  // Shared Direct Bypass Policy state (Modal)
+  const [directBypassModalOpen, setDirectBypassModalOpen] = useState(false);
   const [lanTargetsText, setLanTargetsText] = useState("");
   const [excludeDefaultGateway, setExcludeDefaultGateway] = useState(true);
   const [allowDuringKillSwitch, setAllowDuringKillSwitch] = useState(false);
@@ -286,6 +305,42 @@ export function RulesPage({
   const [directBypassSaving, setDirectBypassSaving] = useState(false);
   const [directBypassSavedNotice, setDirectBypassSavedNotice] = useState<string | null>(null);
   const [directBypassError, setDirectBypassError] = useState<string | null>(null);
+
+  // Main Mixed Port modal & copy state
+  const [mixedModalOpen, setMixedModalOpen] = useState(false);
+  const [mixedPortInput, setMixedPortInput] = useState("7897");
+  const [mixedModalError, setMixedModalError] = useState<string | null>(null);
+  const [mixedUrlCopied, setMixedUrlCopied] = useState(false);
+  const [mixedEnvCopied, setMixedEnvCopied] = useState(false);
+  const [mixedSavedNotice, setMixedSavedNotice] = useState<string | null>(null);
+  const mixedSavedNoticeTimerRef = useRef<number | null>(null);
+
+  // Custom Inbound Listeners state
+  const [inboundModalOpen, setInboundModalOpen] = useState(false);
+  const [editingInboundId, setEditingInboundId] = useState<string | null>(null);
+  const [editingInboundHasAuth, setEditingInboundHasAuth] = useState(false);
+  const [inboundName, setInboundName] = useState("");
+  const [inboundProtocol, setInboundProtocol] = useState<InboundListenerProtocol>("mixed");
+  const [inboundPortInput, setInboundPortInput] = useState("7899");
+  const [inboundScope, setInboundScope] = useState<InboundListenScope>("loopback");
+  const [inboundUdp, setInboundUdp] = useState(true);
+  const [inboundUsername, setInboundUsername] = useState("");
+  const [inboundPassword, setInboundPassword] = useState("");
+  const [inboundTarget, setInboundTarget] = useState("");
+  const [inboundBypassLan, setInboundBypassLan] = useState(true);
+  const [inboundFailClosed, setInboundFailClosed] = useState(false);
+  const [inboundEnabledDraft, setInboundEnabledDraft] = useState(true);
+  const [inboundModalError, setInboundModalError] = useState<string | null>(null);
+  const [inboundSaving, setInboundSaving] = useState(false);
+  const [inboundRowPendingId, setInboundRowPendingId] = useState<string | null>(null);
+  const [inboundListError, setInboundListError] = useState<string | null>(null);
+  const [inboundSavedNotice, setInboundSavedNotice] = useState<string | null>(null);
+  const [inboundCopiedId, setInboundCopiedId] = useState<string | null>(null);
+  const [inboundCopyLanNote, setInboundCopyLanNote] = useState<string | null>(null);
+  const [deleteInboundTarget, setDeleteInboundTarget] = useState<CustomListenerConfig | null>(null);
+  const [inboundDeleting, setInboundDeleting] = useState(false);
+  const inboundSavedNoticeTimerRef = useRef<number | null>(null);
+  const inboundCopyLanNoteTimerRef = useRef<number | null>(null);
 
   // App / Process picker modal state
   const [showProcessPicker, setShowProcessPicker] = useState(false);
@@ -607,7 +662,422 @@ export function RulesPage({
   };
 
   const handleJumpToWsl = () => {
-    wslGroupRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    onSubTabChange("inbounds");
+    window.setTimeout(() => {
+      wslGroupRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 60);
+  };
+
+  // --- Main Mixed Port helpers ---
+  const mainMixedEnabled = Boolean(status?.mihomo?.config.mixed_port_enabled);
+  const mainMixedPort = status?.mihomo?.config.mixed_port ?? 7897;
+  const mainMixedRuntimePort = status?.mihomo?.mixed_port ?? mainMixedPort;
+  const mainMixedCoreRunning = Boolean(
+    !serviceOffline && status?.mihomo && status.mihomo.running,
+  );
+  const mainMixedUrl = `http://127.0.0.1:${mainMixedRuntimePort}`;
+  const mainMixedEnvSnippet = `export http_proxy=http://127.0.0.1:${mainMixedRuntimePort} https_proxy=http://127.0.0.1:${mainMixedRuntimePort} all_proxy=socks5h://127.0.0.1:${mainMixedRuntimePort}`;
+
+  const mainMixedStateLabel = !mainMixedEnabled
+    ? t("rules.mixedStateDisabled")
+    : mainMixedCoreRunning
+      ? t("rules.mixedStateEnabled")
+      : t("rules.mixedStateCoreStopped");
+  const mainMixedStateTone = !mainMixedEnabled
+    ? "neutral"
+    : mainMixedCoreRunning
+      ? "accent"
+      : "warn";
+
+  const handleCopyMixedUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(mainMixedUrl);
+      setMixedUrlCopied(true);
+      window.setTimeout(() => setMixedUrlCopied(false), 1600);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  const handleCopyMixedEnv = async () => {
+    try {
+      await navigator.clipboard.writeText(mainMixedEnvSnippet);
+      setMixedEnvCopied(true);
+      window.setTimeout(() => setMixedEnvCopied(false), 1600);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  const handleOpenMixedModal = () => {
+    setMixedPortInput(String(mainMixedPort));
+    setMixedModalError(null);
+    setMixedModalOpen(true);
+  };
+
+  const handleSaveMixedPort = async () => {
+    const parsed = Number(mixedPortInput.trim());
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      setMixedModalError(t("rules.mixedPortErr"));
+      return;
+    }
+    setMixedModalError(null);
+    const ok = await onSaveMihomoPatch({ mixed_port: parsed });
+    if (ok) {
+      setMixedModalOpen(false);
+      setMixedSavedNotice(t("rules.mixedSaved"));
+      if (mixedSavedNoticeTimerRef.current !== null) {
+        window.clearTimeout(mixedSavedNoticeTimerRef.current);
+      }
+      mixedSavedNoticeTimerRef.current = window.setTimeout(() => {
+        setMixedSavedNotice(null);
+        mixedSavedNoticeTimerRef.current = null;
+      }, 3000);
+    }
+  };
+
+  // --- Custom Inbound Listeners helpers ---
+  const customListeners = status?.config.custom_listeners ?? [];
+  const customListenerAuthIdSet = useMemo(
+    () =>
+      new Set(
+        (status?.custom_listener_auth_ids ?? []).map((id) => id.toLowerCase()),
+      ),
+    [status?.custom_listener_auth_ids],
+  );
+  const customListenerRuntimeMap = useMemo(() => {
+    const map = new Map<string, CustomListenerRuntimeStatus>();
+    for (const rt of status?.mihomo?.custom_listeners_runtime ?? []) {
+      map.set(rt.id.toLowerCase(), rt);
+    }
+    return map;
+  }, [status?.mihomo?.custom_listeners_runtime]);
+
+  const listenerHasAuth = (entry: CustomListenerConfig): boolean =>
+    Boolean(
+      (entry.username?.trim() && entry.password) ||
+        customListenerAuthIdSet.has(entry.id.toLowerCase()),
+    );
+
+  const listenerHasIncompleteAuth = (entry: CustomListenerConfig): boolean =>
+    Boolean(
+      entry.username?.trim() &&
+        !entry.password &&
+        !customListenerAuthIdSet.has(entry.id.toLowerCase()),
+    );
+
+  const inboundTargetOptions = useMemo<SelectOption[]>(() => {
+    const groups = (mihomoProxiesSnap?.groups ?? []).filter(
+      (g) => !g.hidden && g.name !== "GLOBAL",
+    );
+    const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
+      (n) => !parseCustomProxyMihomoName(n),
+    );
+    const options: SelectOption[] = [
+      { value: "", label: t("rules.inboundFollowMode") },
+      ...proxies.map((p) => ({
+        value: customProxyMihomoName(p.id),
+        group: t("rules.customProxyOptGroup"),
+        label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+      })),
+      ...groups.map((g) => ({
+        value: g.name,
+        group: t("rules.mihomoGroupOptGroup"),
+        label: `${g.name} (${g.now || g.group_type})`,
+      })),
+      { value: "GLOBAL", group: t("rules.mihomoGroupOptGroup"), label: "GLOBAL" },
+      { value: "DIRECT", group: t("rules.mihomoGroupOptGroup"), label: "DIRECT" },
+      { value: "REJECT", group: t("rules.mihomoGroupOptGroup"), label: "REJECT" },
+      ...bindableNodes.map((nodeName) => {
+        const node = mihomoProxiesSnap?.nodes[nodeName];
+        return {
+          value: nodeName,
+          group: t("rules.mihomoNodeOptGroup"),
+          label: node ? `${nodeName} (${node.proxy_type})` : nodeName,
+        };
+      }),
+    ];
+    const trimmed = inboundTarget.trim();
+    if (trimmed && !options.some((o) => o.value === trimmed)) {
+      options.push({ value: trimmed, label: trimmed });
+    }
+    return options;
+  }, [inboundTarget, mihomoProxiesSnap, proxies, t]);
+
+  const formatInboundTargetLabel = (targetOverride?: string | null): string => {
+    const trimmed = targetOverride?.trim();
+    if (!trimmed) return t("rules.inboundFollowMode");
+    const customId = parseCustomProxyMihomoName(trimmed);
+    if (customId) {
+      const proxy = proxiesMap.get(customId.toLowerCase());
+      return proxy?.name ?? t("rules.unknownProxy");
+    }
+    return trimmed;
+  };
+
+  const formatInboundProtocolLabel = (proto: InboundListenerProtocol): string => {
+    if (proto === "socks5") return t("rules.inboundProtoSocks5");
+    if (proto === "http") return t("rules.inboundProtoHttp");
+    return t("rules.inboundProtoMixed");
+  };
+
+  const buildInboundCopyUrl = (entry: CustomListenerConfig): string => {
+    const scheme = entry.protocol === "socks5" ? "socks5h" : "http";
+    return `${scheme}://127.0.0.1:${entry.port}`;
+  };
+
+  const suggestNextInboundPort = (): number => {
+    const used = new Set<number>();
+    if (mainMixedEnabled && mainMixedPort > 0) used.add(mainMixedPort);
+    if (savedWslConfig.enabled && savedWslConfig.port_enabled && savedWslConfig.port > 0) {
+      used.add(savedWslConfig.port);
+    }
+    for (const item of customListeners) {
+      used.add(item.port);
+    }
+    let candidate = 7899;
+    while (used.has(candidate) && candidate < 65535) {
+      candidate += 1;
+    }
+    return candidate;
+  };
+
+  const showInboundSavedToast = () => {
+    setInboundSavedNotice(t("rules.inboundSaved"));
+    if (inboundSavedNoticeTimerRef.current !== null) {
+      window.clearTimeout(inboundSavedNoticeTimerRef.current);
+    }
+    inboundSavedNoticeTimerRef.current = window.setTimeout(() => {
+      setInboundSavedNotice(null);
+      inboundSavedNoticeTimerRef.current = null;
+    }, 3000);
+  };
+
+  const handleOpenAddInbound = () => {
+    if (adminUnavailable || customListeners.length >= MAX_CUSTOM_LISTENERS) return;
+    setEditingInboundId(null);
+    setEditingInboundHasAuth(false);
+    setInboundName("");
+    setInboundProtocol("mixed");
+    setInboundPortInput(String(suggestNextInboundPort()));
+    setInboundScope("loopback");
+    setInboundUdp(true);
+    setInboundUsername("");
+    setInboundPassword("");
+    setInboundTarget("");
+    setInboundBypassLan(true);
+    setInboundFailClosed(false);
+    setInboundEnabledDraft(true);
+    setInboundModalError(null);
+    setInboundModalOpen(true);
+  };
+
+  const handleOpenEditInbound = (entry: CustomListenerConfig) => {
+    if (adminUnavailable) return;
+    const hasAuth = listenerHasAuth(entry);
+    setEditingInboundId(entry.id);
+    setEditingInboundHasAuth(hasAuth);
+    setInboundName(entry.name);
+    setInboundProtocol(entry.protocol);
+    setInboundPortInput(String(entry.port));
+    setInboundScope(entry.listen_scope);
+    setInboundUdp(entry.protocol === "http" ? false : entry.udp);
+    setInboundUsername(
+      entry.username && entry.username.length > 0
+        ? entry.username
+        : hasAuth
+          ? PASSWORD_MASK
+          : "",
+    );
+    setInboundPassword(
+      entry.password && entry.password.length > 0
+        ? entry.password
+        : hasAuth
+          ? PASSWORD_MASK
+          : "",
+    );
+    setInboundTarget(entry.target_override ?? "");
+    setInboundBypassLan(entry.bypass_lan);
+    setInboundFailClosed(entry.fail_closed);
+    setInboundEnabledDraft(entry.enabled);
+    setInboundModalError(null);
+    setInboundModalOpen(true);
+  };
+
+  const closeInboundModal = () => {
+    if (inboundSaving) return;
+    setInboundModalOpen(false);
+    setInboundModalError(null);
+  };
+
+  const handleCopyInboundUrl = async (entry: CustomListenerConfig) => {
+    const url = buildInboundCopyUrl(entry);
+    try {
+      await navigator.clipboard.writeText(url);
+      setInboundCopiedId(entry.id);
+      window.setTimeout(() => {
+        setInboundCopiedId((prev) => (prev === entry.id ? null : prev));
+      }, 1600);
+      if (entry.listen_scope === "lan") {
+        setInboundCopyLanNote(t("rules.inboundCopyUrlLanNote", { url }));
+        if (inboundCopyLanNoteTimerRef.current !== null) {
+          window.clearTimeout(inboundCopyLanNoteTimerRef.current);
+        }
+        inboundCopyLanNoteTimerRef.current = window.setTimeout(() => {
+          setInboundCopyLanNote(null);
+          inboundCopyLanNoteTimerRef.current = null;
+        }, 4200);
+      }
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  const preservingExistingAuth = Boolean(
+    editingInboundId &&
+      customListenerAuthIdSet.has(editingInboundId.toLowerCase()),
+  );
+  const resolvedDraftAuth = resolveInboundAuthPayload(
+    inboundUsername,
+    inboundPassword,
+    preservingExistingAuth,
+    PASSWORD_MASK,
+  );
+  const inboundHasDraftAuth = Boolean(
+    resolvedDraftAuth.username && resolvedDraftAuth.password,
+  );
+
+  const handleSaveInboundModal = async () => {
+    if (adminUnavailable || inboundSaving) return;
+    setInboundModalError(null);
+    const trimmedName = inboundName.trim();
+    if (!trimmedName) {
+      setInboundModalError(t("rules.inboundErrNameRequired"));
+      return;
+    }
+    if (Array.from(trimmedName).length > 64) {
+      setInboundModalError(t("rules.inboundErrNameTooLong"));
+      return;
+    }
+    const parsedPort = Number(inboundPortInput.trim());
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      setInboundModalError(t("rules.inboundErrPortRange"));
+      return;
+    }
+    if (inboundEnabledDraft) {
+      if (mainMixedEnabled && mainMixedPort === parsedPort) {
+        setInboundModalError(t("rules.inboundErrPortMixed", { port: parsedPort }));
+        return;
+      }
+      if (
+        savedWslConfig.enabled &&
+        savedWslConfig.port_enabled &&
+        savedWslConfig.port === parsedPort
+      ) {
+        setInboundModalError(t("rules.inboundErrPortWsl", { port: parsedPort }));
+        return;
+      }
+      if (
+        customListeners.some(
+          (item) =>
+            item.enabled &&
+            item.id !== editingInboundId &&
+            item.port === parsedPort,
+        )
+      ) {
+        setInboundModalError(t("rules.inboundErrPortDup", { port: parsedPort }));
+        return;
+      }
+    }
+
+    const hasUser = Boolean(resolvedDraftAuth.username);
+    const hasPass = Boolean(resolvedDraftAuth.password);
+    if (!hasUser && hasPass) {
+      setInboundModalError(t("rules.inboundErrAuthPassNoUser"));
+      return;
+    }
+    if (hasUser && !hasPass && !preservingExistingAuth && inboundEnabledDraft) {
+      setInboundModalError(t("rules.inboundErrAuthPair"));
+      return;
+    }
+    if (!editingInboundId && customListeners.length >= MAX_CUSTOM_LISTENERS) {
+      setInboundModalError(t("rules.inboundErrLimit", { max: MAX_CUSTOM_LISTENERS }));
+      return;
+    }
+
+    const nextItem: CustomListenerConfig = {
+      id: editingInboundId ?? crypto.randomUUID(),
+      name: trimmedName,
+      enabled: inboundEnabledDraft,
+      protocol: inboundProtocol,
+      port: parsedPort,
+      listen_scope: inboundScope,
+      udp: inboundProtocol === "http" ? false : inboundUdp,
+      username: resolvedDraftAuth.username,
+      password: resolvedDraftAuth.password,
+      target_override: inboundTarget.trim() ? inboundTarget.trim() : null,
+      bypass_lan: inboundBypassLan,
+      fail_closed: inboundFailClosed,
+    };
+
+    const nextList = editingInboundId
+      ? customListeners.map((item) =>
+          item.id === editingInboundId ? nextItem : item,
+        )
+      : [...customListeners, nextItem];
+
+    setInboundSaving(true);
+    setInboundListError(null);
+    try {
+      await api.saveCustomListeners(nextList);
+      await onRefreshStatus(true);
+      setInboundModalOpen(false);
+      showInboundSavedToast();
+    } catch (err) {
+      setInboundModalError(String(err));
+      await onRefreshStatus(true);
+    } finally {
+      setInboundSaving(false);
+    }
+  };
+
+  const handleToggleInbound = async (entry: CustomListenerConfig) => {
+    if (adminUnavailable || inboundRowPendingId || inboundSaving) return;
+    setInboundListError(null);
+    setInboundRowPendingId(entry.id);
+    const nextList = customListeners.map((item) =>
+      item.id === entry.id ? { ...item, enabled: !item.enabled } : item,
+    );
+    try {
+      await api.saveCustomListeners(nextList);
+      await onRefreshStatus(true);
+    } catch (err) {
+      setInboundListError(String(err));
+      await onRefreshStatus(true);
+    } finally {
+      setInboundRowPendingId(null);
+    }
+  };
+
+  const handleConfirmDeleteInbound = async () => {
+    if (!deleteInboundTarget || adminUnavailable || inboundDeleting) return;
+    setInboundDeleting(true);
+    setInboundListError(null);
+    const nextList = customListeners.filter(
+      (item) => item.id !== deleteInboundTarget.id,
+    );
+    try {
+      await api.saveCustomListeners(nextList);
+      await onRefreshStatus(true);
+      setDeleteInboundTarget(null);
+      showInboundSavedToast();
+    } catch (err) {
+      setInboundListError(String(err));
+      setDeleteInboundTarget(null);
+      await onRefreshStatus(true);
+    } finally {
+      setInboundDeleting(false);
+    }
   };
 
   const closeAppPicker = () => {
@@ -745,11 +1215,17 @@ export function RulesPage({
       mountedRef.current = false;
       inspectPathReqSeqRef.current += 1;
       targetPickTracker.invalidate();
-      if (directBypassHighlightTimerRef.current !== null) {
-        window.clearTimeout(directBypassHighlightTimerRef.current);
-      }
       if (wslSavedNoticeTimerRef.current !== null) {
         window.clearTimeout(wslSavedNoticeTimerRef.current);
+      }
+      if (mixedSavedNoticeTimerRef.current !== null) {
+        window.clearTimeout(mixedSavedNoticeTimerRef.current);
+      }
+      if (inboundSavedNoticeTimerRef.current !== null) {
+        window.clearTimeout(inboundSavedNoticeTimerRef.current);
+      }
+      if (inboundCopyLanNoteTimerRef.current !== null) {
+        window.clearTimeout(inboundCopyLanNoteTimerRef.current);
       }
     };
   }, []);
@@ -797,6 +1273,7 @@ export function RulesPage({
   useEffect(() => {
     if (openNewRuleSignal > 0) {
       if (!adminUnavailable && !ruleSaving) {
+        onSubTabChange("apps");
         resetRuleForm();
         setShowRuleForm(true);
         onScrollTop();
@@ -836,22 +1313,18 @@ export function RulesPage({
   }, [quicDisabled, allowQuic]);
 
   const handleJumpToDirectBypass = () => {
-    setDirectBypassExpanded(true);
-    setDirectBypassHighlight(true);
+    setDirectBypassError(null);
+    setDirectBypassSavedNotice(null);
+    setDirectBypassModalOpen(true);
     window.setTimeout(() => {
-      directBypassGroupRef.current?.scrollIntoView({
-        behavior: "smooth",
-        block: "start",
-      });
       lanTargetsTextareaRef.current?.focus({ preventScroll: true });
     }, 60);
-    if (directBypassHighlightTimerRef.current !== null) {
-      window.clearTimeout(directBypassHighlightTimerRef.current);
-    }
-    directBypassHighlightTimerRef.current = window.setTimeout(() => {
-      setDirectBypassHighlight(false);
-      directBypassHighlightTimerRef.current = null;
-    }, 1900);
+  };
+
+  const closeDirectBypassModal = () => {
+    if (directBypassSaving) return;
+    setDirectBypassModalOpen(false);
+    setDirectBypassError(null);
   };
 
   const handleDiscardDirectBypass = () => {
@@ -1437,38 +1910,88 @@ export function RulesPage({
 
   const directBypassRestricted =
     isElevated === false || Boolean(status?.user_scoped);
-  const showDirectBypassPanel =
-    directBypassExpanded && !directBypassRestricted;
+  const inboundsHeaderSubtitle = t("rules.inboundsHeaderSummary", {
+    mixed: mainMixedEnabled ? `:${mainMixedRuntimePort}` : t("rules.mixedStateDisabled"),
+    wsl: savedWslConfig.enabled ? `:${wslEnvPort}` : t("rules.mixedStateDisabled"),
+    custom: customListeners.length,
+    max: MAX_CUSTOM_LISTENERS,
+  });
+  const activeInboundsCount =
+    (mainMixedEnabled ? 1 : 0) +
+    (savedWslConfig.enabled ? 1 : 0) +
+    customListeners.filter((c) => c.enabled).length;
+  const inboundAddDisabled =
+    adminUnavailable ||
+    inboundSaving ||
+    customListeners.length >= MAX_CUSTOM_LISTENERS;
+  const inboundAddTitle = adminUnavailable
+    ? t("rules.inboundAdminOnlyTip")
+    : customListeners.length >= MAX_CUSTOM_LISTENERS
+      ? t("rules.inboundLimitReachedTip", { max: MAX_CUSTOM_LISTENERS })
+      : undefined;
 
   return (
     <>
       <PageHeader
         title={t("rules.title")}
-        subtitle={rulesHeaderSubtitle}
+        subtitle={
+          rulesSubTab === "apps" ? rulesHeaderSubtitle : inboundsHeaderSubtitle
+        }
         actions={
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={adminUnavailable || ruleSaving}
-            onClick={() => {
-              if (ruleEditorOpen && !editingRule) {
-                setShowRuleForm(false);
-              } else {
-                resetRuleForm();
-                setShowRuleForm(true);
-                onScrollTop();
-              }
-            }}
-          >
-            <PlusIcon />
-            <span>
-              {ruleEditorOpen && !editingRule
-                ? t("rules.collapseForm")
-                : t("rules.newRule")}
-            </span>
-          </Button>
+          rulesSubTab === "apps" ? (
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={adminUnavailable || ruleSaving}
+              onClick={() => {
+                if (ruleEditorOpen && !editingRule) {
+                  setShowRuleForm(false);
+                } else {
+                  resetRuleForm();
+                  setShowRuleForm(true);
+                  onScrollTop();
+                }
+              }}
+            >
+              <PlusIcon />
+              <span>
+                {ruleEditorOpen && !editingRule
+                  ? t("rules.collapseForm")
+                  : t("rules.newRule")}
+              </span>
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={inboundAddDisabled}
+              title={inboundAddTitle}
+              onClick={handleOpenAddInbound}
+            >
+              <PlusIcon />
+              <span>{t("rules.inboundAddBtn")}</span>
+            </Button>
+          )
         }
       />
+
+      <SubTabBar<RulesSubTab>
+        value={rulesSubTab}
+        onChange={onSubTabChange}
+        tabs={[
+          {
+            value: "apps",
+            label: `${t("rules.tabApps")} (${totalRulesCount})`,
+          },
+          {
+            value: "inbounds",
+            label: `${t("rules.tabInbounds")} (${activeInboundsCount})`,
+          },
+        ]}
+      />
+
+      {rulesSubTab === "apps" && (
+      <>
 
       {hasMsixRule &&
         status &&
@@ -2589,101 +3112,8 @@ export function RulesPage({
 
       <div className="rules-section-label">{t("rules.otherChannelsSection")}</div>
       <div className="setting-card rules-other-card">
-        <div ref={wslGroupRef} className="wsl-anchor rules-other-item">
-          <SettingRow
-            icon={<CpuIcon />}
-            iconTone={savedWslConfig.enabled ? "accent" : "neutral"}
-            title={
-              <span className="rules-other-row-title">
-                <span>{t("rules.wslTitle")}</span>
-                <Badge tone={wslStatus?.detected_network_mode === "mirrored" ? "info" : "neutral"}>
-                  {wslNetworkBadge}
-                </Badge>
-                <Badge tone={wslEffectiveTone}>{wslEffectiveLabel}</Badge>
-              </span>
-            }
-            description={
-              <>
-                <div>{wslDescription}</div>
-                {wslCoreStopped && savedWslConfig.enabled && (
-                  <div className="setting-hint-warn">{t("rules.wslWarnMihomo")}</div>
-                )}
-                {wslStatus?.target_stale && (
-                  <div className="setting-hint-warn">{t("rules.wslWarnStale")}</div>
-                )}
-                {!serviceOffline &&
-                  !wslCoreStopped &&
-                  savedWslConfig.enabled &&
-                  (wslStatus?.adapters.length ?? 0) > 0 &&
-                  !wslStatus?.firewall_rule_synced && (
-                    <div className="setting-hint-warn">{t("rules.wslWarnFirewall")}</div>
-                  )}
-                {wslStatus?.last_error && (
-                  <div className="setting-hint-muted">
-                    {t("rules.wslLastError", { error: wslStatus.last_error })}
-                  </div>
-                )}
-              </>
-            }
-            control={
-              <div className="wsl-row-controls">
-                <CustomSelect
-                  size="sm"
-                  className="wsl-target-select"
-                  value={savedWslConfig.target_override ?? ""}
-                  onChange={(value) =>
-                    void saveWslConfig(
-                      {
-                        ...savedWslConfig,
-                        mode: "port",
-                        port_enabled: true,
-                        target_override: value ? value : null,
-                      },
-                      { notice: false, source: "card" },
-                    )
-                  }
-                  options={wslTargetOptions}
-                  disabled={adminUnavailable}
-                />
-                <Button
-                  size="sm"
-                  disabled={serviceOffline || !status}
-                  onClick={() => {
-                    setWslDraft(savedWslConfig);
-                    setWslPortInput(String(savedWslConfig.port));
-                    setWslModalError(null);
-                    setWslSavedNotice(null);
-                    setWslConfigOpen(true);
-                  }}
-                >
-                  <SettingsIcon />
-                  <span>{t("rules.wslConfigBtn")}</span>
-                </Button>
-                <ToggleSwitch
-                  checked={savedWslConfig.enabled}
-                  disabled={adminUnavailable || wslSaving}
-                  onChange={handleToggleWsl}
-                  ariaLabel={t("rules.wslTitle")}
-                />
-              </div>
-            }
-          />
-          {wslSavedNotice && (
-            <div className="inline-hint wsl-saved-notice">
-              <CheckCircleIcon width={14} height={14} />
-              <span>{wslSavedNotice}</span>
-            </div>
-          )}
-          {wslError && (
-            <div className="inline-hint danger selectable wsl-saved-notice">
-              {wslError}
-            </div>
-          )}
-        </div>
-
         <div ref={directBypassGroupRef} className="direct-bypass-anchor rules-other-item">
           <SettingRow
-            highlighted={directBypassHighlight}
             icon={<RouteIcon />}
             iconTone={
               directBypassRestricted
@@ -2725,196 +3155,1054 @@ export function RulesPage({
                     ? t("rules.directBypassAdminOnlyTip")
                     : undefined
                 }
-                onClick={() => setDirectBypassExpanded((v) => !v)}
+                onClick={handleJumpToDirectBypass}
               >
-                <span>
-                  {showDirectBypassPanel
-                    ? t("rules.directBypassCollapseBtn")
-                    : t("rules.directBypassExpandBtn")}
-                </span>
-                <ChevronDownIcon
-                  width={14}
-                  height={14}
-                  className={`direct-bypass-chevron ${showDirectBypassPanel ? "is-open" : ""}`}
-                />
+                <SettingsIcon />
+                <span>{t("rules.directBypassConfigBtn")}</span>
               </Button>
             }
           />
-
-          {showDirectBypassPanel && (
-              <div className="direct-bypass-panel">
-                <div className="direct-bypass-field">
-                  <div className="direct-bypass-field-head">
-                    <label
-                      htmlFor="direct-bypass-lan-targets"
-                      className="direct-bypass-field-label"
-                    >
-                      {t("rules.directBypassTargetsLabel")}
-                    </label>
-                    <Badge
-                      tone={parsedLanTargetsCount > 32 ? "danger" : "neutral"}
-                      mono
-                    >
-                      {t("rules.directBypassTargetsCount", {
-                        count: parsedLanTargetsCount,
-                      })}
-                    </Badge>
-                  </div>
-                  <textarea
-                    id="direct-bypass-lan-targets"
-                    ref={lanTargetsTextareaRef}
-                    className="input mono direct-bypass-textarea"
-                    rows={5}
-                    value={lanTargetsText}
-                    disabled={adminUnavailable || directBypassSaving}
-                    placeholder={
-                      "192.168.8.100\n192.168.8.100:445\n192.168.8.100:5000-5001\n192.168.8.0/24"
-                    }
-                    onChange={(e) => {
-                      setLanTargetsText(e.target.value);
-                      setDirectBypassDirty(true);
-                      setDirectBypassSavedNotice(null);
-                      setDirectBypassError(null);
-                    }}
-                  />
-                  <div className="direct-bypass-field-hint">
-                    {t("rules.directBypassTargetsHint")}
-                  </div>
-                </div>
-
-                <div className="direct-bypass-toggles">
-                  <SettingRow
-                    icon={<ShieldIcon />}
-                    iconTone={excludeDefaultGateway ? "accent" : "warn"}
-                    title={t("rules.directBypassExcludeGwTitle")}
-                    description={
-                      <>
-                        <div>{t("rules.directBypassExcludeGwDesc")}</div>
-                        {detectedDefaultGateways.length > 0 ? (
-                          <div className="direct-bypass-gw-list">
-                            <span className="direct-bypass-gw-label">
-                              {excludeDefaultGateway
-                                ? t("rules.directBypassProtectedGwLabel")
-                                : t("rules.directBypassDetectedGwLabel")}
-                            </span>
-                            {detectedDefaultGateways.map((gw) => (
-                              <Badge
-                                key={gw}
-                                tone={excludeDefaultGateway ? "accent" : "neutral"}
-                                mono
-                              >
-                                {gw}
-                              </Badge>
-                            ))}
-                          </div>
-                        ) : (
-                          <div className="setting-hint-muted">
-                            {t("rules.directBypassNoGwDetected")}
-                          </div>
-                        )}
-                      </>
-                    }
-                    control={
-                      <ToggleSwitch
-                        checked={excludeDefaultGateway}
-                        disabled={adminUnavailable || directBypassSaving}
-                        onChange={(next) => {
-                          setExcludeDefaultGateway(next);
-                          setDirectBypassDirty(true);
-                          setDirectBypassSavedNotice(null);
-                          setDirectBypassError(null);
-                        }}
-                        ariaLabel={t("rules.directBypassExcludeGwAria")}
-                      />
-                    }
-                  />
-
-                  <SettingRow
-                    icon={<AlertIcon />}
-                    iconTone={allowDuringKillSwitch ? "warn" : "accent"}
-                    title={
-                      <>
-                        <span>{t("rules.directBypassKsTitle")}</span>
-                        <Badge tone={allowDuringKillSwitch ? "warn" : "accent"}>
-                          {allowDuringKillSwitch
-                            ? t("rules.directBypassModePracticalBadge")
-                            : t("rules.directBypassModeStrictBadge")}
-                        </Badge>
-                      </>
-                    }
-                    description={
-                      allowDuringKillSwitch
-                        ? t("rules.directBypassKsDescPractical")
-                        : t("rules.directBypassKsDescStrict")
-                    }
-                    control={
-                      <ToggleSwitch
-                        checked={allowDuringKillSwitch}
-                        disabled={adminUnavailable || directBypassSaving}
-                        onChange={(next) => {
-                          setAllowDuringKillSwitch(next);
-                          setDirectBypassDirty(true);
-                          setDirectBypassSavedNotice(null);
-                          setDirectBypassError(null);
-                        }}
-                        ariaLabel={t("rules.directBypassKsAria")}
-                      />
-                    }
-                  />
-                </div>
-
-                {status?.config.block_ipv6_on_proxy && (
-                  <div className="direct-bypass-note">
-                    <InfoIcon width={14} height={14} />
-                    <span>{t("rules.directBypassIpv6Note")}</span>
-                  </div>
-                )}
-
-                {directBypassError && (
-                  <div className="inline-hint danger selectable">
-                    {directBypassError}
-                  </div>
-                )}
-
-                <div className="direct-bypass-footer">
-                  <div className="direct-bypass-status">
-                    {directBypassSavedNotice && !directBypassDirty ? (
-                      <span className="direct-bypass-saved">
-                        <CheckCircleIcon width={14} height={14} />
-                        <span>{directBypassSavedNotice}</span>
-                      </span>
-                    ) : directBypassDirty ? (
-                      <span className="direct-bypass-unsaved">
-                        {t("rules.directBypassUnsavedHint")}
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="direct-bypass-actions">
-                    {directBypassDirty && (
-                      <Button
-                        size="sm"
-                        disabled={directBypassSaving}
-                        onClick={handleDiscardDirectBypass}
-                      >
-                        {t("rules.directBypassDiscardBtn")}
-                      </Button>
-                    )}
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      disabled={adminUnavailable || directBypassSaving}
-                      onClick={() => void handleSaveDirectBypass()}
-                    >
-                      {directBypassSaving
-                        ? t("rules.directBypassSavingBtn")
-                        : t("rules.directBypassSaveBtn")}
-                    </Button>
-                  </div>
-                </div>
-              </div>
-            )}
         </div>
       </div>
+      </>
+      )}
+
+      {rulesSubTab === "inbounds" && (
+        <>
+          <div className="rules-section-label">
+            {t("rules.inboundsSystemSection")}
+          </div>
+          <div className="setting-card rules-other-card">
+            {/* Block 1: Main Mixed Port */}
+            <div className="rules-other-item">
+              <SettingRow
+                icon={<GlobeIcon />}
+                iconTone={
+                  !mainMixedEnabled
+                    ? "neutral"
+                    : mainMixedCoreRunning
+                      ? "accent"
+                      : "warn"
+                }
+                title={
+                  <span className="rules-other-row-title">
+                    <span>{t("rules.mixedTitle")}</span>
+                    <Badge tone="neutral" mono>
+                      127.0.0.1:{mainMixedRuntimePort}
+                    </Badge>
+                    <Badge tone={mainMixedStateTone}>{mainMixedStateLabel}</Badge>
+                  </span>
+                }
+                description={t("rules.mixedDesc")}
+                control={
+                  <div className="inbound-row-controls">
+                    <Button
+                      size="sm"
+                      disabled={serviceOffline || !status}
+                      title={mainMixedUrl}
+                      onClick={() => void handleCopyMixedUrl()}
+                    >
+                      {mixedUrlCopied ? (
+                        <CheckIcon width={14} height={14} />
+                      ) : (
+                        <CopyIcon width={14} height={14} />
+                      )}
+                      <span>
+                        {mixedUrlCopied
+                          ? t("rules.mixedCopied")
+                          : t("rules.mixedCopyUrlBtn")}
+                      </span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={serviceOffline || !status}
+                      onClick={handleOpenMixedModal}
+                    >
+                      <SettingsIcon />
+                      <span>{t("rules.mixedConfigBtn")}</span>
+                    </Button>
+                    <ToggleSwitch
+                      checked={mainMixedEnabled}
+                      disabled={serviceOffline || !status || mihomoPending}
+                      onChange={(next) => {
+                        void onSaveMihomoPatch({
+                          mixed_port_enabled: next,
+                          mixed_port: mainMixedPort,
+                        });
+                      }}
+                      ariaLabel={t("rules.mixedTitle")}
+                    />
+                  </div>
+                }
+              />
+              {mixedSavedNotice && (
+                <div className="inline-hint wsl-saved-notice">
+                  <CheckCircleIcon width={14} height={14} />
+                  <span>{mixedSavedNotice}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Block 2: WSL 2 Mixed Proxy */}
+            <div ref={wslGroupRef} className="wsl-anchor rules-other-item">
+              <SettingRow
+                icon={<CpuIcon />}
+                iconTone={savedWslConfig.enabled ? "accent" : "neutral"}
+                title={
+                  <span className="rules-other-row-title">
+                    <span>{t("rules.wslTitle")}</span>
+                    <Badge
+                      tone={
+                        wslStatus?.detected_network_mode === "mirrored"
+                          ? "info"
+                          : "neutral"
+                      }
+                    >
+                      {wslNetworkBadge}
+                    </Badge>
+                    <Badge tone={wslEffectiveTone}>{wslEffectiveLabel}</Badge>
+                  </span>
+                }
+                description={
+                  <>
+                    <div>{wslDescription}</div>
+                    {wslCoreStopped && savedWslConfig.enabled && (
+                      <div className="setting-hint-warn">
+                        {t("rules.wslWarnMihomo")}
+                      </div>
+                    )}
+                    {wslStatus?.target_stale && (
+                      <div className="setting-hint-warn">
+                        {t("rules.wslWarnStale")}
+                      </div>
+                    )}
+                    {!serviceOffline &&
+                      !wslCoreStopped &&
+                      savedWslConfig.enabled &&
+                      (wslStatus?.adapters.length ?? 0) > 0 &&
+                      !wslStatus?.firewall_rule_synced && (
+                        <div className="setting-hint-warn">
+                          {t("rules.wslWarnFirewall")}
+                        </div>
+                      )}
+                    {wslStatus?.last_error && (
+                      <div className="setting-hint-muted">
+                        {t("rules.wslLastError", { error: wslStatus.last_error })}
+                      </div>
+                    )}
+                  </>
+                }
+                control={
+                  <div className="wsl-row-controls">
+                    <CustomSelect
+                      size="sm"
+                      className="wsl-target-select"
+                      value={savedWslConfig.target_override ?? ""}
+                      onChange={(value) =>
+                        void saveWslConfig(
+                          {
+                            ...savedWslConfig,
+                            mode: "port",
+                            port_enabled: true,
+                            target_override: value ? value : null,
+                          },
+                          { notice: false, source: "card" },
+                        )
+                      }
+                      options={wslTargetOptions}
+                      disabled={adminUnavailable}
+                    />
+                    <Button
+                      size="sm"
+                      disabled={serviceOffline || !status}
+                      title={wslEnvSnippet}
+                      onClick={() => void handleCopyWslEnv()}
+                    >
+                      {wslCopied ? (
+                        <CheckIcon width={14} height={14} />
+                      ) : (
+                        <CopyIcon width={14} height={14} />
+                      )}
+                      <span>
+                        {wslCopied
+                          ? t("rules.wslCopied")
+                          : t("rules.wslCopyShortBtn")}
+                      </span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={serviceOffline || !status}
+                      onClick={() => {
+                        setWslDraft(savedWslConfig);
+                        setWslPortInput(String(savedWslConfig.port));
+                        setWslModalError(null);
+                        setWslSavedNotice(null);
+                        setWslConfigOpen(true);
+                      }}
+                    >
+                      <SettingsIcon />
+                      <span>{t("rules.wslConfigBtn")}</span>
+                    </Button>
+                    <ToggleSwitch
+                      checked={savedWslConfig.enabled}
+                      disabled={adminUnavailable || wslSaving}
+                      onChange={handleToggleWsl}
+                      ariaLabel={t("rules.wslTitle")}
+                    />
+                  </div>
+                }
+              />
+              {wslSavedNotice && (
+                <div className="inline-hint wsl-saved-notice">
+                  <CheckCircleIcon width={14} height={14} />
+                  <span>{wslSavedNotice}</span>
+                </div>
+              )}
+              {wslError && (
+                <div className="inline-hint danger selectable wsl-saved-notice">
+                  {wslError}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Block 3: Custom Inbound Listeners */}
+          <div className="inbound-section-head">
+            <div className="inbound-section-title-wrap">
+              <span className="rules-section-label inbound-section-label">
+                {t("rules.inboundsCustomSection")}
+              </span>
+              <Badge tone="neutral" mono>
+                {customListeners.length}/{MAX_CUSTOM_LISTENERS}
+              </Badge>
+            </div>
+            <Button
+              size="sm"
+              disabled={inboundAddDisabled}
+              title={inboundAddTitle}
+              onClick={handleOpenAddInbound}
+            >
+              <PlusIcon />
+              <span>{t("rules.inboundAddBtn")}</span>
+            </Button>
+          </div>
+
+          {inboundSavedNotice && (
+            <div className="inline-hint inbound-section-notice">
+              <CheckCircleIcon width={14} height={14} />
+              <span>{inboundSavedNotice}</span>
+            </div>
+          )}
+          {inboundCopyLanNote && (
+            <div className="inline-hint inbound-section-notice">
+              <InfoIcon width={14} height={14} />
+              <span>{inboundCopyLanNote}</span>
+            </div>
+          )}
+          {inboundListError && (
+            <div className="inline-hint danger selectable inbound-section-notice">
+              {inboundListError}
+            </div>
+          )}
+
+          <div className="setting-card rules-other-card">
+            {customListeners.length === 0 ? (
+              <EmptyState
+                icon={<ServerIcon width={24} height={24} />}
+                title={t("rules.inboundEmptyTitle")}
+                description={t("rules.inboundEmptyDesc")}
+                actions={
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={inboundAddDisabled}
+                    title={inboundAddTitle}
+                    onClick={handleOpenAddInbound}
+                  >
+                    <PlusIcon />
+                    <span>{t("rules.inboundAddBtn")}</span>
+                  </Button>
+                }
+              />
+            ) : (
+              customListeners.map((entry) => {
+                const rt = customListenerRuntimeMap.get(entry.id.toLowerCase());
+                const listenIp =
+                  entry.listen_scope === "lan" ? "0.0.0.0" : "127.0.0.1";
+                const addrLabel = rt?.listen_addr ?? `${listenIp}:${entry.port}`;
+                const hasAuth = listenerHasAuth(entry);
+                const hasIncompleteAuth = listenerHasIncompleteAuth(entry);
+                const isLan = entry.listen_scope === "lan";
+                const firewallWarn = Boolean(
+                  entry.enabled &&
+                    isLan &&
+                    !serviceOffline &&
+                    status?.mihomo?.running &&
+                    rt?.firewall_rule_synced === false,
+                );
+                const hasWarn = Boolean(
+                  hasIncompleteAuth ||
+                    (entry.enabled &&
+                      (rt?.target_stale ||
+                        rt?.blocked_by_fail_closed ||
+                        firewallWarn ||
+                        rt?.last_error)),
+                );
+                const iconTone = rt?.last_error
+                  ? "danger"
+                  : !entry.enabled
+                    ? hasIncompleteAuth
+                      ? "warn"
+                      : "neutral"
+                    : rt?.blocked_by_fail_closed
+                      ? "danger"
+                      : hasWarn
+                        ? "warn"
+                        : rt?.listening
+                          ? "accent"
+                          : "neutral";
+                const rowPending = inboundRowPendingId === entry.id;
+                const targetLabel = formatInboundTargetLabel(entry.target_override);
+                const copyUrl = buildInboundCopyUrl(entry);
+
+                return (
+                  <div key={entry.id} className="rules-other-item">
+                    <SettingRow
+                      icon={<ServerIcon />}
+                      iconTone={iconTone}
+                      title={
+                        <span className="rules-other-row-title">
+                          <span>{entry.name}</span>
+                          <Badge tone="info">
+                            {formatInboundProtocolLabel(entry.protocol)}
+                          </Badge>
+                          <Badge tone="neutral" mono>
+                            {addrLabel}
+                          </Badge>
+                          <Badge tone={isLan ? "warn" : "neutral"}>
+                            {isLan
+                              ? t("rules.inboundScopeLan")
+                              : t("rules.inboundScopeLoopback")}
+                          </Badge>
+                          {hasAuth && (
+                            <Badge tone="accent" className="inbound-auth-badge">
+                              <LockIcon width={11} height={11} />
+                              <span>{t("rules.inboundAuthBadge")}</span>
+                            </Badge>
+                          )}
+                          {hasIncompleteAuth && (
+                            <Badge tone="warn">
+                              {t("rules.inboundAuthIncompleteBadge")}
+                            </Badge>
+                          )}
+                          <Badge tone="neutral">{targetLabel}</Badge>
+                          {entry.fail_closed && (
+                            <Badge tone="warn">
+                              {t("rules.inboundFailClosedBadge")}
+                            </Badge>
+                          )}
+                          {!entry.enabled ? (
+                            <Badge tone="neutral">
+                              {t("rules.inboundDisabledBadge")}
+                            </Badge>
+                          ) : rt?.listening ? (
+                            <Badge tone="accent">
+                              {t("rules.inboundListeningBadge")}
+                            </Badge>
+                          ) : (
+                            <Badge tone="neutral">
+                              {t("rules.inboundStoppedBadge")}
+                            </Badge>
+                          )}
+                          {entry.enabled && rt?.target_stale && (
+                            <Badge tone="warn">
+                              {t("rules.inboundStaleBadge")}
+                            </Badge>
+                          )}
+                          {entry.enabled && rt?.blocked_by_fail_closed && (
+                            <Badge tone="danger">
+                              {t("rules.inboundBlockedBadge")}
+                            </Badge>
+                          )}
+                          {firewallWarn && (
+                            <Badge tone="warn">
+                              {t("rules.inboundFirewallBadge")}
+                            </Badge>
+                          )}
+                        </span>
+                      }
+                      description={
+                        <>
+                          {hasIncompleteAuth && (
+                            <div className="setting-hint-warn">
+                              {t("rules.inboundAuthIncompleteHint")}
+                            </div>
+                          )}
+                          {firewallWarn && (
+                            <div className="setting-hint-warn">
+                              {t("rules.inboundFirewallWarn")}
+                            </div>
+                          )}
+                          {rt?.last_error && (
+                            <div className="setting-hint-warn">
+                              {t("rules.inboundLastError", {
+                                error: rt.last_error,
+                              })}
+                            </div>
+                          )}
+                        </>
+                      }
+                      control={
+                        <div className="inbound-row-controls">
+                          <button
+                            type="button"
+                            className="rule-icon-btn"
+                            title={`${t("rules.inboundCopyUrlBtn")} (${copyUrl})`}
+                            aria-label={t("rules.inboundCopyUrlBtn")}
+                            onClick={() => void handleCopyInboundUrl(entry)}
+                          >
+                            {inboundCopiedId === entry.id ? (
+                              <CheckIcon width={15} height={15} />
+                            ) : (
+                              <CopyIcon width={15} height={15} />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            className="rule-icon-btn"
+                            disabled={adminUnavailable || inboundSaving || rowPending}
+                            title={
+                              adminUnavailable
+                                ? t("rules.inboundAdminOnlyTip")
+                                : t("rules.inboundEditBtn")
+                            }
+                            aria-label={t("rules.inboundEditBtn")}
+                            onClick={() => handleOpenEditInbound(entry)}
+                          >
+                            <EditIcon width={15} height={15} />
+                          </button>
+                          <ToggleSwitch
+                            size="sm"
+                            checked={entry.enabled}
+                            disabled={adminUnavailable || inboundSaving || rowPending}
+                            onChange={() => void handleToggleInbound(entry)}
+                            ariaLabel={t("rules.inboundToggleAria", {
+                              name: entry.name,
+                            })}
+                          />
+                          <button
+                            type="button"
+                            className="rule-icon-btn is-danger"
+                            disabled={adminUnavailable || inboundSaving || rowPending}
+                            title={
+                              adminUnavailable
+                                ? t("rules.inboundAdminOnlyTip")
+                                : t("rules.inboundDeleteBtn")
+                            }
+                            aria-label={t("rules.inboundDeleteBtn")}
+                            onClick={() => setDeleteInboundTarget(entry)}
+                          >
+                            <TrashIcon width={15} height={15} />
+                          </button>
+                        </div>
+                      }
+                    />
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </>
+      )}
+
+      {/* Shared Direct Bypass Policy Modal */}
+      <Modal
+        open={directBypassModalOpen && !directBypassRestricted}
+        onClose={closeDirectBypassModal}
+        preventClose={directBypassSaving}
+        size="md"
+        ariaLabel={t("rules.directBypassGroupTitle")}
+        headerLead={
+          <div className="row-icon tone-info">
+            <RouteIcon />
+          </div>
+        }
+        title={t("rules.directBypassGroupTitle")}
+        subtitle={t("rules.directBypassModalSubtitle")}
+        bodyClassName="modal-body"
+        footer={
+          <div className="direct-bypass-modal-footer">
+            <div className="direct-bypass-status">
+              {directBypassSavedNotice && !directBypassDirty ? (
+                <span className="direct-bypass-saved">
+                  <CheckCircleIcon width={14} height={14} />
+                  <span>{directBypassSavedNotice}</span>
+                </span>
+              ) : directBypassDirty ? (
+                <span className="direct-bypass-unsaved">
+                  {t("rules.directBypassUnsavedHint")}
+                </span>
+              ) : null}
+            </div>
+            <div className="direct-bypass-actions">
+              {directBypassDirty && (
+                <Button
+                  size="sm"
+                  disabled={directBypassSaving}
+                  onClick={handleDiscardDirectBypass}
+                >
+                  {t("rules.directBypassDiscardBtn")}
+                </Button>
+              )}
+              <Button
+                size="sm"
+                disabled={directBypassSaving}
+                onClick={closeDirectBypassModal}
+              >
+                {t("common.close")}
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={adminUnavailable || directBypassSaving}
+                onClick={() => void handleSaveDirectBypass()}
+              >
+                {directBypassSaving
+                  ? t("rules.directBypassSavingBtn")
+                  : t("rules.directBypassSaveBtn")}
+              </Button>
+            </div>
+          </div>
+        }
+      >
+        <div className="direct-bypass-modal-body">
+          <div className="direct-bypass-field">
+            <div className="direct-bypass-field-head">
+              <label
+                htmlFor="direct-bypass-lan-targets"
+                className="direct-bypass-field-label"
+              >
+                {t("rules.directBypassTargetsLabel")}
+              </label>
+              <Badge
+                tone={parsedLanTargetsCount > 32 ? "danger" : "neutral"}
+                mono
+              >
+                {t("rules.directBypassTargetsCount", {
+                  count: parsedLanTargetsCount,
+                })}
+              </Badge>
+            </div>
+            <textarea
+              id="direct-bypass-lan-targets"
+              ref={lanTargetsTextareaRef}
+              className="input mono direct-bypass-textarea"
+              rows={5}
+              value={lanTargetsText}
+              disabled={adminUnavailable || directBypassSaving}
+              placeholder={
+                "192.168.8.100\n192.168.8.100:445\n192.168.8.100:5000-5001\n192.168.8.0/24"
+              }
+              onChange={(e) => {
+                setLanTargetsText(e.target.value);
+                setDirectBypassDirty(true);
+                setDirectBypassSavedNotice(null);
+                setDirectBypassError(null);
+              }}
+            />
+            <div className="direct-bypass-field-hint">
+              {t("rules.directBypassTargetsHint")}
+            </div>
+          </div>
+
+          <div className="direct-bypass-toggles">
+            <SettingRow
+              icon={<ShieldIcon />}
+              iconTone={excludeDefaultGateway ? "accent" : "warn"}
+              title={t("rules.directBypassExcludeGwTitle")}
+              description={
+                <>
+                  <div>{t("rules.directBypassExcludeGwDesc")}</div>
+                  {detectedDefaultGateways.length > 0 ? (
+                    <div className="direct-bypass-gw-list">
+                      <span className="direct-bypass-gw-label">
+                        {excludeDefaultGateway
+                          ? t("rules.directBypassProtectedGwLabel")
+                          : t("rules.directBypassDetectedGwLabel")}
+                      </span>
+                      {detectedDefaultGateways.map((gw) => (
+                        <Badge
+                          key={gw}
+                          tone={excludeDefaultGateway ? "accent" : "neutral"}
+                          mono
+                        >
+                          {gw}
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="setting-hint-muted">
+                      {t("rules.directBypassNoGwDetected")}
+                    </div>
+                  )}
+                </>
+              }
+              control={
+                <ToggleSwitch
+                  checked={excludeDefaultGateway}
+                  disabled={adminUnavailable || directBypassSaving}
+                  onChange={(next) => {
+                    setExcludeDefaultGateway(next);
+                    setDirectBypassDirty(true);
+                    setDirectBypassSavedNotice(null);
+                    setDirectBypassError(null);
+                  }}
+                  ariaLabel={t("rules.directBypassExcludeGwAria")}
+                />
+              }
+            />
+
+            <SettingRow
+              icon={<AlertIcon />}
+              iconTone={allowDuringKillSwitch ? "warn" : "accent"}
+              title={
+                <>
+                  <span>{t("rules.directBypassKsTitle")}</span>
+                  <Badge tone={allowDuringKillSwitch ? "warn" : "accent"}>
+                    {allowDuringKillSwitch
+                      ? t("rules.directBypassModePracticalBadge")
+                      : t("rules.directBypassModeStrictBadge")}
+                  </Badge>
+                </>
+              }
+              description={
+                allowDuringKillSwitch
+                  ? t("rules.directBypassKsDescPractical")
+                  : t("rules.directBypassKsDescStrict")
+              }
+              control={
+                <ToggleSwitch
+                  checked={allowDuringKillSwitch}
+                  disabled={adminUnavailable || directBypassSaving}
+                  onChange={(next) => {
+                    setAllowDuringKillSwitch(next);
+                    setDirectBypassDirty(true);
+                    setDirectBypassSavedNotice(null);
+                    setDirectBypassError(null);
+                  }}
+                  ariaLabel={t("rules.directBypassKsAria")}
+                />
+              }
+            />
+          </div>
+
+          {status?.config.block_ipv6_on_proxy && (
+            <div className="direct-bypass-note">
+              <InfoIcon width={14} height={14} />
+              <span>{t("rules.directBypassIpv6Note")}</span>
+            </div>
+          )}
+
+          {directBypassError && (
+            <div className="inline-hint danger selectable">
+              {directBypassError}
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* Main Mixed Port Modal */}
+      <Modal
+        open={mixedModalOpen}
+        onClose={() => {
+          if (!mihomoPending) setMixedModalOpen(false);
+        }}
+        preventClose={mihomoPending}
+        size="md"
+        ariaLabel={t("rules.mixedTitle")}
+        headerLead={
+          <div className="row-icon tone-accent">
+            <GlobeIcon />
+          </div>
+        }
+        title={t("rules.mixedTitle")}
+        subtitle={t("rules.mixedModalSubtitle")}
+        bodyClassName="modal-body"
+        footer={
+          <>
+            <Button
+              disabled={mihomoPending}
+              onClick={() => setMixedModalOpen(false)}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              disabled={serviceOffline || !status || mihomoPending}
+              onClick={() => void handleSaveMixedPort()}
+            >
+              {mihomoPending ? t("rules.mixedSaving") : t("rules.mixedSaveBtn")}
+            </Button>
+          </>
+        }
+      >
+        <div className="form-toggles wsl-modal-toggles">
+          <SettingRow
+            icon={<ServerIcon />}
+            iconTone={mainMixedEnabled ? "accent" : "info"}
+            title={t("rules.mixedPortLabel")}
+            description={t("rules.mixedDesc")}
+            control={
+              <input
+                className="input is-sm mono wsl-port-input"
+                type="text"
+                inputMode="numeric"
+                value={mixedPortInput}
+                disabled={serviceOffline || !status || mihomoPending}
+                onChange={(e) => {
+                  setMixedPortInput(e.target.value);
+                  setMixedModalError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleSaveMixedPort();
+                  }
+                }}
+                aria-label={t("rules.mixedPortLabel")}
+              />
+            }
+          />
+        </div>
+
+        <div className="field">
+          <label>{t("rules.mixedEnvLabel")}</label>
+          <div className="input-row">
+            <input className="input mono" readOnly value={mainMixedEnvSnippet} />
+            <Button onClick={() => void handleCopyMixedEnv()}>
+              {mixedEnvCopied
+                ? t("rules.mixedCopied")
+                : t("rules.mixedCopyEnvBtn")}
+            </Button>
+          </div>
+          <div className="setting-hint-muted">{t("rules.mixedEnvHint")}</div>
+        </div>
+
+        {mixedModalError && (
+          <div className="inline-hint danger selectable">{mixedModalError}</div>
+        )}
+      </Modal>
+
+      {/* Custom Inbound Listener Editor Modal */}
+      <Modal
+        open={inboundModalOpen}
+        onClose={closeInboundModal}
+        preventClose={inboundSaving}
+        size="md"
+        ariaLabel={
+          editingInboundId
+            ? t("rules.inboundModalEditTitle")
+            : t("rules.inboundModalAddTitle")
+        }
+        headerLead={
+          <div className="row-icon tone-info">
+            <ServerIcon />
+          </div>
+        }
+        title={
+          editingInboundId
+            ? t("rules.inboundModalEditTitle")
+            : t("rules.inboundModalAddTitle")
+        }
+        subtitle={t("rules.inboundModalSubtitle")}
+        bodyClassName="modal-body"
+        footer={
+          <>
+            <Button disabled={inboundSaving} onClick={closeInboundModal}>
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              disabled={adminUnavailable || inboundSaving}
+              onClick={() => void handleSaveInboundModal()}
+            >
+              {inboundSaving
+                ? t("rules.inboundSaving")
+                : t("rules.inboundSaveBtn")}
+            </Button>
+          </>
+        }
+      >
+        <div className="inbound-form-grid">
+          <div className="field inbound-form-span2">
+            <label>{t("rules.inboundNameLabel")}</label>
+            <input
+              className="input"
+              type="text"
+              maxLength={64}
+              value={inboundName}
+              disabled={adminUnavailable || inboundSaving}
+              placeholder={t("rules.inboundNamePlaceholder")}
+              onChange={(e) => {
+                setInboundName(e.target.value);
+                setInboundModalError(null);
+              }}
+            />
+          </div>
+
+          <div className="field">
+            <label>{t("rules.inboundProtocolLabel")}</label>
+            <CustomSelect<InboundListenerProtocol>
+              fullWidth
+              value={inboundProtocol}
+              disabled={adminUnavailable || inboundSaving}
+              onChange={(next) => {
+                setInboundProtocol(next);
+                if (next === "http") {
+                  setInboundUdp(false);
+                }
+                setInboundModalError(null);
+              }}
+              options={[
+                { value: "mixed", label: t("rules.inboundProtoMixed") },
+                { value: "socks5", label: t("rules.inboundProtoSocks5") },
+                { value: "http", label: t("rules.inboundProtoHttp") },
+              ]}
+            />
+          </div>
+
+          <div className="field">
+            <label>{t("rules.inboundPortLabel")}</label>
+            <input
+              className="input mono"
+              type="text"
+              inputMode="numeric"
+              value={inboundPortInput}
+              disabled={adminUnavailable || inboundSaving}
+              onChange={(e) => {
+                setInboundPortInput(e.target.value);
+                setInboundModalError(null);
+              }}
+            />
+          </div>
+
+          <div className="field inbound-form-span2">
+            <label>{t("rules.inboundScopeLabel")}</label>
+            <SegmentedControl<InboundListenScope>
+              className="inbound-scope-segmented"
+              role="radiogroup"
+              ariaLabel={t("rules.inboundScopeLabel")}
+              disabled={adminUnavailable || inboundSaving}
+              value={inboundScope}
+              onChange={(next) => {
+                setInboundScope(next);
+                setInboundModalError(null);
+              }}
+              options={[
+                {
+                  value: "loopback",
+                  label: t("rules.inboundScopeLoopbackOpt"),
+                },
+                {
+                  value: "lan",
+                  label: t("rules.inboundScopeLanOpt"),
+                },
+              ]}
+            />
+          </div>
+        </div>
+
+        {inboundScope === "lan" && !inboundHasDraftAuth && (
+          <Banner
+            tone="warn"
+            compact
+            icon={<AlertIcon />}
+            title={t("rules.inboundLanNoAuthWarnTitle")}
+            description={t("rules.inboundLanNoAuthWarnDesc")}
+          />
+        )}
+
+        <div className="inbound-auth-section">
+          <div className="inbound-auth-label">
+            {t("rules.inboundAuthSectionLabel")}
+          </div>
+          <div className="inbound-form-grid">
+            <div className="field">
+              <label>{t("rules.inboundUsernameLabel")}</label>
+              <input
+                className="input"
+                type="text"
+                autoComplete="off"
+                value={inboundUsername}
+                disabled={adminUnavailable || inboundSaving}
+                placeholder={
+                  editingInboundHasAuth
+                    ? t("rules.inboundUsernameAuthSetPlaceholder")
+                    : t("rules.inboundUsernamePlaceholder")
+                }
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setInboundUsername(next);
+                  if (editingInboundHasAuth && inboundPassword === PASSWORD_MASK && next === "") {
+                    setInboundPassword("");
+                  }
+                  setInboundModalError(null);
+                }}
+              />
+            </div>
+            <div className="field">
+              <label>{t("rules.inboundPasswordLabel")}</label>
+              <input
+                className="input"
+                type="password"
+                autoComplete="new-password"
+                value={inboundPassword}
+                disabled={adminUnavailable || inboundSaving}
+                placeholder={
+                  editingInboundHasAuth
+                    ? t("rules.inboundPasswordAuthSetPlaceholder")
+                    : t("rules.inboundPasswordPlaceholder")
+                }
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setInboundPassword(next);
+                  if (editingInboundHasAuth && inboundUsername === PASSWORD_MASK && next === "") {
+                    setInboundUsername("");
+                  }
+                  setInboundModalError(null);
+                }}
+              />
+            </div>
+          </div>
+          <div className="setting-hint-muted">{t("rules.inboundAuthHint")}</div>
+        </div>
+
+        <div className="field">
+          <label>{t("rules.inboundTargetLabel")}</label>
+          <CustomSelect
+            fullWidth
+            searchable
+            searchPlaceholder={t("rules.proxyTargetSearchPlaceholder")}
+            emptySearchText={t("rules.proxyTargetSearchEmpty")}
+            disabled={adminUnavailable || inboundSaving}
+            value={inboundTarget}
+            onChange={(next) => {
+              setInboundTarget(next);
+              setInboundModalError(null);
+            }}
+            options={inboundTargetOptions}
+          />
+        </div>
+
+        <div className="form-toggles wsl-modal-toggles">
+          <SettingRow
+            icon={<ZapIcon />}
+            iconTone={
+              inboundProtocol === "http"
+                ? "neutral"
+                : inboundUdp
+                  ? "info"
+                  : "neutral"
+            }
+            title={t("rules.inboundUdpTitle")}
+            description={
+              inboundProtocol === "http"
+                ? t("rules.inboundUdpHttpNote")
+                : t("rules.inboundUdpDesc")
+            }
+            control={
+              <ToggleSwitch
+                size="sm"
+                checked={inboundProtocol === "http" ? false : inboundUdp}
+                disabled={
+                  adminUnavailable || inboundSaving || inboundProtocol === "http"
+                }
+                onChange={setInboundUdp}
+                ariaLabel={t("rules.inboundUdpTitle")}
+              />
+            }
+          />
+          <SettingRow
+            icon={<RouteIcon />}
+            iconTone={inboundBypassLan ? "info" : "neutral"}
+            title={t("rules.inboundBypassLanTitle")}
+            description={t("rules.inboundBypassLanDesc")}
+            control={
+              <ToggleSwitch
+                size="sm"
+                checked={inboundBypassLan}
+                disabled={adminUnavailable || inboundSaving}
+                onChange={setInboundBypassLan}
+                ariaLabel={t("rules.inboundBypassLanTitle")}
+              />
+            }
+          />
+          <SettingRow
+            icon={<ShieldIcon />}
+            iconTone={inboundFailClosed ? "warn" : "neutral"}
+            title={t("rules.inboundFailClosedTitle")}
+            description={t("rules.inboundFailClosedDesc")}
+            control={
+              <ToggleSwitch
+                size="sm"
+                checked={inboundFailClosed}
+                disabled={adminUnavailable || inboundSaving}
+                onChange={setInboundFailClosed}
+                ariaLabel={t("rules.inboundFailClosedTitle")}
+              />
+            }
+          />
+        </div>
+
+        {inboundModalError && (
+          <div className="inline-hint danger selectable">
+            {inboundModalError}
+          </div>
+        )}
+      </Modal>
+
+      {/* Delete Custom Inbound Confirmation Modal */}
+      <Modal
+        open={Boolean(deleteInboundTarget)}
+        onClose={() => {
+          if (!inboundDeleting) setDeleteInboundTarget(null);
+        }}
+        preventClose={inboundDeleting}
+        cardClassName="is-compact"
+        ariaLabel={t("rules.inboundDeleteTitle")}
+        headerLead={
+          <div className="row-icon tone-danger">
+            <TrashIcon />
+          </div>
+        }
+        title={t("rules.inboundDeleteTitle")}
+        bodyClassName="modal-body"
+        footer={
+          <>
+            <Button
+              disabled={inboundDeleting}
+              onClick={() => setDeleteInboundTarget(null)}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="danger"
+              disabled={adminUnavailable || inboundDeleting}
+              onClick={() => void handleConfirmDeleteInbound()}
+            >
+              {inboundDeleting
+                ? t("rules.inboundDeleting")
+                : t("rules.inboundDeleteConfirmBtn")}
+            </Button>
+          </>
+        }
+      >
+        <p className="inbound-delete-desc">
+          {t("rules.inboundDeleteDesc", {
+            name: deleteInboundTarget?.name ?? "",
+          })}
+        </p>
+      </Modal>
 
       <Modal
         open={wslConfigOpen}

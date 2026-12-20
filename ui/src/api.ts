@@ -11,6 +11,7 @@ import type {
   CliEntrypointStatus,
   ConfigPresetInput,
   ConnectionEvent,
+  CustomListenerConfig,
   DefaultAppPolicy,
   DirectBypassConfig,
   EngineStatus,
@@ -97,6 +98,8 @@ export const api = {
     invoke<void>("save_system_updater_config", { config }),
   saveWslProxyConfig: (config: WslProxyConfig) =>
     invoke<void>("save_wsl_proxy_config", { config }),
+  saveCustomListeners: (listeners: CustomListenerConfig[]) =>
+    invoke<void>("save_custom_listeners", { listeners }),
   refreshWslStatus: () => invoke<void>("refresh_wsl_status"),
   saveDirectBypassConfig: (config: DirectBypassConfig) =>
     invoke<void>("save_direct_bypass_config", { config }),

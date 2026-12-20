@@ -1,8 +1,9 @@
 use crate::config::{
     AppConfig, AppRule, AutomationConfig, AutomationRuntimeStatus, AutomationRuntimeSummary,
-    DefaultAppPolicy, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, GroupSelectionsState,
-    MihomoConfig, MihomoDnsConfig, MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy,
-    ProxyProtocol, ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail,
+    CustomListenerConfig, CustomListenerRuntimeStatus, DefaultAppPolicy, DirectBypassConfig,
+    DnsEnhancedMode, DnsProxyScope, GroupSelectionsState, MihomoConfig, MihomoDnsConfig,
+    MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, ProxyProtocol,
+    ProxyServerConfig, RedactedCustomListenerInfo, RoutingTemplate, RoutingTemplateDetail,
     SubscriptionRoutingSummary, SystemUpdaterProxyConfig, WslProxyConfig, WslProxyMode,
     DEFAULT_PRESET_ID, PASSWORD_MASK,
 };
@@ -487,6 +488,8 @@ pub struct MihomoStatus {
     #[serde(default)]
     pub core_recovery_pending: bool,
     #[serde(default)]
+    pub custom_listeners_runtime: Vec<CustomListenerRuntimeStatus>,
+    #[serde(default)]
     pub telemetry: MihomoTelemetry,
     pub config: MihomoConfig,
 }
@@ -620,6 +623,8 @@ pub struct EngineStatus {
     #[serde(default)]
     pub privileged_proxy_ids: Vec<Uuid>,
     #[serde(default)]
+    pub custom_listener_auth_ids: Vec<Uuid>,
+    #[serde(default)]
     pub user_scoped: bool,
     #[serde(default)]
     pub detected_default_gateways: Vec<String>,
@@ -747,6 +752,8 @@ pub struct UserMihomoStatus {
     pub bundled_version: Option<String>,
     #[serde(default)]
     pub core_recovery_pending: bool,
+    #[serde(default)]
+    pub custom_listeners_runtime: Vec<CustomListenerRuntimeStatus>,
     pub log_level: MihomoLogLevel,
 }
 
@@ -792,6 +799,8 @@ pub struct UserEngineStatus {
     pub default_proxy_id: Option<Uuid>,
     #[serde(default)]
     pub proxies: Vec<UserProxyInfo>,
+    #[serde(default)]
+    pub custom_listeners: Vec<RedactedCustomListenerInfo>,
     #[serde(default)]
     pub upstream_health: HashMap<Uuid, ProxyHealthStatus>,
     #[serde(default)]
@@ -849,6 +858,7 @@ impl Default for UserEngineStatus {
             total_blocked: 0,
             default_proxy_id: None,
             proxies: Vec::new(),
+            custom_listeners: Vec::new(),
             upstream_health: HashMap::new(),
             started_at_ms: 0,
             mihomo: UserMihomoStatus::default(),
@@ -902,6 +912,31 @@ impl EngineStatus {
             })
             .collect();
 
+        let mut custom_listener_auth_ids = Vec::new();
+        let custom_listeners = u
+            .custom_listeners
+            .into_iter()
+            .map(|l| {
+                if l.has_auth {
+                    custom_listener_auth_ids.push(l.id);
+                }
+                CustomListenerConfig {
+                    id: l.id,
+                    name: l.name,
+                    enabled: l.enabled,
+                    protocol: l.protocol,
+                    port: l.port,
+                    listen_scope: l.listen_scope,
+                    udp: l.udp,
+                    username: None,
+                    password: None,
+                    target_override: l.target_override,
+                    bypass_lan: l.bypass_lan,
+                    fail_closed: l.fail_closed,
+                }
+            })
+            .collect();
+
         let mihomo = u.mihomo;
         Self {
             service_running: u.service_running,
@@ -930,6 +965,7 @@ impl EngineStatus {
             total_proxied: Some(u.total_proxied),
             total_blocked: Some(u.total_blocked),
             privileged_proxy_ids,
+            custom_listener_auth_ids,
             user_scoped: true,
             detected_default_gateways: Vec::new(),
             config: AppConfig {
@@ -957,6 +993,7 @@ impl EngineStatus {
                     port: u.wsl_proxy_port,
                 },
                 direct_bypass: DirectBypassConfig::default(),
+                custom_listeners,
             },
             diagnostics: None,
             started_at_ms: u.started_at_ms,
@@ -997,6 +1034,7 @@ impl EngineStatus {
                 managed_core: mihomo.managed_core,
                 bundled_version: mihomo.bundled_version,
                 core_recovery_pending: mihomo.core_recovery_pending,
+                custom_listeners_runtime: mihomo.custom_listeners_runtime,
                 telemetry: mihomo.telemetry,
                 config: MihomoConfig {
                     enabled: mihomo.enabled,
@@ -1400,6 +1438,7 @@ pub enum IpcRequest {
     SaveWslProxyConfig { config: WslProxyConfig },
     RefreshWslStatus,
     SaveDirectBypassConfig { config: DirectBypassConfig },
+    SaveCustomListeners { listeners: Vec<CustomListenerConfig> },
     EmergencyUnlock,
     SyncWfp,
     ReloadWinDivert,
@@ -1726,6 +1765,7 @@ impl IpcRequest {
             | Self::SaveWslProxyConfig { .. }
             | Self::RefreshWslStatus
             | Self::SaveDirectBypassConfig { .. }
+            | Self::SaveCustomListeners { .. }
             | Self::SetMihomoLogLevel { .. }
             | Self::SetMihomoBundledBinaryName { .. }
             | Self::StartMihomoCoreUpdate { .. }
@@ -2146,6 +2186,9 @@ mod tests {
             IpcRequest::RefreshWslStatus,
             IpcRequest::SaveDirectBypassConfig {
                 config: DirectBypassConfig::default(),
+            },
+            IpcRequest::SaveCustomListeners {
+                listeners: Vec::new(),
             },
             IpcRequest::SetMihomoLogLevel {
                 log_level: MihomoLogLevel::Info,
@@ -2746,5 +2789,88 @@ mod tests {
             Some(WIFI_PERMISSION_REQUIRED)
         );
         assert_eq!(extract_ipc_error_code("unrelated error"), None);
+    }
+
+    #[test]
+    fn save_custom_listeners_is_admin_only_and_user_status_redacts_credentials() {
+        use crate::config::{InboundListenScope, InboundListenerProtocol};
+
+        let listener_id = Uuid::new_v4();
+        let req = IpcRequest::SaveCustomListeners {
+            listeners: vec![CustomListenerConfig {
+                id: listener_id,
+                name: "Dev LAN".to_string(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Mixed,
+                port: 18080,
+                listen_scope: InboundListenScope::Lan,
+                udp: true,
+                username: Some("alice".to_string()),
+                password: Some("super-secret".to_string()),
+                target_override: Some("HK Auto".to_string()),
+                bypass_lan: true,
+                fail_closed: true,
+            }],
+        };
+        assert!(!req.is_standard_user_allowed());
+        let encoded = serde_json::to_string(&req).unwrap();
+        assert!(encoded.contains("\"cmd\":\"save_custom_listeners\""));
+        let decoded: IpcRequest = serde_json::from_str(&encoded).unwrap();
+        assert!(!decoded.is_standard_user_allowed());
+
+        let redacted_listener = RedactedCustomListenerInfo {
+            id: listener_id,
+            name: "Dev LAN".to_string(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Mixed,
+            port: 18080,
+            listen_scope: InboundListenScope::Lan,
+            udp: true,
+            has_auth: true,
+            target_override: Some("HK Auto".to_string()),
+            bypass_lan: true,
+            fail_closed: true,
+        };
+        let rt_status = CustomListenerRuntimeStatus {
+            id: listener_id,
+            listening: true,
+            listen_addr: Some("0.0.0.0:18080".to_string()),
+            target_stale: false,
+            blocked_by_fail_closed: false,
+            firewall_rule_synced: true,
+            last_error: None,
+        };
+
+        let user_status = UserEngineStatus {
+            custom_listeners: vec![redacted_listener],
+            mihomo: UserMihomoStatus {
+                custom_listeners_runtime: vec![rt_status.clone()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let user_json = serde_json::to_string(&user_status).unwrap();
+        assert!(!user_json.contains("super-secret"));
+        assert!(!user_json.contains("alice"));
+
+        let mapped = EngineStatus::from_user_status(user_status);
+        assert!(mapped.user_scoped);
+        assert_eq!(mapped.custom_listener_auth_ids, vec![listener_id]);
+        assert_eq!(mapped.config.custom_listeners.len(), 1);
+        assert_eq!(mapped.config.custom_listeners[0].username, None);
+        assert_eq!(mapped.config.custom_listeners[0].password, None);
+        assert_eq!(mapped.mihomo.custom_listeners_runtime, vec![rt_status]);
+
+        let legacy_user: UserEngineStatus = serde_json::from_str(
+            r#"{"service_running":true,"engine_enabled":true,"windivert_loaded":true,"wfp_active":false,"persistent_kill_switch_rules":0,"block_ipv6_on_proxy":true,"system_updater_enabled":false,"rules_count":0}"#,
+        )
+        .unwrap();
+        assert!(legacy_user.custom_listeners.is_empty());
+        assert!(legacy_user.mihomo.custom_listeners_runtime.is_empty());
+
+        let mapped_legacy = EngineStatus::from_user_status(legacy_user);
+        assert!(mapped_legacy.config.custom_listeners.is_empty());
+        assert!(mapped_legacy.custom_listener_auth_ids.is_empty());
+        assert!(mapped_legacy.mihomo.custom_listeners_runtime.is_empty());
     }
 }

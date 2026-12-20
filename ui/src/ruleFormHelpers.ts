@@ -270,3 +270,26 @@ export function detectCliTargetHint(
 
   return null;
 }
+
+/**
+ * Resolves custom inbound listener auth payload before saving, preserving an existing
+ * stored password via `mask` when the password field is left blank on edit.
+ */
+export function resolveInboundAuthPayload(
+  username: string,
+  password: string,
+  preservingExistingAuth: boolean,
+  mask: string,
+): { username: string | null; password: string | null } {
+  const userVal = username.trim();
+  const hasUser = userVal.length > 0;
+  const hasPass = password.length > 0;
+  return {
+    username: hasUser ? userVal : null,
+    password: hasPass
+      ? password
+      : hasUser && preservingExistingAuth
+        ? mask
+        : null,
+  };
+}

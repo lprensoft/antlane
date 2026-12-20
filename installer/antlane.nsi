@@ -40,6 +40,8 @@ SetCompressor /SOLID lzma
 !define FIREWALL_RULE_NAME "Antlane Service Transparent Relay"
 !define WSL_MIXED_TCP_FIREWALL_RULE_NAME "Antlane WSL Mixed Proxy (TCP)"
 !define WSL_MIXED_UDP_FIREWALL_RULE_NAME "Antlane WSL Mixed Proxy (UDP)"
+!define CUSTOM_LISTENERS_LAN_TCP_FIREWALL_RULE_NAME "Antlane Custom Inbound Listeners (TCP)"
+!define CUSTOM_LISTENERS_LAN_UDP_FIREWALL_RULE_NAME "Antlane Custom Inbound Listeners (UDP)"
 
 Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
 OutFile "${OUTPUT_FILE}"
@@ -1144,6 +1146,12 @@ Section "Uninstall"
         Pop $0
         Pop $1
         nsExec::ExecToStack /TIMEOUT=5000 '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${WSL_MIXED_UDP_FIREWALL_RULE_NAME}"'
+        Pop $0
+        Pop $1
+        nsExec::ExecToStack /TIMEOUT=5000 '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${CUSTOM_LISTENERS_LAN_TCP_FIREWALL_RULE_NAME}"'
+        Pop $0
+        Pop $1
+        nsExec::ExecToStack /TIMEOUT=5000 '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${CUSTOM_LISTENERS_LAN_UDP_FIREWALL_RULE_NAME}"'
         Pop $0
         Pop $1
       ${EndIf}

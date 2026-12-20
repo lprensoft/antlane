@@ -14,7 +14,7 @@ import { PresetsPage } from "./pages/PresetsPage";
 import { ProfilesPage } from "./pages/ProfilesPage";
 import { ProxiesPage, type ProxySubTab } from "./pages/ProxiesPage";
 import { RoutingRulesPage, type RoutingSubTab } from "./pages/RoutingRulesPage";
-import { RulesPage } from "./pages/RulesPage";
+import { RulesPage, type RulesSubTab } from "./pages/RulesPage";
 import {
   formatPresetConflictError,
   getStatusPresetToken,
@@ -181,6 +181,7 @@ function resolveSubTabKeyForView(
   opts: {
     proxySubTab: ProxySubTab;
     routingSubTab: RoutingSubTab;
+    rulesSubTab: RulesSubTab;
     logsSubTab: SystemLogsTab;
     trafficTab: TrafficBreakdownTab;
     trafficRange: TrafficRange;
@@ -191,6 +192,8 @@ function resolveSubTabKeyForView(
       return opts.proxySubTab;
     case "routing":
       return opts.routingSubTab;
+    case "rules":
+      return opts.rulesSubTab;
     case "logs":
       return opts.logsSubTab;
     case "traffic":
@@ -357,6 +360,7 @@ export default function App() {
   const [mihomoProxiesLoading, setMihomoProxiesLoading] = useState(false);
   const [proxySubTab, setProxySubTab] = useState<ProxySubTab>("mihomo");
   const [routingSubTab, setRoutingSubTab] = useState<RoutingSubTab>("active");
+  const [rulesSubTab, setRulesSubTab] = useState<RulesSubTab>("apps");
   const [mihomoRules, setMihomoRules] = useState<MihomoRuleItem[] | null>(null);
   const [mihomoRulesLoading, setMihomoRulesLoading] = useState(false);
   const [mihomoProxyProviders, setMihomoProxyProviders] =
@@ -1664,6 +1668,7 @@ export default function App() {
               subTabKey: resolveSubTabKeyForView(restored.page, {
                 proxySubTab: nextProxySubTab,
                 routingSubTab: nextRoutingSubTab,
+                rulesSubTab: "apps",
                 logsSubTab: nextLogsSubTab,
                 trafficTab: nextTrafficTab,
                 trafficRange: nextTrafficRange,
@@ -2369,6 +2374,7 @@ export default function App() {
   const activeSubTabKey = resolveSubTabKeyForView(page, {
     proxySubTab,
     routingSubTab,
+    rulesSubTab,
     logsSubTab: systemLogsTab,
     trafficTab,
     trafficRange,
@@ -3058,6 +3064,8 @@ export default function App() {
           {page === "rules" && (
             <RulesPage
               status={status}
+              rulesSubTab={rulesSubTab}
+              onSubTabChange={setRulesSubTab}
               serviceOffline={userUnavailable}
               adminUnavailable={adminUnavailable}
               isElevated={isElevated}
@@ -3068,6 +3076,8 @@ export default function App() {
               onConsumeOpenNewRule={() => setOpenNewRuleSignal(0)}
               t={t}
               onRefreshStatus={refreshStatus}
+              onSaveMihomoPatch={saveMihomoConfigPatch}
+              mihomoPending={mihomoPending}
               ruleCoordinator={ruleCoordinatorRef.current}
               pendingRuleOps={pendingRuleOps}
               onScrollTop={scrollWorkspaceTop}
@@ -3325,6 +3335,10 @@ export default function App() {
               onError={setErrorMsg}
               focusRequest={settingsFocusRequest}
               onConsumeFocusRequest={handleConsumeSettingsFocus}
+              onGoInbounds={() => {
+                setRulesSubTab("inbounds");
+                setPage("rules");
+              }}
             />
           )}
         </div>

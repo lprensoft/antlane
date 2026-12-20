@@ -1279,9 +1279,106 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(!rulesHtml.includes("内网目标:"));
     assert.ok(!rulesHtml.includes("严格模式"));
     assert.ok(!rulesHtml.includes("direct-bypass-panel"));
-    const expandBtn =
-      rulesHtml.match(/<button[^>]*>[\s\S]*?展开配置[\s\S]*?<\/button>/)?.[0] ?? "";
-    assert.ok(expandBtn.includes("disabled"), `expected disabled expand button: ${expandBtn}`);
+    const configBtn =
+      rulesHtml.match(/<button[^>]*>[\s\S]*?配置[\s\S]*?<\/button>/)?.[0] ?? "";
+    assert.ok(configBtn.includes("disabled"), `expected disabled config button: ${configBtn}`);
+
+    const inboundsHtml = renderToStaticMarkup(
+      React.createElement(mod.RulesPage, {
+        status: makeStatus({
+          user_scoped: true,
+          config: {
+            ...makeStatus().config,
+            custom_listeners: [
+              {
+                id: "11111111-1111-4111-8111-111111111111",
+                name: "LAN TV",
+                enabled: true,
+                protocol: "socks5",
+                port: 7901,
+                listen_scope: "lan",
+                udp: true,
+                target_override: "ProxyGroup",
+                bypass_lan: true,
+                fail_closed: true,
+              },
+              {
+                id: "22222222-2222-4222-8222-222222222222",
+                name: "Backup Inbound",
+                enabled: false,
+                protocol: "http",
+                port: 7902,
+                listen_scope: "loopback",
+                udp: false,
+                username: "alice",
+                password: null,
+                target_override: null,
+                bypass_lan: true,
+                fail_closed: false,
+              },
+            ],
+          },
+          custom_listener_auth_ids: ["11111111-1111-4111-8111-111111111111"],
+          mihomo: {
+            ...makeStatus().mihomo,
+            custom_listeners_runtime: [
+              {
+                id: "11111111-1111-4111-8111-111111111111",
+                listening: true,
+                listen_addr: "0.0.0.0:7901",
+                target_stale: false,
+                blocked_by_fail_closed: false,
+                firewall_rule_synced: false,
+              },
+              {
+                id: "22222222-2222-4222-8222-222222222222",
+                listening: false,
+                listen_addr: null,
+                target_stale: false,
+                blocked_by_fail_closed: false,
+                firewall_rule_synced: false,
+                last_error: "DPAPI decrypt failed",
+              },
+            ],
+          },
+        }),
+        rulesSubTab: "inbounds",
+        serviceOffline: false,
+        adminUnavailable: true,
+        isElevated: false,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        mihomoProxiesSnap: null,
+        openNewRuleSignal: 0,
+        onConsumeOpenNewRule: () => {},
+        t,
+        onRefreshStatus: async () => {},
+        ruleCoordinator: {
+          isPending: () => false,
+          saveFormRule: async () => ({}),
+          updateRuleRealtime: async () => {},
+          deleteRule: async () => {},
+        },
+        pendingRuleOps: {},
+        onScrollTop: () => {},
+        onError: () => {},
+      }),
+    );
+    assert.ok(inboundsHtml.includes("主 Mixed 端口"));
+    assert.ok(inboundsHtml.includes("WSL 2"));
+    assert.ok(inboundsHtml.includes("LAN TV"));
+    assert.ok(inboundsHtml.includes("SOCKS5"));
+    assert.ok(inboundsHtml.includes("0.0.0.0:7901"));
+    assert.ok(inboundsHtml.includes("已启用认证"));
+    assert.ok(inboundsHtml.includes("防串线"));
+    assert.ok(inboundsHtml.includes("防火墙未同步"));
+    const backupRow =
+      inboundsHtml.match(/Backup Inbound[\s\S]*?<\/div><\/div><\/div>/)?.[0] ??
+      inboundsHtml.slice(inboundsHtml.indexOf("Backup Inbound"));
+    assert.ok(!backupRow.includes("已启用认证"));
+    assert.ok(backupRow.includes("缺少密码"));
+    assert.ok(backupRow.includes("已配置用户名但缺少密码"));
+    assert.ok(backupRow.includes("DPAPI decrypt failed"));
 
     const trafficHtml = renderToStaticMarkup(
       React.createElement(mod.TrafficStatsPage, {

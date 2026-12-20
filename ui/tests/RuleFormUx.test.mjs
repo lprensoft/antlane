@@ -20,6 +20,8 @@ let shouldIgnoreImeKeyEvent;
 let createTargetPickTracker;
 let shouldAutofillRuleName;
 let detectCliTargetHint;
+let resolveInboundAuthPayload;
+let PASSWORD_MASK;
 let translate;
 
 before(async () => {
@@ -36,7 +38,9 @@ before(async () => {
           createTargetPickTracker,
           shouldAutofillRuleName,
           detectCliTargetHint,
+          resolveInboundAuthPayload,
         } from "./src/ruleFormHelpers.ts";
+        export { PASSWORD_MASK } from "./src/types.ts";
         export { translate } from "./src/i18n.ts";
       `,
       resolveDir: uiRoot,
@@ -71,6 +75,8 @@ before(async () => {
   createTargetPickTracker = mod.createTargetPickTracker;
   shouldAutofillRuleName = mod.shouldAutofillRuleName;
   detectCliTargetHint = mod.detectCliTargetHint;
+  resolveInboundAuthPayload = mod.resolveInboundAuthPayload;
+  PASSWORD_MASK = mod.PASSWORD_MASK;
   translate = mod.translate;
 });
 
@@ -558,5 +564,42 @@ describe("detectCliTargetHint", () => {
       null,
     );
     assert.equal(detectCliTargetHint("executable_path", "   "), null);
+  });
+});
+
+describe("resolveInboundAuthPayload", () => {
+  it("preserves existing password via PASSWORD_MASK when username is kept and password is blank", () => {
+    assert.deepEqual(
+      resolveInboundAuthPayload("  alice  ", "", true, PASSWORD_MASK),
+      { username: "alice", password: PASSWORD_MASK },
+    );
+  });
+
+  it("uses the new password when provided on an existing authenticated listener", () => {
+    assert.deepEqual(
+      resolveInboundAuthPayload("alice", "new-secret", true, PASSWORD_MASK),
+      { username: "alice", password: "new-secret" },
+    );
+  });
+
+  it("clears both fields when username is cleared and password is blank", () => {
+    assert.deepEqual(
+      resolveInboundAuthPayload("   ", "", true, PASSWORD_MASK),
+      { username: null, password: null },
+    );
+  });
+
+  it("does not inject PASSWORD_MASK for a new listener without existing auth", () => {
+    assert.deepEqual(
+      resolveInboundAuthPayload("alice", "", false, PASSWORD_MASK),
+      { username: "alice", password: null },
+    );
+  });
+
+  it("matches LAN no-auth draft completeness for kept username vs cleared credentials", () => {
+    const kept = resolveInboundAuthPayload("alice", "", true, PASSWORD_MASK);
+    const cleared = resolveInboundAuthPayload("", "", true, PASSWORD_MASK);
+    assert.equal(Boolean(kept.username && kept.password), true);
+    assert.equal(Boolean(cleared.username && cleared.password), false);
   });
 });

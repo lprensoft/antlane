@@ -57,6 +57,9 @@ pub const KS_QUIC_SUBRULE_PREFIX: &str = "antlane-ks-quic-sub-";
 pub const MAX_LAN_DIRECT_TARGETS: usize = 32;
 
 pub const CUSTOM_PROXY_MIHOMO_PREFIX: &str = "antlane-custom-";
+pub const MAX_CUSTOM_LISTENERS: usize = 16;
+pub const CUSTOM_LISTENER_PREFIX: &str = "antlane-in-";
+pub const TRAFFIC_CUSTOM_LISTENER_PREFIX: &str = "__inbound__:";
 pub const PASSWORD_MASK: &str = "********";
 
 pub const BUILTIN_TEMPLATE_CLASH_FILTER_ID: Uuid =
@@ -74,6 +77,37 @@ pub fn custom_proxy_mihomo_name(proxy_id: Uuid) -> String {
 pub fn parse_custom_proxy_mihomo_name(name: &str) -> Option<Uuid> {
     let trimmed = name.trim();
     let hex = trimmed.strip_prefix(CUSTOM_PROXY_MIHOMO_PREFIX)?;
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Uuid::parse_str(hex).ok()
+}
+
+/// Deterministic listener name injected into built-in mihomo's `runtime.yaml`
+/// for a user-managed custom inbound listener.
+pub fn custom_listener_mihomo_name(id: Uuid) -> String {
+    format!("{CUSTOM_LISTENER_PREFIX}{}", id.simple())
+}
+
+/// Parses an injected custom inbound listener name (`antlane-in-<32-hex>`) back into its UUID.
+pub fn parse_custom_listener_mihomo_name(name: &str) -> Option<Uuid> {
+    let trimmed = name.trim();
+    let hex = trimmed.strip_prefix(CUSTOM_LISTENER_PREFIX)?;
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Uuid::parse_str(hex).ok()
+}
+
+/// Deterministic traffic statistics bucket key for a managed custom inbound listener.
+pub fn traffic_custom_listener_key(id: Uuid) -> String {
+    format!("{TRAFFIC_CUSTOM_LISTENER_PREFIX}{}", id.simple())
+}
+
+/// Parses a custom inbound listener traffic key (`__inbound__:<32-hex>`) back into its UUID.
+pub fn parse_traffic_custom_listener_key(key: &str) -> Option<Uuid> {
+    let trimmed = key.trim();
+    let hex = trimmed.strip_prefix(TRAFFIC_CUSTOM_LISTENER_PREFIX)?;
     if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -571,6 +605,115 @@ impl Default for WslProxyConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundListenerProtocol {
+    #[default]
+    Mixed,
+    Socks5,
+    Http,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundListenScope {
+    #[default]
+    Loopback,
+    Lan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomListenerConfig {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub protocol: InboundListenerProtocol,
+    pub port: u16,
+    #[serde(default)]
+    pub listen_scope: InboundListenScope,
+    #[serde(default = "default_true")]
+    pub udp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_override: Option<String>,
+    #[serde(default = "default_true")]
+    pub bypass_lan: bool,
+    #[serde(default)]
+    pub fail_closed: bool,
+}
+
+impl CustomListenerConfig {
+    /// Converts this listener config into a credential-redacted summary safe for standard users.
+    pub fn to_redacted(&self) -> RedactedCustomListenerInfo {
+        let has_user = self
+            .username
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_pass = self.password.as_deref().is_some_and(|s| !s.is_empty());
+        let has_auth = has_user && has_pass;
+        RedactedCustomListenerInfo {
+            id: self.id,
+            name: self.name.clone(),
+            enabled: self.enabled,
+            protocol: self.protocol,
+            port: self.port,
+            listen_scope: self.listen_scope,
+            udp: self.udp,
+            has_auth,
+            target_override: self.target_override.clone(),
+            bypass_lan: self.bypass_lan,
+            fail_closed: self.fail_closed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CustomListenerRuntimeStatus {
+    pub id: Uuid,
+    #[serde(default)]
+    pub listening: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_addr: Option<String>,
+    #[serde(default)]
+    pub target_stale: bool,
+    #[serde(default)]
+    pub blocked_by_fail_closed: bool,
+    #[serde(default)]
+    pub firewall_rule_synced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Credential-redacted custom inbound listener summary exposed to standard-user sessions.
+/// Never contains `username` or `password`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactedCustomListenerInfo {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub protocol: InboundListenerProtocol,
+    pub port: u16,
+    #[serde(default)]
+    pub listen_scope: InboundListenScope,
+    #[serde(default = "default_true")]
+    pub udp: bool,
+    #[serde(default)]
+    pub has_auth: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_override: Option<String>,
+    #[serde(default = "default_true")]
+    pub bypass_lan: bool,
+    #[serde(default)]
+    pub fail_closed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuleAction {
@@ -779,6 +922,8 @@ pub struct AppConfig {
     pub wsl_proxy: WslProxyConfig,
     #[serde(default)]
     pub direct_bypass: DirectBypassConfig,
+    #[serde(default)]
+    pub custom_listeners: Vec<CustomListenerConfig>,
 }
 
 impl Default for AppConfig {
@@ -794,6 +939,7 @@ impl Default for AppConfig {
             system_updater: SystemUpdaterProxyConfig::default(),
             wsl_proxy: WslProxyConfig::default(),
             direct_bypass: DirectBypassConfig::default(),
+            custom_listeners: Vec::new(),
         }
     }
 }
@@ -1295,5 +1441,144 @@ mod tests {
         assert!(summary.current_ssids.is_empty());
         assert_eq!(summary.last_triggered_rule, None);
         assert_eq!(summary.last_error, None);
+    }
+
+    #[test]
+    fn custom_listener_name_and_traffic_key_round_trip_and_reject_invalid_inputs() {
+        let id = Uuid::new_v4();
+        let mihomo_name = custom_listener_mihomo_name(id);
+        assert!(mihomo_name.starts_with(CUSTOM_LISTENER_PREFIX));
+        assert_eq!(parse_custom_listener_mihomo_name(&mihomo_name), Some(id));
+        assert_eq!(
+            parse_custom_listener_mihomo_name(&format!("  {mihomo_name}  ")),
+            Some(id)
+        );
+
+        let traffic_key = traffic_custom_listener_key(id);
+        assert!(traffic_key.starts_with(TRAFFIC_CUSTOM_LISTENER_PREFIX));
+        assert_eq!(parse_traffic_custom_listener_key(&traffic_key), Some(id));
+        assert_eq!(
+            parse_traffic_custom_listener_key(&format!("  {traffic_key}  ")),
+            Some(id)
+        );
+
+        for bad in [
+            "",
+            "antlane-in-",
+            "ANTLANE-IN-00000000000000000000000000000000",
+            "antlane-in-nothex",
+            "antlane-custom-00000000000000000000000000000000",
+        ] {
+            assert_eq!(parse_custom_listener_mihomo_name(bad), None);
+        }
+        assert_eq!(
+            parse_custom_listener_mihomo_name(&format!("{CUSTOM_LISTENER_PREFIX}{id}")),
+            None
+        );
+
+        for bad in [
+            "",
+            "__inbound__:",
+            "__INBOUND__:00000000000000000000000000000000",
+            "__inbound__:nothex",
+            "__wsl_proxy__",
+        ] {
+            assert_eq!(parse_traffic_custom_listener_key(bad), None);
+        }
+        assert_eq!(
+            parse_traffic_custom_listener_key(&format!("{TRAFFIC_CUSTOM_LISTENER_PREFIX}{id}")),
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_app_config_defaults_custom_listeners_and_round_trips() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.custom_listeners.is_empty());
+
+        let id = Uuid::new_v4();
+        let minimal_json = format!(
+            r#"{{
+                "id": "{id}",
+                "name": "Dev LAN",
+                "port": 18080
+            }}"#
+        );
+        let parsed: CustomListenerConfig = serde_json::from_str(&minimal_json).unwrap();
+        assert!(parsed.enabled);
+        assert_eq!(parsed.protocol, InboundListenerProtocol::Mixed);
+        assert_eq!(parsed.listen_scope, InboundListenScope::Loopback);
+        assert!(parsed.udp);
+        assert_eq!(parsed.username, None);
+        assert_eq!(parsed.password, None);
+        assert_eq!(parsed.target_override, None);
+        assert!(parsed.bypass_lan);
+        assert!(!parsed.fail_closed);
+        assert!(!parsed.to_redacted().has_auth);
+
+        let full = CustomListenerConfig {
+            id,
+            name: "Dev SOCKS".to_string(),
+            enabled: false,
+            protocol: InboundListenerProtocol::Socks5,
+            port: 18081,
+            listen_scope: InboundListenScope::Lan,
+            udp: false,
+            username: Some("alice".to_string()),
+            password: Some("secret".to_string()),
+            target_override: Some("HK Auto".to_string()),
+            bypass_lan: false,
+            fail_closed: true,
+        };
+        let encoded = serde_json::to_string(&full).unwrap();
+        let decoded: CustomListenerConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, full);
+
+        let redacted = full.to_redacted();
+        assert!(redacted.has_auth);
+        let redacted_json = serde_json::to_string(&redacted).unwrap();
+        assert!(!redacted_json.contains("alice"));
+        assert!(!redacted_json.contains("secret"));
+
+        let mut app = AppConfig::default();
+        app.custom_listeners.push(full);
+        let app_json = serde_json::to_string(&app).unwrap();
+        let app_decoded: AppConfig = serde_json::from_str(&app_json).unwrap();
+        assert_eq!(app_decoded.custom_listeners, app.custom_listeners);
+
+        let empty_auth = CustomListenerConfig {
+            username: Some(String::new()),
+            password: Some(String::new()),
+            ..parsed.clone()
+        };
+        assert!(!empty_auth.to_redacted().has_auth);
+
+        let whitespace_user_with_pass = CustomListenerConfig {
+            username: Some("   ".to_string()),
+            password: Some("p".to_string()),
+            ..parsed.clone()
+        };
+        assert!(!whitespace_user_with_pass.to_redacted().has_auth);
+
+        let user_only = CustomListenerConfig {
+            username: Some("u".to_string()),
+            password: None,
+            ..parsed.clone()
+        };
+        assert!(!user_only.to_redacted().has_auth);
+
+        let pass_only = CustomListenerConfig {
+            username: None,
+            password: Some("p".to_string()),
+            ..parsed.clone()
+        };
+        assert!(!pass_only.to_redacted().has_auth);
+
+        let both_auth = CustomListenerConfig {
+            username: Some("u".to_string()),
+            password: Some("p".to_string()),
+            ..parsed
+        };
+        assert!(both_auth.to_redacted().has_auth);
     }
 }

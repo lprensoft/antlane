@@ -8,6 +8,7 @@ import {
   TRAFFIC_RUN_SESSION_KEY,
   TRAFFIC_SYSTEM_UPDATER_KEY,
   TRAFFIC_WSL_PROXY_KEY,
+  parseTrafficCustomListenerKey,
   type EngineStatus,
   type Locale,
   type TrafficAppStat,
@@ -442,6 +443,14 @@ export function TrafficStatsPage({
     return map;
   }, [status]);
 
+  const customListenerNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of status?.config.custom_listeners ?? []) {
+      map.set(item.id.toLowerCase(), item.name);
+    }
+    return map;
+  }, [status?.config.custom_listeners]);
+
   const resolveRuleLabel = useCallback(
     (rule: TrafficRuleStat): string => {
       if (rule.rule_key === TRAFFIC_MIXED_PORT_KEY) {
@@ -452,6 +461,14 @@ export function TrafficStatsPage({
       }
       if (rule.rule_key === TRAFFIC_WSL_PROXY_KEY) {
         return t("traffic.wslProxyLabel");
+      }
+      const inboundId = parseTrafficCustomListenerKey(rule.rule_key);
+      if (inboundId) {
+        return (
+          customListenerNameById.get(inboundId.toLowerCase()) ||
+          rule.rule_name?.trim() ||
+          t("traffic.customInboundLabel")
+        );
       }
       if (rule.rule_key === TRAFFIC_APP_RULES_SUMMARY_KEY) {
         return t("traffic.appRulesSummaryLabel");
@@ -464,7 +481,7 @@ export function TrafficStatsPage({
       }
       return rule.rule_name;
     },
-    [t],
+    [customListenerNameById, t],
   );
 
   const resolveAppLabel = useCallback(
@@ -475,9 +492,17 @@ export function TrafficStatsPage({
       if (app.app_key === TRAFFIC_WSL_PROXY_KEY) {
         return t("traffic.wslProxyLabel");
       }
+      const inboundId = parseTrafficCustomListenerKey(app.app_key);
+      if (inboundId) {
+        return (
+          customListenerNameById.get(inboundId.toLowerCase()) ||
+          app.app_name?.trim() ||
+          t("traffic.customInboundLabel")
+        );
+      }
       return app.app_name || app.app_key;
     },
-    [t],
+    [customListenerNameById, t],
   );
 
   const handleSort = (col: SortColumn) => {
@@ -1046,6 +1071,9 @@ export function TrafficStatsPage({
                 const isMixed = rule.rule_key === TRAFFIC_MIXED_PORT_KEY;
                 const isUpdater = rule.rule_key === TRAFFIC_SYSTEM_UPDATER_KEY;
                 const isWsl = rule.rule_key === TRAFFIC_WSL_PROXY_KEY;
+                const isCustomInbound = Boolean(
+                  parseTrafficCustomListenerKey(rule.rule_key),
+                );
                 const isAppRulesSummary =
                   rule.rule_key === TRAFFIC_APP_RULES_SUMMARY_KEY;
                 const isCliRun = rule.rule_key === TRAFFIC_RUN_SESSION_KEY;
@@ -1087,6 +1115,10 @@ export function TrafficStatsPage({
                           <span className="conn-app-icon is-fallback">
                             <LayersIcon width={12} height={12} />
                           </span>
+                        ) : isCustomInbound ? (
+                          <span className="conn-app-icon is-fallback is-inbound">
+                            <ServerIcon width={12} height={12} />
+                          </span>
                         ) : isAppRulesSummary ? (
                           <span className="conn-app-icon is-fallback">
                             <ShieldIcon width={12} height={12} />
@@ -1116,6 +1148,9 @@ export function TrafficStatsPage({
                       rule.apps.map((app) => {
                         const childMixed = app.app_key === TRAFFIC_MIXED_PORT_KEY;
                         const childWsl = app.app_key === TRAFFIC_WSL_PROXY_KEY;
+                        const childInbound = Boolean(
+                          parseTrafficCustomListenerKey(app.app_key),
+                        );
                         return (
                           <div
                             key={`${rule.rule_key}:${app.app_key}`}
@@ -1126,6 +1161,10 @@ export function TrafficStatsPage({
                               {childMixed || childWsl ? (
                                 <span className="conn-app-icon is-fallback">
                                   <GlobeIcon width={12} height={12} />
+                                </span>
+                              ) : childInbound ? (
+                                <span className="conn-app-icon is-fallback is-inbound">
+                                  <ServerIcon width={12} height={12} />
                                 </span>
                               ) : (
                                 <CompactProcessIcon exePath={app.exe_path} />
@@ -1183,6 +1222,9 @@ export function TrafficStatsPage({
             {activeTab === "apps" &&
               sortedApps.map((app) => {
                 const isMixed = app.app_key === TRAFFIC_MIXED_PORT_KEY;
+                const isCustomInbound = Boolean(
+                  parseTrafficCustomListenerKey(app.app_key),
+                );
                 return (
                   <div
                     key={app.app_key}
@@ -1193,6 +1235,10 @@ export function TrafficStatsPage({
                       {isMixed ? (
                         <span className="conn-app-icon is-fallback">
                           <GlobeIcon width={12} height={12} />
+                        </span>
+                      ) : isCustomInbound ? (
+                        <span className="conn-app-icon is-fallback is-inbound">
+                          <ServerIcon width={12} height={12} />
                         </span>
                       ) : (
                         <CompactProcessIcon exePath={app.exe_path} />

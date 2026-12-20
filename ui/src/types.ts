@@ -11,6 +11,51 @@ export const PENDING_RECOVERY_REQUIRED = "PENDING_RECOVERY_REQUIRED";
 export const WIFI_PERMISSION_REQUIRED = "wifi_permission_required";
 
 export const CUSTOM_PROXY_MIHOMO_PREFIX = "antlane-custom-";
+export const CUSTOM_LISTENER_PREFIX = "antlane-in-";
+export const MAX_CUSTOM_LISTENERS = 16;
+export const PASSWORD_MASK = "********";
+
+export type InboundListenerProtocol = "mixed" | "socks5" | "http";
+export type InboundListenScope = "loopback" | "lan";
+
+export interface CustomListenerConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  protocol: InboundListenerProtocol;
+  port: number;
+  listen_scope: InboundListenScope;
+  udp: boolean;
+  username?: string | null;
+  password?: string | null;
+  target_override?: string | null;
+  bypass_lan: boolean;
+  fail_closed: boolean;
+}
+
+export interface CustomListenerRuntimeStatus {
+  id: string;
+  listening: boolean;
+  listen_addr?: string | null;
+  target_stale: boolean;
+  blocked_by_fail_closed: boolean;
+  firewall_rule_synced: boolean;
+  last_error?: string | null;
+}
+
+export interface RedactedCustomListenerInfo {
+  id: string;
+  name: string;
+  enabled: boolean;
+  protocol: InboundListenerProtocol;
+  port: number;
+  listen_scope: InboundListenScope;
+  udp: boolean;
+  has_auth: boolean;
+  target_override?: string | null;
+  bypass_lan: boolean;
+  fail_closed: boolean;
+}
 
 export function customProxyMihomoName(proxyId: string): string {
   return `${CUSTOM_PROXY_MIHOMO_PREFIX}${proxyId.replace(/-/g, "").toLowerCase()}`;
@@ -349,6 +394,7 @@ export interface MihomoStatus {
   bundled_version?: string | null;
   core_recovery_pending?: boolean;
   telemetry?: MihomoTelemetry;
+  custom_listeners_runtime?: CustomListenerRuntimeStatus[];
   config: MihomoConfig;
 }
 
@@ -615,6 +661,7 @@ export interface AppConfig {
   scan_app_dir_for_kill_switch: boolean;
   system_updater?: SystemUpdaterProxyConfig;
   wsl_proxy?: WslProxyConfig;
+  custom_listeners?: CustomListenerConfig[];
   direct_bypass?: DirectBypassConfig;
 }
 
@@ -764,6 +811,7 @@ export interface EngineStatus {
   total_proxied?: number | null;
   total_blocked?: number | null;
   privileged_proxy_ids?: string[];
+  custom_listener_auth_ids?: string[];
   detected_default_gateways?: string[];
   user_scoped?: boolean;
   config: AppConfig;
@@ -936,9 +984,20 @@ export interface BackupImportResult {
 export const TRAFFIC_MIXED_PORT_KEY = "__mixed_port__";
 export const TRAFFIC_SYSTEM_UPDATER_KEY = "__system_updater__";
 export const TRAFFIC_WSL_PROXY_KEY = "__wsl_proxy__";
+export const TRAFFIC_CUSTOM_LISTENER_PREFIX = "__inbound__:";
 export const TRAFFIC_APP_RULES_SUMMARY_KEY = "__app_rules_summary__";
 export const TRAFFIC_RUN_SESSION_KEY = "__cli_run__";
 export const TRAFFIC_DEFAULT_POLICY_KEY = "__default_policy__";
+
+export function parseTrafficCustomListenerKey(key?: string | null): string | null {
+  if (!key) return null;
+  const trimmed = key.trim();
+  if (!trimmed.startsWith(TRAFFIC_CUSTOM_LISTENER_PREFIX)) return null;
+  const hex = trimmed.slice(TRAFFIC_CUSTOM_LISTENER_PREFIX.length);
+  if (!/^[0-9a-f]{32}$/i.test(hex)) return null;
+  const lower = hex.toLowerCase();
+  return `${lower.slice(0, 8)}-${lower.slice(8, 12)}-${lower.slice(12, 16)}-${lower.slice(16, 20)}-${lower.slice(20)}`;
+}
 
 export type TrafficRange =
   | "today"

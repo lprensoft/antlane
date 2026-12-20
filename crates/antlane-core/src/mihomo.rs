@@ -19,10 +19,11 @@ use crate::mihomo_templates::{
     MAX_ROUTING_TEMPLATES,
 };
 use antlane_common::{
-    custom_proxy_mihomo_name, default_dns_default_nameservers, default_dns_fake_ip_filter,
-    default_dns_fallback, default_dns_nameservers, parse_custom_proxy_mihomo_name, BackupWarning,
-    ConfigPreset, DirectBlockReason, DnsEnhancedMode, DnsProxyScope, GeoAssetInfo,
-    GroupSelectionsState, MihomoConfig,
+    custom_listener_mihomo_name, custom_proxy_mihomo_name, default_dns_default_nameservers,
+    default_dns_fake_ip_filter, default_dns_fallback, default_dns_nameservers,
+    parse_custom_proxy_mihomo_name, BackupWarning, ConfigPreset, CustomListenerConfig,
+    CustomListenerRuntimeStatus, DirectBlockReason, DnsEnhancedMode, DnsProxyScope, GeoAssetInfo,
+    GroupSelectionsState, InboundListenScope, InboundListenerProtocol, MihomoConfig,
     MihomoCoreChannel, MihomoCoreSource, MihomoCoreUpdatePhase, MihomoDnsConfig, MihomoLogLevel,
     MihomoManagedCoreInfo, MihomoMode, MihomoProfile, MihomoProviderSubscriptionInfo,
     MihomoProxiesSnapshot, MihomoProxyGroup, MihomoProxyNode, MihomoProxyProviderInfo,
@@ -30,10 +31,12 @@ use antlane_common::{
     ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RoutingTemplate, RoutingTemplateDetail,
     RoutingTemplateKind, RuleDirectBlockInfo, SubscriptionRoutingSummary,
     SystemUpdaterProxyConfig, UserMihomoConfigPatch, WslNetworkMode, WslProxyConfig,
-    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX,
-    KS_QUIC_RULES_LISTENER_NAME, KS_QUIC_SUBRULE_NAME, KS_QUIC_SUBRULE_PREFIX,
-    KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME, KS_SUBRULE_PREFIX, QUIC_RULES_LISTENER_NAME,
-    QUIC_SUBRULE_NAME, QUIC_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME, WSL_MIXED_LISTENER_PREFIX,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_LISTENER_PREFIX, CUSTOM_PROXY_MIHOMO_PREFIX,
+    KS_AUTO_GROUP_PREFIX, KS_QUIC_RULES_LISTENER_NAME, KS_QUIC_SUBRULE_NAME,
+    KS_QUIC_SUBRULE_PREFIX, KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME, KS_SUBRULE_PREFIX,
+    MAX_CUSTOM_LISTENERS, MIXED_PORT_LISTENER_NAME, QUIC_RULES_LISTENER_NAME, QUIC_SUBRULE_NAME,
+    QUIC_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME, WSL_MIXED_LISTENER_PREFIX,
+    WSL_PROXY_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -1633,6 +1636,144 @@ fn reserved_wsl_mixed_port_for(wsl_proxy: &WslProxyConfig) -> Option<u16> {
     }
 }
 
+pub fn normalize_and_validate_custom_listeners(
+    listeners: &[CustomListenerConfig],
+    cfg: &MihomoConfig,
+    wsl_proxy: &WslProxyConfig,
+    custom_proxies: &[ProxyServerConfig],
+) -> Result<Vec<CustomListenerConfig>> {
+    if listeners.len() > MAX_CUSTOM_LISTENERS {
+        bail!("自定义入站监听数量不能超过 {MAX_CUSTOM_LISTENERS} 个");
+    }
+    let reserved_wsl = reserved_wsl_mixed_port_for(wsl_proxy);
+    let mut seen_ids: HashSet<Uuid> = HashSet::with_capacity(listeners.len());
+    let mut seen_enabled_ports: HashSet<u16> = HashSet::with_capacity(listeners.len());
+    let mut normalized = Vec::with_capacity(listeners.len());
+
+    for item in listeners {
+        if !seen_ids.insert(item.id) {
+            bail!("自定义入站配置包含重复的 ID: {}", item.id);
+        }
+        let name = item.name.trim().to_string();
+        if name.is_empty() {
+            bail!("自定义入站名称不能为空");
+        }
+        if name.chars().count() > 64 {
+            bail!("自定义入站「{name}」名称长度不能超过 64 个字符");
+        }
+        if name.chars().any(|c| c.is_control()) {
+            bail!("自定义入站名称不能包含控制字符");
+        }
+        if item.port == 0 {
+            bail!("自定义入站「{name}」端口必须在 1..=65535 之间");
+        }
+
+        let target_override = match item.target_override.as_deref().map(str::trim) {
+            Some(t) if !t.is_empty() => {
+                if t.chars().any(|c| c.is_control()) {
+                    bail!("自定义入站「{name}」指定出口包含无效控制字符");
+                }
+                let lower = t.to_ascii_lowercase();
+                if t.eq_ignore_ascii_case("PASS")
+                    || t.eq_ignore_ascii_case("COMPATIBLE")
+                    || t.eq_ignore_ascii_case(WSL_PROXY_LISTENER_NAME)
+                    || t.eq_ignore_ascii_case(SYSTEM_UPDATER_LISTENER_NAME)
+                    || t.eq_ignore_ascii_case(MIXED_PORT_LISTENER_NAME)
+                    || lower.starts_with(WSL_MIXED_LISTENER_PREFIX)
+                    || lower.starts_with(CUSTOM_LISTENER_PREFIX)
+                {
+                    bail!("自定义入站「{name}」不能将内部保留目标「{t}」设为出口");
+                }
+                Some(t.to_string())
+            }
+            _ => None,
+        };
+
+        let username = match item.username.as_deref().map(str::trim) {
+            Some(u) if !u.is_empty() => {
+                if u.chars().any(|c| c.is_control()) {
+                    bail!("自定义入站「{name}」用户名包含无效控制字符");
+                }
+                if u.chars().count() > 128 {
+                    bail!("自定义入站「{name}」用户名长度不能超过 128 个字符");
+                }
+                Some(u.to_string())
+            }
+            _ => None,
+        };
+
+        let password = match item.password.as_deref() {
+            Some(p) if !p.is_empty() => {
+                if p.chars().any(|c| c.is_control()) {
+                    bail!("自定义入站「{name}」密码包含无效控制字符");
+                }
+                if p.chars().count() > 128 {
+                    bail!("自定义入站「{name}」密码长度不能超过 128 个字符");
+                }
+                Some(p.to_string())
+            }
+            _ => None,
+        };
+
+        match (username.is_some(), password.is_some()) {
+            (false, true) => {
+                bail!("自定义入站「{name}」配置了密码但缺少用户名");
+            }
+            (true, false) if item.enabled => {
+                bail!("自定义入站「{name}」的用户名和密码必须同时填写或同时留空");
+            }
+            _ => {}
+        }
+
+        if item.enabled {
+            if !seen_enabled_ports.insert(item.port) {
+                bail!(
+                    "自定义入站「{name}」端口 {} 与其他已启用的自定义入站端口冲突",
+                    item.port
+                );
+            }
+            if cfg.mixed_port_enabled && cfg.mixed_port > 0 && cfg.mixed_port == item.port {
+                bail!(
+                    "自定义入站「{name}」端口 {} 与内置内核 Mixed 端口冲突，请更换端口",
+                    item.port
+                );
+            }
+            if reserved_wsl == Some(item.port) {
+                bail!(
+                    "自定义入站「{name}」端口 {} 与 WSL 混合端口冲突，请更换端口",
+                    item.port
+                );
+            }
+            if custom_proxies
+                .iter()
+                .any(|p| p.port == item.port && is_loopback_host_str(&p.host))
+            {
+                bail!(
+                    "自定义入站「{name}」端口 {} 与已配置的本机独立代理服务器端口冲突，请更换端口以防流量死循环",
+                    item.port
+                );
+            }
+        }
+
+        normalized.push(CustomListenerConfig {
+            id: item.id,
+            name,
+            enabled: item.enabled,
+            protocol: item.protocol,
+            port: item.port,
+            listen_scope: item.listen_scope,
+            udp: item.udp,
+            username,
+            password,
+            target_override,
+            bypass_lan: item.bypass_lan,
+            fail_closed: item.fail_closed,
+        });
+    }
+
+    Ok(normalized)
+}
+
 fn wsl_runtime_yaml_inputs_changed(
     prev_cfg: &WslProxyConfig,
     prev_ips: &[String],
@@ -1763,6 +1904,7 @@ pub struct BuiltRuntimeYaml {
     pub wsl_target_stale: bool,
     pub wsl_listen_ips: Vec<String>,
     pub(crate) wsl_routing: SystemUpdaterRoutingMode,
+    pub custom_listeners_runtime: Vec<CustomListenerRuntimeStatus>,
     pub(crate) dns_strategy: Option<DnsOutboundStrategy>,
     pub(crate) has_auto_selector_groups: bool,
     pub(crate) has_proxy_providers: bool,
@@ -2521,6 +2663,7 @@ fn build_runtime_yaml_with_selections_and_updater(
         false,
         None,
         None,
+        &[],
         &HashMap::new(),
         None,
         None,
@@ -2642,6 +2785,7 @@ fn build_runtime_yaml_with_kill_switch_and_quic(
         false,
         None,
         None,
+        &[],
         &HashMap::new(),
         None,
         existing_quic_rules_port,
@@ -2760,6 +2904,7 @@ fn build_runtime_yaml_with_os_ports_and_updater(
         false,
         None,
         None,
+        &[],
         existing_target_ports,
         None,
         None,
@@ -6211,6 +6356,7 @@ fn build_runtime_yaml_inner(
     wsl_mixed_port_enabled: bool,
     _existing_wsl_port: Option<u16>,
     _existing_wsl_mixed_port: Option<u16>,
+    custom_listeners: &[CustomListenerConfig],
     existing_target_ports: &HashMap<String, u16>,
     existing_system_updater_port: Option<u16>,
     existing_quic_rules_port: Option<u16>,
@@ -6228,6 +6374,11 @@ fn build_runtime_yaml_inner(
         // Reserve the user-facing WSL mixed port so internal listeners never steal it,
         // including Auto mode under NAT where the port is only a fallback reservation.
         used_ports.insert(wsl_proxy.port);
+    }
+    for listener in custom_listeners {
+        if listener.enabled && listener.port > 0 {
+            used_ports.insert(listener.port);
+        }
     }
 
     let dns_strategy =
@@ -7018,6 +7169,212 @@ fn build_runtime_yaml_inner(
         }
     }
 
+    let mut custom_listeners_runtime: Vec<CustomListenerRuntimeStatus> =
+        Vec::with_capacity(custom_listeners.len());
+    if !custom_listeners.is_empty() {
+        let mut seen_enabled_ports: HashSet<u16> = HashSet::new();
+        for item in custom_listeners {
+            if !item.enabled {
+                custom_listeners_runtime.push(CustomListenerRuntimeStatus {
+                    id: item.id,
+                    listening: false,
+                    listen_addr: None,
+                    target_stale: false,
+                    blocked_by_fail_closed: false,
+                    firewall_rule_synced: false,
+                    last_error: None,
+                });
+                continue;
+            }
+            if item.port == 0 {
+                bail!("自定义入站「{}」端口必须在 1..=65535 之间", item.name);
+            }
+            let auth_user = item
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let auth_pass = item.password.as_deref().filter(|s| !s.is_empty());
+            if auth_user.is_some() != auth_pass.is_some() {
+                custom_listeners_runtime.push(CustomListenerRuntimeStatus {
+                    id: item.id,
+                    listening: false,
+                    listen_addr: None,
+                    target_stale: false,
+                    blocked_by_fail_closed: false,
+                    firewall_rule_synced: false,
+                    last_error: Some(
+                        "认证信息不完整（缺少用户名或密码），已拒绝启动监听以防未授权暴露".into(),
+                    ),
+                });
+                continue;
+            }
+            if !seen_enabled_ports.insert(item.port) {
+                bail!(
+                    "自定义入站「{}」端口 {} 与其他已启用的自定义入站端口冲突",
+                    item.name,
+                    item.port
+                );
+            }
+            if cfg.mixed_port_enabled && cfg.mixed_port > 0 && cfg.mixed_port == item.port {
+                bail!(
+                    "自定义入站「{}」端口 {} 与内置内核 Mixed 端口冲突，请更换端口",
+                    item.name,
+                    item.port
+                );
+            }
+            if reserved_wsl_mixed_port_for(wsl_proxy) == Some(item.port)
+                || (wsl_mixed_port_enabled && wsl_proxy.enabled && wsl_proxy.port == item.port)
+            {
+                bail!(
+                    "自定义入站「{}」端口 {} 与 WSL 混合端口冲突，请更换端口",
+                    item.name,
+                    item.port
+                );
+            }
+            if custom_proxies
+                .iter()
+                .any(|p| p.port == item.port && is_loopback_host_str(&p.host))
+            {
+                bail!(
+                    "自定义入站「{}」端口 {} 与已配置的本机独立代理服务器端口冲突，请更换端口以防流量死循环",
+                    item.name,
+                    item.port
+                );
+            }
+
+            used_ports.insert(item.port);
+            let listener_name = custom_listener_mihomo_name(item.id);
+            let listen_ip = match item.listen_scope {
+                InboundListenScope::Loopback => "127.0.0.1",
+                InboundListenScope::Lan => "0.0.0.0",
+            };
+            let protocol_str = match item.protocol {
+                InboundListenerProtocol::Mixed => "mixed",
+                InboundListenerProtocol::Socks5 => "socks",
+                InboundListenerProtocol::Http => "http",
+            };
+            let mut listener_map = Mapping::new();
+            listener_map.insert(
+                Value::String("name".into()),
+                Value::String(listener_name.clone()),
+            );
+            listener_map.insert(
+                Value::String("type".into()),
+                Value::String(protocol_str.into()),
+            );
+            listener_map.insert(
+                Value::String("port".into()),
+                Value::Number(item.port.into()),
+            );
+            listener_map.insert(
+                Value::String("listen".into()),
+                Value::String(listen_ip.into()),
+            );
+            if matches!(
+                item.protocol,
+                InboundListenerProtocol::Mixed | InboundListenerProtocol::Socks5
+            ) {
+                listener_map.insert(Value::String("udp".into()), Value::Bool(item.udp));
+            }
+            if let (Some(u), Some(p)) = (auth_user, auth_pass) {
+                let mut cred = Mapping::new();
+                cred.insert(Value::String("username".into()), Value::String(u.into()));
+                cred.insert(Value::String("password".into()), Value::String(p.into()));
+                listener_map.insert(
+                    Value::String("users".into()),
+                    Value::Sequence(vec![Value::Mapping(cred)]),
+                );
+            }
+
+            let trimmed_target = item
+                .target_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (valid_target, target_stale) = match trimmed_target {
+                Some(target) => {
+                    let ok = !target.eq_ignore_ascii_case(&listener_name)
+                        && is_valid_rule_target_input(target)
+                        && is_available_rule_target(root, target);
+                    if ok {
+                        (Some(target), false)
+                    } else {
+                        (None, true)
+                    }
+                }
+                None => (None, false),
+            };
+            let mut blocked_by_fail_closed = false;
+
+            match cfg.mode {
+                MihomoMode::Rule => {
+                    if item.bypass_lan {
+                        for cidr in [
+                            "10.0.0.0/8",
+                            "100.64.0.0/10",
+                            "127.0.0.0/8",
+                            "172.16.0.0/12",
+                            "192.168.0.0/16",
+                            "169.254.0.0/16",
+                        ] {
+                            prepended_rules.push(format!(
+                                "AND,((IN-NAME,{listener_name}),(IP-CIDR,{cidr},no-resolve)),DIRECT"
+                            ));
+                        }
+                    }
+                    if let Some(target) = valid_target {
+                        prepended_rules.push(format!("IN-NAME,{listener_name},{target}"));
+                    } else if target_stale && item.fail_closed {
+                        prepended_rules.push(format!("IN-NAME,{listener_name},REJECT"));
+                        blocked_by_fail_closed = true;
+                    }
+                }
+                MihomoMode::Global => {
+                    if let Some(target) = valid_target {
+                        listener_map.insert(
+                            Value::String("proxy".into()),
+                            Value::String(target.into()),
+                        );
+                    } else if target_stale && item.fail_closed {
+                        listener_map.insert(
+                            Value::String("proxy".into()),
+                            Value::String("REJECT".into()),
+                        );
+                        blocked_by_fail_closed = true;
+                    }
+                }
+                MihomoMode::Direct => {
+                    if item.fail_closed
+                        && trimmed_target.is_some_and(|t| !t.eq_ignore_ascii_case("DIRECT"))
+                    {
+                        listener_map.insert(
+                            Value::String("proxy".into()),
+                            Value::String("REJECT".into()),
+                        );
+                        blocked_by_fail_closed = true;
+                    } else {
+                        listener_map.insert(
+                            Value::String("proxy".into()),
+                            Value::String("DIRECT".into()),
+                        );
+                    }
+                }
+            }
+
+            listeners.push(Value::Mapping(listener_map));
+            custom_listeners_runtime.push(CustomListenerRuntimeStatus {
+                id: item.id,
+                listening: true,
+                listen_addr: Some(format!("{listen_ip}:{}", item.port)),
+                target_stale,
+                blocked_by_fail_closed,
+                firewall_rule_synced: false,
+                last_error: None,
+            });
+        }
+    }
+
     if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
         let mut mixed = Mapping::new();
         mixed.insert(
@@ -7083,6 +7440,7 @@ fn build_runtime_yaml_inner(
         wsl_target_stale,
         wsl_listen_ips: wsl_mixed_listen_ips,
         wsl_routing,
+        custom_listeners_runtime,
         dns_strategy,
         has_auto_selector_groups,
         has_proxy_providers,
@@ -8394,6 +8752,7 @@ pub(crate) fn can_fast_patch_mode_switch(
     dns_active: bool,
     system_updater_active: bool,
     wsl_proxy_active: bool,
+    custom_listeners_active: bool,
     has_ks_rules: bool,
     has_non_ks_quic: bool,
     last_applied_mode: Option<MihomoMode>,
@@ -8403,6 +8762,7 @@ pub(crate) fn can_fast_patch_mode_switch(
     (!dns_active
         && !system_updater_active
         && !wsl_proxy_active
+        && !custom_listeners_active
         && !has_ks_rules
         && !has_non_ks_quic)
         || (last_applied_mode == Some(next_mode) && !alignment_pending)
@@ -10564,6 +10924,7 @@ struct GeneratedRuntimeYaml {
     wsl_listen_ips: Vec<String>,
     wsl_target_stale: bool,
     wsl_runtime_route: Option<WslRuntimeRoute>,
+    custom_listeners_runtime: Vec<CustomListenerRuntimeStatus>,
     dns_strategy: Option<DnsOutboundStrategy>,
     has_auto_selector_groups: bool,
     has_proxy_providers: bool,
@@ -10612,6 +10973,22 @@ pub type PreStartBinaryHook<'a> = Box<
         + 'a,
 >;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncedLanFirewallState {
+    exe_path: PathBuf,
+    tcp_ports: Vec<u16>,
+    udp_ports: Vec<u16>,
+    synced_ids: HashSet<Uuid>,
+    last_error: Option<String>,
+}
+
+fn normalize_lan_firewall_ports(mut ports: Vec<u16>) -> Vec<u16> {
+    ports.retain(|&p| p > 0);
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
 pub struct MihomoManager {
     config_file_path: PathBuf,
     home_dir: PathBuf,
@@ -10648,6 +11025,10 @@ pub struct MihomoManager {
     published_wsl_listen_ips: RwLock<Vec<String>>,
     published_wsl_route: RwLock<Option<WslRuntimeRoute>>,
     wsl_target_stale: AtomicBool,
+    custom_listeners: RwLock<Vec<CustomListenerConfig>>,
+    custom_listener_load_errors: RwLock<HashMap<Uuid, String>>,
+    synced_lan_firewall_state: RwLock<Option<SyncedLanFirewallState>>,
+    published_custom_listeners_runtime: RwLock<Vec<CustomListenerRuntimeStatus>>,
     published_controller: Arc<RwLock<Option<(u16, String)>>>,
     published_version: RwLock<Option<String>>,
     published_ports: RwLock<(Option<u16>, Option<u16>, Option<u16>)>,
@@ -11122,6 +11503,10 @@ impl MihomoManager {
             published_wsl_listen_ips: RwLock::new(Vec::new()),
             published_wsl_route: RwLock::new(None),
             wsl_target_stale: AtomicBool::new(false),
+            custom_listeners: RwLock::new(Vec::new()),
+            custom_listener_load_errors: RwLock::new(HashMap::new()),
+            synced_lan_firewall_state: RwLock::new(None),
+            published_custom_listeners_runtime: RwLock::new(Vec::new()),
             published_controller: Arc::new(RwLock::new(None)),
             published_version: RwLock::new(None),
             published_ports: RwLock::new((None, None, None)),
@@ -12148,6 +12533,219 @@ impl MihomoManager {
         *self.wsl_detected_mode.write().unwrap() = detected_mode;
     }
 
+    pub fn custom_listeners(&self) -> Vec<CustomListenerConfig> {
+        self.custom_listeners.read().unwrap().clone()
+    }
+
+    pub fn set_initial_custom_listeners(&self, listeners: Vec<CustomListenerConfig>) {
+        *self.custom_listeners.write().unwrap() = listeners;
+    }
+
+    pub fn set_custom_listeners_without_pruning(&self, listeners: Vec<CustomListenerConfig>) {
+        *self.custom_listeners.write().unwrap() = listeners;
+    }
+
+    pub fn prune_custom_listeners_state(&self) {
+        let valid_ids: HashSet<Uuid> = self
+            .custom_listeners
+            .read()
+            .unwrap()
+            .iter()
+            .map(|l| l.id)
+            .collect();
+        self.custom_listener_load_errors
+            .write()
+            .unwrap()
+            .retain(|id, _| valid_ids.contains(id));
+        self.published_custom_listeners_runtime
+            .write()
+            .unwrap()
+            .retain(|st| valid_ids.contains(&st.id));
+    }
+
+    pub fn set_custom_listeners(&self, listeners: Vec<CustomListenerConfig>) {
+        self.set_custom_listeners_without_pruning(listeners);
+        self.prune_custom_listeners_state();
+    }
+
+    pub fn set_custom_listener_load_errors(&self, errors: HashMap<Uuid, String>) {
+        *self.custom_listener_load_errors.write().unwrap() = errors;
+    }
+
+    pub fn clear_custom_listener_load_error(&self, id: Uuid) {
+        self.custom_listener_load_errors.write().unwrap().remove(&id);
+    }
+
+    pub fn custom_listeners_runtime(&self) -> Vec<CustomListenerRuntimeStatus> {
+        let mut statuses = self
+            .published_custom_listeners_runtime
+            .read()
+            .unwrap()
+            .clone();
+        let load_errors = self.custom_listener_load_errors.read().unwrap();
+        if !load_errors.is_empty() {
+            for st in statuses.iter_mut() {
+                if let Some(err) = load_errors.get(&st.id) {
+                    st.last_error = Some(err.clone());
+                }
+            }
+            for (&id, err) in load_errors.iter() {
+                if !statuses.iter().any(|st| st.id == id) {
+                    statuses.push(CustomListenerRuntimeStatus {
+                        id,
+                        listening: false,
+                        listen_addr: None,
+                        target_stale: false,
+                        blocked_by_fail_closed: false,
+                        firewall_rule_synced: false,
+                        last_error: Some(err.clone()),
+                    });
+                }
+            }
+        }
+        statuses
+    }
+
+    pub fn has_active_custom_listeners(&self) -> bool {
+        self.published_custom_listeners_runtime
+            .read()
+            .unwrap()
+            .iter()
+            .any(|st| st.listening)
+    }
+
+    pub fn set_custom_listeners_firewall_status(
+        &self,
+        synced_ids: &HashSet<Uuid>,
+        error: Option<String>,
+    ) {
+        let lan_ids: HashSet<Uuid> = self
+            .custom_listeners
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|l| l.enabled && l.listen_scope == InboundListenScope::Lan)
+            .map(|l| l.id)
+            .collect();
+        let mut runtime = self.published_custom_listeners_runtime.write().unwrap();
+        for st in runtime.iter_mut() {
+            if !st.listening || !lan_ids.contains(&st.id) {
+                continue;
+            }
+            let synced = synced_ids.contains(&st.id);
+            st.firewall_rule_synced = synced;
+            if synced {
+                st.last_error = None;
+            } else if let Some(ref err) = error {
+                st.last_error = Some(err.clone());
+            }
+        }
+    }
+
+    pub fn set_custom_listeners_firewall_status_for_signature(
+        &self,
+        exe_path: Option<PathBuf>,
+        tcp_ports: Vec<u16>,
+        udp_ports: Vec<u16>,
+        synced_ids: &HashSet<Uuid>,
+        error: Option<String>,
+    ) {
+        let tcp_norm = normalize_lan_firewall_ports(tcp_ports);
+        let udp_norm = normalize_lan_firewall_ports(udp_ports);
+        if let Some(exe) = exe_path.filter(|_| !tcp_norm.is_empty() || !udp_norm.is_empty()) {
+            *self.synced_lan_firewall_state.write().unwrap() = Some(SyncedLanFirewallState {
+                exe_path: exe,
+                tcp_ports: tcp_norm,
+                udp_ports: udp_norm,
+                synced_ids: synced_ids.clone(),
+                last_error: error.clone(),
+            });
+        } else {
+            *self.synced_lan_firewall_state.write().unwrap() = None;
+        }
+        self.set_custom_listeners_firewall_status(synced_ids, error);
+    }
+
+    fn compute_active_lan_firewall_signature(
+        &self,
+        exe_path: &Path,
+        runtime: &[CustomListenerRuntimeStatus],
+    ) -> Option<(PathBuf, Vec<u16>, Vec<u16>)> {
+        let listening_ids: HashSet<Uuid> = runtime
+            .iter()
+            .filter(|st| st.listening)
+            .map(|st| st.id)
+            .collect();
+        if listening_ids.is_empty() {
+            return None;
+        }
+        let listeners = self.custom_listeners.read().unwrap();
+        let mut tcp_ports = Vec::new();
+        let mut udp_ports = Vec::new();
+        for l in listeners.iter() {
+            if !l.enabled
+                || l.listen_scope != InboundListenScope::Lan
+                || !listening_ids.contains(&l.id)
+            {
+                continue;
+            }
+            if l.port > 0 {
+                tcp_ports.push(l.port);
+                if matches!(
+                    l.protocol,
+                    InboundListenerProtocol::Mixed | InboundListenerProtocol::Socks5
+                ) && l.udp
+                {
+                    udp_ports.push(l.port);
+                }
+            }
+        }
+        let tcp_norm = normalize_lan_firewall_ports(tcp_ports);
+        let udp_norm = normalize_lan_firewall_ports(udp_ports);
+        if tcp_norm.is_empty() && udp_norm.is_empty() {
+            return None;
+        }
+        Some((exe_path.to_path_buf(), tcp_norm, udp_norm))
+    }
+
+    fn apply_cached_lan_firewall_status(
+        &self,
+        exe_path: Option<&Path>,
+        runtime: &mut [CustomListenerRuntimeStatus],
+    ) {
+        let current_sig = exe_path.and_then(|p| self.compute_active_lan_firewall_signature(p, runtime));
+        let mut cached_guard = self.synced_lan_firewall_state.write().unwrap();
+        let Some((sig_exe, sig_tcp, sig_udp)) = current_sig else {
+            *cached_guard = None;
+            return;
+        };
+        if let Some(ref cached) = *cached_guard {
+            if cached.last_error.is_none()
+                && cached.exe_path == sig_exe
+                && cached.tcp_ports == sig_tcp
+                && cached.udp_ports == sig_udp
+            {
+                for st in runtime.iter_mut() {
+                    if st.listening && cached.synced_ids.contains(&st.id) {
+                        st.firewall_rule_synced = true;
+                    }
+                }
+                return;
+            }
+        }
+        *cached_guard = None;
+    }
+
+    fn custom_listener_enabled_ports(&self) -> HashSet<u16> {
+        self.custom_listeners
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|l| l.enabled && l.port > 0)
+            .map(|l| l.port)
+            .collect()
+    }
+
     pub async fn set_wsl_proxy(
         &self,
         wsl_proxy: WslProxyConfig,
@@ -12169,6 +12767,15 @@ impl MihomoManager {
             if cfg_snapshot.mixed_port_enabled && cfg_snapshot.mixed_port == wsl_proxy.port {
                 bail!(
                     "WSL 混合端口 {} 与内置内核 Mixed 端口冲突，请更换端口",
+                    wsl_proxy.port
+                );
+            }
+            if self
+                .custom_listener_enabled_ports()
+                .contains(&wsl_proxy.port)
+            {
+                bail!(
+                    "WSL 混合端口 {} 与已启用的自定义入站端口冲突，请更换端口",
                     wsl_proxy.port
                 );
             }
@@ -12805,6 +13412,11 @@ impl MihomoManager {
         *self.published_wsl_listen_ips.write().unwrap() = Vec::new();
         *self.published_wsl_route.write().unwrap() = None;
         self.wsl_target_stale.store(false, Ordering::Release);
+        *self.synced_lan_firewall_state.write().unwrap() = None;
+        self.published_custom_listeners_runtime
+            .write()
+            .unwrap()
+            .clear();
         *self.published_controller.write().unwrap() = None;
         *self.published_version.write().unwrap() = None;
         *self.published_ports.write().unwrap() = (None, None, None);
@@ -12926,6 +13538,7 @@ impl MihomoManager {
         if let Some(wsl_mixed) = *self.published_wsl_mixed_port.read().unwrap() {
             ports.push(wsl_mixed);
         }
+        ports.extend(self.custom_listener_enabled_ports());
         ports
     }
 
@@ -12975,6 +13588,7 @@ impl MihomoManager {
         cfg.mixed_port_enabled
             && cfg.mixed_port == port
             || self.wsl_mixed_port_active(port)
+            || self.custom_listener_enabled_ports().contains(&port)
     }
 
     fn wsl_mixed_port_active(&self, port: u16) -> bool {
@@ -13253,6 +13867,7 @@ impl MihomoManager {
         let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
         let wsl_listen_ips = self.wsl_listen_ips.read().unwrap().clone();
         let wsl_detected_mode = *self.wsl_detected_mode.read().unwrap();
+        let custom_listeners = self.custom_listeners.read().unwrap().clone();
         let mut used_ports: HashSet<u16> = HashSet::from([19091, 19092, 19093]);
         let mut root = parse_and_harden_profile_mapping(
             profile.as_deref(),
@@ -13287,6 +13902,7 @@ impl MihomoManager {
             crate::wsl::should_enable_wsl_mixed_port(&wsl_proxy, wsl_detected_mode),
             None,
             None,
+            &custom_listeners,
             &HashMap::new(),
             None,
             None,
@@ -13372,6 +13988,7 @@ impl MihomoManager {
             &wsl_proxy,
             *self.wsl_detected_mode.read().unwrap(),
         );
+        let custom_listeners = self.custom_listeners.read().unwrap().clone();
         let mut used_ports: HashSet<u16> =
             HashSet::from([endpoints.internal_socks_port, endpoints.controller_port]);
         if let Some(dp) = endpoints.internal_dns_port {
@@ -13387,6 +14004,11 @@ impl MihomoManager {
         }
         if let Some(port) = reserved_wsl_mixed_port_for(&wsl_proxy) {
             used_ports.insert(port);
+        }
+        for l in &custom_listeners {
+            if l.enabled && l.port > 0 {
+                used_ports.insert(l.port);
+            }
         }
         let mut root = parse_and_harden_profile_mapping(
             profile.as_deref(),
@@ -13420,6 +14042,7 @@ impl MihomoManager {
             wsl_mixed_port_enabled,
             existing_wsl_port,
             existing_wsl_mixed_port,
+            &custom_listeners,
             existing_target_ports,
             existing_system_updater_port,
             existing_quic_rules_port,
@@ -13486,6 +14109,7 @@ impl MihomoManager {
             wsl_listen_ips: built.wsl_listen_ips.clone(),
             wsl_target_stale: built.wsl_target_stale,
             wsl_runtime_route,
+            custom_listeners_runtime: built.custom_listeners_runtime,
             dns_strategy: built.dns_strategy,
             has_auto_selector_groups: built.has_auto_selector_groups,
             has_proxy_providers: built.has_proxy_providers,
@@ -13604,7 +14228,8 @@ impl MihomoManager {
                 && !prev_loopback_ports.contains(&p.port)
                 && (blocked.contains(&p.port)
                     || (cfg.mixed_port_enabled && cfg.mixed_port == p.port)
-                    || self.wsl_mixed_port_active(p.port))
+                    || self.wsl_mixed_port_active(p.port)
+                    || self.custom_listener_enabled_ports().contains(&p.port))
             {
                 bail!(
                     "禁止将 Antlane 或内置内核自身监听端口 ({}) 设为独立代理服务器，以防流量死循环",
@@ -13907,6 +14532,7 @@ impl MihomoManager {
         if let Some(port) = reserved_wsl_mixed_port_for(&self.wsl_proxy.read().unwrap()) {
             reserved.insert(port);
         }
+        reserved.extend(self.custom_listener_enabled_ports());
         reserved
     }
 
@@ -13951,6 +14577,7 @@ impl MihomoManager {
         if let Some(port) = reserved_wsl_mixed_port_for(&self.wsl_proxy.read().unwrap()) {
             used.insert(port);
         }
+        used.extend(self.custom_listener_enabled_ports());
         used
     }
 
@@ -14010,6 +14637,7 @@ impl MihomoManager {
         let wsl_listen_ips = generated.wsl_listen_ips;
         let wsl_target_stale = generated.wsl_target_stale;
         let wsl_runtime_route = generated.wsl_runtime_route;
+        let mut custom_listeners_runtime = generated.custom_listeners_runtime;
         let new_dns_strategy = generated.dns_strategy;
         let mixed_effective = if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
             Some(cfg.mixed_port)
@@ -14065,6 +14693,12 @@ impl MihomoManager {
         *self.published_wsl_route.write().unwrap() = wsl_runtime_route;
         self.wsl_target_stale
             .store(wsl_target_stale, Ordering::Release);
+        let current_bin_path = self.published_binary_path.read().unwrap().clone();
+        self.apply_cached_lan_firewall_status(
+            current_bin_path.as_deref(),
+            &mut custom_listeners_runtime,
+        );
+        *self.published_custom_listeners_runtime.write().unwrap() = custom_listeners_runtime;
         *self.published_ports.write().unwrap() =
             (Some(socks_port), Some(ctrl_port), mixed_effective);
         *self.last_dns_strategy.write().unwrap() = new_dns_strategy.clone();
@@ -14439,6 +15073,7 @@ impl MihomoManager {
         let wsl_listen_ips = generated.wsl_listen_ips;
         let wsl_target_stale = generated.wsl_target_stale;
         let wsl_runtime_route = generated.wsl_runtime_route;
+        let mut custom_listeners_runtime = generated.custom_listeners_runtime;
         let initial_dns_strategy = generated.dns_strategy;
 
         let job = create_kill_on_close_job()?;
@@ -14527,6 +15162,11 @@ impl MihomoManager {
         *self.published_wsl_route.write().unwrap() = wsl_runtime_route;
         self.wsl_target_stale
             .store(wsl_target_stale, Ordering::Release);
+        self.apply_cached_lan_firewall_status(
+            Some(binary_path.as_path()),
+            &mut custom_listeners_runtime,
+        );
+        *self.published_custom_listeners_runtime.write().unwrap() = custom_listeners_runtime;
         *self.published_controller.write().unwrap() =
             Some((controller_port, controller_secret.clone()));
         let mixed_effective = if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
@@ -15372,6 +16012,16 @@ impl MihomoManager {
                 new_cfg.mixed_port
             );
         }
+        if new_cfg.mixed_port_enabled
+            && self
+                .custom_listener_enabled_ports()
+                .contains(&new_cfg.mixed_port)
+        {
+            bail!(
+                "Mixed 端口 {} 与已启用的自定义入站端口冲突，请更换端口",
+                new_cfg.mixed_port
+            );
+        }
         let trimmed_url = new_cfg.delay_test_url.trim().to_string();
         if trimmed_url.is_empty() {
             new_cfg.delay_test_url = "https://www.gstatic.com/generate_204".to_string();
@@ -15930,6 +16580,7 @@ impl MihomoManager {
         let system_updater = self.system_updater.read().unwrap().clone();
         let default_proxy_id = *self.default_proxy_id.read().unwrap();
         let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
+        let custom_listeners = self.custom_listeners.read().unwrap().clone();
         self.validate_candidate_runtime_yaml_with_overrides_and_binary(
             cfg,
             profile_yaml,
@@ -15943,6 +16594,7 @@ impl MihomoManager {
             block_ipv6_on_proxy,
             explicit_binary,
             &wsl_proxy,
+            &custom_listeners,
         )
         .await
     }
@@ -15961,6 +16613,7 @@ impl MihomoManager {
         default_proxy_id: Option<Uuid>,
         block_ipv6_on_proxy: bool,
         wsl_proxy: &WslProxyConfig,
+        custom_listeners: &[CustomListenerConfig],
     ) -> Result<()> {
         self.validate_candidate_runtime_yaml_with_overrides_and_binary(
             cfg,
@@ -15975,6 +16628,7 @@ impl MihomoManager {
             block_ipv6_on_proxy,
             None,
             wsl_proxy,
+            custom_listeners,
         )
         .await
     }
@@ -15994,6 +16648,7 @@ impl MihomoManager {
         block_ipv6_on_proxy: bool,
         explicit_binary: Option<&Path>,
         wsl_proxy: &WslProxyConfig,
+        custom_listeners: &[CustomListenerConfig],
     ) -> Result<()> {
         #[cfg(test)]
         self.candidate_yaml_validation_count
@@ -16010,6 +16665,11 @@ impl MihomoManager {
         }
         if let Some(port) = reserved_wsl_mixed_port_for(wsl_proxy) {
             used_ports.insert(port);
+        }
+        for l in custom_listeners {
+            if l.enabled && l.port > 0 {
+                used_ports.insert(l.port);
+            }
         }
         let pick_port = |used: &HashSet<u16>, fallback: u16| -> u16 {
             match allocate_loopback_tcp_udp_port(used) {
@@ -16072,6 +16732,7 @@ impl MihomoManager {
             crate::wsl::should_enable_wsl_mixed_port(&wsl_proxy, wsl_detected_mode),
             None,
             None,
+            &custom_listeners,
             &HashMap::new(),
             None,
             None,
@@ -16303,6 +16964,7 @@ impl MihomoManager {
         prev_block_ipv6_on_proxy: bool,
     ) -> Result<Vec<BackupWarning>> {
         let life = self.lifecycle_lock.lock().await;
+        let current_custom_listeners = self.custom_listeners.read().unwrap().clone();
         self.restore_from_backup_with_quic_locked(
             &life,
             new_cfg,
@@ -16315,6 +16977,7 @@ impl MihomoManager {
             new_system_updater,
             new_default_proxy_id,
             new_wsl_proxy,
+            current_custom_listeners,
             block_ipv6_on_proxy,
             prev_block_ipv6_on_proxy,
         )
@@ -16335,6 +16998,7 @@ impl MihomoManager {
         new_system_updater: SystemUpdaterProxyConfig,
         new_default_proxy_id: Option<Uuid>,
         new_wsl_proxy: WslProxyConfig,
+        new_custom_listeners: Vec<CustomListenerConfig>,
         block_ipv6_on_proxy: bool,
         prev_block_ipv6_on_proxy: bool,
     ) -> Result<Vec<BackupWarning>> {
@@ -16354,6 +17018,7 @@ impl MihomoManager {
         let existing_default_proxy_id = *self.default_proxy_id.read().unwrap();
         let existing_wsl_proxy = self.wsl_proxy.read().unwrap().clone();
         let existing_wsl_listen_ips = self.wsl_listen_ips.read().unwrap().clone();
+        let existing_custom_listeners = self.custom_listeners.read().unwrap().clone();
 
         // Always keep target machine's local binary paths/aliases; never restore them from backups.
         new_cfg.custom_binary_path = existing_cfg.custom_binary_path.clone();
@@ -16450,6 +17115,7 @@ impl MihomoManager {
                 new_default_proxy_id,
                 block_ipv6_on_proxy,
                 &new_wsl_proxy,
+                &new_custom_listeners,
             )
             .await?;
         }
@@ -16756,6 +17422,7 @@ impl MihomoManager {
         if !new_wsl_proxy.enabled {
             self.wsl_listen_ips.write().unwrap().clear();
         }
+        *self.custom_listeners.write().unwrap() = new_custom_listeners;
         *self.default_proxy_id.write().unwrap() = new_default_proxy_id;
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
@@ -16818,6 +17485,7 @@ impl MihomoManager {
                         *self.system_updater.write().unwrap() = existing_system_updater;
                         *self.wsl_proxy.write().unwrap() = existing_wsl_proxy;
                         *self.wsl_listen_ips.write().unwrap() = existing_wsl_listen_ips;
+                        *self.custom_listeners.write().unwrap() = existing_custom_listeners;
                         *self.default_proxy_id.write().unwrap() = existing_default_proxy_id;
                         self.config_load_failed
                             .store(existing_config_load_failed, Ordering::Release);
@@ -18583,6 +19251,7 @@ impl MihomoManager {
         }
         let system_updater_active = self.system_updater.read().unwrap().enabled;
         let wsl_proxy_active = self.wsl_proxy.read().unwrap().enabled;
+        let custom_listeners_active = self.custom_listeners.read().unwrap().iter().any(|l| l.enabled);
         let has_ks_rules = !self.kill_switch_rules.read().unwrap().is_empty();
         let has_non_ks_quic = *self.non_ks_allow_quic_auto.read().unwrap();
         let last_applied_mode = *self.last_applied_mode.read().unwrap();
@@ -18611,6 +19280,7 @@ impl MihomoManager {
             dns_active,
             system_updater_active,
             wsl_proxy_active,
+            custom_listeners_active,
             has_ks_rules,
             has_non_ks_quic,
             last_applied_mode,
@@ -21278,6 +21948,7 @@ impl MihomoManager {
             managed_core,
             bundled_version,
             core_recovery_pending,
+            custom_listeners_runtime: self.custom_listeners_runtime(),
             telemetry: self.published_telemetry.read().unwrap().clone(),
             config: cfg,
         }
@@ -24401,6 +25072,7 @@ impl MihomoManager {
         let system_updater = self.system_updater.read().unwrap().clone();
         let wsl_listen_ips = self.wsl_listen_ips.read().unwrap().clone();
         let wsl_detected_mode = *self.wsl_detected_mode.read().unwrap();
+        let custom_listeners = self.custom_listeners.read().unwrap().clone();
         let mut used_ports: HashSet<u16> = HashSet::from([19091, 19092, 19093]);
         let built = build_runtime_yaml_inner(
             &mut root,
@@ -24426,6 +25098,7 @@ impl MihomoManager {
             crate::wsl::should_enable_wsl_mixed_port(wsl_proxy, wsl_detected_mode),
             None,
             None,
+            &custom_listeners,
             &HashMap::new(),
             None,
             None,
@@ -24829,12 +25502,14 @@ impl MihomoManager {
         let dns_active = cfg.dns.scope != DnsProxyScope::Off;
         let system_updater_active = self.system_updater.read().unwrap().enabled;
         let wsl_proxy_active = plan.wsl_proxy.enabled;
+        let custom_listeners_active = self.custom_listeners.read().unwrap().iter().any(|l| l.enabled);
         let last_applied_mode = *self.last_applied_mode.read().unwrap();
         let cond_c = (cfg.mode == plan.target_mode && !alignment_pending)
             || can_fast_patch_mode_switch(
                 dns_active,
                 system_updater_active,
                 wsl_proxy_active,
+                custom_listeners_active,
                 !plan.target_ks_rules.is_empty(),
                 plan.target_non_ks_allow_quic_auto,
                 last_applied_mode,
@@ -27236,6 +27911,7 @@ rules:
             true,
             None,
             None,
+            &[],
             &HashMap::new(),
             None,
             None,
@@ -27332,6 +28008,7 @@ rules:
             false,
             None,
             None,
+            &[],
             &HashMap::new(),
             None,
             None,
@@ -27621,6 +28298,91 @@ rules:
     }
 
     #[tokio::test]
+    async fn restore_from_backup_rolls_back_custom_listeners_on_reload_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-cl-rollback-{}", Uuid::new_v4().simple()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let missing_bin = dir
+            .join("missing-test-mihomo.exe")
+            .to_string_lossy()
+            .into_owned();
+        let existing_cfg = MihomoConfig {
+            enabled: true,
+            custom_binary_path: Some(missing_bin.clone()),
+            ..MihomoConfig::default()
+        };
+        mgr.set_test_config(existing_cfg);
+        let existing_custom_listeners = vec![CustomListenerConfig {
+            id: Uuid::new_v4(),
+            name: "Existing Inbound".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Mixed,
+            port: 17910,
+            listen_scope: InboundListenScope::Loopback,
+            udp: true,
+            username: Some("old-user".into()),
+            password: Some("old-pass".into()),
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        }];
+        mgr.set_initial_custom_listeners(existing_custom_listeners.clone());
+
+        let restored_cfg = MihomoConfig {
+            enabled: true,
+            custom_binary_path: Some(missing_bin),
+            ..MihomoConfig::default()
+        };
+        let new_custom_listeners = vec![CustomListenerConfig {
+            id: Uuid::new_v4(),
+            name: "New Inbound".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Socks5,
+            port: 17911,
+            listen_scope: InboundListenScope::Lan,
+            udp: false,
+            username: None,
+            password: None,
+            target_override: Some("DIRECT".into()),
+            bypass_lan: false,
+            fail_closed: true,
+        }];
+        mgr.inject_next_reload_failure("injected test reload failure");
+        let life = mgr.lifecycle_lock.lock().await;
+        let err = mgr
+            .restore_from_backup_with_quic_locked(
+                &life,
+                restored_cfg,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                SystemUpdaterProxyConfig::default(),
+                None,
+                WslProxyConfig::default(),
+                new_custom_listeners.clone(),
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        drop(life);
+
+        assert!(
+            err.to_string().contains("injected test reload failure"),
+            "unexpected restore error: {err}"
+        );
+        assert_eq!(mgr.candidate_yaml_validation_count(), 1);
+        assert_eq!(mgr.custom_listeners(), existing_custom_listeners);
+        assert_ne!(mgr.custom_listeners(), new_custom_listeners);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn restore_from_backup_rejects_enabling_wsl_mixed_port_conflicting_with_loopback_proxy() {
         let dir =
             std::env::temp_dir().join(format!("antlane-wsl-conflict-{}", Uuid::new_v4().simple()));
@@ -27799,6 +28561,7 @@ rules:
             true,
             None,
             None,
+            &[],
             &HashMap::new(),
             None,
             None,
@@ -27914,6 +28677,7 @@ rules:
             true,
             None,
             None,
+            &[],
             &HashMap::new(),
             None,
             None,
@@ -27967,6 +28731,934 @@ rules:
             WslNetworkMode::Mirrored,
             "detected WSL mode is input config state and must survive runtime reset"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_and_validate_custom_listeners_validates_fields_auth_and_collisions() {
+        let base_cfg = MihomoConfig {
+            enabled: true,
+            mixed_port_enabled: true,
+            mixed_port: 7890,
+            ..MihomoConfig::default()
+        };
+        let wsl_cfg = WslProxyConfig {
+            enabled: true,
+            port_enabled: true,
+            port: 7898,
+            ..WslProxyConfig::default()
+        };
+        let loopback_proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Local Upstream".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 10808,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let remote_proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            host: "203.0.113.10".into(),
+            port: 10809,
+            ..loopback_proxy.clone()
+        };
+
+        let make = |port: u16| CustomListenerConfig {
+            id: Uuid::new_v4(),
+            name: "  Dev Proxy  ".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Mixed,
+            port,
+            listen_scope: InboundListenScope::Loopback,
+            udp: true,
+            username: Some("  alice  ".into()),
+            password: Some("  s3cr3t  ".into()),
+            target_override: Some("   ".into()),
+            bypass_lan: true,
+            fail_closed: false,
+        };
+
+        // Valid normalization: trims name/username, empty target -> None, preserves password spaces,
+        // allows colliding with remote (non-loopback) proxy port and duplicate disabled listener port.
+        let mut disabled_dup = make(10809);
+        disabled_dup.enabled = false;
+        disabled_dup.username = Some("   ".into());
+        disabled_dup.password = Some(String::new());
+        let ok = normalize_and_validate_custom_listeners(
+            &[make(10809), disabled_dup],
+            &base_cfg,
+            &wsl_cfg,
+            &[loopback_proxy.clone(), remote_proxy.clone()],
+        )
+        .expect("valid listeners should pass");
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].name, "Dev Proxy");
+        assert_eq!(ok[0].username.as_deref(), Some("alice"));
+        assert_eq!(ok[0].password.as_deref(), Some("  s3cr3t  "));
+        assert_eq!(ok[0].target_override, None);
+        assert_eq!(ok[1].username, None);
+        assert_eq!(ok[1].password, None);
+
+        // Max count limit.
+        let too_many: Vec<CustomListenerConfig> =
+            (0..=MAX_CUSTOM_LISTENERS).map(|i| make(20000 + i as u16)).collect();
+        assert!(normalize_and_validate_custom_listeners(&too_many, &base_cfg, &wsl_cfg, &[]).is_err());
+
+        // Duplicate ID.
+        let mut dup_id = make(10811);
+        let first = make(10810);
+        dup_id.id = first.id;
+        assert!(
+            normalize_and_validate_custom_listeners(&[first, dup_id], &base_cfg, &wsl_cfg, &[])
+                .is_err()
+        );
+
+        // Duplicate enabled port.
+        assert!(
+            normalize_and_validate_custom_listeners(&[make(10812), make(10812)], &base_cfg, &wsl_cfg, &[])
+                .is_err()
+        );
+
+        // Name / port / target / auth validations.
+        let mut bad = make(10813);
+        bad.name = "   ".into();
+        assert!(normalize_and_validate_custom_listeners(&[bad], &base_cfg, &wsl_cfg, &[]).is_err());
+
+        let mut bad = make(10813);
+        bad.name = "a".repeat(65);
+        assert!(normalize_and_validate_custom_listeners(&[bad], &base_cfg, &wsl_cfg, &[]).is_err());
+
+        let mut bad = make(10813);
+        bad.name = "bad\nname".into();
+        assert!(normalize_and_validate_custom_listeners(&[bad], &base_cfg, &wsl_cfg, &[]).is_err());
+
+        let bad = make(0);
+        assert!(normalize_and_validate_custom_listeners(&[bad], &base_cfg, &wsl_cfg, &[]).is_err());
+
+        let mut bad = make(10813);
+        bad.target_override = Some("grp\tbad".into());
+        assert!(normalize_and_validate_custom_listeners(&[bad], &base_cfg, &wsl_cfg, &[]).is_err());
+
+        let mut bad = make(10813);
+        bad.username = Some("alice".into());
+        bad.password = None;
+        let err = normalize_and_validate_custom_listeners(&[bad], &base_cfg, &wsl_cfg, &[])
+            .unwrap_err();
+        assert!(err.to_string().contains("用户名") && err.to_string().contains("密码"));
+
+        let mut bad = make(10813);
+        bad.username = None;
+        bad.password = Some("pw".into());
+        assert!(normalize_and_validate_custom_listeners(&[bad], &base_cfg, &wsl_cfg, &[]).is_err());
+
+        let mut bad = make(10813);
+        bad.password = Some("a".repeat(129));
+        assert!(normalize_and_validate_custom_listeners(&[bad], &base_cfg, &wsl_cfg, &[]).is_err());
+
+        let mut bad = make(10813);
+        bad.username = Some("bad\0user".into());
+        assert!(normalize_and_validate_custom_listeners(&[bad], &base_cfg, &wsl_cfg, &[]).is_err());
+
+        // Port collisions against mixed_port, wsl_proxy.port, and loopback custom proxy.
+        assert!(normalize_and_validate_custom_listeners(&[make(7890)], &base_cfg, &wsl_cfg, &[]).is_err());
+        assert!(normalize_and_validate_custom_listeners(&[make(7898)], &base_cfg, &wsl_cfg, &[]).is_err());
+        assert!(normalize_and_validate_custom_listeners(
+            &[make(10808)],
+            &base_cfg,
+            &wsl_cfg,
+            &[loopback_proxy]
+        )
+        .is_err());
+
+        // Disabled mixed_port and disabled wsl_proxy do not block the port.
+        let off_cfg = MihomoConfig {
+            mixed_port_enabled: false,
+            mixed_port: 7890,
+            ..base_cfg.clone()
+        };
+        let off_wsl = WslProxyConfig {
+            enabled: false,
+            port: 7898,
+            ..wsl_cfg.clone()
+        };
+        assert!(
+            normalize_and_validate_custom_listeners(&[make(7890), make(7898)], &off_cfg, &off_wsl, &[])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn custom_listeners_yaml_generation_covers_protocols_auth_and_3_modes() {
+        let profile = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 203.0.113.1
+    port: 1080
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "NodeA"
+      - DIRECT
+rules:
+  - MATCH,GroupA
+"#;
+        let id_mixed = Uuid::new_v4();
+        let id_socks = Uuid::new_v4();
+        let id_http = Uuid::new_v4();
+        let id_disabled = Uuid::new_v4();
+        let items = vec![
+            CustomListenerConfig {
+                id: id_mixed,
+                name: "Mixed Auth".into(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Mixed,
+                port: 11001,
+                listen_scope: InboundListenScope::Loopback,
+                udp: true,
+                username: Some("bob".into()),
+                password: Some("pass123".into()),
+                target_override: Some("GroupA".into()),
+                bypass_lan: true,
+                fail_closed: false,
+            },
+            CustomListenerConfig {
+                id: id_socks,
+                name: "Socks Stale Closed".into(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Socks5,
+                port: 11002,
+                listen_scope: InboundListenScope::Lan,
+                udp: false,
+                username: None,
+                password: None,
+                target_override: Some("MissingGroup".into()),
+                bypass_lan: false,
+                fail_closed: true,
+            },
+            CustomListenerConfig {
+                id: id_http,
+                name: "HTTP Default".into(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Http,
+                port: 11003,
+                listen_scope: InboundListenScope::Lan,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: None,
+                bypass_lan: false,
+                fail_closed: false,
+            },
+            CustomListenerConfig {
+                id: id_disabled,
+                name: "Disabled".into(),
+                enabled: false,
+                protocol: InboundListenerProtocol::Mixed,
+                port: 11004,
+                listen_scope: InboundListenScope::Loopback,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+        ];
+
+        let build = |mode: MihomoMode| {
+            let cfg = MihomoConfig {
+                enabled: true,
+                mode,
+                ..MihomoConfig::default()
+            };
+            let mut root = parse_and_harden_profile_mapping(
+                Some(profile),
+                &cfg,
+                true,
+                27899,
+                "cl-secret",
+                None,
+            )
+            .unwrap();
+            let mut used_ports: HashSet<u16> = HashSet::from([27898, 27899]);
+            build_runtime_yaml_inner(
+                &mut root,
+                true,
+                &cfg,
+                true,
+                27898,
+                "cl-pass",
+                27899,
+                "cl-secret",
+                None,
+                false,
+                false,
+                &[],
+                &[],
+                false,
+                &[],
+                &LiveProxySelections::default(),
+                &SystemUpdaterProxyConfig::default(),
+                None,
+                &WslProxyConfig::default(),
+                &[],
+                false,
+                None,
+                None,
+                &items,
+                &HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                &HashMap::new(),
+                &mut used_ports,
+                allocate_loopback_tcp_udp_port,
+            )
+            .expect("custom listener yaml build should succeed")
+        };
+
+        let find_listener = |parsed: &Value, id: Uuid| {
+            let target_name = custom_listener_mihomo_name(id);
+            parsed
+                .get("listeners")
+                .and_then(Value::as_sequence)
+                .unwrap()
+                .iter()
+                .find(|l| l.get("name").and_then(Value::as_str) == Some(target_name.as_str()))
+                .cloned()
+        };
+
+        // Rule mode
+        let built_rule = build(MihomoMode::Rule);
+        let parsed_rule: Value = serde_yaml::from_str(&built_rule.yaml).unwrap();
+        let l_mixed = find_listener(&parsed_rule, id_mixed).expect("mixed listener");
+        assert_eq!(l_mixed.get("type").and_then(Value::as_str), Some("mixed"));
+        assert_eq!(l_mixed.get("listen").and_then(Value::as_str), Some("127.0.0.1"));
+        assert_eq!(l_mixed.get("udp").and_then(Value::as_bool), Some(true));
+        let users = l_mixed.get("users").and_then(Value::as_sequence).unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].get("username").and_then(Value::as_str), Some("bob"));
+        assert_eq!(users[0].get("password").and_then(Value::as_str), Some("pass123"));
+
+        let l_socks = find_listener(&parsed_rule, id_socks).expect("socks listener");
+        assert_eq!(l_socks.get("type").and_then(Value::as_str), Some("socks"));
+        assert_eq!(l_socks.get("listen").and_then(Value::as_str), Some("0.0.0.0"));
+        assert_eq!(l_socks.get("udp").and_then(Value::as_bool), Some(false));
+        assert!(l_socks.get("users").is_none());
+
+        let l_http = find_listener(&parsed_rule, id_http).expect("http listener");
+        assert_eq!(l_http.get("type").and_then(Value::as_str), Some("http"));
+        assert_eq!(l_http.get("listen").and_then(Value::as_str), Some("0.0.0.0"));
+        assert!(l_http.get("udp").is_none());
+
+        assert!(find_listener(&parsed_rule, id_disabled).is_none());
+
+        let rule_lines: Vec<&str> = parsed_rule
+            .get("rules")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let n_mixed = custom_listener_mihomo_name(id_mixed);
+        let n_socks = custom_listener_mihomo_name(id_socks);
+        for cidr in [
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+        ] {
+            let expected = format!("AND,((IN-NAME,{n_mixed}),(IP-CIDR,{cidr},no-resolve)),DIRECT");
+            assert!(rule_lines.contains(&expected.as_str()), "missing {expected}");
+        }
+        assert!(rule_lines.contains(&format!("IN-NAME,{n_mixed},GroupA").as_str()));
+        assert!(rule_lines.contains(&format!("IN-NAME,{n_socks},REJECT").as_str()));
+
+        let rt_socks = built_rule
+            .custom_listeners_runtime
+            .iter()
+            .find(|s| s.id == id_socks)
+            .unwrap();
+        assert!(rt_socks.listening);
+        assert!(rt_socks.target_stale);
+        assert!(rt_socks.blocked_by_fail_closed);
+        assert!(!rt_socks.firewall_rule_synced);
+        assert_eq!(rt_socks.listen_addr.as_deref(), Some("0.0.0.0:11002"));
+
+        let rt_disabled = built_rule
+            .custom_listeners_runtime
+            .iter()
+            .find(|s| s.id == id_disabled)
+            .unwrap();
+        assert!(!rt_disabled.listening);
+        assert!(rt_disabled.listen_addr.is_none());
+
+        // Global mode
+        let built_global = build(MihomoMode::Global);
+        let parsed_global: Value = serde_yaml::from_str(&built_global.yaml).unwrap();
+        assert_eq!(
+            find_listener(&parsed_global, id_mixed)
+                .unwrap()
+                .get("proxy")
+                .and_then(Value::as_str),
+            Some("GroupA")
+        );
+        assert_eq!(
+            find_listener(&parsed_global, id_socks)
+                .unwrap()
+                .get("proxy")
+                .and_then(Value::as_str),
+            Some("REJECT")
+        );
+        assert!(
+            find_listener(&parsed_global, id_http)
+                .unwrap()
+                .get("proxy")
+                .is_none(),
+            "Global mode listener without target_override must follow GLOBAL"
+        );
+
+        // Direct mode
+        let built_direct = build(MihomoMode::Direct);
+        let parsed_direct: Value = serde_yaml::from_str(&built_direct.yaml).unwrap();
+        assert_eq!(
+            find_listener(&parsed_direct, id_mixed)
+                .unwrap()
+                .get("proxy")
+                .and_then(Value::as_str),
+            Some("DIRECT")
+        );
+        assert_eq!(
+            find_listener(&parsed_direct, id_socks)
+                .unwrap()
+                .get("proxy")
+                .and_then(Value::as_str),
+            Some("REJECT"),
+            "Direct mode with fail_closed and non-DIRECT target must reject"
+        );
+        assert_eq!(
+            find_listener(&parsed_direct, id_http)
+                .unwrap()
+                .get("proxy")
+                .and_then(Value::as_str),
+            Some("DIRECT")
+        );
+    }
+
+    #[test]
+    fn custom_listeners_rules_ordered_after_ks_and_per_app_and_before_custom_rules() {
+        let profile = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 203.0.113.1
+    port: 1080
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    proxies:
+      - "NodeA"
+      - DIRECT
+  - name: "GroupKS"
+    type: select
+    proxies:
+      - "NodeA"
+rules:
+  - MATCH,GroupA
+"#;
+        let id_in = Uuid::new_v4();
+        let rule_id_app = Uuid::new_v4();
+        let rule_id_ks = Uuid::new_v4();
+        let cfg = MihomoConfig {
+            enabled: true,
+            mode: MihomoMode::Rule,
+            custom_rules: vec!["DOMAIN-SUFFIX,example.test,DIRECT".into()],
+            ..MihomoConfig::default()
+        };
+        let bindings = vec![
+            RuleTargetBinding {
+                rule_id: rule_id_app,
+                target: "GroupA".into(),
+            },
+            RuleTargetBinding {
+                rule_id: rule_id_ks,
+                target: "GroupKS".into(),
+            },
+        ];
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: rule_id_ks,
+            target: Some("GroupKS".into()),
+            allow_quic: false,
+        }];
+        let custom_listeners = vec![CustomListenerConfig {
+            id: id_in,
+            name: "Ordered".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Mixed,
+            port: 31000,
+            listen_scope: InboundListenScope::Loopback,
+            udp: true,
+            username: None,
+            password: None,
+            target_override: Some("GroupA".into()),
+            bypass_lan: true,
+            fail_closed: false,
+        }];
+        let mut root = parse_and_harden_profile_mapping(
+            Some(profile),
+            &cfg,
+            true,
+            27899,
+            "order-secret",
+            None,
+        )
+        .unwrap();
+        let mut used_ports: HashSet<u16> = HashSet::from([27898, 27899]);
+        let mut first_seen_used: Option<HashSet<u16>> = None;
+        let built = build_runtime_yaml_inner(
+            &mut root,
+            true,
+            &cfg,
+            true,
+            27898,
+            "order-pass",
+            27899,
+            "order-secret",
+            None,
+            false,
+            false,
+            &bindings,
+            &ks_rules,
+            false,
+            &[],
+            &LiveProxySelections::default(),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &WslProxyConfig::default(),
+            &[],
+            false,
+            None,
+            None,
+            &custom_listeners,
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            &mut used_ports,
+            |used| {
+                if first_seen_used.is_none() {
+                    first_seen_used = Some(used.clone());
+                }
+                let mut candidate = 31000u16;
+                while used.contains(&candidate) {
+                    candidate = candidate.wrapping_add(1);
+                }
+                Ok(candidate)
+            },
+        )
+        .unwrap();
+
+        assert!(
+            first_seen_used.unwrap().contains(&31000),
+            "enabled custom listener port must be reserved before dynamic port allocation"
+        );
+        assert!(
+            built.target_ports.values().all(|&p| p != 31000),
+            "dynamic target port must not collide with custom listener port"
+        );
+
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let rules: Vec<&str> = parsed
+            .get("rules")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let in_name = custom_listener_mihomo_name(id_in);
+        let idx_ks = rules
+            .iter()
+            .rposition(|r| r.contains("antlane-ks-"))
+            .expect("ks rule present");
+        let idx_app = rules
+            .iter()
+            .rposition(|r| r.contains("antlane-t-"))
+            .expect("per-app target rule present");
+        let idx_in_first = rules
+            .iter()
+            .position(|r| r.contains(&in_name))
+            .expect("custom listener rule present");
+        let idx_in_last = rules
+            .iter()
+            .rposition(|r| r.contains(&in_name))
+            .expect("custom listener rule present");
+        let idx_custom = rules
+            .iter()
+            .position(|r| *r == "DOMAIN-SUFFIX,example.test,DIRECT")
+            .expect("custom rule present");
+
+        assert!(idx_ks < idx_in_first, "custom listener rules must follow KS rules");
+        assert!(idx_app < idx_in_first, "custom listener rules must follow per-app rules");
+        assert!(idx_in_last < idx_custom, "custom listener rules must precede custom_rules");
+        assert!(CONFLICTING_YAML_KEYS.contains(&"listeners"));
+        assert!(contains_forbidden_inbound_rule("IN-NAME,foo,DIRECT"));
+        assert!(contains_forbidden_inbound_rule("IN-USER,alice,DIRECT"));
+        assert!(contains_forbidden_inbound_rule("IN-PORT,7890,DIRECT"));
+        assert!(contains_forbidden_inbound_rule("IN-TYPE,http,DIRECT"));
+    }
+
+    #[tokio::test]
+    async fn custom_listener_port_blocks_mixed_port_patch_and_tracks_firewall_status() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-cl-mgr-{}", Uuid::new_v4().simple()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let id_lan = Uuid::new_v4();
+        let id_lo = Uuid::new_v4();
+        mgr.set_initial_custom_listeners(vec![
+            CustomListenerConfig {
+                id: id_lan,
+                name: "LAN In".into(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Mixed,
+                port: 12345,
+                listen_scope: InboundListenScope::Lan,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+            CustomListenerConfig {
+                id: id_lo,
+                name: "LO In".into(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Http,
+                port: 12346,
+                listen_scope: InboundListenScope::Loopback,
+                udp: false,
+                username: None,
+                password: None,
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+        ]);
+
+        // Attempt to change mixed_port onto enabled custom listener port 12345.
+        let existing = mgr.config.read().unwrap().clone();
+        let mut next = existing.clone();
+        next.mixed_port_enabled = true;
+        next.mixed_port = 12345;
+        let err = mgr
+            .save_config_locked_inner_with_bundled_source_and_preset(
+                next,
+                existing,
+                false,
+                true,
+                true,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("12345"));
+
+        // set_wsl_proxy must also reject 12345.
+        let wsl_err = mgr
+            .set_wsl_proxy(
+                WslProxyConfig {
+                    enabled: true,
+                    port_enabled: true,
+                    port: 12345,
+                    ..WslProxyConfig::default()
+                },
+                Vec::new(),
+                WslNetworkMode::Mirrored,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(wsl_err.to_string().contains("12345"));
+
+        // Firewall status update touches only enabled LAN listening entries.
+        *mgr.published_custom_listeners_runtime.write().unwrap() = vec![
+            CustomListenerRuntimeStatus {
+                id: id_lan,
+                listening: true,
+                listen_addr: Some("0.0.0.0:12345".into()),
+                ..CustomListenerRuntimeStatus::default()
+            },
+            CustomListenerRuntimeStatus {
+                id: id_lo,
+                listening: true,
+                listen_addr: Some("127.0.0.1:12346".into()),
+                ..CustomListenerRuntimeStatus::default()
+            },
+        ];
+        assert!(mgr.has_active_custom_listeners());
+        mgr.set_custom_listeners_firewall_status(&HashSet::new(), Some("netsh failed".into()));
+        let rt = mgr.custom_listeners_runtime();
+        let lan_rt = rt.iter().find(|s| s.id == id_lan).unwrap();
+        assert!(!lan_rt.firewall_rule_synced);
+        assert_eq!(lan_rt.last_error.as_deref(), Some("netsh failed"));
+        let lo_rt = rt.iter().find(|s| s.id == id_lo).unwrap();
+        assert!(!lo_rt.firewall_rule_synced);
+        assert_eq!(lo_rt.last_error, None);
+
+        let synced = HashSet::from([id_lan]);
+        mgr.set_custom_listeners_firewall_status(&synced, None);
+        let rt2 = mgr.custom_listeners_runtime();
+        let lan_rt2 = rt2.iter().find(|s| s.id == id_lan).unwrap();
+        assert!(lan_rt2.firewall_rule_synced);
+        assert_eq!(lan_rt2.last_error, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_listeners_review_fixes_auth_targets_load_errors_and_fw_sig() {
+        let base_cfg = MihomoConfig {
+            enabled: true,
+            mode: MihomoMode::Rule,
+            ..MihomoConfig::default()
+        };
+        let wsl_cfg = WslProxyConfig::default();
+        let make = |id: Uuid, enabled: bool| CustomListenerConfig {
+            id,
+            name: "Review Test".into(),
+            enabled,
+            protocol: InboundListenerProtocol::Mixed,
+            port: 14567,
+            listen_scope: InboundListenScope::Lan,
+            udp: true,
+            username: None,
+            password: None,
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: true,
+        };
+
+        // P2-5: username-only allowed when disabled, rejected when enabled; password-only always rejected.
+        let mut user_only_disabled = make(Uuid::new_v4(), false);
+        user_only_disabled.username = Some("alice".into());
+        assert!(
+            normalize_and_validate_custom_listeners(&[user_only_disabled.clone()], &base_cfg, &wsl_cfg, &[])
+                .is_ok()
+        );
+        let mut user_only_enabled = user_only_disabled.clone();
+        user_only_enabled.enabled = true;
+        assert!(
+            normalize_and_validate_custom_listeners(&[user_only_enabled.clone()], &base_cfg, &wsl_cfg, &[])
+                .is_err()
+        );
+        let mut pass_only_disabled = make(Uuid::new_v4(), false);
+        pass_only_disabled.password = Some("secret".into());
+        assert!(
+            normalize_and_validate_custom_listeners(&[pass_only_disabled], &base_cfg, &wsl_cfg, &[])
+                .is_err()
+        );
+
+        // P2-6: REJECT allowed; PASS, COMPATIBLE, and internal names rejected.
+        let mut reject_ok = make(Uuid::new_v4(), true);
+        reject_ok.target_override = Some("REJECT".into());
+        assert!(
+            normalize_and_validate_custom_listeners(&[reject_ok], &base_cfg, &wsl_cfg, &[]).is_ok()
+        );
+        for forbidden in [
+            "PASS",
+            "pass",
+            "COMPATIBLE",
+            WSL_PROXY_LISTENER_NAME,
+            SYSTEM_UPDATER_LISTENER_NAME,
+            MIXED_PORT_LISTENER_NAME,
+            "antlane-wsl-mixed-lo",
+            "antlane-in-deadbeef",
+        ] {
+            let mut bad = make(Uuid::new_v4(), true);
+            bad.target_override = Some(forbidden.into());
+            assert!(
+                normalize_and_validate_custom_listeners(&[bad], &base_cfg, &wsl_cfg, &[]).is_err(),
+                "expected forbidden target {forbidden} to be rejected"
+            );
+        }
+
+        // P1-1 (defense-in-depth): incomplete auth on enabled listener in build_runtime_yaml_inner
+        // must NOT bind a listener or emit IN-NAME rules, and must surface last_error.
+        let mut root = parse_and_harden_profile_mapping(
+            None,
+            &base_cfg,
+            true,
+            27899,
+            "dd-secret",
+            None,
+        )
+        .unwrap();
+        let mut used_ports: HashSet<u16> = HashSet::from([27898, 27899]);
+        let built = build_runtime_yaml_inner(
+            &mut root,
+            false,
+            &base_cfg,
+            true,
+            27898,
+            "dd-pass",
+            27899,
+            "dd-secret",
+            None,
+            false,
+            false,
+            &[],
+            &[],
+            false,
+            &[],
+            &LiveProxySelections::default(),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &wsl_cfg,
+            &[],
+            false,
+            None,
+            None,
+            &[user_only_enabled.clone()],
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            &mut used_ports,
+            allocate_loopback_tcp_udp_port,
+        )
+        .expect("incomplete auth should skip listener cleanly rather than expose it");
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let bad_name = custom_listener_mihomo_name(user_only_enabled.id);
+        assert!(parsed
+            .get("listeners")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .all(|l| l.get("name").and_then(Value::as_str) != Some(bad_name.as_str())));
+        assert!(parsed
+            .get("rules")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .all(|r| !r.contains(&bad_name)));
+        let st = built
+            .custom_listeners_runtime
+            .iter()
+            .find(|s| s.id == user_only_enabled.id)
+            .unwrap();
+        assert!(!st.listening);
+        assert!(st.listen_addr.is_none());
+        assert!(st.last_error.as_deref().is_some_and(|e| e.contains("认证信息不完整")));
+
+        // P1-1 (load errors) + P2-7 (LAN firewall signature caching across reloads).
+        let dir =
+            std::env::temp_dir().join(format!("antlane-cl-rf-{}", Uuid::new_v4().simple()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let id_lan = Uuid::new_v4();
+        let id_disabled_err = Uuid::new_v4();
+        let lan_item = make(id_lan, true);
+        let disabled_item = make(id_disabled_err, false);
+        mgr.set_initial_custom_listeners(vec![lan_item.clone(), disabled_item]);
+        mgr.set_custom_listener_load_errors(HashMap::from([(
+            id_disabled_err,
+            "DPAPI decrypt failed".into(),
+        )]));
+        let rt_with_err = mgr.custom_listeners_runtime();
+        let err_entry = rt_with_err
+            .iter()
+            .find(|s| s.id == id_disabled_err)
+            .expect("disabled listener load error must surface");
+        assert!(!err_entry.listening);
+        assert_eq!(err_entry.last_error.as_deref(), Some("DPAPI decrypt failed"));
+        mgr.clear_custom_listener_load_error(id_disabled_err);
+        assert!(mgr
+            .custom_listeners_runtime()
+            .iter()
+            .all(|s| s.id != id_disabled_err));
+
+        // P2-7: signature match preserves firewall_rule_synced; mismatch clears it.
+        let exe_a = PathBuf::from(r"C:\Program Files\Antlane\mihomo.exe");
+        let exe_b = PathBuf::from(r"D:\Portable\mihomo.exe");
+        let mut rt_lan = vec![CustomListenerRuntimeStatus {
+            id: id_lan,
+            listening: true,
+            listen_addr: Some("0.0.0.0:14567".into()),
+            ..CustomListenerRuntimeStatus::default()
+        }];
+        *mgr.published_custom_listeners_runtime.write().unwrap() = rt_lan.clone();
+        mgr.set_custom_listeners_firewall_status_for_signature(
+            Some(exe_a.clone()),
+            vec![14567],
+            vec![14567],
+            &HashSet::from([id_lan]),
+            None,
+        );
+        // Same signature (exe, tcp, udp) preserves synced = true.
+        mgr.apply_cached_lan_firewall_status(Some(&exe_a), &mut rt_lan);
+        assert!(rt_lan[0].firewall_rule_synced);
+        // Changed exe invalidates cached sync state.
+        let mut rt_exe_changed = vec![CustomListenerRuntimeStatus {
+            id: id_lan,
+            listening: true,
+            listen_addr: Some("0.0.0.0:14567".into()),
+            ..CustomListenerRuntimeStatus::default()
+        }];
+        mgr.apply_cached_lan_firewall_status(Some(&exe_b), &mut rt_exe_changed);
+        assert!(!rt_exe_changed[0].firewall_rule_synced);
+        assert!(mgr.synced_lan_firewall_state.read().unwrap().is_none());
+
+        // Changed port invalidates cached sync state.
+        mgr.set_custom_listeners_firewall_status_for_signature(
+            Some(exe_a.clone()),
+            vec![14567],
+            vec![14567],
+            &HashSet::from([id_lan]),
+            None,
+        );
+        let mut changed_port = lan_item;
+        changed_port.port = 14568;
+        mgr.set_custom_listeners(vec![changed_port]);
+        let mut rt_port_changed = vec![CustomListenerRuntimeStatus {
+            id: id_lan,
+            listening: true,
+            listen_addr: Some("0.0.0.0:14568".into()),
+            ..CustomListenerRuntimeStatus::default()
+        }];
+        mgr.apply_cached_lan_firewall_status(Some(&exe_a), &mut rt_port_changed);
+        assert!(!rt_port_changed[0].firewall_rule_synced);
+
+        // clear_published_state clears synced_lan_firewall_state.
+        mgr.set_custom_listeners_firewall_status_for_signature(
+            Some(exe_a),
+            vec![14568],
+            vec![14568],
+            &HashSet::from([id_lan]),
+            None,
+        );
+        mgr.clear_published_state();
+        assert!(mgr.synced_lan_firewall_state.read().unwrap().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -44080,20 +45772,45 @@ rules:
     #[test]
     fn wsl_proxy_forces_full_mode_reload_instead_of_controller_patch() {
         assert!(!can_fast_patch_mode_switch(
-            false, false, true, false, false, Some(MihomoMode::Direct), MihomoMode::Rule, false
+            false, false, true, false, false, false, Some(MihomoMode::Direct), MihomoMode::Rule, false
         ));
         assert!(!can_fast_patch_mode_switch(
-            false, false, true, false, false, Some(MihomoMode::Rule), MihomoMode::Global, false
+            false, false, true, false, false, false, Some(MihomoMode::Rule), MihomoMode::Global, false
         ));
         assert!(can_fast_patch_mode_switch(
-            false, false, false, false, false, Some(MihomoMode::Direct), MihomoMode::Rule, false
+            false, false, false, false, false, false, Some(MihomoMode::Direct), MihomoMode::Rule, false
         ));
         // Same-mode alignment still permits the controller fast path when WSL is inactive.
         assert!(can_fast_patch_mode_switch(
-            false, false, false, false, false, Some(MihomoMode::Rule), MihomoMode::Rule, false
+            false, false, false, false, false, false, Some(MihomoMode::Rule), MihomoMode::Rule, false
         ));
         assert!(can_fast_patch_mode_switch(
-            false, false, false, false, false, Some(MihomoMode::Rule), MihomoMode::Rule, true
+            false, false, false, false, false, false, Some(MihomoMode::Rule), MihomoMode::Rule, true
+        ));
+    }
+
+    #[test]
+    fn custom_listeners_force_full_mode_reload_across_modes() {
+        // Rule -> Direct, Rule -> Global, Global -> Direct must all reload to regenerate
+        // per-mode listener YAML (including fail_closed REJECT).
+        for (from, to) in [
+            (MihomoMode::Rule, MihomoMode::Direct),
+            (MihomoMode::Rule, MihomoMode::Global),
+            (MihomoMode::Global, MihomoMode::Direct),
+        ] {
+            assert!(
+                !can_fast_patch_mode_switch(
+                    false, false, false, true, false, false, Some(from), to, false
+                ),
+                "expected full reload for {from:?} -> {to:?} with active custom listener"
+            );
+        }
+        // Same-mode with no pending alignment may still use controller fast path.
+        assert!(can_fast_patch_mode_switch(
+            false, false, false, true, false, false, Some(MihomoMode::Rule), MihomoMode::Rule, false
+        ));
+        assert!(!can_fast_patch_mode_switch(
+            false, false, false, true, false, false, Some(MihomoMode::Rule), MihomoMode::Global, true
         ));
     }
 

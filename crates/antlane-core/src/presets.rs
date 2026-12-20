@@ -435,8 +435,8 @@ pub fn collect_preset_custom_proxy_refs(
 }
 
 /// Collects all custom proxy references across ALL presets (active + inactive),
-/// global `system_updater`, global `wsl_proxy`, global `default_proxy_id` (when active),
-/// and global `mihomo.custom_rules`.
+/// global `system_updater`, global `wsl_proxy`, global `custom_listeners`,
+/// global `default_proxy_id` (when active), and global `mihomo.custom_rules`.
 pub fn collect_custom_proxy_references(
     app_config: &AppConfig,
     mihomo_config: &MihomoConfig,
@@ -625,6 +625,24 @@ pub fn collect_custom_proxy_references(
                     blocks_admin_delete: false,
                 });
             }
+        }
+    }
+
+    for listener in &app_config.custom_listeners {
+        if let Some(pid) = listener
+            .target_override
+            .as_deref()
+            .and_then(parse_custom_proxy_mihomo_name)
+        {
+            refs.all_ids.insert(pid);
+            refs.locations.push(CustomProxyRefLocation {
+                proxy_id: pid,
+                preset_id: None,
+                preset_name: None,
+                source_label: format!("自定义入站监听器「{}」", listener.name),
+                rule_enabled: listener.enabled,
+                blocks_admin_delete: true,
+            });
         }
     }
 
@@ -897,6 +915,63 @@ mod tests {
         assert!(refs.first_admin_delete_blocker(p3).is_some());
         assert!(refs.first_admin_delete_blocker(p4).is_none());
         assert!(refs.first_admin_delete_blocker(p5).is_some());
+    }
+
+    #[test]
+    fn collect_custom_proxy_references_includes_custom_listeners() {
+        let p_enabled = Uuid::new_v4();
+        let p_disabled = Uuid::new_v4();
+        let mut app = AppConfig::default();
+        app.proxies = vec![
+            dummy_proxy(p_enabled, "ListenerEnabledProxy"),
+            dummy_proxy(p_disabled, "ListenerDisabledProxy"),
+        ];
+        app.custom_listeners = vec![
+            antlane_common::CustomListenerConfig {
+                id: Uuid::new_v4(),
+                name: "LAN Socks".to_string(),
+                enabled: true,
+                protocol: antlane_common::InboundListenerProtocol::Socks5,
+                port: 10808,
+                listen_scope: antlane_common::InboundListenScope::Lan,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: Some(custom_proxy_mihomo_name(p_enabled)),
+                bypass_lan: true,
+                fail_closed: false,
+            },
+            antlane_common::CustomListenerConfig {
+                id: Uuid::new_v4(),
+                name: "Disabled Mixed".to_string(),
+                enabled: false,
+                protocol: antlane_common::InboundListenerProtocol::Mixed,
+                port: 10809,
+                listen_scope: antlane_common::InboundListenScope::Loopback,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: Some(custom_proxy_mihomo_name(p_disabled)),
+                bypass_lan: true,
+                fail_closed: false,
+            },
+        ];
+        let mihomo = MihomoConfig::default();
+        let refs = collect_custom_proxy_references(&app, &mihomo, None);
+
+        assert!(refs.all_ids.contains(&p_enabled));
+        assert!(refs.all_ids.contains(&p_disabled));
+        let blocker_en = refs
+            .first_admin_delete_blocker(p_enabled)
+            .expect("enabled listener must block custom proxy delete");
+        assert!(blocker_en.rule_enabled);
+        assert!(blocker_en.source_label.contains("LAN Socks"));
+
+        let blocker_dis = refs
+            .first_admin_delete_blocker(p_disabled)
+            .expect("disabled listener must still block custom proxy delete");
+        assert!(!blocker_dis.rule_enabled);
+        assert!(blocker_dis.source_label.contains("Disabled Mixed"));
     }
 
     #[test]

@@ -2175,6 +2175,7 @@ mod tests {
             total_proxied: None,
             total_blocked: None,
             privileged_proxy_ids: vec![],
+            custom_listener_auth_ids: vec![],
             user_scoped: false,
             detected_default_gateways: vec![],
             config: antlane_common::AppConfig {
