@@ -10,10 +10,11 @@ use crate::ui_prefs::{
 };
 use crate::view_state::RelaunchViewState;
 use antlane_common::{
-    custom_listener_runtime_matches_config, custom_proxy_mihomo_name, EngineStatus,
-    InboundListenScope, InboundListenerProtocol, IpcRequest, IpcResponse, MihomoMode,
-    MihomoProxiesSnapshot, MihomoProxyGroup, MinimalCustomListenerItem, MinimalEngineStatus,
-    MinimalPresetItem, PresetRegistrySnapshot, DEFAULT_PRESET_ID,
+    custom_listener_config_fingerprint, custom_listener_runtime_matches_config,
+    custom_proxy_mihomo_name, EngineStatus, InboundListenScope, InboundListenerProtocol,
+    IpcRequest, IpcResponse, MihomoMode, MihomoProxiesSnapshot, MihomoProxyGroup,
+    MinimalCustomListenerItem, MinimalEngineStatus, MinimalPresetItem, PresetRegistrySnapshot,
+    DEFAULT_PRESET_ID,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -493,6 +494,7 @@ impl TrayRuntimeState {
             .iter()
             .map(|p| (custom_proxy_mihomo_name(p.id), p.name.clone()))
             .collect();
+        let auth_ids: HashSet<Uuid> = status.custom_listener_auth_ids.iter().copied().collect();
         let runtime_by_id: HashMap<Uuid, &antlane_common::CustomListenerRuntimeStatus> = status
             .mihomo
             .custom_listeners_runtime
@@ -505,7 +507,22 @@ impl TrayRuntimeState {
             .iter()
             .map(|cfg| {
                 let rt = runtime_by_id.get(&cfg.id).copied();
-                let fp = cfg.runtime_fingerprint();
+                let has_auth = auth_ids.contains(&cfg.id)
+                    || (cfg
+                        .username
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        && cfg.password.as_deref().is_some_and(|s| !s.is_empty()));
+                let fp = custom_listener_config_fingerprint(
+                    cfg.protocol,
+                    cfg.port,
+                    cfg.listen_scope,
+                    cfg.udp,
+                    has_auth,
+                    cfg.target_override.as_deref(),
+                    cfg.bypass_lan,
+                    cfg.fail_closed,
+                );
                 let listening = status.mihomo.running
                     && cfg.enabled
                     && rt.is_some_and(|r| {
@@ -3915,6 +3932,60 @@ mod tests {
 
         state.mark_offline();
         assert!(state.custom_listeners.is_empty());
+    }
+
+    #[test]
+    fn apply_engine_status_matches_authenticated_listener_from_user_status() {
+        let listener_id = Uuid::new_v4();
+        let original_cfg = antlane_common::CustomListenerConfig {
+            id: listener_id,
+            name: "Auth SOCKS".to_string(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Socks5,
+            port: 10808,
+            listen_scope: InboundListenScope::Loopback,
+            udp: true,
+            username: Some("alice".to_string()),
+            password: Some("secret".to_string()),
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        };
+        let rt_status = antlane_common::CustomListenerRuntimeStatus {
+            id: listener_id,
+            listening: true,
+            listen_addr: Some("127.0.0.1:10808".to_string()),
+            protocol: Some(InboundListenerProtocol::Socks5),
+            config_fingerprint: Some(original_cfg.runtime_fingerprint()),
+            blocked_by_fail_closed: false,
+            ..Default::default()
+        };
+
+        let mut user_status = antlane_common::UserEngineStatus {
+            service_running: true,
+            engine_enabled: true,
+            started_at_ms: 1000,
+            presets_revision: 2,
+            custom_listeners: vec![original_cfg.to_redacted()],
+            ..Default::default()
+        };
+        user_status.mihomo.running = true;
+        user_status.mihomo.custom_listeners_runtime = vec![rt_status];
+
+        let mapped = EngineStatus::from_user_status(user_status);
+        assert_eq!(mapped.custom_listener_auth_ids, vec![listener_id]);
+        assert!(mapped.config.custom_listeners[0].username.is_none());
+        assert!(mapped.config.custom_listeners[0].password.is_none());
+
+        let mut state = TrayRuntimeState::default();
+        state.apply_engine_status(AppLocale::En, &mapped);
+        assert_eq!(state.custom_listeners.len(), 1);
+        assert!(state.custom_listeners[0].listening);
+        assert!(!state.custom_listeners[0].blocked_by_fail_closed);
+        assert!(is_custom_inbound_copy_enabled(
+            &state,
+            &state.custom_listeners[0]
+        ));
     }
 
     #[test]

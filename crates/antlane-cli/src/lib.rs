@@ -861,8 +861,12 @@ impl CliInboundListSnapshot {
                     fail_closed: listener.fail_closed,
                     blocked_by_fail_closed,
                     config_syncing,
-                    firewall_rule_synced: rt.is_some_and(|r| r.firewall_rule_synced),
-                    last_error: rt.and_then(|r| r.last_error.clone()),
+                    firewall_rule_synced: listening && rt.is_some_and(|r| r.firewall_rule_synced),
+                    last_error: if config_syncing {
+                        None
+                    } else {
+                        rt.and_then(|r| r.last_error.clone())
+                    },
                 }
             })
             .collect();
@@ -2028,5 +2032,99 @@ mod tests {
         let edited_err = resolve_inbound_url(&status, "WasBlocked").unwrap_err();
         assert!(edited_err.contains("重载同步中"));
         assert!(!edited_err.contains("因指定出口目标已失效"));
+    }
+
+    #[test]
+    fn inbound_third_review_clears_stale_firewall_and_error_while_syncing_only() {
+        use antlane_common::{CustomListenerRuntimeStatus, RedactedCustomListenerInfo};
+
+        let lan_sync_id = Uuid::new_v4();
+        let stopped_err_id = Uuid::new_v4();
+
+        let mut status = UserEngineStatus::default();
+        status.mihomo.running = true;
+        status.mihomo.mode = MihomoMode::Rule;
+
+        status.custom_listeners = vec![
+            RedactedCustomListenerInfo {
+                id: lan_sync_id,
+                name: "LanReload".to_string(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Mixed,
+                port: 28080,
+                listen_scope: InboundListenScope::Lan,
+                udp: true,
+                has_auth: false,
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+            RedactedCustomListenerInfo {
+                id: stopped_err_id,
+                name: "StartFail".to_string(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Http,
+                port: 18082,
+                listen_scope: InboundListenScope::Loopback,
+                udp: false,
+                has_auth: false,
+                target_override: None,
+                bypass_lan: true,
+                fail_closed: false,
+            },
+        ];
+
+        status.mihomo.custom_listeners_runtime = vec![
+            // Old runtime still bound on 18080 while config moved to 28080
+            CustomListenerRuntimeStatus {
+                id: lan_sync_id,
+                listening: true,
+                listen_addr: Some("0.0.0.0:18080".to_string()),
+                protocol: Some(InboundListenerProtocol::Mixed),
+                config_fingerprint: None,
+                target_stale: false,
+                blocked_by_fail_closed: false,
+                firewall_rule_synced: true,
+                last_error: Some("stale error".to_string()),
+            },
+            // Non-syncing stopped listener with startup failure
+            CustomListenerRuntimeStatus {
+                id: stopped_err_id,
+                listening: false,
+                listen_addr: None,
+                protocol: None,
+                config_fingerprint: None,
+                target_stale: false,
+                blocked_by_fail_closed: false,
+                firewall_rule_synced: false,
+                last_error: Some("startup failed".to_string()),
+            },
+        ];
+
+        let snapshot = CliInboundListSnapshot::from_user_status(&status);
+        let text = format_inbound_list(&snapshot);
+
+        let lan_summary = snapshot
+            .custom_listeners
+            .iter()
+            .find(|l| l.id == lan_sync_id)
+            .unwrap();
+        assert!(lan_summary.config_syncing);
+        assert!(!lan_summary.listening);
+        assert!(!lan_summary.firewall_rule_synced);
+        assert_eq!(lan_summary.last_error, None);
+        assert!(text.contains(&format!("  LanReload ({lan_sync_id}) | 重载中")));
+        assert!(!text.contains("防火墙已同步"));
+        assert!(!text.contains("stale error"));
+
+        let stopped_summary = snapshot
+            .custom_listeners
+            .iter()
+            .find(|l| l.id == stopped_err_id)
+            .unwrap();
+        assert!(!stopped_summary.config_syncing);
+        assert!(!stopped_summary.listening);
+        assert_eq!(stopped_summary.last_error.as_deref(), Some("startup failed"));
+        assert!(text.contains("startup failed"));
     }
 }
