@@ -39,40 +39,13 @@
 
 ## 界面预览
 
-> 预览图支持自动随 GitHub **浅色 / 深色** 主题切换；下方折叠区亦可分别查看双主题完整截图。
-
 | 仪表盘（运行总览、出口纯净度与 AI 探测） | 应用规则（透明路由、WSL 2 与直连放行） |
 | :---: | :---: |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/dashboard-light.png" /><img src="docs/screenshots/dashboard.png" alt="Antlane Dashboard" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/rules.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/rules-light.png" /><img src="docs/screenshots/rules.png" alt="Antlane App Rules" /></picture> |
+| ![Antlane Dashboard](docs/screenshots/dashboard-light.png) | ![Antlane App Rules](docs/screenshots/rules-light.png) |
 
 | 连接日志（紧凑单行流、子进程溯源与 SNI 嗅探） | 流量统计（代理出站流量趋势与多维明细） |
 | :---: | :---: |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/connections.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/connections-light.png" /><img src="docs/screenshots/connections.png" alt="Antlane Connections" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/traffic-stats.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/traffic-stats-light.png" /><img src="docs/screenshots/traffic-stats.png" alt="Antlane Traffic Stats" /></picture> |
-
-<details>
-<summary>展开查看浅色模式与深色模式全部截图</summary>
-
-#### 浅色模式（Light）
-
-| 仪表盘 | 应用规则 |
-| :---: | :---: |
-| ![Antlane Dashboard Light](docs/screenshots/dashboard-light.png) | ![Antlane App Rules Light](docs/screenshots/rules-light.png) |
-
-| 连接日志 | 流量统计 |
-| :---: | :---: |
-| ![Antlane Connections Light](docs/screenshots/connections-light.png) | ![Antlane Traffic Stats Light](docs/screenshots/traffic-stats-light.png) |
-
-#### 深色模式（Dark）
-
-| 仪表盘 | 应用规则 |
-| :---: | :---: |
-| ![Antlane Dashboard Dark](docs/screenshots/dashboard.png) | ![Antlane App Rules Dark](docs/screenshots/rules.png) |
-
-| 连接日志 | 流量统计 |
-| :---: | :---: |
-| ![Antlane Connections Dark](docs/screenshots/connections.png) | ![Antlane Traffic Stats Dark](docs/screenshots/traffic-stats.png) |
-
-</details>
+| ![Antlane Connections](docs/screenshots/connections-light.png) | ![Antlane Traffic Stats](docs/screenshots/traffic-stats-light.png) |
 
 ---
 

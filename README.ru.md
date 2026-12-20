@@ -39,40 +39,13 @@
 
 ## Скриншоты
 
-> Предпросмотр автоматически подстраивается под **светлую / тёмную** тему GitHub; в раскрывающемся блоке ниже можно посмотреть все скриншоты для обеих тем.
-
 | Обзор (чистота IP, AI-проверка и режим) | Правила приложений (прозрачный прокси, WSL 2 и прямой обход) |
 | :---: | :---: |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/dashboard-light.png" /><img src="docs/screenshots/dashboard.png" alt="Antlane Dashboard" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/rules.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/rules-light.png" /><img src="docs/screenshots/rules.png" alt="Antlane App Rules" /></picture> |
+| ![Antlane Dashboard](docs/screenshots/dashboard-light.png) | ![Antlane App Rules](docs/screenshots/rules-light.png) |
 
 | Журнал соединений (однострочный поток и SNI-сниффинг) | Статистика трафика (графики и разбивка по правилам/приложениям) |
 | :---: | :---: |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/connections.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/connections-light.png" /><img src="docs/screenshots/connections.png" alt="Antlane Connections" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/traffic-stats.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/traffic-stats-light.png" /><img src="docs/screenshots/traffic-stats.png" alt="Antlane Traffic Stats" /></picture> |
-
-<details>
-<summary>Показать все скриншоты в светлой и тёмной темах</summary>
-
-#### Светлая тема (Light)
-
-| Обзор | Правила приложений |
-| :---: | :---: |
-| ![Antlane Dashboard Light](docs/screenshots/dashboard-light.png) | ![Antlane App Rules Light](docs/screenshots/rules-light.png) |
-
-| Журнал соединений | Статистика трафика |
-| :---: | :---: |
-| ![Antlane Connections Light](docs/screenshots/connections-light.png) | ![Antlane Traffic Stats Light](docs/screenshots/traffic-stats-light.png) |
-
-#### Тёмная тема (Dark)
-
-| Обзор | Правила приложений |
-| :---: | :---: |
-| ![Antlane Dashboard Dark](docs/screenshots/dashboard.png) | ![Antlane App Rules Dark](docs/screenshots/rules.png) |
-
-| Журнал соединений | Статистика трафика |
-| :---: | :---: |
-| ![Antlane Connections Dark](docs/screenshots/connections.png) | ![Antlane Traffic Stats Dark](docs/screenshots/traffic-stats.png) |
-
-</details>
+| ![Antlane Connections](docs/screenshots/connections-light.png) | ![Antlane Traffic Stats](docs/screenshots/traffic-stats-light.png) |
 
 ---
 
