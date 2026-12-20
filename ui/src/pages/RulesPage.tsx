@@ -12,6 +12,7 @@ import {
   createTargetPickTracker,
   deriveTargetDisplayName,
   detectCliTargetHint,
+  resolveInboundAuthPayload,
   shouldAutofillRuleName,
   type TargetPickTracker,
 } from "../ruleFormHelpers";
@@ -1002,6 +1003,13 @@ export function RulesPage({
       return;
     }
 
+    const authPayload = resolveInboundAuthPayload(
+      inboundUsername,
+      inboundPassword,
+      preservingExistingAuth,
+      PASSWORD_MASK,
+    );
+
     const nextItem: CustomListenerConfig = {
       id: editingInboundId ?? crypto.randomUUID(),
       name: trimmedName,
@@ -1010,8 +1018,8 @@ export function RulesPage({
       port: parsedPort,
       listen_scope: inboundScope,
       udp: inboundProtocol === "http" ? false : inboundUdp,
-      username: hasUser ? userVal : null,
-      password: hasPass ? passVal : null,
+      username: authPayload.username,
+      password: authPayload.password,
       target_override: inboundTarget.trim() ? inboundTarget.trim() : null,
       bypass_lan: inboundBypassLan,
       fail_closed: inboundFailClosed,

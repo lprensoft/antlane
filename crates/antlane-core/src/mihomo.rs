@@ -12541,9 +12541,18 @@ impl MihomoManager {
         *self.custom_listeners.write().unwrap() = listeners;
     }
 
-    pub fn set_custom_listeners(&self, listeners: Vec<CustomListenerConfig>) {
-        let valid_ids: HashSet<Uuid> = listeners.iter().map(|l| l.id).collect();
+    pub fn set_custom_listeners_without_pruning(&self, listeners: Vec<CustomListenerConfig>) {
         *self.custom_listeners.write().unwrap() = listeners;
+    }
+
+    pub fn prune_custom_listeners_state(&self) {
+        let valid_ids: HashSet<Uuid> = self
+            .custom_listeners
+            .read()
+            .unwrap()
+            .iter()
+            .map(|l| l.id)
+            .collect();
         self.custom_listener_load_errors
             .write()
             .unwrap()
@@ -12552,6 +12561,11 @@ impl MihomoManager {
             .write()
             .unwrap()
             .retain(|st| valid_ids.contains(&st.id));
+    }
+
+    pub fn set_custom_listeners(&self, listeners: Vec<CustomListenerConfig>) {
+        self.set_custom_listeners_without_pruning(listeners);
+        self.prune_custom_listeners_state();
     }
 
     pub fn set_custom_listener_load_errors(&self, errors: HashMap<Uuid, String>) {
@@ -28280,6 +28294,91 @@ rules:
             *mgr.wsl_listen_ips.read().unwrap(),
             vec!["172.20.1.9".to_string()]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restore_from_backup_rolls_back_custom_listeners_on_reload_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-cl-rollback-{}", Uuid::new_v4().simple()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let missing_bin = dir
+            .join("missing-test-mihomo.exe")
+            .to_string_lossy()
+            .into_owned();
+        let existing_cfg = MihomoConfig {
+            enabled: true,
+            custom_binary_path: Some(missing_bin.clone()),
+            ..MihomoConfig::default()
+        };
+        mgr.set_test_config(existing_cfg);
+        let existing_custom_listeners = vec![CustomListenerConfig {
+            id: Uuid::new_v4(),
+            name: "Existing Inbound".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Mixed,
+            port: 17910,
+            listen_scope: InboundListenScope::Loopback,
+            udp: true,
+            username: Some("old-user".into()),
+            password: Some("old-pass".into()),
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        }];
+        mgr.set_initial_custom_listeners(existing_custom_listeners.clone());
+
+        let restored_cfg = MihomoConfig {
+            enabled: true,
+            custom_binary_path: Some(missing_bin),
+            ..MihomoConfig::default()
+        };
+        let new_custom_listeners = vec![CustomListenerConfig {
+            id: Uuid::new_v4(),
+            name: "New Inbound".into(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Socks5,
+            port: 17911,
+            listen_scope: InboundListenScope::Lan,
+            udp: false,
+            username: None,
+            password: None,
+            target_override: Some("DIRECT".into()),
+            bypass_lan: false,
+            fail_closed: true,
+        }];
+        mgr.inject_next_reload_failure("injected test reload failure");
+        let life = mgr.lifecycle_lock.lock().await;
+        let err = mgr
+            .restore_from_backup_with_quic_locked(
+                &life,
+                restored_cfg,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                SystemUpdaterProxyConfig::default(),
+                None,
+                WslProxyConfig::default(),
+                new_custom_listeners.clone(),
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        drop(life);
+
+        assert!(
+            err.to_string().contains("injected test reload failure"),
+            "unexpected restore error: {err}"
+        );
+        assert_eq!(mgr.candidate_yaml_validation_count(), 1);
+        assert_eq!(mgr.custom_listeners(), existing_custom_listeners);
+        assert_ne!(mgr.custom_listeners(), new_custom_listeners);
         let _ = fs::remove_dir_all(&dir);
     }
 

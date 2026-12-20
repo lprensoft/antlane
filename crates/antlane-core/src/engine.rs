@@ -454,6 +454,7 @@ enum CustomListenersFirewallBackend {
     Mock {
         ensure_calls: Mutex<Vec<(PathBuf, Vec<u16>, Vec<u16>)>>,
         remove_calls: AtomicU64,
+        wsl_remove_calls: AtomicU64,
         next_error: RwLock<Option<String>>,
     },
 }
@@ -463,6 +464,7 @@ impl CustomListenersFirewallBackend {
         Self::Mock {
             ensure_calls: Mutex::new(Vec::new()),
             remove_calls: AtomicU64::new(0),
+            wsl_remove_calls: AtomicU64::new(0),
             next_error: RwLock::new(None),
         }
     }
@@ -510,6 +512,18 @@ impl CustomListenersFirewallBackend {
                 }
                 remove_calls.fetch_add(1, Ordering::Relaxed);
                 Ok(true)
+            }
+        }
+    }
+
+    fn remove_wsl_rules(&self) -> Result<bool> {
+        match self {
+            Self::Live => crate::firewall::remove_wsl_mixed_inbound_rules(),
+            Self::Mock {
+                wsl_remove_calls, ..
+            } => {
+                wsl_remove_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(false)
             }
         }
     }
@@ -6322,12 +6336,14 @@ impl AntlaneEngine {
             }
         }
 
-        self.mihomo.set_custom_listeners(normalized.clone());
+        self.mihomo
+            .set_custom_listeners_without_pruning(normalized.clone());
         match reload_fn(block_ipv6).await {
             Ok(reloaded) => {
                 if reloaded {
                     self.sync_mihomo_runtime_to_state().await;
                 }
+                self.mihomo.prune_custom_listeners_state();
                 for l in &normalized {
                     let has_user = l
                         .username
@@ -6350,7 +6366,8 @@ impl AntlaneEngine {
                     cfg.custom_listeners = prev_listeners.clone();
                     let _ = save_config(&self.config_path, &cfg);
                 }
-                self.mihomo.set_custom_listeners(prev_listeners);
+                self.mihomo
+                    .set_custom_listeners_without_pruning(prev_listeners);
                 Err(e)
             }
         }
@@ -10465,7 +10482,8 @@ impl AntlaneEngine {
             interceptor.stop();
         }
         self.windivert_loaded.store(false, Ordering::Release);
-        let _ = tokio::task::spawn_blocking(crate::firewall::remove_wsl_mixed_inbound_rules).await;
+        let fw = Arc::clone(&self.custom_listeners_fw);
+        let _ = tokio::task::spawn_blocking(move || fw.remove_wsl_rules()).await;
         let fw = Arc::clone(&self.custom_listeners_fw);
         let _ = tokio::task::spawn_blocking(move || fw.remove_lan_rules()).await;
         *self.state.wsl.firewall_signature.write().unwrap() = None;
@@ -19107,23 +19125,105 @@ rules:
             .unwrap();
         engine.shutdown().await;
 
-        let (ensure_count, remove_count) = match engine.custom_listeners_fw.as_ref() {
-            CustomListenersFirewallBackend::Mock {
-                ensure_calls,
-                remove_calls,
-                ..
-            } => (
-                ensure_calls.lock().unwrap().len(),
-                remove_calls.load(Ordering::Relaxed),
-            ),
-            CustomListenersFirewallBackend::Live => {
-                panic!("offline test engine must use Mock firewall backend")
-            }
-        };
+        let (ensure_count, remove_count, wsl_remove_count) =
+            match engine.custom_listeners_fw.as_ref() {
+                CustomListenersFirewallBackend::Mock {
+                    ensure_calls,
+                    remove_calls,
+                    wsl_remove_calls,
+                    ..
+                } => (
+                    ensure_calls.lock().unwrap().len(),
+                    remove_calls.load(Ordering::Relaxed),
+                    wsl_remove_calls.load(Ordering::Relaxed),
+                ),
+                CustomListenersFirewallBackend::Live => {
+                    panic!("offline test engine must use Mock firewall backend")
+                }
+            };
         assert_eq!(ensure_count, 0, "mihomo is not running offline");
+        assert_eq!(
+            wsl_remove_count, 1,
+            "shutdown must invoke mock remove_wsl_rules instead of real netsh"
+        );
         assert!(
             remove_count >= 2,
             "save_custom_listeners + shutdown must invoke mock remove_lan_rules, got {remove_count}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_listeners_failed_save_reload_defers_state_pruning_until_success() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-custom-in-defer-prune-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let errored_id = Uuid::new_v4();
+        let errored_listener = CustomListenerConfig {
+            id: errored_id,
+            name: "Errored Listener".into(),
+            enabled: false,
+            protocol: InboundListenerProtocol::Mixed,
+            port: 18980,
+            listen_scope: InboundListenScope::Loopback,
+            udp: true,
+            username: Some("alice".into()),
+            password: None,
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.custom_listeners = vec![errored_listener.clone()];
+        save_config(&cfg_path, &cfg).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let mut errs = HashMap::new();
+        errs.insert(errored_id, "DPAPI decrypt failed".to_string());
+        engine.mihomo.set_custom_listener_load_errors(errs);
+        assert!(engine
+            .mihomo
+            .custom_listeners_runtime()
+            .iter()
+            .any(|st| st.id == errored_id
+                && st.last_error.as_deref() == Some("DPAPI decrypt failed")));
+
+        // 1. Deleting the listener while reload fails must preserve load_errors and config.
+        let err = engine
+            .save_custom_listeners_with_reload(Vec::new(), |_| async {
+                Err(anyhow!("simulated reload failure"))
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated reload failure"));
+        assert_eq!(engine.mihomo.custom_listeners(), vec![errored_listener]);
+        assert!(
+            engine
+                .mihomo
+                .custom_listeners_runtime()
+                .iter()
+                .any(|st| st.id == errored_id
+                    && st.last_error.as_deref() == Some("DPAPI decrypt failed")),
+            "failed reload must not prune custom_listener_load_errors"
+        );
+
+        // 2. Deleting the listener when reload succeeds must prune load_errors cleanly.
+        engine
+            .save_custom_listeners_with_reload(Vec::new(), |_| async { Ok(true) })
+            .await
+            .unwrap();
+        assert!(engine.mihomo.custom_listeners().is_empty());
+        assert!(
+            engine
+                .mihomo
+                .custom_listeners_runtime()
+                .iter()
+                .all(|st| st.id != errored_id),
+            "successful reload must prune deleted listener load error"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
