@@ -3,11 +3,12 @@ import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
   TRAFFIC_MIXED_PORT_KEY,
+  parseTrafficCustomListenerKey,
   type ConnectionEvent,
   type EngineStatus,
   type Locale,
 } from "../types";
-import { GlobeIcon, InfoIcon, ShieldIcon, TrashIcon } from "../components/Icons";
+import { GlobeIcon, InfoIcon, ServerIcon, ShieldIcon, TrashIcon } from "../components/Icons";
 import { CompactProcessIcon, RuleAppIcon } from "../components/RuleAppIcon";
 import {
   Banner,
@@ -339,6 +340,27 @@ export function ConnectionsPage({
     [onScrollContainerChange],
   );
 
+  const customListenerNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of status?.config.custom_listeners ?? []) {
+      map.set(item.id.toLowerCase(), item.name);
+    }
+    return map;
+  }, [status?.config.custom_listeners]);
+
+  const resolveCustomInboundLabel = useCallback(
+    (rawKey?: string | null, fallbackName?: string | null): string | null => {
+      const id = parseTrafficCustomListenerKey(rawKey);
+      if (!id) return null;
+      return (
+        customListenerNameById.get(id.toLowerCase()) ||
+        fallbackName?.trim() ||
+        t("conn.customInboundLabel")
+      );
+    },
+    [customListenerNameById, t],
+  );
+
   const ruleIconByName = useMemo(() => {
     const map = new Map<
       string,
@@ -383,10 +405,16 @@ export function ConnectionsPage({
       const noteMatch = rawNote
         ? rawNote.toLowerCase().includes(q) || localizedNote.toLowerCase().includes(q)
         : false;
+      const customInboundLabel = resolveCustomInboundLabel(
+        ev.process_name,
+        ev.rule_name,
+      );
       const localizedAppLabel =
         ev.process_name === TRAFFIC_MIXED_PORT_KEY
           ? t("conn.mixedPortLabel").toLowerCase()
-          : ev.process_name.toLowerCase();
+          : customInboundLabel
+            ? customInboundLabel.toLowerCase()
+            : ev.process_name.toLowerCase();
       const targetEndpoint = ev.dst_ip ? `${ev.dst_ip}:${ev.dst_port}` : "";
       const matched =
         localizedAppLabel.includes(q) ||
@@ -582,7 +610,13 @@ export function ConnectionsPage({
               const ev = row.event;
               const isMixedEvent = ev.process_name === TRAFFIC_MIXED_PORT_KEY;
               const isWslEvent = ev.process_name === "WSL 2";
-              const isVirtualEvent = isMixedEvent || isWslEvent;
+              const customInboundLabel = resolveCustomInboundLabel(
+                ev.process_name,
+                ev.rule_name,
+              );
+              const isCustomInboundEvent = customInboundLabel !== null;
+              const isVirtualEvent =
+                isMixedEvent || isWslEvent || isCustomInboundEvent;
               const decision = resolveDecisionDisplay(ev.decision, t);
               const rawError = ev.error?.trim() ?? "";
               const note = rawError ? formatEventNote(rawError, t) : null;
@@ -630,7 +664,9 @@ export function ConnectionsPage({
                 ? t("conn.mixedPortLabel")
                 : isWslEvent
                   ? t("conn.wslProxyLabel")
-                  : hasDistinctRoot
+                  : customInboundLabel
+                    ? `${customInboundLabel} (${t("conn.customInboundLabel")})`
+                    : hasDistinctRoot
                   ? `${ev.root_process_name} · ${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`
                   : `${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`;
               const lane = decision.filterGroup ?? "neutral";
@@ -674,6 +710,15 @@ export function ConnectionsPage({
                         </span>
                         <span className="conn-app-primary">
                           {t("conn.wslProxyLabel")}
+                        </span>
+                      </>
+                    ) : customInboundLabel ? (
+                      <>
+                        <span className="conn-app-icon is-fallback is-inbound">
+                          <ServerIcon width={12} height={12} />
+                        </span>
+                        <span className="conn-app-primary">
+                          {customInboundLabel}
                         </span>
                       </>
                     ) : (
@@ -766,6 +811,10 @@ export function ConnectionsPage({
               <span className="conn-app-icon is-fallback">
                 <GlobeIcon width={16} height={16} />
               </span>
+            ) : parseTrafficCustomListenerKey(detail.ev.process_name) ? (
+              <span className="conn-app-icon is-fallback is-inbound">
+                <ServerIcon width={16} height={16} />
+              </span>
             ) : (
               <RuleAppIcon
                 matchMode="executable_path"
@@ -788,6 +837,16 @@ export function ConnectionsPage({
               <span className="mono">{t("conn.mixedPortLabel")}</span>
             ) : detail.ev.process_name === "WSL 2" ? (
               <span className="mono">{t("conn.wslProxyLabel")}</span>
+            ) : resolveCustomInboundLabel(
+                detail.ev.process_name,
+                detail.ev.rule_name,
+              ) ? (
+              <span className="mono">
+                {resolveCustomInboundLabel(
+                  detail.ev.process_name,
+                  detail.ev.rule_name,
+                )}
+              </span>
             ) : (
               <span className="mono">
                 {detail.ev.process_name} (PID {detail.ev.pid})
@@ -825,7 +884,10 @@ export function ConnectionsPage({
                   ? t("conn.mixedPortLabel")
                   : detail.ev.process_name === "WSL 2"
                     ? t("conn.wslProxyLabel")
-                    : `${detail.ev.process_name} (PID ${detail.ev.pid})`}
+                    : resolveCustomInboundLabel(
+                        detail.ev.process_name,
+                        detail.ev.rule_name,
+                      ) ?? `${detail.ev.process_name} (PID ${detail.ev.pid})`}
               </span>
             </div>
             {detail.ev.root_process_name && (

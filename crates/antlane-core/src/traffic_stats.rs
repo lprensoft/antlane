@@ -1,13 +1,14 @@
 use crate::engine::{harden_program_data_dir, harden_program_data_path};
 use crate::mihomo::MihomoConnectionsSnapshot;
 use antlane_common::{
-    parse_custom_proxy_mihomo_name, AppConfig, LiveAppLane, LiveLaneOutboundKind, MihomoMode,
-    MihomoProxiesSnapshot, ProxyServerConfig, TrafficAppStat, TrafficBucketPoint,
-    TrafficBucketWindow, TrafficProxyStat, TrafficRuleStat, TrafficStatsSnapshot,
-    DEFAULT_POLICY_RULE_ID, KS_AUTO_GROUP_PREFIX, MIXED_PORT_LISTENER_NAME,
-    SYSTEM_UPDATER_LISTENER_NAME, TRAFFIC_APP_RULES_SUMMARY_KEY, TRAFFIC_DEFAULT_POLICY_KEY,
-    TRAFFIC_MIXED_PORT_KEY, TRAFFIC_RUN_SESSION_KEY, TRAFFIC_SYSTEM_UPDATER_KEY,
-    TRAFFIC_WSL_PROXY_KEY,
+    parse_custom_listener_mihomo_name, parse_custom_proxy_mihomo_name,
+    parse_traffic_custom_listener_key, traffic_custom_listener_key, AppConfig, LiveAppLane,
+    LiveLaneOutboundKind, MihomoMode, MihomoProxiesSnapshot, ProxyServerConfig, TrafficAppStat,
+    TrafficBucketPoint, TrafficBucketWindow, TrafficProxyStat, TrafficRuleStat,
+    TrafficStatsSnapshot, CUSTOM_LISTENER_PREFIX, DEFAULT_POLICY_RULE_ID, KS_AUTO_GROUP_PREFIX,
+    MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_LISTENER_NAME, TRAFFIC_APP_RULES_SUMMARY_KEY,
+    TRAFFIC_DEFAULT_POLICY_KEY, TRAFFIC_MIXED_PORT_KEY, TRAFFIC_RUN_SESSION_KEY,
+    TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_WSL_PROXY_KEY,
 };
 use anyhow::{bail, Result};
 use dashmap::DashMap;
@@ -21,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::warn;
+use uuid::Uuid;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 const TRAFFIC_STATS_SCHEMA_VERSION: u32 = 1;
@@ -332,6 +334,7 @@ pub struct TrafficStatsCollector {
     mixed_live_state: Mutex<MixedLiveSnapshotState>,
     active_udp_conns: Mutex<HashMap<String, MixedConnTracker>>,
     routing_context: RwLock<RoutingContext>,
+    custom_listener_names: RwLock<HashMap<Uuid, String>>,
     next_flow_id: AtomicU64,
     clear_epoch: AtomicU64,
     live_outbounds: RwLock<HashMap<u64, FlowLiveOutbound>>,
@@ -350,6 +353,7 @@ impl TrafficStatsCollector {
             mixed_live_state: Mutex::new(MixedLiveSnapshotState::default()),
             active_udp_conns: Mutex::new(HashMap::new()),
             routing_context: RwLock::new(RoutingContext::default()),
+            custom_listener_names: RwLock::new(HashMap::new()),
             next_flow_id: AtomicU64::new(1),
             clear_epoch: AtomicU64::new(0),
             live_outbounds: RwLock::new(HashMap::new()),
@@ -412,6 +416,7 @@ impl TrafficStatsCollector {
             mixed_live_state: Mutex::new(MixedLiveSnapshotState::default()),
             active_udp_conns: Mutex::new(HashMap::new()),
             routing_context: RwLock::new(RoutingContext::default()),
+            custom_listener_names: RwLock::new(HashMap::new()),
             next_flow_id: AtomicU64::new(1),
             clear_epoch: AtomicU64::new(0),
             live_outbounds: RwLock::new(HashMap::new()),
@@ -448,6 +453,10 @@ impl TrafficStatsCollector {
 
     pub fn clear_cached_proxies_snapshot(&self) {
         self.routing_context.write().unwrap().proxies_snap = None;
+    }
+
+    pub fn update_custom_listener_names(&self, names: HashMap<Uuid, String>) {
+        *self.custom_listener_names.write().unwrap() = names;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -803,7 +812,12 @@ impl TrafficStatsCollector {
                 .metadata
                 .inbound_name
                 .starts_with(antlane_common::WSL_MIXED_LISTENER_PREFIX);
-            if conn.metadata.inbound_name == MIXED_PORT_LISTENER_NAME || is_wsl {
+            let custom_listener_id =
+                parse_custom_listener_mihomo_name(&conn.metadata.inbound_name);
+            if conn.metadata.inbound_name == MIXED_PORT_LISTENER_NAME
+                || is_wsl
+                || custom_listener_id.is_some()
+            {
                 seen_mixed_ids.insert(conn.id.clone());
                 if is_wsl {
                     wsl_seen_count += 1;
@@ -850,21 +864,34 @@ impl TrafficStatsCollector {
                 drop(mixed_guard);
 
                 if delta_up > 0 || delta_down > 0 || delta_conn > 0 {
-                    let (rule_key, rule_name, app_key, app_name) = if is_wsl {
-                        (
-                            TRAFFIC_WSL_PROXY_KEY.to_string(),
-                            TRAFFIC_WSL_PROXY_KEY.to_string(),
-                            TRAFFIC_WSL_PROXY_KEY.to_string(),
-                            "WSL 2".to_string(),
-                        )
-                    } else {
-                        (
-                            TRAFFIC_MIXED_PORT_KEY.to_string(),
-                            TRAFFIC_MIXED_PORT_KEY.to_string(),
-                            TRAFFIC_MIXED_PORT_KEY.to_string(),
-                            TRAFFIC_MIXED_PORT_KEY.to_string(),
-                        )
-                    };
+                    let (rule_key, rule_name, app_key, app_name) =
+                        if let Some(listener_id) = custom_listener_id {
+                            let key = traffic_custom_listener_key(listener_id);
+                            let display_name = self
+                                .custom_listener_names
+                                .read()
+                                .unwrap()
+                                .get(&listener_id)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| key.clone());
+                            (key.clone(), display_name.clone(), key, display_name)
+                        } else if is_wsl {
+                            (
+                                TRAFFIC_WSL_PROXY_KEY.to_string(),
+                                TRAFFIC_WSL_PROXY_KEY.to_string(),
+                                TRAFFIC_WSL_PROXY_KEY.to_string(),
+                                "WSL 2".to_string(),
+                            )
+                        } else {
+                            (
+                                TRAFFIC_MIXED_PORT_KEY.to_string(),
+                                TRAFFIC_MIXED_PORT_KEY.to_string(),
+                                TRAFFIC_MIXED_PORT_KEY.to_string(),
+                                TRAFFIC_MIXED_PORT_KEY.to_string(),
+                            )
+                        };
                     pending_deltas.push((
                         rule_key,
                         rule_name,
@@ -1287,6 +1314,18 @@ impl TrafficStatsCollector {
             .iter()
             .map(|r| (r.id.to_string(), r.name.clone()))
             .collect();
+        let live_custom_listener_names: HashMap<Uuid, String> = cfg
+            .custom_listeners
+            .iter()
+            .filter_map(|l| {
+                let trimmed = l.name.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some((l.id, trimmed.to_string()))
+                }
+            })
+            .collect();
 
         let buckets_guard = self.buckets.lock().unwrap();
 
@@ -1368,6 +1407,17 @@ impl TrafficStatsCollector {
                     || rule_key == TRAFFIC_DEFAULT_POLICY_KEY
                 {
                     rule_key.clone()
+                } else if let Some(listener_id) = parse_traffic_custom_listener_key(&rule_key) {
+                    live_custom_listener_names
+                        .get(&listener_id)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            if !rule_entry.rule_name.is_empty() {
+                                rule_entry.rule_name.clone()
+                            } else {
+                                rule_key.clone()
+                            }
+                        })
                 } else {
                     live_rule_names
                         .get(&rule_key)
@@ -1532,6 +1582,7 @@ impl TrafficStatsCollector {
                 || rule.rule_key == TRAFFIC_WSL_PROXY_KEY
                 || rule.rule_key == TRAFFIC_RUN_SESSION_KEY
                 || rule.rule_key == TRAFFIC_DEFAULT_POLICY_KEY
+                || parse_traffic_custom_listener_key(&rule.rule_key).is_some()
             {
                 scoped_rules.push(TrafficRuleStat {
                     rule_key: rule.rule_key,
@@ -1563,7 +1614,11 @@ impl TrafficStatsCollector {
         let scoped_apps: Vec<TrafficAppStat> = full
             .apps
             .into_iter()
-            .filter(|a| a.app_key == TRAFFIC_MIXED_PORT_KEY || a.app_key == TRAFFIC_WSL_PROXY_KEY)
+            .filter(|a| {
+                a.app_key == TRAFFIC_MIXED_PORT_KEY
+                    || a.app_key == TRAFFIC_WSL_PROXY_KEY
+                    || parse_traffic_custom_listener_key(&a.app_key).is_some()
+            })
             .map(|mut a| {
                 a.exe_path.clear();
                 a
@@ -1893,7 +1948,10 @@ pub fn resolve_fallback_proxy_name(
     }
 
     if let Some(t) = trimmed_target {
-        if t == SYSTEM_UPDATER_LISTENER_NAME || t == MIXED_PORT_LISTENER_NAME {
+        if t == SYSTEM_UPDATER_LISTENER_NAME
+            || t == MIXED_PORT_LISTENER_NAME
+            || t.starts_with(CUSTOM_LISTENER_PREFIX)
+        {
             return None;
         }
         if parse_custom_proxy_mihomo_name(t).is_some() {
@@ -4110,5 +4168,205 @@ mod tests {
         drop(udp_guard);
         assert!(!collector.has_unconfirmed_active_flows());
         drop(tcp_guard);
+    }
+
+    #[test]
+    fn custom_listener_traffic_attribution_is_separate_from_mixed_and_wsl() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let listener_named_id = Uuid::new_v4();
+        let listener_unnamed_id = Uuid::new_v4();
+        collector.update_custom_listener_names(HashMap::from([(
+            listener_named_id,
+            "Office LAN".to_string(),
+        )]));
+        let hour = current_utc_hour_epoch();
+        let named_inbound = antlane_common::custom_listener_mihomo_name(listener_named_id);
+        let unnamed_inbound = antlane_common::custom_listener_mihomo_name(listener_unnamed_id);
+        let named_key = traffic_custom_listener_key(listener_named_id);
+        let unnamed_key = traffic_custom_listener_key(listener_unnamed_id);
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn(
+                    "in-1",
+                    "tcp",
+                    63001,
+                    &named_inbound,
+                    vec!["US-01", "Proxy"],
+                    100,
+                    300,
+                ),
+                make_conn(
+                    "in-2",
+                    "tcp",
+                    63002,
+                    &unnamed_inbound,
+                    vec!["JP-01", "Proxy"],
+                    50,
+                    150,
+                ),
+                make_conn(
+                    "mix-1",
+                    "tcp",
+                    63003,
+                    MIXED_PORT_LISTENER_NAME,
+                    vec!["US-01", "Proxy"],
+                    10,
+                    20,
+                ),
+                make_conn(
+                    "wsl-1",
+                    "tcp",
+                    63004,
+                    "antlane-wsl-mixed-lo",
+                    vec!["US-01", "Proxy"],
+                    30,
+                    40,
+                ),
+                make_conn(
+                    "in-direct",
+                    "tcp",
+                    63005,
+                    &named_inbound,
+                    vec!["DIRECT"],
+                    999,
+                    999,
+                ),
+            ],
+        };
+        collector.reconcile_at_hour(&snap, &[], hour);
+        let windows = [TrafficBucketWindow {
+            start_hour_epoch: hour,
+            end_hour_epoch: hour + 1,
+        }];
+        let cfg = AppConfig::default();
+        let full = collector.query(&windows, &cfg).unwrap();
+        assert_eq!(full.total_upload_bytes, 190);
+        assert_eq!(full.total_download_bytes, 510);
+        assert_eq!(full.total_connections, 4);
+
+        let named_rule = full
+            .rules
+            .iter()
+            .find(|r| r.rule_key == named_key)
+            .expect("named custom listener rule stat");
+        assert_eq!(named_rule.rule_name, "Office LAN");
+        assert_eq!(named_rule.upload_bytes, 100);
+        assert_eq!(named_rule.download_bytes, 300);
+        assert!(named_rule
+            .apps
+            .iter()
+            .any(|a| a.app_key == named_key && a.app_name == "Office LAN"));
+
+        let unnamed_rule = full
+            .rules
+            .iter()
+            .find(|r| r.rule_key == unnamed_key)
+            .expect("unnamed custom listener rule stat");
+        assert_eq!(unnamed_rule.rule_name, unnamed_key);
+        assert_eq!(unnamed_rule.upload_bytes, 50);
+        assert_eq!(unnamed_rule.download_bytes, 150);
+
+        assert!(full.rules.iter().any(|r| r.rule_key == TRAFFIC_MIXED_PORT_KEY));
+        assert!(full.rules.iter().any(|r| r.rule_key == TRAFFIC_WSL_PROXY_KEY));
+
+        // Standard-user query preserves custom listener rows with empty apps list.
+        let scoped = collector.query_for_caller(&windows, &cfg, false).unwrap();
+        let scoped_named = scoped
+            .rules
+            .iter()
+            .find(|r| r.rule_key == named_key)
+            .expect("standard-user view must include custom listener row");
+        assert!(scoped_named.apps.is_empty());
+        assert!(scoped.apps.iter().any(|a| a.app_key == named_key));
+
+        // resolve_fallback_proxy_name ignores antlane-in-* listener names.
+        assert_eq!(
+            resolve_fallback_proxy_name(
+                Some(&named_inbound),
+                false,
+                MihomoMode::Rule,
+                None,
+                &[],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn custom_listener_connections_isolate_colliding_source_ports_and_poll_failures() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let listener_id = Uuid::new_v4();
+        collector.update_custom_listener_names(HashMap::from([(
+            listener_id,
+            "Dev Proxy".to_string(),
+        )]));
+        let inbound_name = antlane_common::custom_listener_mihomo_name(listener_id);
+        let listener_key = traffic_custom_listener_key(listener_id);
+        let hour = current_utc_hour_epoch();
+        let t0 = Instant::now();
+
+        let win_tcp = collector.register_flow(
+            FlowProto::Tcp,
+            Some(52001),
+            "r-win".to_string(),
+            "AppRule".to_string(),
+            r"c:\app.exe".to_string(),
+            "app.exe".to_string(),
+            r"C:\app.exe".to_string(),
+            Some("Proxy".to_string()),
+            false,
+        );
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![make_conn(
+                "in-collide",
+                "tcp",
+                52001,
+                &inbound_name,
+                vec!["US-01", "Proxy"],
+                220,
+                660,
+            )],
+        };
+        collector.reconcile_at_hour_with_now(&snap, &[], hour, t0);
+
+        // Both the transparent flow and the custom listener conn are tracked independently.
+        assert!(collector.has_active_mixed_conns());
+        assert_eq!(collector.live_counts_at(t0), (Some(2), 1));
+
+        let windows = [TrafficBucketWindow {
+            start_hour_epoch: hour,
+            end_hour_epoch: hour + 1,
+        }];
+        let res = collector.query(&windows, &AppConfig::default()).unwrap();
+        assert!(res.apps.iter().any(|a| a.app_key == listener_key && a.app_name == "Dev Proxy"));
+        assert!(!res.apps.iter().any(|a| a.app_key == r"c:\app.exe"));
+
+        // Even with mixed_listener_active=false, active custom listener count > 0 triggers stale
+        // reporting after 5s on poll failure while keeping local active_apps accurate.
+        collector.record_mihomo_poll_failure_at(false, t0 + Duration::from_secs(1));
+        assert_eq!(
+            collector.live_counts_at(t0 + Duration::from_secs(4)),
+            (Some(2), 1)
+        );
+        assert_eq!(
+            collector.live_counts_at(t0 + Duration::from_secs(5)),
+            (None, 1)
+        );
+
+        // Once the custom listener connection closes, active_mixed_conns clears cleanly.
+        collector.reconcile_at_hour_with_now(
+            &MihomoConnectionsSnapshot::default(),
+            &[],
+            hour,
+            t0 + Duration::from_secs(6),
+        );
+        assert!(!collector.has_active_mixed_conns());
+        assert_eq!(
+            collector.live_counts_at(t0 + Duration::from_secs(6)),
+            (Some(1), 1)
+        );
+
+        drop(win_tcp);
     }
 }

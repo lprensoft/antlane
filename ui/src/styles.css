@@ -7520,3 +7520,119 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
     border-bottom: none;
   }
 }
+
+/* Direct Bypass Modal & Custom Inbound Listeners */
+.direct-bypass-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.direct-bypass-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  flex-wrap: wrap;
+}
+
+.inbound-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 22px 0 8px;
+}
+
+.inbound-section-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.inbound-section-label {
+  margin: 0;
+}
+
+.inbound-section-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.inbound-section-notice svg {
+  flex-shrink: 0;
+}
+
+.inbound-row-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inbound-auth-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.inbound-scope-segmented {
+  width: 100%;
+  display: flex;
+}
+
+.inbound-scope-segmented > .segmented-btn {
+  flex: 1;
+}
+
+.inbound-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.inbound-form-span2 {
+  grid-column: span 2;
+}
+
+.inbound-auth-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--pane-bg);
+}
+
+.inbound-auth-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.inbound-delete-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.conn-app-icon.is-inbound {
+  color: var(--info);
+  background: var(--info-soft);
+  border-color: var(--info-border);
+}
+
+@media (max-width: 600px) {
+  .inbound-form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .inbound-form-span2 {
+    grid-column: span 1;
+  }
+}

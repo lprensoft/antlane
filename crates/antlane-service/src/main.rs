@@ -2157,6 +2157,13 @@ fn uninstall_windows_service() -> Result<()> {
             warn!("Failed removing Windows Firewall WSL mixed proxy rules during uninstall: {e}")
         }
     }
+    match antlane_core::firewall::remove_custom_listeners_lan_inbound_rules() {
+        Ok(true) => info!("Removed Windows Firewall custom inbound listener rules."),
+        Ok(false) => {}
+        Err(e) => warn!(
+            "Failed removing Windows Firewall custom inbound listener rules during uninstall: {e}"
+        ),
+    }
 
     // Only clean WFP filter rules and audit manifest on uninstall; preserve user presets & automation config.
     let report = cleanup_wfp_only_for_uninstall_with(

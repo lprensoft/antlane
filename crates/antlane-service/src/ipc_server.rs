@@ -507,6 +507,24 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
+                IpcRequest::SaveCustomListeners { listeners } => {
+                    if !client_elevated {
+                        warn!(
+                            "Blocked non-elevated SaveCustomListeners IPC request from PID {}",
+                            client_pid
+                        );
+                        return IpcResponse::Error {
+                            message: "拒绝访问：修改自定义入站监听器配置需要管理员权限，请以管理员身份重启 Antlane"
+                                .into(),
+                        };
+                    }
+                    match self.save_custom_listeners(listeners).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::RefreshWslStatus => {
                     if !client_elevated {
                         warn!(
@@ -2835,6 +2853,7 @@ mod tests {
             IpcRequest::SaveWslProxyConfig {
                 config: antlane_common::WslProxyConfig::default(),
             },
+            IpcRequest::SaveCustomListeners { listeners: vec![] },
             IpcRequest::RefreshWslStatus,
             IpcRequest::SetEngineEnabled { enabled: false },
             IpcRequest::Shutdown,
@@ -3188,6 +3207,94 @@ rules:
             vec!["192.168.10.20:5000"]
         );
         assert!(status.config.direct_bypass.allow_during_kill_switch);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_custom_listeners_ipc_enforces_admin_only_on_user_and_engine_handlers() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_custom_listeners_ipc_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let automation = Arc::new(AutomationCoordinator::new(Arc::clone(&engine)));
+        let user_handler = ServiceUserIpcHandler {
+            engine: Arc::clone(&engine),
+            automation: Arc::clone(&automation),
+        };
+        let admin_handler = ServiceIpcHandler {
+            engine: Arc::clone(&engine),
+            shutdown_tx,
+            require_elevation: true,
+            automation,
+        };
+        let pid = std::process::id();
+        let listeners = vec![antlane_common::CustomListenerConfig {
+            id: uuid::Uuid::new_v4(),
+            name: "IPC Test".into(),
+            enabled: true,
+            protocol: antlane_common::InboundListenerProtocol::Mixed,
+            port: 18950,
+            listen_scope: antlane_common::InboundListenScope::Loopback,
+            udp: true,
+            username: Some("u1".into()),
+            password: Some("p1".into()),
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        }];
+
+        // 1. Standard-user pipe rejects SaveCustomListeners even if claiming elevated.
+        match user_handler
+            .handle(
+                IpcRequest::SaveCustomListeners {
+                    listeners: listeners.clone(),
+                },
+                pid,
+                true,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => {
+                assert!(message.contains("管理员权限"), "got: {message}");
+            }
+            other => panic!("expected admin rejection on user handler, got {other:?}"),
+        }
+
+        // 2. Direct AntlaneEngine::handle enforces client_elevated == true.
+        match engine
+            .handle(
+                IpcRequest::SaveCustomListeners {
+                    listeners: listeners.clone(),
+                },
+                pid,
+                false,
+            )
+            .await
+        {
+            IpcResponse::Error { message } => {
+                assert!(message.contains("管理员权限"), "got: {message}");
+            }
+            other => panic!("expected admin rejection on engine handler, got {other:?}"),
+        }
+
+        // 3. Elevated admin handler persists and redacts password in status.
+        match admin_handler
+            .handle(IpcRequest::SaveCustomListeners { listeners }, pid, true)
+            .await
+        {
+            IpcResponse::Ok => {}
+            other => panic!("expected Ok from admin handler, got {other:?}"),
+        }
+        let status = engine.get_status().await;
+        assert_eq!(status.config.custom_listeners.len(), 1);
+        assert_eq!(
+            status.config.custom_listeners[0].password.as_deref(),
+            Some(antlane_common::PASSWORD_MASK)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

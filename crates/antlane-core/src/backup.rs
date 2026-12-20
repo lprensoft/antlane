@@ -23,12 +23,13 @@ use crate::presets::{
 use antlane_common::{
     custom_proxy_mihomo_name, normalize_and_validate_direct_bypass_config,
     parse_custom_proxy_mihomo_name, AppConfig, AppRule, AutomationConfig, AutomationFallback,
-    BackupEnvelopeInfo, BackupPreview, BackupUiPrefs, BackupWarning, ConfigPreset, DefaultAppPolicy,
-    DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, GroupSelectionsState, MihomoConfig,
-    MihomoLogLevel, MihomoMode, MihomoProfile, MixedDefaultPolicy, PresetRegistry, ProfileSourceType,
-    ProxyServerConfig, RoutingTemplate, RoutingTemplateKind, RuleAction, SystemUpdaterProxyConfig,
-    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_PROXY_MIHOMO_PREFIX, DEFAULT_PRESET_ID, MAX_PRESETS,
-    MAX_PRESET_NAME_CHARS, MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_LISTENER_NAME,
+    BackupEnvelopeInfo, BackupPreview, BackupUiPrefs, BackupWarning, ConfigPreset,
+    CustomListenerConfig, DefaultAppPolicy, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope,
+    GroupSelectionsState, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile,
+    MixedDefaultPolicy, PresetRegistry, ProfileSourceType, ProxyServerConfig, RoutingTemplate,
+    RoutingTemplateKind, RuleAction, SystemUpdaterProxyConfig, BUILTIN_MIHOMO_PROXY_ID,
+    CUSTOM_LISTENER_PREFIX, CUSTOM_PROXY_MIHOMO_PREFIX, DEFAULT_PRESET_ID, MAX_CUSTOM_LISTENERS,
+    MAX_PRESETS, MAX_PRESET_NAME_CHARS, MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -468,6 +469,17 @@ pub fn build_backup_json(
     )
 }
 
+fn find_free_port(preferred: u16, reserved: &HashSet<u16>) -> Option<u16> {
+    let start = u32::from(preferred.max(1));
+    for offset in 0..65535u32 {
+        let candidate = (((start - 1) + offset) % 65535 + 1) as u16;
+        if !reserved.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn validate_and_normalize_backup_automation_config(
     auto: &mut AutomationConfig,
     valid_preset_ids: &HashSet<Uuid>,
@@ -560,6 +572,9 @@ pub fn build_backup_json_v3(
         for proxy in &mut clean_app.proxies {
             proxy.password = None;
         }
+        for listener in &mut clean_app.custom_listeners {
+            listener.password = None;
+        }
         None
     };
 
@@ -609,6 +624,13 @@ pub fn build_backup_json_v3(
         if let Some(p) = proxy.password.as_deref() {
             if p.starts_with("dpapi:") || p == PASSWORD_MASK || p.is_empty() {
                 proxy.password = None;
+            }
+        }
+    }
+    for listener in &mut clean_app.custom_listeners {
+        if let Some(p) = listener.password.as_deref() {
+            if p.starts_with("dpapi:") || p == PASSWORD_MASK || p.is_empty() {
+                listener.password = None;
             }
         }
     }
@@ -963,10 +985,34 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                 "scan_app_dir_for_kill_switch",
                 "system_updater",
                 "wsl_proxy",
+                "custom_listeners",
                 "direct_bypass",
             ],
             &mut out,
         );
+        if let Some(listeners) = app_cfg.get("custom_listeners").and_then(Value::as_array) {
+            for (idx, item) in listeners.iter().enumerate() {
+                collect_unknown_object_keys(
+                    item,
+                    &format!("app_config.custom_listeners[{idx}]"),
+                    &[
+                        "id",
+                        "name",
+                        "enabled",
+                        "protocol",
+                        "port",
+                        "listen_scope",
+                        "udp",
+                        "username",
+                        "password",
+                        "target_override",
+                        "bypass_lan",
+                        "fail_closed",
+                    ],
+                    &mut out,
+                );
+            }
+        }
         if let Some(wsl) = app_cfg.get("wsl_proxy") {
             collect_unknown_object_keys(
                 wsl,
@@ -1265,6 +1311,8 @@ struct TolerantAppConfigShell {
     #[serde(default)]
     wsl_proxy: Option<Value>,
     #[serde(default)]
+    custom_listeners: Option<Value>,
+    #[serde(default)]
     direct_bypass: Option<Value>,
 }
 
@@ -1404,6 +1452,11 @@ fn parse_tolerant_app_config(
         Some(val) => serde_json::from_value::<antlane_common::WslProxyConfig>(val)
             .context("解析 app_config.wsl_proxy 配置失败")?,
     };
+    let custom_listeners = match shell.custom_listeners {
+        None | Some(Value::Null) => Vec::new(),
+        Some(val) => serde_json::from_value::<Vec<CustomListenerConfig>>(val)
+            .context("解析 app_config.custom_listeners 配置失败")?,
+    };
 
     let default_app_policy = if shell.default_app_policy.is_null() {
         DefaultAppPolicy::default()
@@ -1424,6 +1477,7 @@ fn parse_tolerant_app_config(
             system_updater,
             wsl_proxy,
             direct_bypass,
+            custom_listeners,
         },
         skipped_proxy_ids,
     ))
@@ -2249,6 +2303,169 @@ pub fn prepare_backup_import(
         });
     }
 
+    // 3b. Validate and normalize managed custom inbound listeners.
+    if app_config.custom_listeners.len() > MAX_CUSTOM_LISTENERS {
+        bail!(
+            "备份中自定义入站监听器数量超过上限（{}）",
+            MAX_CUSTOM_LISTENERS
+        );
+    }
+    let mut reserved_listener_ports = reserved_wsl_ports;
+    if crate::wsl::wsl_config_reserves_mixed_port(&app_config.wsl_proxy)
+        && app_config.wsl_proxy.port > 0
+    {
+        reserved_listener_ports.insert(app_config.wsl_proxy.port);
+    }
+    let mut seen_listener_ids = HashSet::with_capacity(app_config.custom_listeners.len());
+    let mut normalized_listeners = Vec::with_capacity(app_config.custom_listeners.len());
+    for mut listener in app_config.custom_listeners.drain(..) {
+        if !seen_listener_ids.insert(listener.id) {
+            bail!("备份包含重复的自定义入站监听器 ID：{}", listener.id);
+        }
+        listener.name = listener.name.trim().to_string();
+        if listener.name.is_empty()
+            || listener.name.chars().count() > 64
+            || listener.name.chars().any(|c| c.is_control())
+        {
+            bail!("备份中自定义入站监听器名称无效（ID: {}）", listener.id);
+        }
+        if listener.port == 0 {
+            bail!(
+                "备份中自定义入站监听器「{}」端口无效（不能为 0）",
+                listener.name
+            );
+        }
+
+        listener.username = listener
+            .username
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref u) = listener.username {
+            if u.chars().count() > 128 || u.chars().any(|c| c.is_control()) {
+                bail!(
+                    "备份中自定义入站监听器「{}」用户名包含非法字符或超出长度上限",
+                    listener.name
+                );
+            }
+        }
+        if let Some(p) = listener.password.as_deref() {
+            if p.starts_with("dpapi:") || p == PASSWORD_MASK || p.is_empty() {
+                listener.password = None;
+            }
+        }
+        if let Some(ref p) = listener.password {
+            if p.chars().count() > 128 || p.chars().any(|c| c.is_control()) {
+                bail!(
+                    "备份中自定义入站监听器「{}」密码包含非法字符或超出长度上限",
+                    listener.name
+                );
+            }
+        }
+        match (listener.username.is_some(), listener.password.is_some()) {
+            (false, true) => {
+                bail!(
+                    "备份中自定义入站监听器「{}」配置了密码但缺少用户名",
+                    listener.name
+                );
+            }
+            (true, false) => {
+                if listener.enabled {
+                    listener.enabled = false;
+                    warnings.push(BackupWarning {
+                        code: "custom_listener_missing_password".into(),
+                        message: format!(
+                            "自定义入站监听器「{}」缺少认证密码，已自动禁用以避免未授权暴露；重新填写密码后可重新启用",
+                            listener.name
+                        ),
+                    });
+                }
+            }
+            _ => {}
+        }
+
+        listener.target_override = listener
+            .target_override
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref target) = listener.target_override {
+            if !is_valid_rule_target_input(target) {
+                bail!(
+                    "备份中自定义入站监听器「{}」指定的策略组或节点名称包含非法字符",
+                    listener.name
+                );
+            }
+            let lower = target.to_ascii_lowercase();
+            if target.eq_ignore_ascii_case("REJECT")
+                || target.eq_ignore_ascii_case("PASS")
+                || target.eq_ignore_ascii_case("COMPATIBLE")
+                || target.eq_ignore_ascii_case(antlane_common::WSL_PROXY_LISTENER_NAME)
+                || target.eq_ignore_ascii_case(SYSTEM_UPDATER_LISTENER_NAME)
+                || target.eq_ignore_ascii_case(MIXED_PORT_LISTENER_NAME)
+                || lower.starts_with(antlane_common::WSL_MIXED_LISTENER_PREFIX)
+                || lower.starts_with(CUSTOM_LISTENER_PREFIX)
+            {
+                bail!(
+                    "备份中自定义入站监听器「{}」指定的保留目标 '{}' 无效",
+                    listener.name,
+                    target
+                );
+            }
+            if lower.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX) {
+                let Some(custom_id) = parse_custom_proxy_mihomo_name(target) else {
+                    bail!(
+                        "备份中自定义入站监听器「{}」引用的独立代理标识格式无效",
+                        listener.name
+                    );
+                };
+                if !valid_proxy_ids.contains(&custom_id) {
+                    listener.target_override = None;
+                    warnings.push(BackupWarning {
+                        code: "custom_listener_target_cleared".into(),
+                        message: format!(
+                            "自定义入站监听器「{}」引用的独立代理不存在，已重置为跟随规则",
+                            listener.name
+                        ),
+                    });
+                }
+            }
+        }
+
+        if listener.enabled {
+            if reserved_listener_ports.contains(&listener.port) {
+                let original = listener.port;
+                match find_free_port(original, &reserved_listener_ports) {
+                    Some(replacement) => {
+                        listener.port = replacement;
+                        reserved_listener_ports.insert(replacement);
+                        warnings.push(BackupWarning {
+                            code: "custom_listener_port_reassigned".into(),
+                            message: format!(
+                                "自定义入站监听器「{}」端口 {original} 与其他端口冲突，已自动重新分配为 {replacement}",
+                                listener.name
+                            ),
+                        });
+                    }
+                    None => {
+                        listener.enabled = false;
+                        warnings.push(BackupWarning {
+                            code: "custom_listener_disabled".into(),
+                            message: format!(
+                                "自定义入站监听器「{}」端口 {original} 冲突且无可用空闲端口，已自动禁用",
+                                listener.name
+                            ),
+                        });
+                    }
+                }
+            } else {
+                reserved_listener_ports.insert(listener.port);
+            }
+        }
+        normalized_listeners.push(listener);
+    }
+    app_config.custom_listeners = normalized_listeners;
+
     // 4. Verify referential integrity from mihomo custom_rules -> imported proxies.
     let valid_custom_names: HashSet<String> = app_config
         .proxies
@@ -2797,6 +3014,7 @@ mod tests {
             system_updater: SystemUpdaterProxyConfig::default(),
             wsl_proxy: antlane_common::WslProxyConfig::default(),
             direct_bypass: DirectBypassConfig::default(),
+            custom_listeners: Vec::new(),
         };
 
         let mut mihomo = MihomoConfig::default();
@@ -5008,5 +5226,213 @@ mod tests {
             "two distinct rules with identical name/pattern must both be reported, got: {:?}",
             two_prepared.preview.skipped_items
         );
+    }
+
+    #[test]
+    fn backup_custom_listeners_encrypted_round_trip_and_desensitized_scrub() {
+        let (mut app, mihomo, profiles, ui) = sample_configs();
+        let lid = Uuid::new_v4();
+        app.custom_listeners = vec![CustomListenerConfig {
+            id: lid,
+            name: "LAN Mixed".to_string(),
+            enabled: true,
+            protocol: antlane_common::InboundListenerProtocol::Mixed,
+            port: 10888,
+            listen_scope: antlane_common::InboundListenScope::Lan,
+            udp: true,
+            username: Some("  devuser  ".to_string()),
+            password: Some("s3cr3t-listener!".to_string()),
+            target_override: Some("ProxyGroup".to_string()),
+            bypass_lan: true,
+            fail_closed: true,
+        }];
+
+        // Encrypted round-trip preserves plaintext password and trims username on import.
+        let enc_json = build_backup_json(
+            &app,
+            &mihomo,
+            Some(profiles.clone()),
+            None,
+            Some(ui.clone()),
+            true,
+            Some("strong-pass"),
+        )
+        .unwrap();
+        let enc_prepared =
+            prepare_backup_import(&enc_json, Some("strong-pass"), 19081, &[], None).unwrap();
+        assert_eq!(enc_prepared.app_config.custom_listeners.len(), 1);
+        let enc_l = &enc_prepared.app_config.custom_listeners[0];
+        assert_eq!(enc_l.id, lid);
+        assert!(enc_l.enabled);
+        assert_eq!(enc_l.username.as_deref(), Some("devuser"));
+        assert_eq!(enc_l.password.as_deref(), Some("s3cr3t-listener!"));
+        assert_eq!(enc_l.port, 10888);
+        assert!(enc_l.fail_closed);
+
+        // Desensitized export scrubs password; re-importing disables auth listener fail-safe.
+        let plain_json =
+            build_backup_json(&app, &mihomo, Some(profiles), None, Some(ui), false, None).unwrap();
+        assert!(
+            !plain_json.contains("s3cr3t-listener!"),
+            "desensitized export must scrub custom listener password"
+        );
+        let plain_prepared = prepare_backup_import(&plain_json, None, 19081, &[], None).unwrap();
+        let plain_l = &plain_prepared.app_config.custom_listeners[0];
+        assert_eq!(plain_l.password, None);
+        assert_eq!(plain_l.username.as_deref(), Some("devuser"));
+        assert!(!plain_l.enabled);
+        assert!(plain_prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "custom_listener_missing_password"));
+    }
+
+    #[test]
+    fn backup_custom_listeners_legacy_default_malformed_reject_and_conflicts() {
+        // Legacy backup without custom_listeners defaults to empty vec.
+        let legacy_raw = serde_json::to_string(&serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "0.2.0",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": { "engine_enabled": true, "proxies": [], "rules": [] },
+                "mihomo_config": { "enabled": false }
+            }
+        }))
+        .unwrap();
+        let legacy_prepared = prepare_backup_import(&legacy_raw, None, 19081, &[], None).unwrap();
+        assert!(legacy_prepared.app_config.custom_listeners.is_empty());
+
+        // Malformed custom_listeners payload must be rejected strictly.
+        let bad_raw = serde_json::to_string(&serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "0.2.0",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": {
+                    "engine_enabled": true,
+                    "proxies": [],
+                    "rules": [],
+                    "custom_listeners": [{
+                        "id": Uuid::new_v4(),
+                        "name": "Bad",
+                        "port": "not-a-port"
+                    }]
+                },
+                "mihomo_config": { "enabled": false }
+            }
+        }))
+        .unwrap();
+        assert!(
+            prepare_backup_import(&bad_raw, None, 19081, &[], None).is_err(),
+            "malformed custom_listeners payload must be rejected"
+        );
+
+        // Dangling custom proxy target is cleared with warning, and port collisions with
+        // mixed_port / wsl_proxy.port / loopback custom proxy / earlier listener are reassigned.
+        let loopback_proxy_id = Uuid::new_v4();
+        let missing_proxy_id = Uuid::new_v4();
+        let l1 = Uuid::new_v4();
+        let l2 = Uuid::new_v4();
+        let l3 = Uuid::new_v4();
+        let l4 = Uuid::new_v4();
+        let conflict_raw = serde_json::to_string(&serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "0.2.0",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": {
+                    "engine_enabled": true,
+                    "proxies": [{
+                        "id": loopback_proxy_id,
+                        "name": "LocalSocks",
+                        "protocol": "socks5",
+                        "host": "127.0.0.1",
+                        "port": 18080
+                    }],
+                    "rules": [],
+                    "wsl_proxy": { "enabled": true, "port_enabled": true, "port": 17898 },
+                    "custom_listeners": [
+                        {
+                            "id": l1,
+                            "name": "HitMixed",
+                            "enabled": true,
+                            "protocol": "mixed",
+                            "port": 17890,
+                            "target_override": custom_proxy_mihomo_name(missing_proxy_id)
+                        },
+                        {
+                            "id": l2,
+                            "name": "HitWsl",
+                            "enabled": true,
+                            "protocol": "socks5",
+                            "port": 17898
+                        },
+                        {
+                            "id": l3,
+                            "name": "HitLoopback",
+                            "enabled": true,
+                            "protocol": "http",
+                            "port": 18080
+                        },
+                        {
+                            "id": l4,
+                            "name": "DupWithL3",
+                            "enabled": true,
+                            "protocol": "mixed",
+                            "port": 18080
+                        }
+                    ]
+                },
+                "mihomo_config": {
+                    "enabled": true,
+                    "mixed_port_enabled": true,
+                    "mixed_port": 17890
+                }
+            }
+        }))
+        .unwrap();
+        let prepared = prepare_backup_import(&conflict_raw, None, 19081, &[], None).unwrap();
+        assert_eq!(prepared.app_config.custom_listeners.len(), 4);
+        let res_l1 = &prepared.app_config.custom_listeners[0];
+        let res_l2 = &prepared.app_config.custom_listeners[1];
+        let res_l3 = &prepared.app_config.custom_listeners[2];
+        let res_l4 = &prepared.app_config.custom_listeners[3];
+
+        assert_eq!(res_l1.target_override, None);
+        assert!(prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "custom_listener_target_cleared"));
+
+        assert_ne!(res_l1.port, 17890);
+        assert_ne!(res_l2.port, 17898);
+        assert_ne!(res_l3.port, 18080);
+        assert_ne!(res_l4.port, 18080);
+        let unique_ports: HashSet<u16> = [res_l1.port, res_l2.port, res_l3.port, res_l4.port]
+            .into_iter()
+            .collect();
+        assert_eq!(unique_ports.len(), 4, "all enabled listeners must get unique ports");
+        let reassigned_count = prepared
+            .preview
+            .warnings
+            .iter()
+            .filter(|w| w.code == "custom_listener_port_reassigned")
+            .count();
+        assert_eq!(reassigned_count, 4);
     }
 }

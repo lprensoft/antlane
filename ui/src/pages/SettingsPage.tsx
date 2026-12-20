@@ -286,6 +286,7 @@ interface SettingsPageProps {
   onError: (msg: string | null) => void;
   focusRequest?: SettingsFocusRequest | null;
   onConsumeFocusRequest?: () => void;
+  onGoInbounds: () => void;
 }
 
 export function SettingsPage({
@@ -343,6 +344,7 @@ export function SettingsPage({
   onError,
   focusRequest,
   onConsumeFocusRequest,
+  onGoInbounds,
 }: SettingsPageProps) {
   const [highlightedTarget, setHighlightedTarget] =
     useState<SettingsFocusTarget | null>(null);
@@ -1736,6 +1738,13 @@ export function SettingsPage({
                 onClick={() => void handleApplyMihomoMixedPort()}
               >
                 <span>{t("settings.mihomoMixedSaveBtn")}</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={onGoInbounds}
+              >
+                <span>{t("settings.mihomoManageInboundsBtn")}</span>
               </Button>
               <ToggleSwitch
                 checked={Boolean(status?.mihomo?.config.mixed_port_enabled)}
