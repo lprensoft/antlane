@@ -1,5 +1,6 @@
 pub mod automation;
 pub mod backup;
+pub(crate) mod dns_policy;
 pub mod engine;
 pub mod firewall;
 pub mod gateway;
