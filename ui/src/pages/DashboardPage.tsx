@@ -1325,7 +1325,6 @@ export function DashboardPage({
                 size="sm"
                 variant="ghost"
                 onClick={openNewRule}
-                title={adminTip}
               >
                 <PlusIcon width={14} height={14} />
                 <span>{t("rules.newRule")}</span>

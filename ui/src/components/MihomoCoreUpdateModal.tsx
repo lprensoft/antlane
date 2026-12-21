@@ -352,8 +352,8 @@ export function MihomoCoreUpdateModal({
     aliasName,
     canResetManaged,
   } = resolveModalCurrentCoreState(status, activeCheckResult);
-  const isStandardMode = controlUnavailable && isElevated === false;
-  const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
+  const adminLocked =
+    controlUnavailable && isStandardUserAdminLocked(serviceOffline, isElevated);
   const adminTip = getAdminRequiredTooltip(t, adminLocked);
   const canSubmit = canSubmitCoreUpdate({
     activeResult: activeCheckResult,
@@ -406,7 +406,7 @@ export function MihomoCoreUpdateModal({
       footer={
         <div className="mihomo-core-modal-footer">
           <div className="update-footer-hint">
-            {isStandardMode ? (
+            {adminLocked ? (
               <div className="mihomo-core-admin-hint">
                 <span>{t("mihomoCore.adminRequiredHint")}</span>
                 <Button
