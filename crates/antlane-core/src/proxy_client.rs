@@ -1782,14 +1782,29 @@ fn anthropic_region_policy(cc: &str) -> AiRegionPolicy {
 }
 
 fn gemini_region_policy(cc: &str) -> AiRegionPolicy {
-    if matches!(
-        cc,
-        "BY" | "CN" | "CU" | "HK" | "IR" | "KP" | "MO" | "RU" | "SY"
-    ) {
+    // Matches Google's official "Where you can use the Gemini web app" list
+    // (https://support.google.com/gemini/answer/13575153?hl=en):
+    // Mainland China (CN) is Workspace-only; AF/BY/CU/IR/KP/RU/SY are unsupported.
+    if matches!(cc, "AF" | "BY" | "CN" | "CU" | "IR" | "KP" | "RU" | "SY") {
         AiRegionPolicy::Unsupported
     } else if is_shared_supported_country(cc)
         || is_supported_sovereign_territory(cc)
-        || matches!(cc, "AF" | "MM" | "YE")
+        || matches!(
+            cc,
+            "AQ" | "EH"
+                | "GS"
+                | "HK"
+                | "HM"
+                | "IO"
+                | "MM"
+                | "MO"
+                | "SJ"
+                | "TF"
+                | "UM"
+                | "VE"
+                | "XK"
+                | "YE"
+        )
     {
         AiRegionPolicy::Supported
     } else {
@@ -2152,14 +2167,14 @@ fn extract_gemini_country_code(html: &str) -> Option<String> {
         }
     }
 
-    for marker in [r#""vXmutd":"%.@.\""#, r#"\"vXmutd\":\"%.@.\\\""#] {
-        for (idx, _) in html.match_indices(marker) {
-            let after = &html[idx + marker.len()..];
+    for (start_marker, end_marker) in [
+        (r#""vXmutd":"%.@.\""#, r#"\""#),
+        (r#"\"vXmutd\":\"%.@.\\\""#, r#"\\\""#),
+    ] {
+        for (idx, _) in html.match_indices(start_marker) {
+            let after = &html[idx + start_marker.len()..];
             if let Some(candidate) = after.get(..2) {
-                if after
-                    .get(2..)
-                    .is_some_and(|rest| rest.starts_with(r#"\""#) || rest.starts_with('"'))
-                {
+                if after.get(2..).is_some_and(|rest| rest.starts_with(end_marker)) {
                     if let Some(cc) = sanitize_country_code(Some(candidate)) {
                         return Some(cc);
                     }
@@ -2213,7 +2228,12 @@ fn classify_gemini_html_response(
     host: &str,
     path: &str,
     html: &str,
-) -> Option<(AiServiceProbeStatus, Option<String>, Option<&'static str>, bool)> {
+) -> Option<(
+    AiServiceProbeStatus,
+    Option<String>,
+    Option<&'static str>,
+    bool,
+)> {
     if has_conflicting_gemini_markers(html) {
         return None;
     }
@@ -3800,8 +3820,54 @@ mod tests {
                 true
             ))
         );
+        // Officially supported Gemini web app regions without 45631641
+        for (alpha3, alpha2) in [
+            ("HKG", "HK"),
+            ("MAC", "MO"),
+            ("VEN", "VE"),
+            ("XKX", "XK"),
+            ("ATA", "AQ"),
+            ("ESH", "EH"),
+        ] {
+            let html = format!(
+                r#"<script>window.WIZ_global_data = {{}};</script>BardChatUi["",2,1,200,"{alpha3}",null]"#
+            );
+            assert_eq!(
+                classify_gemini_html_response("gemini.google.com", "/", &html),
+                Some((
+                    AiServiceProbeStatus::Available,
+                    Some(alpha2.to_string()),
+                    Some("region_supported"),
+                    true
+                )),
+                "{alpha3} should be Available"
+            );
+        }
+        // Explicit server-side 45631641:false must still override static region policy
+        assert_eq!(
+            classify_gemini_html_response(
+                "gemini.google.com",
+                "/",
+                r#"<script>window.WIZ_global_data = {};</script>BardChatUi "45631641":false ["",2,1,200,"HKG",null]"#
+            ),
+            Some((
+                AiServiceProbeStatus::Restricted,
+                Some("HK".to_string()),
+                Some("region_unsupported"),
+                false
+            ))
+        );
         // Unsupported regions infer Restricted without 45631641
-        for (alpha3, alpha2) in [("CHN", "CN"), ("HKG", "HK"), ("MAC", "MO"), ("RUS", "RU")] {
+        for (alpha3, alpha2) in [
+            ("AFG", "AF"),
+            ("BLR", "BY"),
+            ("CHN", "CN"),
+            ("CUB", "CU"),
+            ("IRN", "IR"),
+            ("PRK", "KP"),
+            ("RUS", "RU"),
+            ("SYR", "SY"),
+        ] {
             let html = format!(
                 r#"<script>window.WIZ_global_data = {{}};</script>BardChatUi["",2,1,200,"{alpha3}",null]"#
             );
@@ -3817,21 +3883,19 @@ mod tests {
             );
         }
         // Unlisted / ambiguous territories infer Unknown (region_unverified)
-        for (alpha3, alpha2) in [("XKX", "XK"), ("ATA", "AQ")] {
-            let html = format!(
-                r#"<script>window.WIZ_global_data = {{}};</script>BardChatUi["",2,1,200,"{alpha3}",null]"#
-            );
-            assert_eq!(
-                classify_gemini_html_response("gemini.google.com", "/", &html),
-                Some((
-                    AiServiceProbeStatus::Unknown,
-                    Some(alpha2.to_string()),
-                    Some("region_unverified"),
-                    true
-                )),
-                "{alpha3} should be Unknown"
-            );
-        }
+        assert_eq!(
+            classify_gemini_html_response(
+                "gemini.google.com",
+                "/",
+                r#"<script>window.WIZ_global_data = {};</script>BardChatUi["",2,1,200,"BVT",null]"#
+            ),
+            Some((
+                AiServiceProbeStatus::Unknown,
+                Some("BV".to_string()),
+                Some("region_unverified"),
+                true
+            ))
+        );
         // Non-Gemini host or non-app HTML must return None
         assert_eq!(
             classify_gemini_html_response(
@@ -3842,7 +3906,11 @@ mod tests {
             None
         );
         assert_eq!(
-            classify_gemini_html_response("gemini.google.com", "/", "<html><body>consent</body></html>"),
+            classify_gemini_html_response(
+                "gemini.google.com",
+                "/",
+                "<html><body>consent</body></html>"
+            ),
             None
         );
         // Conflicting 45631641 markers must still return None even inside BardChatUi HTML
@@ -3872,9 +3940,38 @@ mod tests {
                 "{path} should classify as Restricted"
             );
         }
-        // UTF-8 multi-byte safety for vXmutd marker
+        // Double-escaped vXmutd parsing, delimiter pairing, 3-letter rejection, and UTF-8 safety
+        assert_eq!(
+            extract_gemini_country_code(r#"\"vXmutd\":\"%.@.\\\"TW\\\",\\\"ZZ\\\"\""#),
+            Some("TW".to_string())
+        );
+        assert_eq!(
+            classify_gemini_html_response(
+                "gemini.google.com",
+                "/",
+                r#"<script>window.WIZ_global_data = {};</script>BardChatUi \"vXmutd\":\"%.@.\\\"TW\\\",\\\"ZZ\\\"\""#
+            ),
+            Some((
+                AiServiceProbeStatus::Available,
+                Some("TW".to_string()),
+                Some("region_supported"),
+                true
+            ))
+        );
+        assert_eq!(
+            extract_gemini_country_code(r#"\"vXmutd\":\"%.@.\\\"TW\""#),
+            None
+        );
+        assert_eq!(
+            extract_gemini_country_code(r#""vXmutd":"%.@.\"TWN\"""#),
+            None
+        );
         assert_eq!(
             extract_gemini_country_code(r#""vXmutd":"%.@.\"中\"""#),
+            None
+        );
+        assert_eq!(
+            extract_gemini_country_code(r#"\"vXmutd\":\"%.@.\\\"中\\\""#),
             None
         );
     }
