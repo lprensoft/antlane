@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [1.3.0] - 2026-12-21
+
+### 中文说明
+
+#### 新增
+
+- **自定义 DNS 分流策略**：设置页新增自定义域名分流 DNS 策略配置（每行按 `域名模式 = 上游服务器` 填写），支持 `+.`、`*.`、中间段与多层通配符、`geosite:` 与 `rule-set:` 表达式、逗号分隔组合域名以及 `domain:`、`suffix:`、`full:` 自动标准化。自动为裸 IPv6 上游补齐方括号，在代理模式下自动追加 `#DIRECT` 标签（直连模式除外），自动同步 `fake-ip-filter` 豁免列表；配置加载、热重载与备份还原时严格校验并拒绝无效或重复策略，普通用户模式下自动脱敏隐藏。
+- **Windows NRPT 分流 DNS 自动同步**：设置页新增「跟随系统 NRPT 分流 DNS」开关，自动读取 Windows 名称解析策略表（如 Tailscale MagicDNS、企业 VPN 等），严格遵循域组策略覆盖本地策略的原生互斥语义，并保留显式 NRPT 豁免规则及其下属 `geosite:cn,private` 与本地子域分类（如私有地址反向解析）。通过精确的域名匹配优先级修复确保「自定义规则 > Windows NRPT > 内置规则」三层优先级一致，每 4 秒后台轮询实现无重启热重载，在设置页提供实际生效规则的只读预览，并在普通用户模式下脱敏隐藏。
+- **侧边栏自动化状态指示器**：侧边栏自动化导航项新增紧凑实时状态指示点与悬停提示，实时反映当前自动化任务运行或告警状态。
+
+#### 变更
+
+- **侧边栏底部紧凑防护状态与权限切换入口**：将防护状态展示由顶部标题栏迁移至侧边栏底部紧凑状态行，提供各防护状态的细分说明提示，并支持桌面端悬停切换与触控设备常驻可见的「管理员 / 普通用户」权限切换入口。
+
+#### 修复
+
+- **内置内核更新事务在 Windows 短暂文件锁下的恢复健壮性**：加固内置 mihomo 内核更新事务恢复逻辑以抵御短暂文件占用，将挂起事务读取改为异步执行，并保护排队备份拷贝产生的临时文件。
+- **出口 IP 的 Gemini 地区可用性探测与官方区域列表对齐**：修复出口节点 Gemini 地区探测解析逻辑（完善 `vXmutd` 分隔符配对），并将支持与受限地区映射对齐至 Google 官方 Gemini 可用区域清单。
+- **深色 Mica 悬停提示阴影与提示行图标对齐**：消除深色模式 Mica 窗口下自定义全局提示框的异常阴影光晕，并修正提示行内图标的对齐与间距。
+- **仪表盘实时通道图悬停卡片裁切与尺寸同步**：修复实时通道图悬停详情卡片在容器边缘被裁切的问题，并在列表变动及工作区尺寸变化时保持卡片定位同步。
+
+---
+
+### English
+
+#### Added
+
+- **Custom DNS Split-Routing Policies**: Adds user-configurable DNS split-routing rules in **Settings** (`pattern = server1, server2`, one per line), supporting `+.`, `*.`, mid-domain and multi-level wildcards, `geosite:` and `rule-set:` expressions, comma-separated domain groups, and automatic normalization of `domain:`, `suffix:`, and `full:` prefixes. Automatically brackets bare IPv6 upstreams, appends `#DIRECT` tags outside direct-only mode, syncs `fake-ip-filter` exemptions, strictly rejects invalid or duplicate saved policies across load, hot-reload, and backup restore, and redacts policy data in standard-user mode.
+- **Automatic Windows NRPT Split-DNS Synchronization**: Adds a **Follow Windows NRPT Split-DNS** toggle in **Settings** to sync Windows Name Resolution Policy Table rules (such as Tailscale MagicDNS and corporate VPNs). Enforces native GPO-over-Local exclusivity, preserves explicit NRPT exemption rules along with underlying `geosite:cn,private` and local subdomain classifications (such as private reverse-DNS lookups), and maintains strict three-tier precedence (`Custom > Windows NRPT > Built-in`) via exact domain-trie precedence repair. Polls for changes every 4 seconds for zero-restart hot reload, shows a read-only preview of actually effective synced rules in **Settings**, and redacts them in standard-user mode.
+- **Sidebar Automation Status Indicator**: Adds a compact live status dot and tooltip to the **Automation** sidebar navigation item reflecting real-time automation state and warnings.
+
+#### Changed
+
+- **Compact Sidebar Footer Protection Status & Privilege Switcher**: Moves the protection status indicator from the title bar into a compact sidebar footer row with per-state status tooltips, hover-swap **Administrator / Standard User** privilege switching on desktop, and touch-visible switching on touch devices.
+
+#### Fixed
+
+- **Built-in Core Transaction Recovery Under Transient Windows File Locks**: Hardens built-in mihomo update transaction recovery against transient Windows file locks, makes pending transaction reads asynchronous, and guards temporary files created by queued backup copies.
+- **Exit-IP Gemini Region Probe & Official Availability Alignment**: Restores exit-IP Gemini region probing (pairing `vXmutd` delimiters) and aligns supported and restricted region mapping with Google's official Gemini availability list.
+- **Dark Mica Tooltip Shadow Glow & Hint-Line Icon Alignment**: Removes unwanted dark-mode Mica shadow glow on custom global tooltips and fixes icon alignment and spacing inside hint lines.
+- **Dashboard Live Lanes Hover Card Clipping & Resize Sync**: Fixes hover detail card clipping at container boundaries in the Dashboard live lane map and keeps card positioning synchronized across list updates and workspace container resizes.
+
+---
+
 ## [1.2.0] - 2026-12-20
 
 ### 中文说明
