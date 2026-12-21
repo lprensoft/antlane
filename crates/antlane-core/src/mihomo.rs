@@ -3053,9 +3053,10 @@ pub fn validate_dns_config(dns: &mut MihomoDnsConfig) -> Result<()> {
     for entry in &dns.nameserver_policy {
         let normalized = normalize_dns_policy_pattern(&entry.pattern)?;
         let pattern = normalized.as_policy_key();
-        let pattern_key = pattern.to_ascii_lowercase();
-        if !seen_patterns.insert(pattern_key) {
-            bail!("DNS 分流策略 (nameserver-policy) 存在重复域名模式: {pattern}");
+        for key in normalized.dedup_keys() {
+            if !seen_patterns.insert(key.clone()) {
+                bail!("DNS 分流策略 (nameserver-policy) 存在重复域名模式: {key}");
+            }
         }
 
         let mut seen_servers = HashSet::with_capacity(entry.servers.len());
@@ -3288,6 +3289,21 @@ fn bracket_bare_ipv6_dns_base(base: &str) -> String {
     trimmed.to_string()
 }
 
+fn normalize_dns_server_address(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((base, frag)) = trimmed.split_once('#') {
+        let normalized_base = bracket_bare_ipv6_dns_base(base);
+        let frag_trimmed = frag.trim();
+        if frag_trimmed.is_empty() {
+            normalized_base
+        } else {
+            format!("{normalized_base}#{frag_trimmed}")
+        }
+    } else {
+        bracket_bare_ipv6_dns_base(trimmed)
+    }
+}
+
 fn ensure_dns_outbound_tag(raw: &str, tag: &str) -> String {
     let encoded = encode_dns_outbound_fragment(tag);
     if let Some((base, frag)) = raw.split_once('#') {
@@ -3338,6 +3354,13 @@ impl NormalizedDnsPolicyPattern {
         match self {
             Self::SpecialExpr(expr) => expr.clone(),
             Self::Domains(tokens) => tokens.join(","),
+        }
+    }
+
+    fn dedup_keys(&self) -> Vec<String> {
+        match self {
+            Self::SpecialExpr(expr) => vec![expr.to_ascii_lowercase()],
+            Self::Domains(tokens) => tokens.iter().map(|t| t.to_ascii_lowercase()).collect(),
         }
     }
 
@@ -4060,7 +4083,7 @@ fn build_hardened_dns_mapping(
     dns_port: u16,
     has_geosite_db: bool,
     strategy: &DnsOutboundStrategy,
-) -> Mapping {
+) -> Result<Mapping> {
     let mut dns_map = Mapping::new();
 
     dns_map.insert(Value::String("enable".into()), Value::Bool(true));
@@ -4086,40 +4109,54 @@ fn build_hardened_dns_mapping(
     let to_seq = |vals: Vec<String>| -> Value {
         Value::Sequence(vals.into_iter().map(Value::String).collect())
     };
+    let default_ns: Vec<String> = non_empty_or(
+        &cfg.dns.default_nameservers,
+        default_dns_default_nameservers,
+    )
+    .into_iter()
+    .map(|s| normalize_dns_server_address(&s))
+    .collect();
     dns_map.insert(
         Value::String("default-nameserver".into()),
-        to_seq(non_empty_or(
-            &cfg.dns.default_nameservers,
-            default_dns_default_nameservers,
-        )),
+        to_seq(default_ns),
     );
 
-    let domestic_raw = non_empty_or(&cfg.dns.nameservers, default_dns_nameservers);
+    let domestic_raw: Vec<String> = non_empty_or(&cfg.dns.nameservers, default_dns_nameservers)
+        .into_iter()
+        .map(|s| normalize_dns_server_address(&s))
+        .collect();
     let domestic_direct: Vec<String> = domestic_raw
         .iter()
         .map(|s| ensure_dns_outbound_tag(s, "DIRECT"))
         .collect();
-    let overseas_raw = non_empty_or(&cfg.dns.fallback, default_dns_fallback);
-
-    let user_policy_entries: Vec<(NormalizedDnsPolicyPattern, Vec<String>)> = cfg
-        .dns
-        .nameserver_policy
-        .iter()
-        .filter_map(|entry| {
-            let normalized = normalize_dns_policy_pattern(&entry.pattern).ok()?;
-            let servers: Vec<String> = entry
-                .servers
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
-            if servers.is_empty() {
-                return None;
-            }
-            Some((normalized, servers))
-        })
+    let overseas_raw: Vec<String> = non_empty_or(&cfg.dns.fallback, default_dns_fallback)
+        .into_iter()
+        .map(|s| normalize_dns_server_address(&s))
         .collect();
+
+    let mut seen_user_tokens: HashSet<String> = HashSet::new();
+    let mut user_policy_entries: Vec<(NormalizedDnsPolicyPattern, Vec<String>)> =
+        Vec::with_capacity(cfg.dns.nameserver_policy.len());
+    for entry in &cfg.dns.nameserver_policy {
+        let normalized = normalize_dns_policy_pattern(&entry.pattern)?;
+        let pattern_key = normalized.as_policy_key();
+        for key in normalized.dedup_keys() {
+            if !seen_user_tokens.insert(key.clone()) {
+                bail!("DNS 分流策略 (nameserver-policy) 存在重复域名模式: {key}");
+            }
+        }
+        let servers: Vec<String> = entry
+            .servers
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(normalize_dns_server_address)
+            .collect();
+        if servers.is_empty() {
+            bail!("DNS 分流策略 {pattern_key} 至少需要一个上游 DNS 服务器");
+        }
+        user_policy_entries.push((normalized, servers));
+    }
 
     match strategy {
         DnsOutboundStrategy::DirectOnly => {
@@ -4174,6 +4211,8 @@ fn build_hardened_dns_mapping(
                 }
                 policy_map.insert(Value::String(pattern), to_seq(tagged));
             }
+            // Check against individual normalized tokens (not just whole comma-joined YAML keys),
+            // because Mihomo splits comma keys and later duplicate entries overwrite earlier ones in its trie.
             let domestic_val = to_seq(domestic_direct);
             for local_pat in [
                 "+.lan",
@@ -4183,7 +4222,7 @@ fn build_hardened_dns_mapping(
                 "+.msftconnecttest.com",
                 "+.msftncsi.com",
             ] {
-                if mapping_find_key_ci(&policy_map, local_pat).is_none() {
+                if !seen_user_tokens.contains(local_pat) {
                     policy_map.insert(Value::String(local_pat.into()), domestic_val.clone());
                 }
             }
@@ -4192,7 +4231,7 @@ fn build_hardened_dns_mapping(
             } else {
                 "+.cn"
             };
-            if mapping_find_key_ci(&policy_map, builtin_geo_pat).is_none() {
+            if !seen_user_tokens.contains(builtin_geo_pat) {
                 policy_map.insert(Value::String(builtin_geo_pat.into()), domestic_val);
             }
             dns_map.insert(
@@ -4226,7 +4265,7 @@ fn build_hardened_dns_mapping(
         );
     }
 
-    dns_map
+    Ok(dns_map)
 }
 
 fn parse_and_harden_profile_mapping(
@@ -6765,7 +6804,7 @@ fn build_runtime_yaml_inner(
             dns_port,
             has_geosite_db,
             &strategy,
-        );
+        )?;
         root.insert(Value::String("dns".into()), Value::Mapping(hardened));
         Some(strategy)
     } else {
@@ -33146,6 +33185,58 @@ rules:
         }
         let _ = fs::remove_file(&policy_candidate);
 
+        // Validate DirectOnly mode normalizes bare IPv6 with #tag and udp:// scheme
+        let mut direct_policy_cfg = MihomoConfig::default();
+        direct_policy_cfg.mode = MihomoMode::Direct;
+        direct_policy_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        direct_policy_cfg.dns.enhanced_mode = DnsEnhancedMode::RedirHost;
+        direct_policy_cfg.dns.nameserver_policy = vec![DnsNameserverPolicyEntry {
+            pattern: "+.corp.localtest".into(),
+            servers: vec![
+                "2001:db8::53".into(),
+                "2001:db8::53#CorpProxy".into(),
+                "udp://fd7a:115c:a1e0::53".into(),
+                "udp://[fd7a:115c:a1e0::53]".into(),
+            ],
+        }];
+        let built_direct_policy = build_runtime_yaml_with_geo_assets(
+            Some(sub_profile),
+            &direct_policy_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            has_geosite,
+        )
+        .unwrap();
+        let direct_policy_candidate = dir.join("direct_sub_user_policy_ipv6.yaml");
+        if let Err(err) = validate_yaml_with_binary(
+            &bin,
+            &dir,
+            &direct_policy_candidate,
+            &built_direct_policy.yaml,
+        )
+        .await
+        {
+            let msg = format!("{err:#}");
+            if msg.contains("Access is denied")
+                || msg.contains("PermissionDenied")
+                || msg.contains("拒绝访问")
+            {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            panic!(
+                "mihomo -t failed for DirectOnly bare IPv6 user nameserver-policy case: {msg}\nYAML:\n{}",
+                built_direct_policy.yaml
+            );
+        }
+        let _ = fs::remove_file(&direct_policy_candidate);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -33322,19 +33413,45 @@ rules:
             "rule-set:corp,internal"
         );
 
-        // Post-normalization duplicate detection
-        let mut dup_norm = cfg.clone();
-        dup_norm.nameserver_policy = vec![
-            DnsNameserverPolicyEntry {
-                pattern: "domain:corp.localtest".into(),
+        // Post-normalization duplicate detection (cross-line, comma-combined, and intra-line)
+        for dup_entries in [
+            vec![
+                DnsNameserverPolicyEntry {
+                    pattern: "domain:corp.localtest".into(),
+                    servers: vec!["10.0.0.53".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.corp.localtest".into(),
+                    servers: vec!["10.0.0.54".into()],
+                },
+            ],
+            vec![
+                DnsNameserverPolicyEntry {
+                    pattern: "+.lan,+.corp.example.com".into(),
+                    servers: vec!["10.0.0.53".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.lan".into(),
+                    servers: vec!["10.0.0.54".into()],
+                },
+            ],
+            vec![DnsNameserverPolicyEntry {
+                pattern: "+.lan,+.LAN".into(),
                 servers: vec!["10.0.0.53".into()],
-            },
-            DnsNameserverPolicyEntry {
-                pattern: "+.corp.localtest".into(),
-                servers: vec!["10.0.0.54".into()],
-            },
-        ];
-        assert!(validate_dns_config(&mut dup_norm).is_err());
+            }],
+            vec![DnsNameserverPolicyEntry {
+                pattern: "domain:corp.example.com,+.corp.example.com".into(),
+                servers: vec!["10.0.0.53".into()],
+            }],
+        ] {
+            let mut dup_norm = cfg.clone();
+            dup_norm.nameserver_policy = dup_entries;
+            assert!(
+                validate_dns_config(&mut dup_norm).is_err(),
+                "expected duplicate rejection for {:?}",
+                dup_norm.nameserver_policy
+            );
+        }
 
         // Unsupported/malformed prefixes rejected
         for bad in [
@@ -33583,6 +33700,138 @@ rules:
                 "https://dns.corp.example/dns-query#h3=true",
             ]
         );
+        assert_eq!(
+            seq_strs(direct_policy, "geosite:cn,private"),
+            vec![
+                "[2001:db8::53]",
+                "[2001:db8::53]#h3=true",
+                "udp://[fd7a:115c:a1e0::53]",
+            ]
+        );
+
+        // 3. DirectOnly normalizes bare IPv6 with explicit #tag and udp:// scheme
+        let mut direct_v6_cfg = cfg.clone();
+        direct_v6_cfg.mode = MihomoMode::Direct;
+        direct_v6_cfg.dns.nameserver_policy = vec![DnsNameserverPolicyEntry {
+            pattern: "+.corp.localtest".into(),
+            servers: vec![
+                "2001:db8::53".into(),
+                "2001:db8::53#CorpProxy".into(),
+                "udp://fd7a:115c:a1e0::53".into(),
+            ],
+        }];
+        let built_direct_v6 = build_runtime_yaml_with_geo_assets(
+            Some(sub_profile),
+            &direct_v6_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        let parsed_direct_v6: Value = serde_yaml::from_str(&built_direct_v6.yaml).unwrap();
+        let direct_v6_policy = parsed_direct_v6
+            .get("dns")
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .get(Value::String("nameserver-policy".into()))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        assert_eq!(
+            seq_strs(direct_v6_policy, "+.corp.localtest"),
+            vec![
+                "[2001:db8::53]",
+                "[2001:db8::53]#CorpProxy",
+                "udp://[fd7a:115c:a1e0::53]",
+            ]
+        );
+
+        // 4. Comma-combined user key suppresses EVERY covered built-in entry
+        let mut combo_cfg = cfg.clone();
+        combo_cfg.dns.nameserver_policy = vec![DnsNameserverPolicyEntry {
+            pattern: "+.lan,+.local".into(),
+            servers: vec!["10.0.0.53".into()],
+        }];
+        let built_combo = build_runtime_yaml_with_geo_assets(
+            Some(sub_profile),
+            &combo_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        let parsed_combo: Value = serde_yaml::from_str(&built_combo.yaml).unwrap();
+        let combo_policy = parsed_combo
+            .get("dns")
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .get(Value::String("nameserver-policy".into()))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        let combo_keys: Vec<&str> = combo_policy.keys().filter_map(|k| k.as_str()).collect();
+        assert_eq!(combo_keys[0], "+.lan,+.local");
+        assert!(!combo_keys.contains(&"+.lan"));
+        assert!(!combo_keys.contains(&"+.local"));
+        assert!(combo_keys.contains(&"+.localhost"));
+        assert!(combo_keys.contains(&"+.home.arpa"));
+
+        // 5. Invalid/incompatible saved policies fail loudly instead of being silently dropped
+        for invalid_policy in [
+            vec![DnsNameserverPolicyEntry {
+                pattern: "+.corp.localtest,geosite:cn".into(),
+                servers: vec!["10.0.0.53".into()],
+            }],
+            vec![DnsNameserverPolicyEntry {
+                pattern: "+.corp.localtest".into(),
+                servers: vec![" ".into()],
+            }],
+            vec![
+                DnsNameserverPolicyEntry {
+                    pattern: "+.lan,+.local".into(),
+                    servers: vec!["10.0.0.53".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.local".into(),
+                    servers: vec!["10.0.0.54".into()],
+                },
+            ],
+        ] {
+            let mut bad_cfg = cfg.clone();
+            bad_cfg.dns.nameserver_policy = invalid_policy;
+            assert!(
+                build_runtime_yaml_with_geo_assets(
+                    Some(sub_profile),
+                    &bad_cfg,
+                    true,
+                    19080,
+                    "pass",
+                    19090,
+                    "secret",
+                    Some(19053),
+                    &[],
+                    &[],
+                    true,
+                )
+                .is_err(),
+                "expected error for invalid saved nameserver-policy: {:?}",
+                bad_cfg.dns.nameserver_policy
+            );
+        }
     }
 
     fn build_dns_a_query(tx_id: u16, domain: &str) -> Vec<u8> {
@@ -34082,6 +34331,38 @@ rules:
                 query_dns_a_first_record(&udp, dns_port_2, 0x5109, "www.qq.com").await,
                 custom_ans,
                 "geosite:cn,private must bypass Fake-IP and route to custom DNS"
+            );
+        }
+
+        // Phase C: comma-combined built-in override (+.lan,+.local) beats built-in rules
+        // in BOTH Fake-IP and Redir-Host modes without being overwritten by Mihomo's trie.
+        for (idx, mode) in [DnsEnhancedMode::FakeIp, DnsEnhancedMode::RedirHost]
+            .into_iter()
+            .enumerate()
+        {
+            let mut cfg_combo = mgr.config();
+            cfg_combo.dns.enhanced_mode = mode;
+            cfg_combo.dns.nameserver_policy = vec![DnsNameserverPolicyEntry {
+                pattern: "+.lan,+.local".into(),
+                servers: vec![format!("127.0.0.1:{custom_port}")],
+            }];
+            mgr.save_config(cfg_combo, true, false).await.unwrap();
+            let dns_port_c = mgr.runtime_dns_port().expect("runtime_dns_port after combo reload");
+            let base_tx = 0x5200 + (idx as u16) * 0x10;
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_c, base_tx + 1, "test.corp.lan").await,
+                custom_ans,
+                "comma-combined +.lan,+.local must beat built-in +.lan in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_c, base_tx + 2, "abc.local").await,
+                custom_ans,
+                "comma-combined +.lan,+.local must beat built-in +.local in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_c, base_tx + 3, "printer.home.arpa").await,
+                domestic_ans,
+                "uncovered built-in +.home.arpa must still route to domestic DNS in {mode:?}"
             );
         }
 

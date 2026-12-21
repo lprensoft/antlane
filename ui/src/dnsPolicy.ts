@@ -31,7 +31,11 @@ export function formatDnsNameserverPolicyInput(
 
 function normalizePolicyPattern(
   rawPattern: string,
-): { pattern?: string; reason?: "empty_pattern" | "invalid_pattern" } {
+): {
+  pattern?: string;
+  dedupKeys?: string[];
+  reason?: "empty_pattern" | "invalid_pattern";
+} {
   const lower = rawPattern.toLowerCase();
   if (lower.startsWith("geosite:") || lower.startsWith("rule-set:")) {
     const colonIdx = rawPattern.indexOf(":");
@@ -53,7 +57,8 @@ function normalizePolicyPattern(
     ) {
       return { reason: "invalid_pattern" };
     }
-    return { pattern: `${prefix}:${items.join(",")}` };
+    const expr = `${prefix}:${items.join(",")}`;
+    return { pattern: expr, dedupKeys: [expr.toLowerCase()] };
   }
 
   const rawTokens = rawPattern.split(",").map((tok) => tok.trim());
@@ -85,7 +90,10 @@ function normalizePolicyPattern(
       normalized.push(tok);
     }
   }
-  return { pattern: normalized.join(",") };
+  return {
+    pattern: normalized.join(","),
+    dedupKeys: normalized.map((tok) => tok.toLowerCase()),
+  };
 }
 
 export function parseDnsNameserverPolicyInput(text: string): DnsPolicyParseResult {
@@ -115,7 +123,7 @@ export function parseDnsNameserverPolicyInput(text: string): DnsPolicyParseResul
       };
     }
     const norm = normalizePolicyPattern(rawPattern);
-    if (!norm.pattern) {
+    if (!norm.pattern || !norm.dedupKeys) {
       return {
         entries: [],
         error: {
@@ -126,14 +134,15 @@ export function parseDnsNameserverPolicyInput(text: string): DnsPolicyParseResul
       };
     }
     const pattern = norm.pattern;
-    const patternKey = pattern.toLowerCase();
-    if (seenPatterns.has(patternKey)) {
-      return {
-        entries: [],
-        error: { lineNumber, line: trimmed, reason: "duplicate_pattern" },
-      };
+    for (const key of norm.dedupKeys) {
+      if (seenPatterns.has(key)) {
+        return {
+          entries: [],
+          error: { lineNumber, line: trimmed, reason: "duplicate_pattern" },
+        };
+      }
+      seenPatterns.add(key);
     }
-    seenPatterns.add(patternKey);
 
     const rawRight = trimmed.slice(eqIdx + 1);
     const servers = rawRight

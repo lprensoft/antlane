@@ -154,11 +154,19 @@ describe("dnsPolicy helpers", () => {
     ]);
   });
 
-  it("detects duplicates after normalization", () => {
-    const res = parseDnsNameserverPolicyInput(
+  it("detects duplicates after normalization and across/within comma-combined keys", () => {
+    for (const input of [
       "domain:corp.example.com = 10.0.0.53\n+.corp.example.com = 10.0.0.54",
-    );
-    assert.equal(res.error?.reason, "duplicate_pattern");
+      "+.lan,+.LAN = 10.0.0.53",
+      "domain:corp.example.com,+.corp.example.com = 10.0.0.53",
+      "+.lan,+.local = 10.0.0.53\n+.local = 10.0.0.54",
+    ]) {
+      assert.equal(
+        parseDnsNameserverPolicyInput(input).error?.reason,
+        "duplicate_pattern",
+        `expected duplicate_pattern for:\n${input}`,
+      );
+    }
   });
 
   it("rejects unsupported prefixes and mixed geosite:/rule-set: lines", () => {
