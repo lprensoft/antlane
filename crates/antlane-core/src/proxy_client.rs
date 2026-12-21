@@ -2174,7 +2174,10 @@ fn extract_gemini_country_code(html: &str) -> Option<String> {
         for (idx, _) in html.match_indices(start_marker) {
             let after = &html[idx + start_marker.len()..];
             if let Some(candidate) = after.get(..2) {
-                if after.get(2..).is_some_and(|rest| rest.starts_with(end_marker)) {
+                if after
+                    .get(2..)
+                    .is_some_and(|rest| rest.starts_with(end_marker))
+                {
                     if let Some(cc) = sanitize_country_code(Some(candidate)) {
                         return Some(cc);
                     }
