@@ -69,11 +69,19 @@ export function resolveSidebarAutomationState(
   serviceOffline = false,
 ): SidebarAutomationState {
   if (serviceOffline) return "off";
-  const enabled = summary?.enabled ?? snapshot?.config.enabled ?? false;
-  if (!enabled) return "off";
-  const wlanState = summary?.wlan_state ?? snapshot?.runtime.wlan_state ?? null;
-  const lastError = summary?.last_error ?? snapshot?.runtime.last_error ?? null;
-  if (Boolean(lastError && lastError.trim()) || wlanState?.type === "unavailable") {
+  if (summary) {
+    if (!summary.enabled) return "off";
+    const hasError = Boolean(summary.last_error && summary.last_error.trim());
+    if (hasError || summary.wlan_state?.type === "unavailable") {
+      return "warn";
+    }
+    return "active";
+  }
+  if (!snapshot?.config.enabled) return "off";
+  const hasError = Boolean(
+    snapshot.runtime.last_error && snapshot.runtime.last_error.trim(),
+  );
+  if (hasError || snapshot.runtime.wlan_state?.type === "unavailable") {
     return "warn";
   }
   return "active";

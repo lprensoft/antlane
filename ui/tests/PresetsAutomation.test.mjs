@@ -2007,6 +2007,44 @@ describe("resolveSidebarAutomationState", () => {
       ),
       "active",
     );
+    // Regression: when summary recovers and omits last_error, do not fall back to stale snapshot error/unavailable state
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        {
+          enabled: true,
+          wlan_state: { type: "connected", ssids: ["Office"] },
+          current_ssids: ["Office"],
+        },
+        {
+          config: { enabled: true, fallback: "keep_current", wifi_rules: [] },
+          runtime: {
+            wlan_supported: true,
+            wlan_state: { type: "unavailable", reason: "wifi_permission_required" },
+            current_ssids: [],
+            last_error: "previous failure",
+          },
+        },
+        false,
+      ),
+      "active",
+    );
+    // When summary is absent, fall back to snapshot warn state
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        null,
+        {
+          config: { enabled: true, fallback: "keep_current", wifi_rules: [] },
+          runtime: {
+            wlan_supported: true,
+            wlan_state: { type: "connected", ssids: ["Office"] },
+            current_ssids: ["Office"],
+            last_error: "previous failure",
+          },
+        },
+        false,
+      ),
+      "warn",
+    );
   });
 });
 
@@ -2058,5 +2096,35 @@ describe("computeLaneCardPosition", () => {
     });
     assert.equal(pos.width, 284);
     assert.equal(pos.left, 8);
+  });
+
+  it("tracks dynamic vertical shifts when live app count changes", () => {
+    const oneApp = mod.computeLaneCardPosition({
+      anchorRect: { left: 260, top: 271, bottom: 315, width: 220, height: 44 },
+      cardHeight: 185,
+      viewportWidth: 1120,
+      viewportHeight: 740,
+      safeTop: 46,
+    });
+    assert.equal(oneApp.top, 321);
+
+    const twoApps = mod.computeLaneCardPosition({
+      anchorRect: { left: 260, top: 244, bottom: 288, width: 220, height: 44 },
+      cardHeight: 185,
+      viewportWidth: 1120,
+      viewportHeight: 740,
+      safeTop: 46,
+    });
+    assert.equal(twoApps.top, 294);
+
+    // Ensure LaneMap's positioning effect reacts to dynamic reorder/offset changes
+    const laneMapSrc = fs.readFileSync(
+      path.join(uiRoot, "src", "components", "LaneMap.tsx"),
+      "utf8",
+    );
+    assert.ok(laneMapSrc.includes("hoveredIndex"));
+    assert.ok(laneMapSrc.includes("leftTop"));
+    assert.ok(laneMapSrc.includes("apps.length"));
+    assert.ok(laneMapSrc.includes("ResizeObserver"));
   });
 });

@@ -191,6 +191,7 @@ export function LaneMap({
   const rightTop = (height - rightH) / 2;
 
   const hovered = hoverId ? apps.find((a) => a.id === hoverId) ?? null : null;
+  const hoveredIndex = hovered ? apps.indexOf(hovered) : -1;
 
   useLayoutEffect(() => {
     if (!hovered || !hovered.details || hovered.details.length === 0) {
@@ -215,25 +216,48 @@ export function LaneMap({
         return;
       }
       const cardHeight = card.getBoundingClientRect().height;
-      setCardPos(
-        computeLaneCardPosition({
-          anchorRect,
-          cardHeight,
-          viewportWidth: window.innerWidth,
-          viewportHeight: window.innerHeight,
-          safeTop,
-        }),
+      const next = computeLaneCardPosition({
+        anchorRect,
+        cardHeight,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        safeTop,
+      });
+      setCardPos((prev) =>
+        prev &&
+        prev.left === next.left &&
+        prev.top === next.top &&
+        prev.width === next.width &&
+        prev.placement === next.placement
+          ? prev
+          : next,
       );
     };
 
     updatePosition();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(updatePosition);
+      if (cardRef.current) ro.observe(cardRef.current);
+      if (rootRef.current) ro.observe(rootRef.current);
+    }
     window.addEventListener("scroll", updatePosition, true);
     window.addEventListener("resize", updatePosition);
     return () => {
+      ro?.disconnect();
       window.removeEventListener("scroll", updatePosition, true);
       window.removeEventListener("resize", updatePosition);
     };
-  }, [hovered?.id, hovered?.details?.length, width]);
+  }, [
+    hovered?.id,
+    hovered?.details?.length,
+    hoveredIndex,
+    leftTop,
+    height,
+    apps.length,
+    Boolean(overflowLabel),
+    width,
+  ]);
 
   const appLaneLive = (app: LaneApp) =>
     live && !app.idle && !(coreUnavailable && app.target === "proxy");
