@@ -1005,7 +1005,6 @@ export function DashboardPage({
       let target: LaneKind;
       let killSwitch: boolean;
       let name: string;
-      let path: string | null;
       let icon: ReactNode;
       let proxyTargetLabel: string | null;
 
@@ -1013,7 +1012,6 @@ export function DashboardPage({
         target = resolveRuleTarget(matchedRule, lane);
         killSwitch = matchedRule.kill_switch || lane.kill_switch;
         name = matchedRule.name;
-        path = matchedRule.pattern;
         proxyTargetLabel = proxyTargetOfRule(matchedRule);
         icon = (
           <RuleAppIcon
@@ -1035,7 +1033,6 @@ export function DashboardPage({
                   : "proxy";
         killSwitch = false;
         name = t("dash.wslRowLabel");
-        path = null;
         proxyTargetLabel = t("rules.wslFollowRules");
         icon = (
           <span className="lane-node-glyph">
@@ -1060,7 +1057,6 @@ export function DashboardPage({
           lane.rule_key === TRAFFIC_SYSTEM_UPDATER_KEY
             ? t("dash.laneRuleSystemUpdater")
             : lane.app_name || specialLabel || lane.rule_name;
-        path = lane.exe_path || null;
         proxyTargetLabel = lane.mihomo_target?.trim() || null;
         icon = lane.exe_path ? (
           <RuleAppIcon
@@ -1142,7 +1138,6 @@ export function DashboardPage({
         sub,
         target,
         killSwitch,
-        path,
         details,
         icon,
         idle: !active,
@@ -1168,7 +1163,6 @@ export function DashboardPage({
             sub: t("dash.hubLocked"),
             target: "block",
             killSwitch: true,
-            path: rule.pattern,
             details: [
               {
                 label: t("rules.colAction"),

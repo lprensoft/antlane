@@ -2,7 +2,11 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { AlertIcon, RefreshIcon, ShieldIcon } from "./components/Icons";
-import { Sidebar, type NavPage } from "./components/Sidebar";
+import {
+  resolveSidebarAutomationState,
+  Sidebar,
+  type NavPage,
+} from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
 import { Badge, Banner, Button, GlobalTooltip } from "./components/ui";
 import { UpdateModal } from "./components/UpdateModal";
@@ -2679,6 +2683,11 @@ export default function App() {
           page={page}
           onSelectPage={setPage}
           protectState={protectState}
+          automationState={resolveSidebarAutomationState(
+            status?.automation,
+            automationSnapshot,
+            serviceOffline,
+          )}
           isElevated={isElevated}
           proxiesCount={proxies.length}
         rulesCount={status?.rules_count ?? rules.length}

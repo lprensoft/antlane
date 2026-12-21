@@ -547,6 +547,21 @@ textarea,
   box-shadow: 0 0 0 2px var(--nav-active-bg);
 }
 
+.nav-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.nav-status-dot.is-active {
+  background: var(--accent);
+}
+
+.nav-status-dot.is-warn {
+  background: var(--warn);
+}
+
 .sidebar-footer {
   margin-top: 8px;
   padding-top: 8px;
@@ -7269,8 +7284,8 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 /* Lane hover card: rule details for the hovered app, anchored beside its node. */
 .lane-card {
   --lane-c: var(--lane-proxy);
-  position: absolute;
-  z-index: 5;
+  position: fixed;
+  z-index: 800;
   padding: 11px 13px 10px;
   border: 1px solid var(--border-strong);
   border-radius: 10px;
@@ -7323,14 +7338,6 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.lane-card-path {
-  margin-top: 4px;
-  font-size: 11.5px;
-  line-height: 1.4;
-  color: var(--muted);
-  word-break: break-all;
 }
 
 .lane-card-rows {
