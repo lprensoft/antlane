@@ -365,9 +365,15 @@ pub(crate) fn unify_higher_wildcard_with_lower(
     }
 }
 
+/// Safety bound for the fixed-point intersection-pinning worklist loop.
+const MAX_INTERSECTION_PIN_PASSES: usize = 16;
+
 /// Pins only those wildcard intersections where `combined_trie` would diverge from
 /// `higher_trie`'s actual winner, using `higher_trie`'s winner as the pinned value.
 /// Paired `ExactLike(labels)` + `Suffix(labels)` pins with equal values collapse to `+.apex`.
+/// Newly emitted pins are fed back into a fixed-point worklist so a pinned suffix rule
+/// (e.g. `+.api.dev.corp.org`) cannot shadow another higher-tier finite-depth wildcard
+/// (e.g. `*.*.dev.corp.org`).
 pub(crate) fn pin_higher_wildcard_intersections(
     lower_emitted_lower: &str,
     higher_trie: &MihomoDomainTrie<Value>,
@@ -379,108 +385,133 @@ pub(crate) fn pin_higher_wildcard_intersections(
     if higher_wildcards.is_empty() {
         return;
     }
-    // Probe deeper than any non-`+` wildcard chain in either trie so single-level
-    // or finite multi-level wildcards (e.g. `*.api.dev.corp.org`) never mask an
-    // underlying suffix precedence conflict at deeper subdomain depths.
-    let suffix_probe_depth = higher_trie.max_depth().max(combined_trie.max_depth()) + 1;
-    let mut seen_candidates: HashSet<AtomicDomainMatcher> = HashSet::new();
-    let mut pins: Vec<(AtomicDomainMatcher, Value)> = Vec::new();
-    for l_atomic in parse_atomic_domain_matchers(lower_emitted_lower) {
-        for h_matcher in higher_wildcards {
-            let Some(cand) = unify_higher_wildcard_with_lower(h_matcher, &l_atomic) else {
+    let mut worklist: Vec<String> = vec![lower_emitted_lower.to_string()];
+    let mut processed: HashSet<String> = HashSet::new();
+
+    for _ in 0..MAX_INTERSECTION_PIN_PASSES {
+        let triggers: Vec<String> = std::mem::take(&mut worklist)
+            .into_iter()
+            .filter(|t| processed.insert(t.clone()))
+            .collect();
+        if triggers.is_empty() {
+            break;
+        }
+        // Probe deeper than any non-`+` wildcard chain in either trie so single-level
+        // or finite multi-level wildcards (e.g. `*.api.dev.corp.org`) never mask an
+        // underlying suffix precedence conflict at deeper subdomain depths.
+        let suffix_probe_depth = higher_trie.max_depth().max(combined_trie.max_depth()) + 1;
+        let mut seen_candidates: HashSet<AtomicDomainMatcher> = HashSet::new();
+        let mut pins: Vec<(AtomicDomainMatcher, Value)> = Vec::new();
+        for trigger in &triggers {
+            for l_atomic in parse_atomic_domain_matchers(trigger) {
+                for h_matcher in higher_wildcards {
+                    let Some(cand) = unify_higher_wildcard_with_lower(h_matcher, &l_atomic) else {
+                        continue;
+                    };
+                    if !seen_candidates.insert(cand.clone()) {
+                        continue;
+                    }
+                    let key = cand.to_policy_token();
+                    if covered_trie_keys.contains(&key) {
+                        continue;
+                    }
+                    let Some(expected) = higher_trie
+                        .search_atomic_probe_with_suffix_depth(&cand, suffix_probe_depth)
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    if combined_trie
+                        .search_atomic_probe_with_suffix_depth(&cand, suffix_probe_depth)
+                        == Some(&expected)
+                    {
+                        continue;
+                    }
+                    pins.push((cand, expected));
+                }
+            }
+        }
+        if pins.is_empty() {
+            break;
+        }
+
+        // Track which indices have been collapsed into a `+.apex` entry.
+        let mut exact_index: HashMap<Vec<String>, usize> = HashMap::new();
+        let mut suffix_index: HashMap<Vec<String>, usize> = HashMap::new();
+        for (idx, (cand, _)) in pins.iter().enumerate() {
+            match cand {
+                AtomicDomainMatcher::ExactLike(labels) => {
+                    exact_index.entry(labels.clone()).or_insert(idx);
+                }
+                AtomicDomainMatcher::Suffix(labels) => {
+                    suffix_index.entry(labels.clone()).or_insert(idx);
+                }
+            }
+        }
+        let mut skip = vec![false; pins.len()];
+        let mut emitted_any = false;
+        for (idx, (cand, val)) in pins.iter().enumerate() {
+            if skip[idx] {
                 continue;
-            };
-            if !seen_candidates.insert(cand.clone()) {
-                continue;
+            }
+            match cand {
+                AtomicDomainMatcher::ExactLike(labels) => {
+                    if let Some(&s_idx) = suffix_index.get(labels) {
+                        if !skip[s_idx] && pins[s_idx].1 == *val {
+                            let apex = labels.join(".");
+                            let dot_sub = format!(".{apex}");
+                            if !covered_trie_keys.contains(&apex)
+                                && !covered_trie_keys.contains(&dot_sub)
+                            {
+                                let plus_key = format!("+.{apex}");
+                                policy_map.insert(Value::String(plus_key.clone()), val.clone());
+                                covered_trie_keys.insert(plus_key.clone());
+                                covered_trie_keys.insert(apex);
+                                covered_trie_keys.insert(dot_sub);
+                                combined_trie.insert_token(&plus_key, val.clone());
+                                worklist.push(plus_key);
+                                skip[idx] = true;
+                                skip[s_idx] = true;
+                                emitted_any = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                AtomicDomainMatcher::Suffix(labels) => {
+                    if let Some(&e_idx) = exact_index.get(labels) {
+                        if !skip[e_idx] && pins[e_idx].1 == *val {
+                            let apex = labels.join(".");
+                            let dot_sub = format!(".{apex}");
+                            if !covered_trie_keys.contains(&apex)
+                                && !covered_trie_keys.contains(&dot_sub)
+                            {
+                                let plus_key = format!("+.{apex}");
+                                policy_map.insert(Value::String(plus_key.clone()), val.clone());
+                                covered_trie_keys.insert(plus_key.clone());
+                                covered_trie_keys.insert(apex);
+                                covered_trie_keys.insert(dot_sub);
+                                combined_trie.insert_token(&plus_key, val.clone());
+                                worklist.push(plus_key);
+                                skip[idx] = true;
+                                skip[e_idx] = true;
+                                emitted_any = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
             let key = cand.to_policy_token();
-            if covered_trie_keys.contains(&key) {
-                continue;
-            }
-            let Some(expected) = higher_trie
-                .search_atomic_probe_with_suffix_depth(&cand, suffix_probe_depth)
-                .cloned()
-            else {
-                continue;
-            };
-            if combined_trie.search_atomic_probe_with_suffix_depth(&cand, suffix_probe_depth)
-                == Some(&expected)
-            {
-                continue;
-            }
-            pins.push((cand, expected));
-        }
-    }
-    if pins.is_empty() {
-        return;
-    }
-
-    // Track which indices have been collapsed into a `+.apex` entry.
-    let mut exact_index: HashMap<Vec<String>, usize> = HashMap::new();
-    let mut suffix_index: HashMap<Vec<String>, usize> = HashMap::new();
-    for (idx, (cand, _)) in pins.iter().enumerate() {
-        match cand {
-            AtomicDomainMatcher::ExactLike(labels) => {
-                exact_index.entry(labels.clone()).or_insert(idx);
-            }
-            AtomicDomainMatcher::Suffix(labels) => {
-                suffix_index.entry(labels.clone()).or_insert(idx);
+            if covered_trie_keys.insert(key.clone()) {
+                policy_map.insert(Value::String(key.clone()), val.clone());
+                combined_trie.insert_token(&key, val.clone());
+                worklist.push(key);
+                emitted_any = true;
             }
         }
-    }
-    let mut skip = vec![false; pins.len()];
-    for (idx, (cand, val)) in pins.iter().enumerate() {
-        if skip[idx] {
-            continue;
-        }
-        match cand {
-            AtomicDomainMatcher::ExactLike(labels) => {
-                if let Some(&s_idx) = suffix_index.get(labels) {
-                    if !skip[s_idx] && pins[s_idx].1 == *val {
-                        let apex = labels.join(".");
-                        let dot_sub = format!(".{apex}");
-                        if !covered_trie_keys.contains(&apex)
-                            && !covered_trie_keys.contains(&dot_sub)
-                        {
-                            let plus_key = format!("+.{apex}");
-                            policy_map.insert(Value::String(plus_key.clone()), val.clone());
-                            covered_trie_keys.insert(plus_key.clone());
-                            covered_trie_keys.insert(apex);
-                            covered_trie_keys.insert(dot_sub);
-                            combined_trie.insert_token(&plus_key, val.clone());
-                            skip[idx] = true;
-                            skip[s_idx] = true;
-                            continue;
-                        }
-                    }
-                }
-            }
-            AtomicDomainMatcher::Suffix(labels) => {
-                if let Some(&e_idx) = exact_index.get(labels) {
-                    if !skip[e_idx] && pins[e_idx].1 == *val {
-                        let apex = labels.join(".");
-                        let dot_sub = format!(".{apex}");
-                        if !covered_trie_keys.contains(&apex)
-                            && !covered_trie_keys.contains(&dot_sub)
-                        {
-                            let plus_key = format!("+.{apex}");
-                            policy_map.insert(Value::String(plus_key.clone()), val.clone());
-                            covered_trie_keys.insert(plus_key.clone());
-                            covered_trie_keys.insert(apex);
-                            covered_trie_keys.insert(dot_sub);
-                            combined_trie.insert_token(&plus_key, val.clone());
-                            skip[idx] = true;
-                            skip[e_idx] = true;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        let key = cand.to_policy_token();
-        if covered_trie_keys.insert(key.clone()) {
-            policy_map.insert(Value::String(key.clone()), val.clone());
-            combined_trie.insert_token(&key, val.clone());
+        if !emitted_any {
+            break;
         }
     }
 }
@@ -1003,6 +1034,302 @@ mod tests {
             combined_b.search_parts(&["other", "home", "arpa"]),
             Some(&dom)
         );
+    }
+
+    #[test]
+    fn suffix_pin_rechecks_and_pins_shadowed_double_wildcard() {
+        let v1 = Value::String("10.0.0.1".into());
+        let v2 = Value::String("10.0.0.2".into());
+        let v3 = Value::String("10.0.0.3".into());
+        let nrpt = Value::String("10.0.0.5".into());
+        let dom = Value::String("domestic".into());
+
+        // Case A: NRPT (`+.api.*.corp.org` + `*.*.dev.corp.org` vs NRPT `+.dev.corp.org`)
+        let mut higher = MihomoDomainTrie::new();
+        higher.insert_token("+.api.*.corp.org", v1.clone());
+        higher.insert_token("*.*.dev.corp.org", v2.clone());
+        let mut combined = higher.clone();
+        combined.insert_token("+.dev.corp.org", nrpt.clone());
+        let mut wildcards = parse_atomic_domain_matchers("+.api.*.corp.org");
+        wildcards.extend(parse_atomic_domain_matchers("*.*.dev.corp.org"));
+        let mut policy_map = Mapping::new();
+        let mut covered = HashSet::new();
+        pin_higher_wildcard_intersections(
+            "+.dev.corp.org",
+            &higher,
+            &wildcards,
+            &mut combined,
+            &mut policy_map,
+            &mut covered,
+        );
+        assert_eq!(
+            policy_map.get(Value::String("+.api.dev.corp.org".into())),
+            Some(&v1)
+        );
+        assert_eq!(
+            policy_map.get(Value::String("*.api.dev.corp.org".into())),
+            Some(&v2)
+        );
+        assert_eq!(
+            combined.search_parts(&["api", "dev", "corp", "org"]),
+            Some(&v1)
+        );
+        assert_eq!(
+            combined.search_parts(&["one", "api", "dev", "corp", "org"]),
+            Some(&v2)
+        );
+        assert_eq!(
+            combined.search_parts(&["two", "one", "api", "dev", "corp", "org"]),
+            Some(&v1)
+        );
+        assert_eq!(
+            combined.search_parts(&["three", "two", "one", "api", "dev", "corp", "org"]),
+            Some(&v1)
+        );
+        assert_eq!(
+            combined.search_parts(&["node", "dev", "corp", "org"]),
+            Some(&nrpt)
+        );
+
+        // Case B: Built-in (`+.api.*.arpa` + `*.*.home.arpa` vs `+.home.arpa`, NRPT OFF)
+        let mut higher_b = MihomoDomainTrie::new();
+        higher_b.insert_token("+.api.*.arpa", v1.clone());
+        higher_b.insert_token("*.*.home.arpa", v2.clone());
+        let mut combined_b = higher_b.clone();
+        combined_b.insert_token("+.home.arpa", dom.clone());
+        let mut wildcards_b = parse_atomic_domain_matchers("+.api.*.arpa");
+        wildcards_b.extend(parse_atomic_domain_matchers("*.*.home.arpa"));
+        let mut policy_map_b = Mapping::new();
+        let mut covered_b = HashSet::new();
+        pin_higher_wildcard_intersections(
+            "+.home.arpa",
+            &higher_b,
+            &wildcards_b,
+            &mut combined_b,
+            &mut policy_map_b,
+            &mut covered_b,
+        );
+        assert_eq!(
+            policy_map_b.get(Value::String("+.api.home.arpa".into())),
+            Some(&v1)
+        );
+        assert_eq!(
+            policy_map_b.get(Value::String("*.api.home.arpa".into())),
+            Some(&v2)
+        );
+        assert_eq!(
+            combined_b.search_parts(&["api", "home", "arpa"]),
+            Some(&v1)
+        );
+        assert_eq!(
+            combined_b.search_parts(&["one", "api", "home", "arpa"]),
+            Some(&v2)
+        );
+        assert_eq!(
+            combined_b.search_parts(&["two", "one", "api", "home", "arpa"]),
+            Some(&v1)
+        );
+        assert_eq!(
+            combined_b.search_parts(&["other", "home", "arpa"]),
+            Some(&dom)
+        );
+
+        // Case C: Multi-step chain (`+.api.*.corp.org` + `foo.*.dev.corp.org` + `+.sub.*.dev.corp.org`)
+        let mut higher_c = MihomoDomainTrie::new();
+        higher_c.insert_token("+.api.*.corp.org", v1.clone());
+        higher_c.insert_token("foo.*.dev.corp.org", v2.clone());
+        higher_c.insert_token("+.sub.*.dev.corp.org", v3.clone());
+        let mut combined_c = higher_c.clone();
+        combined_c.insert_token("+.dev.corp.org", nrpt.clone());
+        let mut wildcards_c = parse_atomic_domain_matchers("+.api.*.corp.org");
+        wildcards_c.extend(parse_atomic_domain_matchers("foo.*.dev.corp.org"));
+        wildcards_c.extend(parse_atomic_domain_matchers("+.sub.*.dev.corp.org"));
+        let mut policy_map_c = Mapping::new();
+        let mut covered_c = HashSet::new();
+        pin_higher_wildcard_intersections(
+            "+.dev.corp.org",
+            &higher_c,
+            &wildcards_c,
+            &mut combined_c,
+            &mut policy_map_c,
+            &mut covered_c,
+        );
+        assert_eq!(
+            combined_c.search_parts(&["api", "dev", "corp", "org"]),
+            Some(&v1)
+        );
+        assert_eq!(
+            combined_c.search_parts(&["foo", "api", "dev", "corp", "org"]),
+            Some(&v2)
+        );
+        assert_eq!(
+            combined_c.search_parts(&["sub", "api", "dev", "corp", "org"]),
+            Some(&v3)
+        );
+        assert_eq!(
+            combined_c.search_parts(&["deep", "sub", "api", "dev", "corp", "org"]),
+            Some(&v3)
+        );
+        assert_eq!(
+            combined_c.search_parts(&["deep", "bar", "api", "dev", "corp", "org"]),
+            Some(&v1)
+        );
+        assert_eq!(
+            combined_c.search_parts(&["node", "dev", "corp", "org"]),
+            Some(&nrpt)
+        );
+    }
+
+    #[test]
+    fn combinatorial_wildcard_differential_equivalence() {
+        let u1 = Value::String("u1".into());
+        let u2 = Value::String("u2".into());
+        let u3 = Value::String("u3".into());
+        let lower_val = Value::String("lower".into());
+
+        // Dense grid of domain probes across depths 0..=4 covering every label used below.
+        let base_domains: &[&str] = &["dev.corp.org", "prod.corp.org", "home.arpa", "other.arpa"];
+        let l1: &[&str] = &["api", "svc", "node", "web", "foo", "sub"];
+        let l2: &[&str] = &["one", "foo", "sub", "bar"];
+        let l3: &[&str] = &["two", "deep"];
+        let l4: &[&str] = &["three"];
+        let mut probe_domains: Vec<Vec<&str>> = Vec::new();
+        for base in base_domains {
+            let b: Vec<&str> = base.split('.').collect();
+            probe_domains.push(b.clone());
+            for a in l1 {
+                let mut d1 = vec![*a];
+                d1.extend_from_slice(&b);
+                probe_domains.push(d1);
+                for x in l2 {
+                    let mut d2 = vec![*x, *a];
+                    d2.extend_from_slice(&b);
+                    probe_domains.push(d2);
+                }
+            }
+            for a in ["api", "svc", "node"] {
+                for x in ["one", "foo", "sub"] {
+                    for y in l3 {
+                        let mut d3 = vec![y, x, a];
+                        d3.extend_from_slice(&b);
+                        probe_domains.push(d3.clone());
+                        for z in l4 {
+                            let mut d4 = vec![z, y, x, a];
+                            d4.extend_from_slice(&b);
+                            probe_domains.push(d4);
+                        }
+                    }
+                }
+            }
+        }
+
+        let cases: Vec<(Vec<(&str, &Value)>, &str)> = vec![
+            (vec![("+.api.*.corp.org", &u1), ("*.*.dev.corp.org", &u2)], "+.dev.corp.org"),
+            (vec![("+.api.*.corp.org", &u1), ("*.api.dev.corp.org", &u2)], "+.dev.corp.org"),
+            (vec![("+.api.*.corp.org", &u1), ("*.api.dev.corp.org", &u2), ("*.*.dev.corp.org", &u3)], "+.dev.corp.org"),
+            (vec![("+.api.*.corp.org", &u1), ("foo.*.dev.corp.org", &u2)], "+.dev.corp.org"),
+            (vec![("+.api.*.corp.org", &u1), ("+.sub.*.dev.corp.org", &u2)], "+.dev.corp.org"),
+            (vec![("+.api.*.corp.org", &u1), ("foo.*.dev.corp.org", &u2), ("+.sub.*.dev.corp.org", &u3)], "+.dev.corp.org"),
+            (vec![("+.api.*.corp.org", &u1), ("*.*.corp.org", &u2)], "+.dev.corp.org"),
+            (vec![("+.api.*.corp.org", &u1), ("*.dev.corp.org", &u2)], "+.dev.corp.org"),
+            (vec![("+.api.*.corp.org", &u1), ("api.*.corp.org", &u2)], "+.dev.corp.org"),
+            (vec![("*.api.*.corp.org", &u1), ("*.*.dev.corp.org", &u2)], "+.dev.corp.org"),
+            (vec![("+.api.*.corp.org", &u1), ("*.*.dev.corp.org", &u2), ("api.dev.corp.org", &u3)], "+.dev.corp.org"),
+            (vec![("+.api.*.corp.org", &u1), ("+.svc.*.corp.org", &u2), ("*.*.dev.corp.org", &u3)], "+.dev.corp.org"),
+            (vec![("+.api.*.corp.org", &u1), ("*.*.dev.corp.org", &u2), ("*.api.dev.corp.org", &u3)], "+.dev.corp.org"),
+            (vec![("+.api.*.corp.org", &u1), ("*.*.dev.corp.org", &u2)], "*.dev.corp.org"),
+            (vec![("+.api.*.corp.org", &u1), ("*.*.dev.corp.org", &u2)], "api.dev.corp.org"),
+            (vec![("+.api.*.corp.org", &u1), ("foo.*.dev.corp.org", &u2), ("*.api.dev.corp.org", &u3)], "+.dev.corp.org"),
+            (vec![("api.*.corp.org", &u1), ("*.*.corp.org", &u2), ("+.sub.*.dev.corp.org", &u3)], "+.dev.corp.org"),
+            (vec![("+.api.*.arpa", &u1), ("*.*.home.arpa", &u2)], "+.home.arpa"),
+            (vec![("+.api.*.arpa", &u1), ("*.api.home.arpa", &u2), ("*.*.home.arpa", &u3)], "+.home.arpa"),
+            (vec![("api.*.arpa", &u1), ("*.home.arpa", &u2)], "+.home.arpa"),
+            (vec![("+.api.*.arpa", &u1), ("foo.*.home.arpa", &u2), ("+.sub.*.home.arpa", &u3)], "+.home.arpa"),
+            (vec![("+.api.*.arpa", &u1), ("*.*.arpa", &u2), ("*.api.home.arpa", &u3)], "+.home.arpa"),
+        ];
+
+        for (case_idx, (user_rules, lower_rule)) in cases.into_iter().enumerate() {
+            let mut higher_trie = MihomoDomainTrie::new();
+            let mut user_matchers: Vec<AtomicDomainMatcher> = Vec::new();
+            let mut user_wildcards: Vec<AtomicDomainMatcher> = Vec::new();
+            let mut covered: HashSet<String> = HashSet::new();
+            let mut policy_map = Mapping::new();
+            for (pat, val) in &user_rules {
+                higher_trie.insert_token(pat, (*val).clone());
+                policy_map.insert(Value::String((*pat).to_string()), (*val).clone());
+                covered.insert((*pat).to_string());
+                if let Some(apex) = pat.strip_prefix("+.") {
+                    covered.insert(apex.to_string());
+                    covered.insert(format!(".{apex}"));
+                }
+                for atomic in parse_atomic_domain_matchers(pat) {
+                    if atomic.has_wildcard() {
+                        user_wildcards.push(atomic.clone());
+                    }
+                    user_matchers.push(atomic);
+                }
+            }
+
+            let mut combined_trie = higher_trie.clone();
+            let emitted_opt = if let Some(apex) = lower_rule.strip_prefix("+.") {
+                let dot_sub = format!(".{apex}");
+                let apex_cov =
+                    is_exact_covered_by_matchers(apex, &user_matchers) || covered.contains(apex);
+                let sub_cov = is_subdomains_covered_by_matchers(apex, &user_matchers)
+                    || covered.contains(&dot_sub);
+                match (apex_cov, sub_cov) {
+                    (false, false) => Some(format!("+.{apex}")),
+                    (true, true) => None,
+                    (true, false) => Some(dot_sub),
+                    (false, true) => Some(apex.to_string()),
+                }
+            } else if !is_token_covered_by_matchers(lower_rule, &user_matchers)
+                && !covered.contains(lower_rule)
+            {
+                Some(lower_rule.to_string())
+            } else {
+                None
+            };
+            if let Some(emitted) = emitted_opt {
+                policy_map.insert(Value::String(emitted.clone()), lower_val.clone());
+                covered.insert(emitted.clone());
+                if let Some(apex) = emitted.strip_prefix("+.") {
+                    covered.insert(apex.to_string());
+                    covered.insert(format!(".{apex}"));
+                }
+                combined_trie.insert_token(&emitted, lower_val.clone());
+                pin_higher_wildcard_intersections(
+                    &emitted,
+                    &higher_trie,
+                    &user_wildcards,
+                    &mut combined_trie,
+                    &mut policy_map,
+                    &mut covered,
+                );
+            }
+
+            let mut lower_only_trie = MihomoDomainTrie::new();
+            lower_only_trie.insert_token(lower_rule, lower_val.clone());
+            for domain in &probe_domains {
+                let expected_user = higher_trie.search_parts(domain);
+                let actual = combined_trie.search_parts(domain);
+                if let Some(exp) = expected_user {
+                    assert_eq!(
+                        actual,
+                        Some(exp),
+                        "case {case_idx} user={user_rules:?} lower={lower_rule} domain={}",
+                        domain.join(".")
+                    );
+                } else {
+                    assert_eq!(
+                        actual,
+                        lower_only_trie.search_parts(domain),
+                        "case {case_idx} lower fallback user={user_rules:?} lower={lower_rule} domain={}",
+                        domain.join(".")
+                    );
+                }
+            }
+        }
     }
 
     #[test]

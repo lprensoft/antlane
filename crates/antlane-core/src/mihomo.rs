@@ -35877,6 +35877,22 @@ rules:
                 pattern: "*.deep.home.arpa".into(),
                 servers: vec![format!("127.0.0.1:{user2_port}")],
             },
+            DnsNameserverPolicyEntry {
+                pattern: "+.svc.*.corp.org".into(),
+                servers: vec![format!("127.0.0.1:{user1_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "*.*.dev.corp.org".into(),
+                servers: vec![format!("127.0.0.1:{user2_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "+.svc.*.com".into(),
+                servers: vec![format!("127.0.0.1:{user1_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "*.*.msftncsi.com".into(),
+                servers: vec![format!("127.0.0.1:{user2_port}")],
+            },
         ];
 
         if let Err(err) = mgr.save_config(cfg, true, true).await {
@@ -35992,6 +36008,78 @@ rules:
                     .await,
                     user1_ans,
                     "Level-3 three.two.one.deep.home.arpa must keep +.deep.*.arpa (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(&udp, dns_port, base + 18, "svc.dev.corp.org").await,
+                    user1_ans,
+                    "Root svc.dev.corp.org must keep +.svc.*.corp.org (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(&udp, dns_port, base + 19, "one.svc.dev.corp.org")
+                        .await,
+                    user2_ans,
+                    "Level-1 one.svc.dev.corp.org must keep *.*.dev.corp.org (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(
+                        &udp,
+                        dns_port,
+                        base + 20,
+                        "two.one.svc.dev.corp.org"
+                    )
+                    .await,
+                    user1_ans,
+                    "Level-2 two.one.svc.dev.corp.org must keep +.svc.*.corp.org (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(
+                        &udp,
+                        dns_port,
+                        base + 21,
+                        "three.two.one.svc.dev.corp.org"
+                    )
+                    .await,
+                    user1_ans,
+                    "Level-3 three.two.one.svc.dev.corp.org must keep +.svc.*.corp.org (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(&udp, dns_port, base + 22, "one.node.dev.corp.org")
+                        .await,
+                    user2_ans,
+                    "Level-1 one.node.dev.corp.org must keep *.*.dev.corp.org (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(&udp, dns_port, base + 23, "svc.msftncsi.com").await,
+                    user1_ans,
+                    "Root svc.msftncsi.com must keep +.svc.*.com (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(&udp, dns_port, base + 24, "one.svc.msftncsi.com")
+                        .await,
+                    user2_ans,
+                    "Level-1 one.svc.msftncsi.com must keep *.*.msftncsi.com (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(
+                        &udp,
+                        dns_port,
+                        base + 25,
+                        "two.one.svc.msftncsi.com"
+                    )
+                    .await,
+                    user1_ans,
+                    "Level-2 two.one.svc.msftncsi.com must keep +.svc.*.com (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(
+                        &udp,
+                        dns_port,
+                        base + 26,
+                        "three.two.one.svc.msftncsi.com"
+                    )
+                    .await,
+                    user1_ans,
+                    "Level-3 three.two.one.svc.msftncsi.com must keep +.svc.*.com (nrpt={nrpt_on}, mode={mode:?})"
                 );
                 // When NRPT is OFF in Fake-IP mode, non-User domains (e.g. `microsoft.com`) are
                 // not in `fake-ip-filter`, so Mihomo returns a synthetic 198.18.0.0/16 address.
