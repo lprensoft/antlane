@@ -204,6 +204,11 @@ export interface MihomoDelayResult {
 export type DnsProxyScope = "off" | "controlled_apps" | "system_transparent";
 export type DnsEnhancedMode = "redir_host" | "fake_ip";
 
+export interface DnsNameserverPolicyEntry {
+  pattern: string;
+  servers: string[];
+}
+
 export interface MihomoDnsConfig {
   scope: DnsProxyScope;
   enhanced_mode: DnsEnhancedMode;
@@ -213,6 +218,7 @@ export interface MihomoDnsConfig {
   nameservers: string[];
   fallback: string[];
   fake_ip_filter: string[];
+  nameserver_policy?: DnsNameserverPolicyEntry[];
 }
 
 export interface MihomoConfig {

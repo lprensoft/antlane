@@ -1509,6 +1509,16 @@ textarea,
   gap: 4px;
 }
 
+.dns-advanced-field-wide {
+  grid-column: 1 / -1;
+}
+
+.dns-advanced-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
 .dns-advanced-label {
   font-size: 11.5px;
   font-weight: 600;

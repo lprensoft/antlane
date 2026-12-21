@@ -15877,6 +15877,10 @@ mod tests {
         mihomo_cfg.dns.scope = DnsProxyScope::SystemTransparent;
         mihomo_cfg.dns.default_nameservers = vec!["192.0.2.53".into()];
         mihomo_cfg.dns.fake_ip_filter = vec!["internal.corp.secret".into()];
+        mihomo_cfg.dns.nameserver_policy = vec![antlane_common::DnsNameserverPolicyEntry {
+            pattern: "+.corp-secret.internal".into(),
+            servers: vec!["10.99.0.53".into()],
+        }];
         crate::mihomo::save_mihomo_config_file(&crate::mihomo::mihomo_config_path(&cfg_path), &mihomo_cfg)
             .unwrap();
         let mihomo = MihomoManager::new(&cfg_path, Arc::clone(&mihomo_pid));
@@ -15985,6 +15989,8 @@ mod tests {
             "custom-secret-core.exe",
             "192.0.2.53",
             "internal.corp.secret",
+            "corp-secret.internal",
+            "10.99.0.53",
             "relay_port",
             "nat_entries",
             "udp_flows",

@@ -1080,6 +1080,7 @@ impl EngineStatus {
                         nameservers: Vec::new(),
                         fallback: Vec::new(),
                         fake_ip_filter: Vec::new(),
+                        nameserver_policy: Vec::new(),
                     },
                     custom_rules: mihomo.custom_rules,
                 },

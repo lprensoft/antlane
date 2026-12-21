@@ -1143,9 +1143,20 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                     "nameservers",
                     "fallback",
                     "fake_ip_filter",
+                    "nameserver_policy",
                 ],
                 &mut out,
             );
+            if let Some(policies) = dns.get("nameserver_policy").and_then(Value::as_array) {
+                for (idx, item) in policies.iter().enumerate() {
+                    collect_unknown_object_keys(
+                        item,
+                        &format!("mihomo_config.dns.nameserver_policy[{idx}]"),
+                        &["pattern", "servers"],
+                        &mut out,
+                    );
+                }
+            }
         }
     }
 
@@ -3595,6 +3606,90 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == "enum_fallback"));
+    }
+
+    #[test]
+    fn backup_imports_and_validates_dns_nameserver_policy() {
+        let valid_json = serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "1.2.0",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": {
+                    "engine_enabled": true,
+                    "proxies": [],
+                    "rules": []
+                },
+                "mihomo_config": {
+                    "enabled": true,
+                    "dns": {
+                        "scope": "system_transparent",
+                        "enhanced_mode": "fake_ip",
+                        "nameserver_policy": [
+                            {
+                                "pattern": "+.corp.example.com",
+                                "servers": ["10.0.0.53"]
+                            },
+                            {
+                                "pattern": "+.ts.net",
+                                "servers": ["100.100.100.100"]
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let raw = serde_json::to_string(&valid_json).unwrap();
+        let prepared = prepare_backup_import(&raw, None, 19081, &[], None).unwrap();
+        assert_eq!(prepared.mihomo_config.dns.nameserver_policy.len(), 2);
+        assert_eq!(
+            prepared.mihomo_config.dns.nameserver_policy[0].pattern,
+            "+.corp.example.com"
+        );
+        assert!(
+            !prepared
+                .preview
+                .warnings
+                .iter()
+                .any(|w| w.code == "unknown_fields"),
+            "unexpected unknown_fields warning: {:?}",
+            prepared.preview.warnings
+        );
+
+        let invalid_json = serde_json::json!({
+            "format": BACKUP_FORMAT_ID,
+            "schema_version": 1,
+            "min_reader_schema": 1,
+            "app_version": "1.2.0",
+            "exported_at_ms": 1700000000000u64,
+            "encrypted": false,
+            "includes_secrets": false,
+            "payload": {
+                "app_config": {
+                    "engine_enabled": true,
+                    "proxies": [],
+                    "rules": []
+                },
+                "mihomo_config": {
+                    "enabled": true,
+                    "dns": {
+                        "scope": "system_transparent",
+                        "nameserver_policy": [
+                            {
+                                "pattern": "+.corp.example.com",
+                                "servers": []
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let invalid_raw = serde_json::to_string(&invalid_json).unwrap();
+        assert!(prepare_backup_import(&invalid_raw, None, 19081, &[], None).is_err());
     }
 
     #[test]
