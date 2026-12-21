@@ -1,8 +1,5 @@
 use crate::ipc_client;
-use antlane_common::{
-    EngineStatus, IpcRequest, IpcResponse, ProxyProtocol, ProxyServerConfig,
-    BUILTIN_MIHOMO_PROXY_ID,
-};
+use antlane_common::{IpcRequest, IpcResponse};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,7 +20,6 @@ const GITHUB_OWNER: &str = "lprensoft";
 const GITHUB_REPO: &str = "antlane";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/lprensoft/antlane/releases?per_page=100";
-const PASSWORD_MASK: &str = "********";
 const MAX_CHECKSUMS_BYTES: usize = 1024 * 1024;
 const MAX_ZIP_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_UNCOMPRESSED_FILE_BYTES: u64 = 128 * 1024 * 1024;
@@ -294,101 +290,14 @@ pub fn validate_release_tag(
     validate_release_tag_inner(tag, current_ver, false)
 }
 
-fn should_use_github_proxy_bridge(proxy: &ProxyServerConfig) -> bool {
-    proxy.password.as_deref() == Some(PASSWORD_MASK) || proxy.tls
+#[derive(Debug, Clone)]
+struct UpdateProxySpec {
+    proxy_url: String,
+    auth: (String, String),
+    proxy_name: String,
 }
 
-fn direct_reqwest_proxy_url(proxy: &ProxyServerConfig) -> Result<String, String> {
-    let scheme = match proxy.protocol {
-        ProxyProtocol::Socks5 => {
-            if proxy.tls {
-                return Err(format!(
-                    "TLS SOCKS5 代理 {} 需要通过本地服务桥接进行更新",
-                    proxy.name
-                ));
-            }
-            "socks5h"
-        }
-        ProxyProtocol::Http => {
-            if proxy.tls {
-                let has_custom_sni = proxy
-                    .tls_server_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some();
-                if has_custom_sni {
-                    return Err(format!(
-                        "带自定义 SNI 的 TLS HTTP 代理 {} 需要通过本地服务桥接进行更新",
-                        proxy.name
-                    ));
-                }
-                "https"
-            } else {
-                "http"
-            }
-        }
-    };
-    let host = proxy.host.trim();
-    let formatted_host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    Ok(format!("{scheme}://{formatted_host}:{}", proxy.port))
-}
-
-async fn resolve_proxy_spec(
-    proxy: &ProxyServerConfig,
-) -> Result<(String, Option<(String, String)>), String> {
-    if should_use_github_proxy_bridge(proxy) {
-        let resp = tokio::time::timeout(
-            Duration::from_secs(3),
-            ipc_client::request(IpcRequest::OpenGitHubProxyBridge { proxy_id: proxy.id }),
-        )
-        .await;
-
-        match resp {
-            Ok(Ok(IpcResponse::GitHubProxyBridge { port, token })) => {
-                return Ok((
-                    format!("http://127.0.0.1:{port}"),
-                    Some(("antlane".to_string(), token)),
-                ));
-            }
-            Ok(Ok(IpcResponse::Error { message })) => {
-                if proxy.password.as_deref() == Some(PASSWORD_MASK) {
-                    return Err(message);
-                }
-            }
-            Ok(Err(e)) => {
-                if proxy.password.as_deref() == Some(PASSWORD_MASK) {
-                    return Err(format!("Failed opening proxy bridge for {}: {e}", proxy.name));
-                }
-            }
-            Err(_) => {
-                if proxy.password.as_deref() == Some(PASSWORD_MASK) {
-                    return Err(format!("Timed out opening proxy bridge for {}", proxy.name));
-                }
-            }
-            Ok(Ok(_)) => {
-                if proxy.password.as_deref() == Some(PASSWORD_MASK) {
-                    return Err("Unexpected IPC response when opening proxy bridge".to_string());
-                }
-            }
-        }
-    }
-
-    let proxy_url = direct_reqwest_proxy_url(proxy)?;
-    let auth = proxy
-        .username
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-        .map(|u| (u.to_string(), proxy.password.clone().unwrap_or_default()));
-    Ok((proxy_url, auth))
-}
-
-async fn build_http_client(proxy: Option<&ProxyServerConfig>) -> Result<reqwest::Client, String> {
+fn build_http_client(proxy: Option<&UpdateProxySpec>) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("Antlane/{}", env!("CARGO_PKG_VERSION")))
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
@@ -406,13 +315,10 @@ async fn build_http_client(proxy: Option<&ProxyServerConfig>) -> Result<reqwest:
             }
         }));
 
-    if let Some(p) = proxy {
-        let (proxy_url, auth) = resolve_proxy_spec(p).await?;
-        let mut req_proxy = reqwest::Proxy::all(&proxy_url)
-            .map_err(|e| format!("Invalid proxy configuration ({proxy_url}): {e}"))?;
-        if let Some((user, pass)) = auth {
-            req_proxy = req_proxy.basic_auth(&user, &pass);
-        }
+    if let Some(spec) = proxy {
+        let mut req_proxy = reqwest::Proxy::all(&spec.proxy_url)
+            .map_err(|e| format!("Invalid proxy configuration ({}): {e}", spec.proxy_url))?;
+        req_proxy = req_proxy.basic_auth(&spec.auth.0, &spec.auth.1);
         builder = builder.proxy(req_proxy);
     } else {
         // Explicit direct mode must never inherit stale system proxy settings or loop into Antlane listeners.
@@ -422,32 +328,6 @@ async fn build_http_client(proxy: Option<&ProxyServerConfig>) -> Result<reqwest:
     builder
         .build()
         .map_err(|e| format!("Failed building HTTP client: {e}"))
-}
-
-fn select_update_proxy_from_status(data: &EngineStatus) -> Option<ProxyServerConfig> {
-    if data.mihomo.running {
-        if let Some(socks_port) = data.mihomo.internal_socks_port {
-            return Some(ProxyServerConfig {
-                id: BUILTIN_MIHOMO_PROXY_ID,
-                name: "Built-in Core".to_string(),
-                protocol: ProxyProtocol::Socks5,
-                host: "127.0.0.1".to_string(),
-                port: socks_port,
-                username: Some("antlane".to_string()),
-                password: Some(PASSWORD_MASK.to_string()),
-                udp_enabled: true,
-                probe_target: None,
-                tls: false,
-                tls_server_name: None,
-            });
-        }
-    }
-    if let Some(default_id) = data.config.default_proxy_id {
-        if let Some(default_proxy) = data.config.proxies.iter().find(|p| p.id == default_id) {
-            return Some(default_proxy.clone());
-        }
-    }
-    data.config.proxies.first().cloned()
 }
 
 fn proxy_service_offline_error(locale: crate::tray::AppLocale) -> String {
@@ -492,10 +372,21 @@ fn no_available_proxy_error(locale: crate::tray::AppLocale) -> String {
     }
 }
 
+fn classify_update_proxy_ipc_error(raw: &str, locale: crate::tray::AppLocale) -> String {
+    if raw.contains("Service offline")
+        || raw.contains("pipe unavailable")
+        || raw.contains("timed out")
+    {
+        proxy_service_offline_error(locale)
+    } else {
+        raw.to_string()
+    }
+}
+
 async fn resolve_update_proxy(
     app: &AppHandle,
     use_proxy: bool,
-) -> Result<Option<ProxyServerConfig>, String> {
+) -> Result<Option<UpdateProxySpec>, String> {
     if !use_proxy {
         return Ok(None);
     }
@@ -503,18 +394,26 @@ async fn resolve_update_proxy(
         .try_state::<crate::tray::AppLifecycleState>()
         .map(|s| s.locale())
         .unwrap_or(crate::tray::AppLocale::En);
-    let Ok(Ok(IpcResponse::Status { data })) = tokio::time::timeout(
-        Duration::from_millis(1500),
-        ipc_client::request(IpcRequest::GetStatus),
+    match ipc_client::request_with_timeout(
+        IpcRequest::OpenUpdateGitHubProxyBridge,
+        Duration::from_secs(3),
     )
     .await
-    else {
-        return Err(proxy_service_offline_error(locale));
-    };
-
-    select_update_proxy_from_status(&data)
-        .map(Some)
-        .ok_or_else(|| no_available_proxy_error(locale))
+    {
+        Ok(IpcResponse::UpdateGitHubProxyBridge {
+            port,
+            token,
+            proxy_name,
+        }) => Ok(Some(UpdateProxySpec {
+            proxy_url: format!("http://127.0.0.1:{port}"),
+            auth: ("antlane".to_string(), token),
+            proxy_name,
+        })),
+        Ok(IpcResponse::UpdateGitHubProxyUnavailable) => Err(no_available_proxy_error(locale)),
+        Ok(IpcResponse::Error { message }) => Err(message),
+        Ok(_) => Err("Unexpected IPC response when opening update proxy bridge".to_string()),
+        Err(e) => Err(classify_update_proxy_ipc_error(&e.to_string(), locale)),
+    }
 }
 
 fn format_http_error(resp: &reqwest::Response) -> String {
@@ -534,14 +433,14 @@ fn format_http_error(resp: &reqwest::Response) -> String {
 async fn get_github(
     url: &str,
     accept: &str,
-    proxy: Option<&ProxyServerConfig>,
+    proxy: Option<&UpdateProxySpec>,
     request_timeout: Option<Duration>,
 ) -> Result<reqwest::Response, String> {
     if !is_allowed_github_url(url) {
         return Err(format!("Blocked non-GitHub URL: {url}"));
     }
 
-    let client = build_http_client(proxy).await?;
+    let client = build_http_client(proxy)?;
     let mut req = client.get(url).header("Accept", accept);
     if let Some(t) = request_timeout {
         req = req.timeout(t);
@@ -1272,13 +1171,13 @@ async fn download_zip(
     app: &AppHandle,
     url: &str,
     zip_path: &Path,
-    proxy: Option<&ProxyServerConfig>,
+    proxy: Option<&UpdateProxySpec>,
 ) -> Result<(u64, Option<u64>, String), String> {
     if !is_allowed_github_url(url) {
         return Err(format!("Blocked non-GitHub URL: {url}"));
     }
 
-    let client = build_http_client(proxy).await?;
+    let client = build_http_client(proxy)?;
     let resp = match client
         .get(url)
         .header("Accept", "application/octet-stream")
@@ -1446,7 +1345,7 @@ pub async fn check_for_updates(
         asset_name: selected.asset_name,
         asset_size: selected.asset_size,
         releases: selected.releases,
-        used_proxy_name: proxy.map(|p| p.name),
+        used_proxy_name: proxy.map(|p| p.proxy_name),
     };
 
     if let Ok(mut guard) = app.state::<UpdaterState>().cached_check.lock() {
@@ -2143,107 +2042,30 @@ mod tests {
     }
 
     #[test]
-    fn select_update_proxy_prefers_running_builtin_mihomo_then_default_then_first_custom() {
-        let first = ProxyServerConfig {
-            id: uuid::Uuid::new_v4(),
-            name: "First".into(),
-            protocol: ProxyProtocol::Socks5,
-            host: "10.0.0.5".into(),
-            port: 1080,
-            username: None,
-            password: None,
-            udp_enabled: true,
-            probe_target: None,
-            tls: false,
-            tls_server_name: None,
-        };
-        let second = ProxyServerConfig {
-            id: uuid::Uuid::new_v4(),
-            name: "Second".into(),
-            protocol: ProxyProtocol::Http,
-            host: "10.0.0.6".into(),
-            port: 8080,
-            username: None,
-            password: None,
-            udp_enabled: false,
-            probe_target: None,
-            tls: false,
-            tls_server_name: None,
-        };
-        let mut status = EngineStatus {
-            service_running: true,
-            engine_enabled: true,
-            windivert_loaded: true,
-            windivert_error: None,
-            config_error: None,
-            wfp_active: false,
-            persistent_kill_switch_rules: 0,
-            wfp_error: None,
-            wfp_filters: vec![],
-            upstream_health: HashMap::new(),
-            active_tracked_pids: 0,
-            active_connections: None,
-            active_apps: None,
-            live_apps: vec![],
-            rules_count: None,
-            enabled_rules_count: None,
-            kill_switch_rules_count: None,
-            builtin_proxy_kill_switch_rules_count: None,
-            total_connections: None,
-            total_proxied: None,
-            total_blocked: None,
-            privileged_proxy_ids: vec![],
-            custom_listener_auth_ids: vec![],
-            user_scoped: false,
-            detected_default_gateways: vec![],
-            config: antlane_common::AppConfig {
-                proxies: vec![],
-                default_proxy_id: None,
-                ..Default::default()
-            },
-            diagnostics: None,
-            started_at_ms: 0,
-            mihomo: Default::default(),
-            wsl_status: Default::default(),
-            active_preset_id: antlane_common::DEFAULT_PRESET_ID,
-            active_preset_name: "Default".to_string(),
-            presets_revision: 1,
-            active_default_policy: Default::default(),
-            presets_count: 1,
-            automation: Default::default(),
-        };
-
-        // 1. Stopped mihomo + no custom proxies -> None
-        assert!(select_update_proxy_from_status(&status).is_none());
-
-        // 2. Stopped mihomo + 2 custom proxies, default_proxy_id = None -> first custom proxy
-        status.config.proxies = vec![first.clone(), second.clone()];
+    fn classify_update_proxy_ipc_error_distinguishes_offline_from_permission_errors() {
+        let offline_msg = proxy_service_offline_error(crate::tray::AppLocale::ZhCn);
         assert_eq!(
-            select_update_proxy_from_status(&status).map(|p| p.id),
-            Some(first.id)
+            classify_update_proxy_ipc_error(
+                "Service offline or pipe unavailable (os error 2)",
+                crate::tray::AppLocale::ZhCn
+            ),
+            offline_msg
+        );
+        assert_eq!(
+            classify_update_proxy_ipc_error("IPC request timed out", crate::tray::AppLocale::ZhCn),
+            offline_msg
         );
 
-        // 3. Stopped mihomo + 2 custom proxies, default_proxy_id = Some(second.id) -> second custom proxy
-        status.config.default_proxy_id = Some(second.id);
+        let denied = "无权访问 Antlane 用户操作通道，请确认后台服务正常运行且当前进程未受代理规则管控";
         assert_eq!(
-            select_update_proxy_from_status(&status).map(|p| p.id),
-            Some(second.id)
+            classify_update_proxy_ipc_error(denied, crate::tray::AppLocale::ZhCn),
+            denied
         );
-
-        // 4. Running flag without internal_socks_port -> falls back to default/first custom proxy
-        status.mihomo.running = true;
-        status.mihomo.internal_socks_port = None;
+        let admin_required = "该操作需要管理员权限，请以管理员身份重启 Antlane 后重试";
         assert_eq!(
-            select_update_proxy_from_status(&status).map(|p| p.id),
-            Some(second.id)
+            classify_update_proxy_ipc_error(admin_required, crate::tray::AppLocale::ZhCn),
+            admin_required
         );
-
-        // 5. Running with port -> built-in mihomo first (masked)
-        status.mihomo.internal_socks_port = Some(19080);
-        let ready = select_update_proxy_from_status(&status).expect("builtin proxy expected");
-        assert_eq!(ready.id, BUILTIN_MIHOMO_PROXY_ID);
-        assert_eq!(ready.port, 19080);
-        assert_eq!(ready.password.as_deref(), Some(PASSWORD_MASK));
     }
 
     #[test]
@@ -2345,53 +2167,5 @@ mod tests {
             result: sample,
         });
         assert!(try_get_cached_check(&state, false, false, Duration::from_secs(60)).is_none());
-    }
-
-    #[test]
-    fn tls_proxies_route_through_github_bridge_and_direct_fallback_respects_protocol() {
-        let base = ProxyServerConfig {
-            id: uuid::Uuid::new_v4(),
-            name: "Edge".into(),
-            protocol: ProxyProtocol::Http,
-            host: "proxy.example.com".into(),
-            port: 8443,
-            username: Some("alice".into()),
-            password: Some("secret".into()),
-            udp_enabled: false,
-            probe_target: None,
-            tls: false,
-            tls_server_name: None,
-        };
-        assert!(!should_use_github_proxy_bridge(&base));
-        assert_eq!(
-            direct_reqwest_proxy_url(&base).unwrap(),
-            "http://proxy.example.com:8443"
-        );
-
-        let tls_http = ProxyServerConfig {
-            tls: true,
-            ..base.clone()
-        };
-        assert!(should_use_github_proxy_bridge(&tls_http));
-        assert_eq!(
-            direct_reqwest_proxy_url(&tls_http).unwrap(),
-            "https://proxy.example.com:8443"
-        );
-
-        let tls_http_custom_sni = ProxyServerConfig {
-            tls: true,
-            tls_server_name: Some("sni.example.com".into()),
-            ..base.clone()
-        };
-        assert!(should_use_github_proxy_bridge(&tls_http_custom_sni));
-        assert!(direct_reqwest_proxy_url(&tls_http_custom_sni).is_err());
-
-        let tls_socks = ProxyServerConfig {
-            protocol: ProxyProtocol::Socks5,
-            tls: true,
-            ..base
-        };
-        assert!(should_use_github_proxy_bridge(&tls_socks));
-        assert!(direct_reqwest_proxy_url(&tls_socks).is_err());
     }
 }

@@ -422,6 +422,13 @@ export default function App() {
   const [updateUseProxy, setUpdateUseProxy] = useState<boolean>(
     readStoredUpdateUseProxyPreference,
   );
+  const autoCheckUpdateRef = useRef(autoCheckUpdate);
+  autoCheckUpdateRef.current = autoCheckUpdate;
+  const includePrereleaseRef = useRef(includePrerelease);
+  includePrereleaseRef.current = includePrerelease;
+  const updateUseProxyRef = useRef(updateUseProxy);
+  updateUseProxyRef.current = updateUseProxy;
+  const hasStartedUpdateCheckRef = useRef(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateCheckError, setUpdateCheckError] = useState<string | null>(null);
@@ -1471,11 +1478,19 @@ export default function App() {
     };
   }, [userUnavailable, isElevated, recordingLogs, status?.started_at_ms]);
 
+  const invalidateUpdateCheckState = () => {
+    updateCheckSeqRef.current += 1;
+    setUpdateChecking(false);
+    setUpdateInfo(null);
+    setUpdateCheckError(null);
+  };
+
   const runUpdateCheck = async (
     includePre: boolean,
     silent: boolean,
     useProxyOverride?: boolean,
   ) => {
+    hasStartedUpdateCheckRef.current = true;
     if (startupUpdateTimerRef.current !== null) {
       window.clearTimeout(startupUpdateTimerRef.current);
       startupUpdateTimerRef.current = null;
@@ -1489,7 +1504,7 @@ export default function App() {
       const res = await api.checkForUpdates(
         includePre,
         silent,
-        useProxyOverride ?? updateUseProxy,
+        useProxyOverride ?? updateUseProxyRef.current,
       );
       if (seq !== updateCheckSeqRef.current) return;
       setUpdateInfo(res);
@@ -1507,11 +1522,17 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!autoCheckUpdate || !appVersion || updateCheckSeqRef.current > 0) return;
+    if (!autoCheckUpdateRef.current || !appVersion || hasStartedUpdateCheckRef.current) {
+      return;
+    }
     const timer = window.setTimeout(() => {
       startupUpdateTimerRef.current = null;
-      if (updateCheckSeqRef.current > 0) return;
-      void runUpdateCheck(includePrerelease, true, updateUseProxy);
+      if (!autoCheckUpdateRef.current || hasStartedUpdateCheckRef.current) return;
+      void runUpdateCheck(
+        includePrereleaseRef.current,
+        true,
+        updateUseProxyRef.current,
+      );
     }, 2000);
     startupUpdateTimerRef.current = timer;
     return () => {
@@ -1757,6 +1778,7 @@ export default function App() {
   };
 
   const handleToggleAutoCheckUpdate = (next: boolean) => {
+    autoCheckUpdateRef.current = next;
     setAutoCheckUpdate(next);
     try {
       localStorage.setItem(UPDATE_AUTO_CHECK_STORAGE_KEY, String(next));
@@ -1770,6 +1792,7 @@ export default function App() {
   };
 
   const handleTogglePrerelease = (next: boolean) => {
+    includePrereleaseRef.current = next;
     setIncludePrerelease(next);
     setUpdateInfo(null);
     setUpdateCheckError(null);
@@ -1782,9 +1805,9 @@ export default function App() {
   };
 
   const handleToggleUpdateUseProxy = (next: boolean) => {
+    updateUseProxyRef.current = next;
     setUpdateUseProxy(next);
-    setUpdateInfo(null);
-    setUpdateCheckError(null);
+    invalidateUpdateCheckState();
     try {
       localStorage.setItem(UPDATE_USE_PROXY_STORAGE_KEY, String(next));
     } catch {
@@ -1817,7 +1840,9 @@ export default function App() {
         handleToggleAutoCheckUpdate(prefs.auto_check_update);
       }
       if (typeof prefs.include_prerelease === "boolean") {
+        includePrereleaseRef.current = prefs.include_prerelease;
         setIncludePrerelease(prefs.include_prerelease);
+        invalidateUpdateCheckState();
         try {
           localStorage.setItem(
             UPDATE_PRERELEASE_STORAGE_KEY,
@@ -1828,15 +1853,7 @@ export default function App() {
         }
       }
       if (typeof prefs.update_use_proxy === "boolean") {
-        setUpdateUseProxy(prefs.update_use_proxy);
-        try {
-          localStorage.setItem(
-            UPDATE_USE_PROXY_STORAGE_KEY,
-            String(prefs.update_use_proxy),
-          );
-        } catch {
-          // ignore storage access issues
-        }
+        handleToggleUpdateUseProxy(prefs.update_use_proxy);
       }
       if (typeof prefs.lightweight_mode === "boolean") {
         try {
@@ -1893,7 +1910,7 @@ export default function App() {
       percent: 0,
     });
     try {
-      await api.downloadAndInstallUpdate(tag, updateUseProxy);
+      await api.downloadAndInstallUpdate(tag, updateUseProxyRef.current);
     } catch (err) {
       updateRunningRef.current = false;
       setUpdateProgress(null);

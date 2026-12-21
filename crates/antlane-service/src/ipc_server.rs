@@ -590,6 +590,21 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
+                IpcRequest::OpenUpdateGitHubProxyBridge => {
+                    match self.open_update_github_proxy_bridge().await {
+                        Ok(Some((port, token, proxy_name))) => {
+                            IpcResponse::UpdateGitHubProxyBridge {
+                                port,
+                                token,
+                                proxy_name,
+                            }
+                        }
+                        Ok(None) => IpcResponse::UpdateGitHubProxyUnavailable,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::SaveMihomoConfig {
                     config,
                     apply_bundled_binary_name,
@@ -3090,6 +3105,29 @@ rules:
             )
             .await;
         assert!(matches!(admin_mode_resp, IpcResponse::Ok));
+
+        // Least-privilege update GitHub proxy bridge is allowed for uncontrolled standard users,
+        // blocked for controlled PIDs, while arbitrary proxy_id OpenGitHubProxyBridge stays admin-only.
+        assert!(authorize_standard_user_request(
+            &IpcRequest::OpenUpdateGitHubProxyBridge,
+            pid,
+            false
+        )
+        .is_ok());
+        assert!(authorize_standard_user_request(
+            &IpcRequest::OpenUpdateGitHubProxyBridge,
+            pid,
+            true
+        )
+        .is_err());
+        assert!(authorize_standard_user_request(
+            &IpcRequest::OpenGitHubProxyBridge {
+                proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID
+            },
+            pid,
+            false
+        )
+        .is_err());
 
         // Switch system_updater to ProfileRules -> standard user blocked from modifying custom_rules
         engine
