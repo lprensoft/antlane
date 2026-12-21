@@ -154,7 +154,26 @@ impl<T: Clone> MihomoDomainTrie<T> {
         None
     }
 
-    pub(crate) fn search_atomic_probe<'a>(&'a self, atomic: &AtomicDomainMatcher) -> Option<&'a T> {
+    pub(crate) fn max_depth(&self) -> usize {
+        Self::node_max_depth(&self.root)
+    }
+
+    fn node_max_depth(node: &TrieNode<T>) -> usize {
+        let mut best = 0usize;
+        for (k, child) in &node.children {
+            if k == TRIE_DOT_WILDCARD_KEY {
+                continue;
+            }
+            best = best.max(1 + Self::node_max_depth(child));
+        }
+        best
+    }
+
+    pub(crate) fn search_atomic_probe_with_suffix_depth<'a>(
+        &'a self,
+        atomic: &AtomicDomainMatcher,
+        suffix_extra_labels: usize,
+    ) -> Option<&'a T> {
         match atomic {
             AtomicDomainMatcher::ExactLike(labels) => {
                 let parts: Vec<&str> = labels
@@ -170,8 +189,11 @@ impl<T: Clone> MihomoDomainTrie<T> {
                 self.search_parts(&parts)
             }
             AtomicDomainMatcher::Suffix(labels) => {
-                let mut parts: Vec<&str> = Vec::with_capacity(labels.len() + 1);
-                parts.push(TRIE_PROBE_WILDCARD_LABEL);
+                let extra = suffix_extra_labels.max(1);
+                let mut parts: Vec<&str> = Vec::with_capacity(labels.len() + extra);
+                for _ in 0..extra {
+                    parts.push(TRIE_PROBE_WILDCARD_LABEL);
+                }
                 for l in labels {
                     parts.push(if l == "*" {
                         TRIE_PROBE_WILDCARD_LABEL
@@ -357,6 +379,10 @@ pub(crate) fn pin_higher_wildcard_intersections(
     if higher_wildcards.is_empty() {
         return;
     }
+    // Probe deeper than any non-`+` wildcard chain in either trie so single-level
+    // or finite multi-level wildcards (e.g. `*.api.dev.corp.org`) never mask an
+    // underlying suffix precedence conflict at deeper subdomain depths.
+    let suffix_probe_depth = higher_trie.max_depth().max(combined_trie.max_depth()) + 1;
     let mut seen_candidates: HashSet<AtomicDomainMatcher> = HashSet::new();
     let mut pins: Vec<(AtomicDomainMatcher, Value)> = Vec::new();
     for l_atomic in parse_atomic_domain_matchers(lower_emitted_lower) {
@@ -371,10 +397,15 @@ pub(crate) fn pin_higher_wildcard_intersections(
             if covered_trie_keys.contains(&key) {
                 continue;
             }
-            let Some(expected) = higher_trie.search_atomic_probe(&cand).cloned() else {
+            let Some(expected) = higher_trie
+                .search_atomic_probe_with_suffix_depth(&cand, suffix_probe_depth)
+                .cloned()
+            else {
                 continue;
             };
-            if combined_trie.search_atomic_probe(&cand) == Some(&expected) {
+            if combined_trie.search_atomic_probe_with_suffix_depth(&cand, suffix_probe_depth)
+                == Some(&expected)
+            {
                 continue;
             }
             pins.push((cand, expected));
@@ -872,6 +903,105 @@ mod tests {
         assert_eq!(
             combined.search_parts(&["node", "dev", "corp", "org"]),
             Some(&nrpt_v)
+        );
+    }
+
+    #[test]
+    fn single_level_wildcard_does_not_mask_deeper_suffix_pin() {
+        // Case A: NRPT scenario (`+.api.*.corp.org` + `*.api.dev.corp.org` vs NRPT `+.dev.corp.org`)
+        let v1 = Value::String("10.0.0.1".into());
+        let v2 = Value::String("10.0.0.2".into());
+        let v3 = Value::String("10.0.0.3".into());
+        let nrpt = Value::String("10.0.0.5".into());
+        let dom = Value::String("domestic".into());
+
+        let mut higher = MihomoDomainTrie::new();
+        higher.insert_token("+.api.*.corp.org", v1.clone());
+        higher.insert_token("*.api.dev.corp.org", v2.clone());
+        let mut combined = higher.clone();
+        combined.insert_token("+.dev.corp.org", nrpt.clone());
+
+        let mut wildcards = parse_atomic_domain_matchers("+.api.*.corp.org");
+        wildcards.extend(parse_atomic_domain_matchers("*.api.dev.corp.org"));
+        let mut policy_map = Mapping::new();
+        let mut covered = HashSet::new();
+        pin_higher_wildcard_intersections(
+            "+.dev.corp.org",
+            &higher,
+            &wildcards,
+            &mut combined,
+            &mut policy_map,
+            &mut covered,
+        );
+        assert_eq!(
+            policy_map.get(Value::String("+.api.dev.corp.org".into())),
+            Some(&v1)
+        );
+        assert_eq!(
+            combined.search_parts(&["api", "dev", "corp", "org"]),
+            Some(&v1)
+        );
+        assert_eq!(
+            combined.search_parts(&["one", "api", "dev", "corp", "org"]),
+            Some(&v2)
+        );
+        assert_eq!(
+            combined.search_parts(&["two", "one", "api", "dev", "corp", "org"]),
+            Some(&v1)
+        );
+        assert_eq!(
+            combined.search_parts(&["three", "two", "one", "api", "dev", "corp", "org"]),
+            Some(&v1)
+        );
+        assert_eq!(
+            combined.search_parts(&["node", "dev", "corp", "org"]),
+            Some(&nrpt)
+        );
+
+        // Case B: Built-in / NRPT OFF scenario with both 1-level and 2-level wildcards
+        let mut higher_b = MihomoDomainTrie::new();
+        higher_b.insert_token("+.api.*.arpa", v1.clone());
+        higher_b.insert_token("*.api.home.arpa", v2.clone());
+        higher_b.insert_token("*.*.api.home.arpa", v3.clone());
+        let mut combined_b = higher_b.clone();
+        combined_b.insert_token("+.home.arpa", dom.clone());
+
+        let mut wildcards_b = parse_atomic_domain_matchers("+.api.*.arpa");
+        wildcards_b.extend(parse_atomic_domain_matchers("*.api.home.arpa"));
+        wildcards_b.extend(parse_atomic_domain_matchers("*.*.api.home.arpa"));
+        let mut policy_map_b = Mapping::new();
+        let mut covered_b = HashSet::new();
+        pin_higher_wildcard_intersections(
+            "+.home.arpa",
+            &higher_b,
+            &wildcards_b,
+            &mut combined_b,
+            &mut policy_map_b,
+            &mut covered_b,
+        );
+        assert_eq!(
+            policy_map_b.get(Value::String("+.api.home.arpa".into())),
+            Some(&v1)
+        );
+        assert_eq!(
+            combined_b.search_parts(&["api", "home", "arpa"]),
+            Some(&v1)
+        );
+        assert_eq!(
+            combined_b.search_parts(&["one", "api", "home", "arpa"]),
+            Some(&v2)
+        );
+        assert_eq!(
+            combined_b.search_parts(&["two", "one", "api", "home", "arpa"]),
+            Some(&v3)
+        );
+        assert_eq!(
+            combined_b.search_parts(&["three", "two", "one", "api", "home", "arpa"]),
+            Some(&v1)
+        );
+        assert_eq!(
+            combined_b.search_parts(&["other", "home", "arpa"]),
+            Some(&dom)
         );
     }
 

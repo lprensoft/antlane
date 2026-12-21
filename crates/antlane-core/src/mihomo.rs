@@ -35865,6 +35865,18 @@ rules:
                 pattern: "+.api.*.corp.org".into(),
                 servers: vec![format!("127.0.0.1:{user1_port}")],
             },
+            DnsNameserverPolicyEntry {
+                pattern: "*.api.dev.corp.org".into(),
+                servers: vec![format!("127.0.0.1:{user2_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "+.deep.*.arpa".into(),
+                servers: vec![format!("127.0.0.1:{user1_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "*.deep.home.arpa".into(),
+                servers: vec![format!("127.0.0.1:{user2_port}")],
+            },
         ];
 
         if let Err(err) = mgr.save_config(cfg, true, true).await {
@@ -35924,13 +35936,62 @@ rules:
                 assert_eq!(
                     query_dns_a_first_record(&udp, dns_port, base + 4, "api.dev.corp.org").await,
                     user1_ans,
-                    "User +.api.*.corp.org must match api.dev.corp.org (nrpt={nrpt_on}, mode={mode:?})"
+                    "Root api.dev.corp.org must match +.api.*.corp.org (nrpt={nrpt_on}, mode={mode:?})"
                 );
                 assert_eq!(
-                    query_dns_a_first_record(&udp, dns_port, base + 5, "web.api.dev.corp.org")
+                    query_dns_a_first_record(&udp, dns_port, base + 5, "one.api.dev.corp.org")
+                        .await,
+                    user2_ans,
+                    "Level-1 one.api.dev.corp.org must keep *.api.dev.corp.org (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(
+                        &udp,
+                        dns_port,
+                        base + 12,
+                        "two.one.api.dev.corp.org"
+                    )
+                    .await,
+                    user1_ans,
+                    "Level-2 two.one.api.dev.corp.org must keep +.api.*.corp.org (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(
+                        &udp,
+                        dns_port,
+                        base + 13,
+                        "three.two.one.api.dev.corp.org"
+                    )
+                    .await,
+                    user1_ans,
+                    "Level-3 three.two.one.api.dev.corp.org must keep +.api.*.corp.org (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(&udp, dns_port, base + 14, "deep.home.arpa").await,
+                    user2_ans,
+                    "Root deep.home.arpa must keep User *.home.arpa over +.deep.*.arpa (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(&udp, dns_port, base + 15, "one.deep.home.arpa").await,
+                    user2_ans,
+                    "Level-1 one.deep.home.arpa must keep *.deep.home.arpa (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(&udp, dns_port, base + 16, "two.one.deep.home.arpa")
                         .await,
                     user1_ans,
-                    "User +.api.*.corp.org must match web.api.dev.corp.org (nrpt={nrpt_on}, mode={mode:?})"
+                    "Level-2 two.one.deep.home.arpa must keep +.deep.*.arpa (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(
+                        &udp,
+                        dns_port,
+                        base + 17,
+                        "three.two.one.deep.home.arpa"
+                    )
+                    .await,
+                    user1_ans,
+                    "Level-3 three.two.one.deep.home.arpa must keep +.deep.*.arpa (nrpt={nrpt_on}, mode={mode:?})"
                 );
                 // When NRPT is OFF in Fake-IP mode, non-User domains (e.g. `microsoft.com`) are
                 // not in `fake-ip-filter`, so Mihomo returns a synthetic 198.18.0.0/16 address.
