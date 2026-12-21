@@ -219,6 +219,7 @@ export interface MihomoDnsConfig {
   fallback: string[];
   fake_ip_filter: string[];
   nameserver_policy?: DnsNameserverPolicyEntry[];
+  sync_windows_nrpt?: boolean;
 }
 
 export interface MihomoConfig {
@@ -391,6 +392,7 @@ export interface MihomoStatus {
   internal_socks_port?: number | null;
   internal_dns_port?: number | null;
   internal_dns_ready?: boolean;
+  nrpt_synced_policies?: DnsNameserverPolicyEntry[];
   controller_port?: number | null;
   mixed_port?: number | null;
   mixed_listen_addr?: string | null;

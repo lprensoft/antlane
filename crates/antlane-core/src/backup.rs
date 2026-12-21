@@ -1144,6 +1144,7 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                     "fallback",
                     "fake_ip_filter",
                     "nameserver_policy",
+                    "sync_windows_nrpt",
                 ],
                 &mut out,
             );
@@ -3629,6 +3630,7 @@ mod tests {
                     "dns": {
                         "scope": "system_transparent",
                         "enhanced_mode": "fake_ip",
+                        "sync_windows_nrpt": true,
                         "nameserver_policy": [
                             {
                                 "pattern": "+.corp.example.com",
@@ -3645,6 +3647,7 @@ mod tests {
         });
         let raw = serde_json::to_string(&valid_json).unwrap();
         let prepared = prepare_backup_import(&raw, None, 19081, &[], None).unwrap();
+        assert!(prepared.mihomo_config.dns.sync_windows_nrpt);
         assert_eq!(prepared.mihomo_config.dns.nameserver_policy.len(), 2);
         assert_eq!(
             prepared.mihomo_config.dns.nameserver_policy[0].pattern,
