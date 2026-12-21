@@ -2007,6 +2007,7 @@ pub struct BuiltRuntimeYaml {
     pub(crate) wsl_routing: SystemUpdaterRoutingMode,
     pub custom_listeners_runtime: Vec<CustomListenerRuntimeStatus>,
     pub(crate) dns_strategy: Option<DnsOutboundStrategy>,
+    pub(crate) effective_nrpt_policies: Vec<DnsNameserverPolicyEntry>,
     pub(crate) has_auto_selector_groups: bool,
     pub(crate) has_proxy_providers: bool,
 }
@@ -4078,6 +4079,78 @@ fn should_disable_find_process_mode(root: &Mapping, cfg: &MihomoConfig) -> bool 
     true
 }
 
+struct BuiltHardenedDns {
+    dns_map: Mapping,
+    effective_nrpt_policies: Vec<DnsNameserverPolicyEntry>,
+}
+
+fn is_strict_subdomain_of(domain_lower: &str, ancestor_lower: &str) -> bool {
+    domain_lower.len() > ancestor_lower.len()
+        && domain_lower.ends_with(ancestor_lower)
+        && domain_lower.as_bytes()[domain_lower.len() - ancestor_lower.len() - 1] == b'.'
+}
+
+fn is_direct_child_of(domain_lower: &str, parent_lower: &str) -> bool {
+    is_strict_subdomain_of(domain_lower, parent_lower)
+        && !domain_lower[..domain_lower.len() - parent_lower.len() - 1].contains('.')
+}
+
+fn is_exact_covered_by_tokens(domain_lower: &str, tokens: &HashSet<String>) -> bool {
+    if tokens.contains(domain_lower) {
+        return true;
+    }
+    let plus_self = format!("+.{domain_lower}");
+    if tokens.contains(&plus_self) {
+        return true;
+    }
+    for tok in tokens {
+        if let Some(anc) = tok.strip_prefix("+.").or_else(|| tok.strip_prefix('.')) {
+            if is_strict_subdomain_of(domain_lower, anc) {
+                return true;
+            }
+        } else if let Some(parent) = tok.strip_prefix("*.") {
+            if is_direct_child_of(domain_lower, parent) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_subdomains_covered_by_tokens(apex_lower: &str, tokens: &HashSet<String>) -> bool {
+    if tokens.contains(&format!(".{apex_lower}")) || tokens.contains(&format!("+.{apex_lower}")) {
+        return true;
+    }
+    for tok in tokens {
+        if let Some(anc) = tok.strip_prefix("+.").or_else(|| tok.strip_prefix('.')) {
+            if is_strict_subdomain_of(apex_lower, anc) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_wildcard_covered_by_tokens(apex_lower: &str, tokens: &HashSet<String>) -> bool {
+    tokens.contains(&format!("*.{apex_lower}")) || is_subdomains_covered_by_tokens(apex_lower, tokens)
+}
+
+fn is_builtin_domestic_pattern(pat_lower: &str, has_geosite_db: bool) -> bool {
+    let bare = pat_lower
+        .strip_prefix("+.")
+        .or_else(|| pat_lower.strip_prefix("*."))
+        .or_else(|| pat_lower.strip_prefix('.'))
+        .unwrap_or(pat_lower);
+    let matches_apex = |apex: &str| bare == apex || is_strict_subdomain_of(bare, apex);
+    matches_apex("lan")
+        || matches_apex("local")
+        || matches_apex("localhost")
+        || matches_apex("home.arpa")
+        || matches_apex("msftconnecttest.com")
+        || matches_apex("msftncsi.com")
+        || (!has_geosite_db && matches_apex("cn"))
+}
+
 fn append_non_overlapping_plus_policy(
     policy_map: &mut Mapping,
     covered_trie_keys: &HashSet<String>,
@@ -4104,8 +4177,8 @@ fn build_hardened_dns_mapping(
     dns_port: u16,
     has_geosite_db: bool,
     strategy: &DnsOutboundStrategy,
-    nrpt_policies: &[DnsNameserverPolicyEntry],
-) -> Result<Mapping> {
+    nrpt_snapshot: &crate::nrpt::NrptSnapshot,
+) -> Result<BuiltHardenedDns> {
     let mut dns_map = Mapping::new();
 
     dns_map.insert(Value::String("enable".into()), Value::Bool(true));
@@ -4155,9 +4228,18 @@ fn build_hardened_dns_mapping(
         .into_iter()
         .map(|s| normalize_dns_server_address(&s))
         .collect();
+    let main_nameservers: Vec<String> = match strategy {
+        DnsOutboundStrategy::DirectOnly => domestic_raw.clone(),
+        DnsOutboundStrategy::PinnedProxy(target) => overseas_raw
+            .iter()
+            .map(|s| ensure_dns_outbound_tag(s, target))
+            .collect(),
+        DnsOutboundStrategy::RespectRules => overseas_raw.clone(),
+    };
 
     // Tier 1: user-configured policies (fail loudly on invalid/duplicate saved entries).
     let mut seen_user_tokens: HashSet<String> = HashSet::new();
+    let mut user_domain_tokens: HashSet<String> = HashSet::new();
     let mut user_policy_entries: Vec<(NormalizedDnsPolicyPattern, Vec<String>)> =
         Vec::with_capacity(cfg.dns.nameserver_policy.len());
     for entry in &cfg.dns.nameserver_policy {
@@ -4166,6 +4248,11 @@ fn build_hardened_dns_mapping(
         for key in normalized.dedup_keys() {
             if !seen_user_tokens.insert(key.clone()) {
                 bail!("DNS 分流策略 (nameserver-policy) 存在重复域名模式: {key}");
+            }
+        }
+        if let NormalizedDnsPolicyPattern::Domains(ref toks) = normalized {
+            for tok in toks {
+                user_domain_tokens.insert(tok.to_ascii_lowercase());
             }
         }
         let servers: Vec<String> = entry
@@ -4210,59 +4297,107 @@ fn build_hardened_dns_mapping(
         }
     }
 
-    // Tier 2: Windows NRPT auto-synced policies (when enabled).
+    // Tier 2a: Windows NRPT auto-synced server policies (checking Tier 1 parent-domain coverage).
+    let mut effective_nrpt_policies: Vec<DnsNameserverPolicyEntry> = Vec::new();
     let mut emitted_nrpt_fake_ip_filters: Vec<String> = Vec::new();
-    if cfg.dns.sync_windows_nrpt && !nrpt_policies.is_empty() {
-        for entry in nrpt_policies {
+    let mut emitted_nrpt_domain_tokens: HashSet<String> = HashSet::new();
+    let nrpt_exemption_exact_keys: HashSet<String> = if cfg.dns.sync_windows_nrpt {
+        nrpt_snapshot
+            .exemptions
+            .iter()
+            .filter_map(|ex| normalize_dns_policy_pattern(ex).ok())
+            .flat_map(|n| n.dedup_keys())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    if cfg.dns.sync_windows_nrpt && !nrpt_snapshot.policies.is_empty() {
+        for entry in &nrpt_snapshot.policies {
             let Ok(normalized) = normalize_dns_policy_pattern(&entry.pattern) else {
                 continue;
             };
-            let servers: Vec<String> = entry
+            let raw_servers: Vec<String> = entry
                 .servers
                 .iter()
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .map(normalize_dns_server_address)
                 .collect();
-            if servers.is_empty() {
+            if raw_servers.is_empty() {
                 continue;
             }
             let emitted_servers: Vec<String> = if tag_direct {
-                servers
+                raw_servers
                     .iter()
                     .map(|s| ensure_policy_dns_outbound_tag(s, "DIRECT"))
                     .collect()
             } else {
-                servers
+                raw_servers.clone()
             };
             let srv_val = to_seq(emitted_servers);
             match normalized {
                 NormalizedDnsPolicyPattern::Domains(tokens) => {
                     for tok in tokens {
-                        if let Some(apex) = tok.strip_prefix("+.") {
-                            if let Some(emitted) = append_non_overlapping_plus_policy(
-                                &mut policy_map,
-                                &covered_trie_keys,
-                                apex,
-                                srv_val.clone(),
-                            ) {
+                        let tok_lower = tok.to_ascii_lowercase();
+                        if let Some(apex_lower) = tok_lower.strip_prefix("+.") {
+                            let apex = tok.strip_prefix("+.").unwrap_or(&tok);
+                            let dot_sub = format!(".{apex_lower}");
+                            let apex_covered =
+                                is_exact_covered_by_tokens(apex_lower, &user_domain_tokens)
+                                    || covered_trie_keys.contains(apex_lower)
+                                    || nrpt_exemption_exact_keys.contains(apex_lower);
+                            let sub_covered =
+                                is_subdomains_covered_by_tokens(apex_lower, &user_domain_tokens)
+                                    || covered_trie_keys.contains(&dot_sub)
+                                    || nrpt_exemption_exact_keys.contains(&dot_sub);
+                            let emitted_opt = match (apex_covered, sub_covered) {
+                                (false, false) => Some(format!("+.{apex}")),
+                                (true, true) => None,
+                                (true, false) => Some(format!(".{apex}")),
+                                (false, true) => Some(apex.to_string()),
+                            };
+                            if let Some(emitted) = emitted_opt {
+                                policy_map.insert(Value::String(emitted.clone()), srv_val.clone());
                                 let emitted_lower = emitted.to_ascii_lowercase();
                                 covered_trie_keys.insert(emitted_lower.clone());
+                                emitted_nrpt_domain_tokens.insert(emitted_lower.clone());
                                 if let Some(emitted_apex) = emitted_lower.strip_prefix("+.") {
                                     covered_trie_keys.insert(emitted_apex.to_string());
                                     covered_trie_keys.insert(format!(".{emitted_apex}"));
                                 }
-                                emitted_nrpt_fake_ip_filters.push(emitted);
+                                emitted_nrpt_fake_ip_filters.push(emitted.clone());
+                                effective_nrpt_policies.push(DnsNameserverPolicyEntry {
+                                    pattern: emitted,
+                                    servers: raw_servers.clone(),
+                                });
                             }
-                        } else {
-                            let tok_lower = tok.to_ascii_lowercase();
-                            if !covered_trie_keys.contains(&tok_lower) {
+                        } else if let Some(apex_lower) = tok_lower.strip_prefix("*.") {
+                            if !is_wildcard_covered_by_tokens(apex_lower, &user_domain_tokens)
+                                && !covered_trie_keys.contains(&tok_lower)
+                            {
                                 policy_map.insert(Value::String(tok.clone()), srv_val.clone());
-                                covered_trie_keys.insert(tok_lower);
-                                if !matches!(tok.as_str(), "*" | "**" | "." | "*." | "+.") {
-                                    emitted_nrpt_fake_ip_filters.push(tok);
-                                }
+                                covered_trie_keys.insert(tok_lower.clone());
+                                emitted_nrpt_domain_tokens.insert(tok_lower);
+                                emitted_nrpt_fake_ip_filters.push(tok.clone());
+                                effective_nrpt_policies.push(DnsNameserverPolicyEntry {
+                                    pattern: tok,
+                                    servers: raw_servers.clone(),
+                                });
                             }
+                        } else if !is_exact_covered_by_tokens(&tok_lower, &user_domain_tokens)
+                            && !covered_trie_keys.contains(&tok_lower)
+                        {
+                            policy_map.insert(Value::String(tok.clone()), srv_val.clone());
+                            covered_trie_keys.insert(tok_lower.clone());
+                            emitted_nrpt_domain_tokens.insert(tok_lower);
+                            if !matches!(tok.as_str(), "*" | "**" | "." | "*." | "+.") {
+                                emitted_nrpt_fake_ip_filters.push(tok.clone());
+                            }
+                            effective_nrpt_policies.push(DnsNameserverPolicyEntry {
+                                pattern: tok,
+                                servers: raw_servers.clone(),
+                            });
                         }
                     }
                 }
@@ -4271,8 +4406,85 @@ fn build_hardened_dns_mapping(
                     if !covered_trie_keys.contains(&expr_lower) {
                         policy_map.insert(Value::String(expr.clone()), srv_val);
                         covered_trie_keys.insert(expr_lower);
-                        emitted_nrpt_fake_ip_filters.push(expr);
+                        emitted_nrpt_fake_ip_filters.push(expr.clone());
+                        effective_nrpt_policies.push(DnsNameserverPolicyEntry {
+                            pattern: expr,
+                            servers: raw_servers,
+                        });
                     }
+                }
+            }
+        }
+    }
+
+    // Tier 2b: Windows NRPT exemption rules restore Antlane's normal DNS fallback for carved-out
+    // subdomains under an emitted NRPT server rule (without overriding more-specific Tier 1 rules).
+    if cfg.dns.sync_windows_nrpt && !nrpt_snapshot.exemptions.is_empty() {
+        for ex in &nrpt_snapshot.exemptions {
+            let Ok(NormalizedDnsPolicyPattern::Domains(tokens)) = normalize_dns_policy_pattern(ex)
+            else {
+                continue;
+            };
+            for tok in tokens {
+                let tok_lower = tok.to_ascii_lowercase();
+                let covered_by_user = if let Some(apex) = tok_lower.strip_prefix("+.") {
+                    is_exact_covered_by_tokens(apex, &user_domain_tokens)
+                        && is_subdomains_covered_by_tokens(apex, &user_domain_tokens)
+                } else if let Some(apex) = tok_lower.strip_prefix("*.") {
+                    is_wildcard_covered_by_tokens(apex, &user_domain_tokens)
+                } else if let Some(apex) = tok_lower.strip_prefix('.') {
+                    is_subdomains_covered_by_tokens(apex, &user_domain_tokens)
+                } else {
+                    is_exact_covered_by_tokens(&tok_lower, &user_domain_tokens)
+                };
+                if covered_by_user || covered_trie_keys.contains(&tok_lower) {
+                    continue;
+                }
+                let bare = tok_lower
+                    .strip_prefix("+.")
+                    .or_else(|| tok_lower.strip_prefix("*."))
+                    .or_else(|| tok_lower.strip_prefix('.'))
+                    .unwrap_or(&tok_lower);
+                let carves_emitted_nrpt = emitted_nrpt_domain_tokens.iter().any(|p| {
+                    if let Some(parent) = p.strip_prefix("+.").or_else(|| p.strip_prefix('.')) {
+                        bare == parent || is_strict_subdomain_of(bare, parent)
+                    } else {
+                        false
+                    }
+                });
+                if !carves_emitted_nrpt {
+                    continue;
+                }
+                let fallback_val = if tag_direct && is_builtin_domestic_pattern(&tok_lower, has_geosite_db) {
+                    to_seq(domestic_direct.clone())
+                } else {
+                    to_seq(main_nameservers.clone())
+                };
+                if let Some(apex) = tok.strip_prefix("+.") {
+                    let apex_lower = apex.to_ascii_lowercase();
+                    let dot_sub = format!(".{apex_lower}");
+                    let apex_cov = is_exact_covered_by_tokens(&apex_lower, &user_domain_tokens)
+                        || covered_trie_keys.contains(&apex_lower);
+                    let sub_cov = is_subdomains_covered_by_tokens(&apex_lower, &user_domain_tokens)
+                        || covered_trie_keys.contains(&dot_sub);
+                    let emitted_opt = match (apex_cov, sub_cov) {
+                        (false, false) => Some(format!("+.{apex}")),
+                        (true, true) => None,
+                        (true, false) => Some(format!(".{apex}")),
+                        (false, true) => Some(apex.to_string()),
+                    };
+                    if let Some(emitted) = emitted_opt {
+                        policy_map.insert(Value::String(emitted.clone()), fallback_val);
+                        let emitted_lower = emitted.to_ascii_lowercase();
+                        covered_trie_keys.insert(emitted_lower.clone());
+                        if let Some(emitted_apex) = emitted_lower.strip_prefix("+.") {
+                            covered_trie_keys.insert(emitted_apex.to_string());
+                            covered_trie_keys.insert(format!(".{emitted_apex}"));
+                        }
+                    }
+                } else {
+                    policy_map.insert(Value::String(tok), fallback_val);
+                    covered_trie_keys.insert(tok_lower);
                 }
             }
         }
@@ -4299,14 +4511,6 @@ fn build_hardened_dns_mapping(
                 Value::String("direct-nameserver".into()),
                 to_seq(domestic_direct.clone()),
             );
-
-            let main_nameservers = match strategy {
-                DnsOutboundStrategy::PinnedProxy(target) => overseas_raw
-                    .iter()
-                    .map(|s| ensure_dns_outbound_tag(s, target))
-                    .collect(),
-                _ => overseas_raw,
-            };
             dns_map.insert(Value::String("nameserver".into()), to_seq(main_nameservers));
 
             // Tier 3: built-in rules fill only the apex/subdomain halves not already covered by User or NRPT.
@@ -4374,7 +4578,10 @@ fn build_hardened_dns_mapping(
         );
     }
 
-    Ok(dns_map)
+    Ok(BuiltHardenedDns {
+        dns_map,
+        effective_nrpt_policies,
+    })
 }
 
 fn parse_and_harden_profile_mapping(
@@ -6914,7 +7121,7 @@ fn build_runtime_yaml_inner(
         existing_ks_rules_port,
         existing_ks_quic_rules_port,
         existing_ks_target_ports,
-        &[],
+        &crate::nrpt::NrptSnapshot::default(),
         used_ports,
         alloc_port,
     )
@@ -6952,7 +7159,7 @@ fn build_runtime_yaml_inner_with_nrpt(
     existing_ks_rules_port: Option<u16>,
     existing_ks_quic_rules_port: Option<u16>,
     existing_ks_target_ports: &HashMap<String, u16>,
-    nrpt_policies: &[DnsNameserverPolicyEntry],
+    nrpt_snapshot: &crate::nrpt::NrptSnapshot,
     used_ports: &mut HashSet<u16>,
     mut alloc_port: impl FnMut(&HashSet<u16>) -> Result<u16>,
 ) -> Result<BuiltRuntimeYaml> {
@@ -6971,7 +7178,7 @@ fn build_runtime_yaml_inner_with_nrpt(
         }
     }
 
-    let dns_strategy =
+    let (dns_strategy, effective_nrpt_policies) =
         if let Some(dns_port) = internal_dns_port.filter(|_| cfg.dns.scope != DnsProxyScope::Off) {
         let strategy = determine_dns_outbound_strategy(
             root,
@@ -6986,12 +7193,12 @@ fn build_runtime_yaml_inner_with_nrpt(
             dns_port,
             has_geosite_db,
             &strategy,
-            nrpt_policies,
+            nrpt_snapshot,
         )?;
-        root.insert(Value::String("dns".into()), Value::Mapping(hardened));
-        Some(strategy)
+        root.insert(Value::String("dns".into()), Value::Mapping(hardened.dns_map));
+        (Some(strategy), hardened.effective_nrpt_policies)
     } else {
-        None
+        (None, Vec::new())
     };
 
     let mut listeners: Vec<Value> = vec![build_authenticated_socks_listener(
@@ -8046,6 +8253,7 @@ fn build_runtime_yaml_inner_with_nrpt(
         wsl_routing,
         custom_listeners_runtime,
         dns_strategy,
+        effective_nrpt_policies,
         has_auto_selector_groups,
         has_proxy_providers,
     })
@@ -11530,7 +11738,8 @@ struct GeneratedRuntimeYaml {
     wsl_runtime_route: Option<WslRuntimeRoute>,
     custom_listeners_runtime: Vec<CustomListenerRuntimeStatus>,
     dns_strategy: Option<DnsOutboundStrategy>,
-    nrpt_policies: Vec<DnsNameserverPolicyEntry>,
+    nrpt_snapshot: crate::nrpt::NrptSnapshot,
+    effective_nrpt_policies: Vec<DnsNameserverPolicyEntry>,
     has_auto_selector_groups: bool,
     has_proxy_providers: bool,
     stale_rule_ids: Vec<Uuid>,
@@ -11673,9 +11882,9 @@ pub struct MihomoManager {
     #[cfg(test)]
     bundled_alias_hash_recompute_count: AtomicU64,
     applied_dns_config: RwLock<Option<(MihomoDnsConfig, bool)>>,
-    nrpt_provider: RwLock<Arc<dyn Fn(bool) -> Vec<DnsNameserverPolicyEntry> + Send + Sync>>,
+    nrpt_provider: RwLock<Arc<dyn Fn(bool) -> crate::nrpt::NrptSnapshot + Send + Sync>>,
     published_nrpt_policies: RwLock<Vec<DnsNameserverPolicyEntry>>,
-    applied_nrpt_policies: RwLock<Option<Vec<DnsNameserverPolicyEntry>>>,
+    applied_nrpt_snapshot: RwLock<Option<crate::nrpt::NrptSnapshot>>,
     last_nrpt_poll_at: Mutex<Option<Instant>>,
     dns_alignment_pending: AtomicBool,
     prefer_per_group_dns_query: AtomicBool,
@@ -12151,9 +12360,9 @@ impl MihomoManager {
             #[cfg(test)]
             bundled_alias_hash_recompute_count: AtomicU64::new(0),
             applied_dns_config: RwLock::new(None),
-            nrpt_provider: RwLock::new(Arc::new(crate::nrpt::read_windows_nrpt_policies)),
+            nrpt_provider: RwLock::new(Arc::new(crate::nrpt::read_windows_nrpt_snapshot)),
             published_nrpt_policies: RwLock::new(Vec::new()),
-            applied_nrpt_policies: RwLock::new(None),
+            applied_nrpt_snapshot: RwLock::new(None),
             last_nrpt_poll_at: Mutex::new(None),
             dns_alignment_pending: AtomicBool::new(false),
             prefer_per_group_dns_query: AtomicBool::new(false),
@@ -13035,9 +13244,17 @@ impl MihomoManager {
     #[cfg(test)]
     pub fn set_nrpt_provider_for_test(
         &self,
-        provider: Arc<dyn Fn(bool) -> Vec<DnsNameserverPolicyEntry> + Send + Sync>,
+        provider: Arc<dyn Fn(bool) -> crate::nrpt::NrptSnapshot + Send + Sync>,
     ) {
         *self.nrpt_provider.write().unwrap() = provider;
+    }
+
+    #[cfg(test)]
+    pub fn set_published_nrpt_policies_for_test(
+        &self,
+        policies: Vec<DnsNameserverPolicyEntry>,
+    ) {
+        *self.published_nrpt_policies.write().unwrap() = policies;
     }
 
     #[cfg(test)]
@@ -13045,13 +13262,13 @@ impl MihomoManager {
         *self.last_nrpt_poll_at.lock().unwrap() = None;
     }
 
-    async fn snapshot_nrpt_policies(
+    async fn snapshot_nrpt(
         &self,
         cfg: &MihomoConfig,
         block_ipv6: bool,
-    ) -> Vec<DnsNameserverPolicyEntry> {
+    ) -> crate::nrpt::NrptSnapshot {
         if !cfg.enabled || cfg.dns.scope == DnsProxyScope::Off || !cfg.dns.sync_windows_nrpt {
-            return Vec::new();
+            return crate::nrpt::NrptSnapshot::default();
         }
         let provider = Arc::clone(&*self.nrpt_provider.read().unwrap());
         tokio::task::spawn_blocking(move || provider(block_ipv6))
@@ -14132,7 +14349,7 @@ impl MihomoManager {
         *self.published_proxy.write().unwrap() = None;
         *self.published_dns_port.write().unwrap() = None;
         self.published_nrpt_policies.write().unwrap().clear();
-        *self.applied_nrpt_policies.write().unwrap() = None;
+        *self.applied_nrpt_snapshot.write().unwrap() = None;
         *self.last_nrpt_poll_at.lock().unwrap() = None;
         self.published_target_ports.write().unwrap().clear();
         *self.published_quic_rules_port.write().unwrap() = None;
@@ -14764,7 +14981,7 @@ impl MihomoManager {
             endpoints.controller_secret,
             endpoints.internal_dns_port,
         )?;
-        let nrpt_policies = self.snapshot_nrpt_policies(cfg, block_ipv6_on_proxy).await;
+        let nrpt_snapshot = self.snapshot_nrpt(cfg, block_ipv6_on_proxy).await;
         let built = build_runtime_yaml_inner_with_nrpt(
             &mut root,
             has_profile,
@@ -14796,7 +15013,7 @@ impl MihomoManager {
             existing_ks_rules_port,
             existing_ks_quic_rules_port,
             existing_ks_target_ports,
-            &nrpt_policies,
+            &nrpt_snapshot,
             &mut used_ports,
             allocate_loopback_tcp_udp_port,
         )?;
@@ -14859,7 +15076,8 @@ impl MihomoManager {
             wsl_runtime_route,
             custom_listeners_runtime: built.custom_listeners_runtime,
             dns_strategy: built.dns_strategy,
-            nrpt_policies,
+            nrpt_snapshot,
+            effective_nrpt_policies: built.effective_nrpt_policies,
             has_auto_selector_groups: built.has_auto_selector_groups,
             has_proxy_providers: built.has_proxy_providers,
             stale_rule_ids: built.stale_rule_ids,
@@ -15388,7 +15606,8 @@ impl MihomoManager {
         let wsl_runtime_route = generated.wsl_runtime_route;
         let mut custom_listeners_runtime = generated.custom_listeners_runtime;
         let new_dns_strategy = generated.dns_strategy;
-        let nrpt_policies = generated.nrpt_policies;
+        let nrpt_snapshot = generated.nrpt_snapshot;
+        let effective_nrpt_policies = generated.effective_nrpt_policies;
         let mixed_effective = if cfg.mixed_port_enabled && cfg.mixed_port > 0 {
             Some(cfg.mixed_port)
         } else {
@@ -15465,8 +15684,8 @@ impl MihomoManager {
             (Some(socks_port), Some(ctrl_port), mixed_effective);
         *self.last_dns_strategy.write().unwrap() = new_dns_strategy.clone();
         *self.applied_dns_config.write().unwrap() = Some((cfg.dns.clone(), block_ipv6_on_proxy));
-        *self.applied_nrpt_policies.write().unwrap() = Some(nrpt_policies.clone());
-        *self.published_nrpt_policies.write().unwrap() = nrpt_policies;
+        *self.applied_nrpt_snapshot.write().unwrap() = Some(nrpt_snapshot);
+        *self.published_nrpt_policies.write().unwrap() = effective_nrpt_policies;
         *self.last_nrpt_poll_at.lock().unwrap() = Some(Instant::now());
         *self.last_applied_mode.write().unwrap() = Some(cfg.mode);
         *self.last_applied_unified_delay.write().unwrap() = Some(cfg.unified_delay);
@@ -15840,7 +16059,8 @@ impl MihomoManager {
         let wsl_runtime_route = generated.wsl_runtime_route;
         let mut custom_listeners_runtime = generated.custom_listeners_runtime;
         let initial_dns_strategy = generated.dns_strategy;
-        let nrpt_policies = generated.nrpt_policies;
+        let nrpt_snapshot = generated.nrpt_snapshot;
+        let effective_nrpt_policies = generated.effective_nrpt_policies;
 
         let job = create_kill_on_close_job()?;
         let mut cmd = Command::new(&binary_path);
@@ -16016,8 +16236,8 @@ impl MihomoManager {
             .store(generated.has_proxy_providers, Ordering::Release);
         *self.last_dns_strategy.write().unwrap() = initial_dns_strategy.clone();
         *self.applied_dns_config.write().unwrap() = Some((cfg.dns.clone(), block_ipv6_on_proxy));
-        *self.applied_nrpt_policies.write().unwrap() = Some(nrpt_policies.clone());
-        *self.published_nrpt_policies.write().unwrap() = nrpt_policies;
+        *self.applied_nrpt_snapshot.write().unwrap() = Some(nrpt_snapshot);
+        *self.published_nrpt_policies.write().unwrap() = effective_nrpt_policies;
         *self.last_nrpt_poll_at.lock().unwrap() = Some(Instant::now());
         *self.last_applied_unified_delay.write().unwrap() = Some(cfg.unified_delay);
         self.runtime_config_generation.fetch_add(1, Ordering::AcqRel);
@@ -17510,7 +17730,7 @@ impl MihomoManager {
             "validate-secret",
             test_dns,
         )?;
-        let nrpt_policies = self.snapshot_nrpt_policies(cfg, block_ipv6_on_proxy).await;
+        let nrpt_snapshot = self.snapshot_nrpt(cfg, block_ipv6_on_proxy).await;
         let candidate_yaml = build_runtime_yaml_inner_with_nrpt(
             &mut root,
             has_profile,
@@ -17542,7 +17762,7 @@ impl MihomoManager {
             None,
             None,
             &HashMap::new(),
-            &nrpt_policies,
+            &nrpt_snapshot,
             &mut used_ports,
             |used| {
                 let mut candidate = 31000u16;
@@ -22573,9 +22793,9 @@ impl MihomoManager {
                 if poll_due {
                     *self.last_nrpt_poll_at.lock().unwrap() = Some(Instant::now());
                     let live_nrpt = self
-                        .snapshot_nrpt_policies(&cfg_snapshot, block_ipv6_on_proxy)
+                        .snapshot_nrpt(&cfg_snapshot, block_ipv6_on_proxy)
                         .await;
-                    let drifted = *self.applied_nrpt_policies.read().unwrap() != Some(live_nrpt);
+                    let drifted = *self.applied_nrpt_snapshot.read().unwrap() != Some(live_nrpt);
                     if drifted {
                         info!("Detected Windows NRPT policy change; hot-reloading mihomo DNS");
                         need_full_reload = true;
@@ -22583,11 +22803,11 @@ impl MihomoManager {
                     }
                 }
             } else if self
-                .applied_nrpt_policies
+                .applied_nrpt_snapshot
                 .read()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|p| !p.is_empty())
+                .is_some_and(|s| !s.is_empty())
             {
                 need_full_reload = true;
                 pending_align_rt = None;
@@ -34770,21 +34990,6 @@ rules:
 
     #[test]
     fn runtime_yaml_merges_three_tier_user_nrpt_and_builtin_policies() {
-        let sub_profile = r#"
-proxies:
-  - name: "NodeA"
-    type: socks5
-    server: 198.51.100.10
-    port: 1080
-proxy-groups:
-  - name: "Proxy"
-    type: select
-    proxies:
-      - NodeA
-      - DIRECT
-rules:
-  - MATCH,Proxy
-"#;
         let seq_strs = |map: &Mapping, key: &str| -> Vec<String> {
             map.get(Value::String(key.into()))
                 .and_then(|v| v.as_sequence())
@@ -34810,36 +35015,69 @@ rules:
                 pattern: ".ts.net".into(),
                 servers: vec!["10.77.0.2".into()],
             },
-        ];
-        let nrpt = vec![
             DnsNameserverPolicyEntry {
-                pattern: "+.home.arpa".into(),
-                servers: vec!["10.66.0.1".into()],
-            },
-            DnsNameserverPolicyEntry {
-                pattern: "+.ts.net".into(),
-                servers: vec!["100.100.100.100".into(), "[fd7a:115c:a1e0::53]".into()],
-            },
-            DnsNameserverPolicyEntry {
-                pattern: "+.corp.localtest".into(),
-                servers: vec!["10.66.0.2".into()],
+                pattern: "+.corp.example".into(),
+                servers: vec!["10.77.0.3".into()],
             },
         ];
+        let nrpt = crate::nrpt::NrptSnapshot {
+            policies: vec![
+                DnsNameserverPolicyEntry {
+                    pattern: "internal.corp.example".into(),
+                    servers: vec!["10.66.0.9".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.vpn.corp.example".into(),
+                    servers: vec!["10.66.0.9".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.home.arpa".into(),
+                    servers: vec!["10.66.0.1".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.ts.net".into(),
+                    servers: vec!["100.100.100.100".into(), "[fd7a:115c:a1e0::53]".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.corp-ex.example".into(),
+                    servers: vec!["10.66.0.2".into()],
+                },
+            ],
+            exemptions: vec![
+                "public.corp-ex.example".into(),
+                "+.open.corp-ex.example".into(),
+                // Exemption under a user-shadowed NRPT rule must NOT be emitted
+                "pub.vpn.corp.example".into(),
+            ],
+        };
 
         let strategy = DnsOutboundStrategy::PinnedProxy("Proxy".into());
-        let dns_map =
+        let built =
             build_hardened_dns_mapping(&cfg, false, 19053, true, &strategy, &nrpt).unwrap();
-        let policy = dns_map
+        let policy = built
+            .dns_map
             .get(Value::String("nameserver-policy".into()))
             .unwrap()
             .as_mapping()
             .unwrap();
         let keys: Vec<&str> = policy.keys().filter_map(|k| k.as_str()).collect();
-        // Order: User (home.arpa, .ts.net) -> NRPT (.home.arpa, ts.net, +.corp.localtest) -> Built-in (excluding home.arpa/.home.arpa)
+        // Order: User -> Effective NRPT -> NRPT exemptions -> Built-in (excluding covered halves)
         assert_eq!(
-            &keys[..5],
-            &["home.arpa", ".ts.net", ".home.arpa", "ts.net", "+.corp.localtest"]
+            &keys[..8],
+            &[
+                "home.arpa",
+                ".ts.net",
+                "+.corp.example",
+                ".home.arpa",
+                "ts.net",
+                "+.corp-ex.example",
+                "public.corp-ex.example",
+                "+.open.corp-ex.example",
+            ]
         );
+        assert!(!keys.contains(&"internal.corp.example"));
+        assert!(!keys.contains(&"+.vpn.corp.example"));
+        assert!(!keys.contains(&"pub.vpn.corp.example"));
         assert!(!keys.contains(&"+.home.arpa"));
         assert!(!keys.contains(&"+.ts.net"));
         assert!(keys.contains(&"+.lan"));
@@ -34851,35 +35089,68 @@ rules:
             vec!["100.100.100.100#DIRECT", "[fd7a:115c:a1e0::53]#DIRECT"]
         );
         assert_eq!(
-            seq_strs(policy, "+.corp.localtest"),
-            vec!["10.66.0.2#DIRECT"]
+            seq_strs(policy, "public.corp-ex.example"),
+            vec![
+                "https://1.1.1.1/dns-query#Proxy",
+                "https://8.8.8.8/dns-query#Proxy",
+            ]
+        );
+        assert_eq!(
+            seq_strs(policy, "+.open.corp-ex.example"),
+            vec![
+                "https://1.1.1.1/dns-query#Proxy",
+                "https://8.8.8.8/dns-query#Proxy",
+            ]
         );
 
-        let filters = seq_strs(&dns_map, "fake-ip-filter");
+        // Effective preview rules exclude user-shadowed entries and exemptions, and reflect splits.
+        assert_eq!(
+            built.effective_nrpt_policies,
+            vec![
+                DnsNameserverPolicyEntry {
+                    pattern: ".home.arpa".into(),
+                    servers: vec!["10.66.0.1".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "ts.net".into(),
+                    servers: vec!["100.100.100.100".into(), "[fd7a:115c:a1e0::53]".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.corp-ex.example".into(),
+                    servers: vec!["10.66.0.2".into()],
+                },
+            ]
+        );
+
+        let filters = seq_strs(&built.dns_map, "fake-ip-filter");
         assert!(filters.contains(&"home.arpa".to_string()));
         assert!(filters.contains(&".home.arpa".to_string()));
         assert!(filters.contains(&".ts.net".to_string()));
         assert!(filters.contains(&"ts.net".to_string()));
-        assert!(filters.contains(&"+.corp.localtest".to_string()));
+        assert!(filters.contains(&"+.corp-ex.example".to_string()));
 
-        // DirectOnly emits NRPT policies without #DIRECT when user policies are empty
+        // DirectOnly emits NRPT policies without #DIRECT and exemptions pointing to domestic_raw
         let mut direct_cfg = MihomoConfig::default();
         direct_cfg.mode = MihomoMode::Direct;
         direct_cfg.dns.scope = DnsProxyScope::SystemTransparent;
         direct_cfg.dns.sync_windows_nrpt = true;
-        let direct_dns = build_hardened_dns_mapping(
+        let direct_built = build_hardened_dns_mapping(
             &direct_cfg,
             true,
             19053,
             true,
             &DnsOutboundStrategy::DirectOnly,
-            &[DnsNameserverPolicyEntry {
-                pattern: "+.ts.net".into(),
-                servers: vec!["100.100.100.100".into()],
-            }],
+            &crate::nrpt::NrptSnapshot {
+                policies: vec![DnsNameserverPolicyEntry {
+                    pattern: "+.ts.net".into(),
+                    servers: vec!["100.100.100.100".into()],
+                }],
+                exemptions: vec!["pub.ts.net".into()],
+            },
         )
         .unwrap();
-        let direct_policy = direct_dns
+        let direct_policy = direct_built
+            .dns_map
             .get(Value::String("nameserver-policy".into()))
             .unwrap()
             .as_mapping()
@@ -34888,24 +35159,33 @@ rules:
             seq_strs(direct_policy, "+.ts.net"),
             vec!["100.100.100.100"]
         );
+        assert_eq!(
+            seq_strs(direct_policy, "pub.ts.net"),
+            default_dns_nameservers()
+        );
 
         // When sync_windows_nrpt is false, NRPT entries are ignored completely
         let mut disabled_cfg = direct_cfg.clone();
         disabled_cfg.dns.sync_windows_nrpt = false;
-        let disabled_dns = build_hardened_dns_mapping(
+        let disabled_built = build_hardened_dns_mapping(
             &disabled_cfg,
             true,
             19053,
             true,
             &DnsOutboundStrategy::DirectOnly,
-            &[DnsNameserverPolicyEntry {
-                pattern: "+.ts.net".into(),
-                servers: vec!["100.100.100.100".into()],
-            }],
+            &crate::nrpt::NrptSnapshot {
+                policies: vec![DnsNameserverPolicyEntry {
+                    pattern: "+.ts.net".into(),
+                    servers: vec!["100.100.100.100".into()],
+                }],
+                exemptions: Vec::new(),
+            },
         )
         .unwrap();
-        assert!(!disabled_dns.contains_key(Value::String("nameserver-policy".into())));
-        let _ = sub_profile;
+        assert!(!disabled_built
+            .dns_map
+            .contains_key(Value::String("nameserver-policy".into())));
+        assert!(disabled_built.effective_nrpt_policies.is_empty());
     }
 
     #[tokio::test]
@@ -34971,16 +35251,34 @@ rules:
             .to_string();
 
         let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
-        let mock_nrpt = Arc::new(RwLock::new(vec![
-            DnsNameserverPolicyEntry {
-                pattern: "+.ts.net".into(),
-                servers: vec![format!("127.0.0.1:{nrpt_port}")],
-            },
-            DnsNameserverPolicyEntry {
-                pattern: "+.home.arpa".into(),
-                servers: vec![format!("127.0.0.1:{nrpt_port}")],
-            },
-        ]));
+        let mock_nrpt = Arc::new(RwLock::new(crate::nrpt::NrptSnapshot {
+            policies: vec![
+                DnsNameserverPolicyEntry {
+                    pattern: "+.ts.net".into(),
+                    servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.home.arpa".into(),
+                    servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "internal.corp.example".into(),
+                    servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.vpn.corp.example".into(),
+                    servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.corp-ex.example".into(),
+                    servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                },
+            ],
+            exemptions: vec![
+                "public.corp-ex.example".into(),
+                "+.open.corp-ex.example".into(),
+            ],
+        }));
         let mock_nrpt_reader = Arc::clone(&mock_nrpt);
         mgr.set_nrpt_provider_for_test(Arc::new(move |_| {
             mock_nrpt_reader.read().unwrap().clone()
@@ -35029,10 +35327,16 @@ rules:
         cfg.dns.default_nameservers = vec![format!("127.0.0.1:{domestic_port}")];
         cfg.dns.nameservers = vec![format!("127.0.0.1:{domestic_port}")];
         cfg.dns.fallback = vec![format!("127.0.0.1:{overseas_port}#DIRECT")];
-        cfg.dns.nameserver_policy = vec![DnsNameserverPolicyEntry {
-            pattern: "full:home.arpa".into(),
-            servers: vec![format!("127.0.0.1:{custom_port}")],
-        }];
+        cfg.dns.nameserver_policy = vec![
+            DnsNameserverPolicyEntry {
+                pattern: "full:home.arpa".into(),
+                servers: vec![format!("127.0.0.1:{custom_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "+.corp.example".into(),
+                servers: vec![format!("127.0.0.1:{custom_port}")],
+            },
+        ];
 
         if let Err(err) = mgr.save_config(cfg, true, true).await {
             let msg = format!("{err:#}");
@@ -35058,33 +35362,98 @@ rules:
         }
 
         let pid_before = mgr.runtime_pid();
-        let dns_port = mgr.runtime_dns_port().expect("runtime_dns_port must be published");
-        assert_eq!(
-            query_dns_a_first_record(&udp, dns_port, 0x6101, "myhost.ts.net").await,
-            nrpt_ans,
-            "NRPT +.ts.net must bypass Fake-IP and route to NRPT DNS"
-        );
-        assert_eq!(
-            query_dns_a_first_record(&udp, dns_port, 0x6102, "home.arpa").await,
-            custom_ans,
-            "User full:home.arpa must beat NRPT +.home.arpa"
-        );
-        assert_eq!(
-            query_dns_a_first_record(&udp, dns_port, 0x6103, "sub.home.arpa").await,
-            nrpt_ans,
-            "NRPT +.home.arpa must beat built-in +.home.arpa for subdomains"
-        );
-        assert_eq!(
-            query_dns_a_first_record(&udp, dns_port, 0x6104, "other.lan").await,
-            domestic_ans,
-            "Built-in +.lan must still route to domestic DNS"
-        );
+        for (idx, mode) in [DnsEnhancedMode::FakeIp, DnsEnhancedMode::RedirHost]
+            .into_iter()
+            .enumerate()
+        {
+            if idx > 0 {
+                let mut next = mgr.config();
+                next.dns.enhanced_mode = mode;
+                mgr.save_config(next, true, false).await.unwrap();
+            }
+            let dns_port = mgr.runtime_dns_port().expect("runtime_dns_port must be published");
+            let base = 0x6100 + (idx as u16) * 0x20;
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 1, "myhost.ts.net").await,
+                nrpt_ans,
+                "NRPT +.ts.net must route to NRPT DNS in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 2, "home.arpa").await,
+                custom_ans,
+                "User full:home.arpa must beat NRPT +.home.arpa in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 3, "sub.home.arpa").await,
+                nrpt_ans,
+                "NRPT +.home.arpa must beat built-in +.home.arpa for subdomains in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 4, "internal.corp.example").await,
+                custom_ans,
+                "User parent +.corp.example must beat NRPT internal.corp.example in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 5, "foo.vpn.corp.example").await,
+                custom_ans,
+                "User parent +.corp.example must beat NRPT +.vpn.corp.example in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 6, "priv.corp-ex.example").await,
+                nrpt_ans,
+                "NRPT +.corp-ex.example must route non-exempt host to NRPT DNS in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 7, "public.corp-ex.example").await,
+                overseas_ans,
+                "NRPT exact exemption public.corp-ex.example must use normal fallback DNS in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 8, "www.open.corp-ex.example")
+                    .await,
+                overseas_ans,
+                "NRPT suffix exemption +.open.corp-ex.example must use normal fallback DNS in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 9, "other.lan").await,
+                domestic_ans,
+                "Built-in +.lan must still route to domestic DNS in {mode:?}"
+            );
 
-        // Mutate NRPT live and verify zero-restart watchdog hot-reload
-        *mock_nrpt.write().unwrap() = vec![DnsNameserverPolicyEntry {
-            pattern: "+.vpn-new.localtest".into(),
-            servers: vec![format!("127.0.0.1:{nrpt_port}")],
-        }];
+            // Published preview reflects ONLY actually-effective merged NRPT policies
+            let published = mgr.status().await.nrpt_synced_policies;
+            assert_eq!(
+                published,
+                vec![
+                    DnsNameserverPolicyEntry {
+                        pattern: "+.ts.net".into(),
+                        servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                    },
+                    DnsNameserverPolicyEntry {
+                        pattern: ".home.arpa".into(),
+                        servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                    },
+                    DnsNameserverPolicyEntry {
+                        pattern: "+.corp-ex.example".into(),
+                        servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                    },
+                ],
+                "published NRPT policies must match effective merged rules in {mode:?}"
+            );
+        }
+
+        // Switch back to FakeIp and verify zero-restart watchdog hot-reload on NRPT drift
+        let mut fake_cfg = mgr.config();
+        fake_cfg.dns.enhanced_mode = DnsEnhancedMode::FakeIp;
+        mgr.save_config(fake_cfg, true, false).await.unwrap();
+
+        *mock_nrpt.write().unwrap() = crate::nrpt::NrptSnapshot {
+            policies: vec![DnsNameserverPolicyEntry {
+                pattern: "+.vpn-new.localtest".into(),
+                servers: vec![format!("127.0.0.1:{nrpt_port}")],
+            }],
+            exemptions: Vec::new(),
+        };
         mgr.reset_nrpt_poll_throttle_for_test();
         assert!(
             mgr.reconcile_watchdog(true).await,
@@ -35105,11 +35474,11 @@ rules:
         );
         let dns_port_after = mgr.runtime_dns_port().expect("dns_port after NRPT reload");
         assert_eq!(
-            query_dns_a_first_record(&udp, dns_port_after, 0x6105, "app.vpn-new.localtest").await,
+            query_dns_a_first_record(&udp, dns_port_after, 0x6205, "app.vpn-new.localtest").await,
             nrpt_ans,
             "newly synced NRPT domain must route to NRPT DNS"
         );
-        let old_ts_ip = query_dns_a_first_record(&udp, dns_port_after, 0x6106, "old.ts.net").await;
+        let old_ts_ip = query_dns_a_first_record(&udp, dns_port_after, 0x6206, "old.ts.net").await;
         assert_eq!(old_ts_ip.octets()[0], 198);
         assert_eq!(old_ts_ip.octets()[1], 18);
 

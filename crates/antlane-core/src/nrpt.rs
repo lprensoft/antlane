@@ -19,6 +19,18 @@ pub struct RawNrptRule {
     pub generic_dns_servers: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NrptSnapshot {
+    pub policies: Vec<DnsNameserverPolicyEntry>,
+    pub exemptions: Vec<String>,
+}
+
+impl NrptSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.policies.is_empty() && self.exemptions.is_empty()
+    }
+}
+
 fn normalize_nrpt_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -96,7 +108,9 @@ fn parse_nrpt_servers(raw_servers: &[String], block_ipv6: bool) -> Vec<String> {
     out
 }
 
-fn nrpt_specificity_key(pattern: &str) -> (u8, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>, String) {
+fn nrpt_specificity_key(
+    pattern: &str,
+) -> (u8, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>, String) {
     let is_suffix = u8::from(pattern.starts_with("+."));
     let bare = pattern.strip_prefix("+.").unwrap_or(pattern);
     let label_count = bare.split('.').filter(|s| !s.is_empty()).count();
@@ -108,40 +122,96 @@ fn nrpt_specificity_key(pattern: &str) -> (u8, std::cmp::Reverse<usize>, std::cm
     )
 }
 
-pub fn parse_nrpt_raw_rules(
-    raw_rules: &[RawNrptRule],
-    block_ipv6: bool,
-) -> Vec<DnsNameserverPolicyEntry> {
-    let mut ordered: Vec<&RawNrptRule> = raw_rules.iter().collect();
+fn exemption_carves_out_policy(exemption_lower: &str, policy_plus_apexes: &[String]) -> bool {
+    if let Some(ex_apex) = exemption_lower.strip_prefix("+.") {
+        return policy_plus_apexes.iter().any(|parent| {
+            ex_apex.len() > parent.len()
+                && ex_apex.ends_with(parent.as_str())
+                && ex_apex.as_bytes()[ex_apex.len() - parent.len() - 1] == b'.'
+        });
+    }
+    if let Some(ex_sub) = exemption_lower.strip_prefix('.') {
+        return policy_plus_apexes.iter().any(|parent| {
+            ex_sub == parent
+                || (ex_sub.len() > parent.len()
+                    && ex_sub.ends_with(parent.as_str())
+                    && ex_sub.as_bytes()[ex_sub.len() - parent.len() - 1] == b'.')
+        });
+    }
+    if let Some(ex_wc) = exemption_lower.strip_prefix("*.") {
+        return policy_plus_apexes.iter().any(|parent| {
+            ex_wc == parent
+                || (ex_wc.len() > parent.len()
+                    && ex_wc.ends_with(parent.as_str())
+                    && ex_wc.as_bytes()[ex_wc.len() - parent.len() - 1] == b'.')
+        });
+    }
+    policy_plus_apexes.iter().any(|parent| {
+        exemption_lower == parent
+            || (exemption_lower.len() > parent.len()
+                && exemption_lower.ends_with(parent.as_str())
+                && exemption_lower.as_bytes()[exemption_lower.len() - parent.len() - 1] == b'.')
+    })
+}
+
+pub fn parse_nrpt_raw_rules_snapshot(raw_rules: &[RawNrptRule], block_ipv6: bool) -> NrptSnapshot {
+    // Windows DNS Client NRPT semantics: when Group Policy defines any NRPT rule,
+    // ALL local NRPT rules are completely ignored.
+    let has_gpo = raw_rules
+        .iter()
+        .any(|r| r.source_priority == 0 && r.names.iter().any(|n| !n.trim().is_empty()));
+
+    let mut ordered: Vec<&RawNrptRule> = raw_rules
+        .iter()
+        .filter(|r| !has_gpo || r.source_priority == 0)
+        .collect();
     ordered.sort_by(|a, b| {
-        a.source_priority
-            .cmp(&b.source_priority)
-            .then_with(|| {
-                a.subkey_name
-                    .to_ascii_lowercase()
-                    .cmp(&b.subkey_name.to_ascii_lowercase())
-            })
+        a.source_priority.cmp(&b.source_priority).then_with(|| {
+            a.subkey_name
+                .to_ascii_lowercase()
+                .cmp(&b.subkey_name.to_ascii_lowercase())
+        })
     });
 
-    let mut seen_patterns = HashSet::new();
-    let mut entries = Vec::new();
+    let mut seen_server_patterns = HashSet::new();
+    let mut seen_exemption_patterns = HashSet::new();
+    let mut policies = Vec::new();
+    let mut exemption_candidates = Vec::new();
+
     for rule in ordered {
-        if rule
+        let has_raw_servers = rule.generic_dns_servers.iter().any(|s| !s.trim().is_empty());
+        let generic_enabled = rule
             .config_options
-            .is_some_and(|bits| (bits & DNS_POLICY_CONFIG_GENERIC) == 0)
-        {
+            .is_none_or(|bits| (bits & DNS_POLICY_CONFIG_GENERIC) != 0);
+
+        if !has_raw_servers {
+            // Explicit exemption rule (no GenericDNSServers configured).
+            for raw_name in &rule.names {
+                let Some(pattern) = normalize_nrpt_name(raw_name) else {
+                    continue;
+                };
+                if seen_exemption_patterns.insert(pattern.to_ascii_lowercase()) {
+                    exemption_candidates.push(pattern);
+                }
+            }
             continue;
         }
+        if !generic_enabled {
+            // Non-generic rule (e.g. DNSSEC-only 0x2) must not shadow generic DNS server rules.
+            continue;
+        }
+
         let servers = parse_nrpt_servers(&rule.generic_dns_servers, block_ipv6);
         if servers.is_empty() {
+            // Do NOT convert an IPv6-only or invalid server rule into an exemption.
             continue;
         }
         for raw_name in &rule.names {
             let Some(pattern) = normalize_nrpt_name(raw_name) else {
                 continue;
             };
-            if seen_patterns.insert(pattern.to_ascii_lowercase()) {
-                entries.push(DnsNameserverPolicyEntry {
+            if seen_server_patterns.insert(pattern.to_ascii_lowercase()) {
+                policies.push(DnsNameserverPolicyEntry {
                     pattern,
                     servers: servers.clone(),
                 });
@@ -149,9 +219,43 @@ pub fn parse_nrpt_raw_rules(
         }
     }
 
-    entries.sort_by(|a, b| nrpt_specificity_key(&a.pattern).cmp(&nrpt_specificity_key(&b.pattern)));
-    entries.truncate(MAX_NRPT_POLICIES);
-    entries
+    policies.sort_by(|a, b| nrpt_specificity_key(&a.pattern).cmp(&nrpt_specificity_key(&b.pattern)));
+    policies.truncate(MAX_NRPT_POLICIES);
+
+    let active_server_keys: HashSet<String> = policies
+        .iter()
+        .map(|p| p.pattern.to_ascii_lowercase())
+        .collect();
+    let policy_plus_apexes: Vec<String> = policies
+        .iter()
+        .filter_map(|p| {
+            p.pattern
+                .strip_prefix("+.")
+                .map(|apex| apex.to_ascii_lowercase())
+        })
+        .collect();
+    let mut exemptions: Vec<String> = exemption_candidates
+        .into_iter()
+        .filter(|ex| {
+            let lower = ex.to_ascii_lowercase();
+            !active_server_keys.contains(&lower)
+                && exemption_carves_out_policy(&lower, &policy_plus_apexes)
+        })
+        .collect();
+    exemptions.sort_by(|a, b| nrpt_specificity_key(a).cmp(&nrpt_specificity_key(b)));
+    exemptions.truncate(MAX_NRPT_POLICIES);
+
+    NrptSnapshot {
+        policies,
+        exemptions,
+    }
+}
+
+pub fn parse_nrpt_raw_rules(
+    raw_rules: &[RawNrptRule],
+    block_ipv6: bool,
+) -> Vec<DnsNameserverPolicyEntry> {
+    parse_nrpt_raw_rules_snapshot(raw_rules, block_ipv6).policies
 }
 
 #[cfg(any(windows, test))]
@@ -179,7 +283,7 @@ fn decode_reg_multi_sz_utf16(units: &[u16]) -> Vec<String> {
 }
 
 #[cfg(windows)]
-pub fn read_windows_nrpt_policies(block_ipv6: bool) -> Vec<DnsNameserverPolicyEntry> {
+pub fn read_windows_nrpt_snapshot(block_ipv6: bool) -> NrptSnapshot {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
@@ -265,26 +369,15 @@ pub fn read_windows_nrpt_policies(block_ipv6: bool) -> Vec<DnsNameserverPolicyEn
         }
     }
 
-    const SOURCES: &[(u8, &str)] = &[
-        (
-            0,
-            r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig",
-        ),
-        (
-            1,
-            r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig",
-        ),
-    ];
-
-    let mut raw_rules = Vec::new();
-    for &(priority, root_path) in SOURCES {
+    fn read_nrpt_source(priority: u8, root_path: &str) -> Vec<RawNrptRule> {
         let root_w = to_wide_nul(root_path);
         let mut root_key: HKEY = std::ptr::null_mut();
         if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, root_w.as_ptr(), 0, KEY_READ, &mut root_key) }
             != ERROR_SUCCESS
         {
-            continue;
+            return Vec::new();
         }
+        let mut rules = Vec::new();
         let mut index = 0u32;
         loop {
             let mut name_buf = [0u16; 260];
@@ -319,8 +412,8 @@ pub fn read_windows_nrpt_policies(block_ipv6: bool) -> Vec<DnsNameserverPolicyEn
             unsafe {
                 RegCloseKey(sub_key);
             }
-            if !names.is_empty() && !generic_dns_servers.is_empty() {
-                raw_rules.push(RawNrptRule {
+            if names.iter().any(|n| !n.trim().is_empty()) {
+                rules.push(RawNrptRule {
                     source_priority: priority,
                     subkey_name,
                     config_options,
@@ -332,14 +425,33 @@ pub fn read_windows_nrpt_policies(block_ipv6: bool) -> Vec<DnsNameserverPolicyEn
         unsafe {
             RegCloseKey(root_key);
         }
+        rules
     }
 
-    parse_nrpt_raw_rules(&raw_rules, block_ipv6)
+    let gpo_rules = read_nrpt_source(
+        0,
+        r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig",
+    );
+    let raw_rules = if !gpo_rules.is_empty() {
+        // When GPO NRPT rules exist, Windows completely ignores local NRPT rules.
+        gpo_rules
+    } else {
+        read_nrpt_source(
+            1,
+            r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig",
+        )
+    };
+
+    parse_nrpt_raw_rules_snapshot(&raw_rules, block_ipv6)
 }
 
 #[cfg(not(windows))]
-pub fn read_windows_nrpt_policies(_block_ipv6: bool) -> Vec<DnsNameserverPolicyEntry> {
-    Vec::new()
+pub fn read_windows_nrpt_snapshot(_block_ipv6: bool) -> NrptSnapshot {
+    NrptSnapshot::default()
+}
+
+pub fn read_windows_nrpt_policies(block_ipv6: bool) -> Vec<DnsNameserverPolicyEntry> {
+    read_windows_nrpt_snapshot(block_ipv6).policies
 }
 
 #[cfg(test)]
@@ -409,21 +521,21 @@ mod tests {
             rule(0, "dnssec-only", Some(0x2), &[".corp.example.com"], &["10.0.0.53"]),
             // None config_options accepted; unsafe server tokens stripped
             rule(
-                1,
-                "local-corp",
+                0,
+                "gpo-corp",
                 None,
                 &["dc01.corp.example.com.", ".corp.example.com"],
                 &[
                     "0.0.0.0;::;224.0.0.1;https://evil.example/dns-query;10.0.0.53#Proxy;10.0.0.53:53;10.0.0.54:5353;10.0.0.53\nX:1"
                 ],
             ),
-            // Local rule with only invalid/IPv6 servers under block_ipv6=true is dropped
-            rule(1, "ipv6-only", Some(0x8), &[".v6.internal"], &["fd7a:115c:a1e0::53"]),
+            // GPO rule with only invalid/IPv6 servers under block_ipv6=true is dropped (NOT an exemption)
+            rule(0, "ipv6-only", Some(0x8), &[".v6.corp.example.com"], &["fd7a:115c:a1e0::53"]),
         ];
 
-        let parsed = parse_nrpt_raw_rules(&raw, true);
+        let snapshot = parse_nrpt_raw_rules_snapshot(&raw, true);
         assert_eq!(
-            parsed,
+            snapshot.policies,
             vec![
                 // Exact FQDN sorts before suffix +.
                 DnsNameserverPolicyEntry {
@@ -436,21 +548,74 @@ mod tests {
                 },
             ]
         );
+        assert!(snapshot.exemptions.is_empty());
     }
 
     #[test]
-    fn group_policy_overrides_local_and_decodes_multi_sz() {
-        let raw = vec![
-            rule(1, "local", Some(0x8), &[".corp.internal"], &["10.1.0.53"]),
-            rule(0, "gpo", Some(0x8), &[".CORP.INTERNAL."], &["10.0.0.53"]),
+    fn gpo_exclusively_overrides_all_local_rules() {
+        // GPO with a server rule suppresses ALL local rules (even unrelated namespaces)
+        let gpo_and_local = vec![
+            rule(0, "gpo-corp", Some(0x8), &[".corp.example"], &["10.0.0.53"]),
+            rule(1, "local-old-vpn", Some(0x8), &[".old-vpn.example"], &["10.9.0.53"]),
+            rule(1, "local-dup", Some(0x8), &[".corp.example"], &["10.1.0.53"]),
         ];
-        let parsed = parse_nrpt_raw_rules(&raw, true);
+        let snap1 = parse_nrpt_raw_rules_snapshot(&gpo_and_local, true);
         assert_eq!(
-            parsed,
+            snap1.policies,
             vec![DnsNameserverPolicyEntry {
-                pattern: "+.CORP.INTERNAL".into(),
+                pattern: "+.corp.example".into(),
                 servers: vec!["10.0.0.53".into()],
             }]
+        );
+        assert!(snap1.exemptions.is_empty());
+
+        // Even a GPO exemption-only rule disables all local NRPT rules
+        let gpo_exempt_only = vec![
+            rule(0, "gpo-exempt", Some(0x0), &[".corp.example"], &[]),
+            rule(1, "local-old-vpn", Some(0x8), &[".old-vpn.example"], &["10.9.0.53"]),
+        ];
+        let snap2 = parse_nrpt_raw_rules_snapshot(&gpo_exempt_only, true);
+        assert!(snap2.is_empty());
+
+        // Without GPO, local rules load normally
+        let local_only = vec![rule(
+            1,
+            "local-ts",
+            Some(0x8),
+            &[".ts.net"],
+            &["100.100.100.100"],
+        )];
+        let snap3 = parse_nrpt_raw_rules_snapshot(&local_only, true);
+        assert_eq!(snap3.policies.len(), 1);
+        assert_eq!(snap3.policies[0].pattern, "+.ts.net");
+    }
+
+    #[test]
+    fn preserves_relevant_exemptions_and_decodes_multi_sz() {
+        let raw = vec![
+            rule(1, "corp", Some(0x8), &[".corp.example"], &["10.0.0.53"]),
+            rule(1, "exempt-exact", Some(0x8), &["public.corp.example"], &[]),
+            rule(1, "exempt-sub", Some(0x0), &[".open.corp.example"], &[]),
+            rule(1, "exempt-unrelated", Some(0x8), &["other.example"], &[]),
+            rule(
+                1,
+                "ipv6-only-not-exemption",
+                Some(0x8),
+                &["v6only.corp.example"],
+                &["fd7a:115c:a1e0::53"],
+            ),
+        ];
+        let snap = parse_nrpt_raw_rules_snapshot(&raw, true);
+        assert_eq!(
+            snap.policies,
+            vec![DnsNameserverPolicyEntry {
+                pattern: "+.corp.example".into(),
+                servers: vec!["10.0.0.53".into()],
+            }]
+        );
+        assert_eq!(
+            snap.exemptions,
+            vec!["public.corp.example", "+.open.corp.example"]
         );
 
         let multi: Vec<u16> = ".ts.net\0.tail1234.ts.net\0\0"

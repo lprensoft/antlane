@@ -15886,12 +15886,12 @@ mod tests {
         crate::mihomo::save_mihomo_config_file(&crate::mihomo::mihomo_config_path(&cfg_path), &mihomo_cfg)
             .unwrap();
         let mihomo = MihomoManager::new(&cfg_path, Arc::clone(&mihomo_pid));
-        mihomo.set_nrpt_provider_for_test(Arc::new(|_| {
-            vec![antlane_common::DnsNameserverPolicyEntry {
+        mihomo.set_published_nrpt_policies_for_test(vec![
+            antlane_common::DnsNameserverPolicyEntry {
                 pattern: "+.nrpt-secret.internal".into(),
                 servers: vec!["10.88.99.53".into()],
-            }]
-        }));
+            },
+        ]);
 
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
         let state = Arc::new(SharedInterceptorState {
@@ -15984,6 +15984,10 @@ mod tests {
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
+
+        let admin_nrpt = engine.mihomo.status().await.nrpt_synced_policies;
+        assert_eq!(admin_nrpt.len(), 1);
+        assert_eq!(admin_nrpt[0].pattern, "+.nrpt-secret.internal");
 
         let user_status = engine.get_user_status().await;
         let json = serde_json::to_string(&user_status).unwrap();
