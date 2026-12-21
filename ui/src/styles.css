@@ -143,6 +143,7 @@ html[data-mica="on"] {
  * translucent tooltip/popover shadows trigger a DWM/WebView2 compositing
  * brightness spike ("reflection") on low-alpha white pixels. */
 html[data-mica="on"] .sidebar .nav-item:hover,
+html[data-mica="on"] .sidebar .sidebar-protect-status:not(.is-on-dashboard):hover,
 html[data-mica="on"] .sidebar .sidebar-priv-trigger:not(:disabled):hover,
 html[data-mica="on"] .titlebar-btn:not(.is-close):hover {
   background: rgba(54, 58, 56, 0.55);
@@ -167,6 +168,7 @@ html[data-mica="on"] .workspace {
 }
 
 html[data-theme="light"][data-mica="on"] .sidebar .nav-item:hover,
+html[data-theme="light"][data-mica="on"] .sidebar .sidebar-protect-status:not(.is-on-dashboard):hover,
 html[data-theme="light"][data-mica="on"] .sidebar .sidebar-priv-trigger:not(:disabled):hover,
 html[data-theme="light"][data-mica="on"] .titlebar-btn:not(.is-close):hover {
   background: rgba(15, 23, 19, 0.05);
@@ -335,31 +337,6 @@ textarea,
 .titlebar-spacer {
   flex: 1;
   min-width: 12px;
-}
-
-.titlebar-state {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 22px;
-  padding: 0 9px;
-  border-radius: 6px;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--state-color);
-  background: color-mix(in srgb, var(--state-color) 12%, transparent);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.titlebar-state .status-dot {
-  width: 6px;
-  height: 6px;
-}
-
-.titlebar-state.is-paused,
-.titlebar-state.is-starting {
-  color: var(--text-secondary);
 }
 
 .titlebar-controls {
@@ -574,19 +551,87 @@ textarea,
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--divider);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   flex-shrink: 0;
+}
+
+.sidebar-protect-status {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.sidebar-protect-status.is-on-dashboard {
+  cursor: default;
+}
+
+.sidebar-protect-status:not(.is-on-dashboard):hover {
+  background: var(--nav-hover-bg);
+  color: var(--text);
+}
+
+.sidebar-protect-status:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sidebar-protect-status.is-locked,
+.sidebar-protect-status.is-core_down,
+.sidebar-protect-status.is-degraded,
+.sidebar-protect-status.is-offline,
+.sidebar-protect-status.is-locked:not(.is-on-dashboard):hover,
+.sidebar-protect-status.is-core_down:not(.is-on-dashboard):hover,
+.sidebar-protect-status.is-degraded:not(.is-on-dashboard):hover,
+.sidebar-protect-status.is-offline:not(.is-on-dashboard):hover {
+  color: var(--state-color);
+}
+
+.sidebar-protect-dot-wrap {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.sidebar-protect-dot-wrap .status-dot {
+  width: 6px;
+  height: 6px;
+}
+
+.sidebar-protect-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.35;
 }
 
 .sidebar-priv-trigger {
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 7px 10px;
+  gap: 8px;
+  padding: 5px 10px;
   border: none;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
-  color: var(--text-secondary);
+  font-size: 12px;
+  color: var(--muted);
   text-align: left;
   cursor: pointer;
   transition: background-color 0.14s ease, opacity 0.14s ease;
@@ -609,6 +654,8 @@ textarea,
 .sidebar-priv-badge {
   display: grid;
   place-items: center;
+  width: 14px;
+  height: 14px;
   flex-shrink: 0;
   color: var(--muted);
 }
@@ -620,32 +667,50 @@ textarea,
 .sidebar-priv-text {
   flex: 1;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-areas: "slot";
+  align-items: center;
 }
 
-.sidebar-priv-label {
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.35;
-  color: var(--text);
+.sidebar-priv-mode,
+.sidebar-priv-action {
+  grid-area: slot;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.sidebar-priv-sub {
-  font-size: 11.5px;
   line-height: 1.35;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  transition: color 0.14s ease;
+  transition: opacity 0.16s ease, transform 0.16s ease, color 0.14s ease;
 }
 
-.sidebar-priv-trigger:not(:disabled):hover .sidebar-priv-sub {
+.sidebar-priv-mode {
+  color: var(--text-secondary);
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.sidebar-priv-action {
   color: var(--accent);
+  opacity: 0;
+  transform: translateY(3px);
+}
+
+.sidebar-priv-trigger:not(:disabled):hover .sidebar-priv-mode,
+.sidebar-priv-trigger:not(:disabled):focus-visible .sidebar-priv-mode,
+.sidebar-priv-trigger.is-pending .sidebar-priv-mode {
+  opacity: 0;
+  transform: translateY(-3px);
+}
+
+.sidebar-priv-trigger:not(:disabled):hover .sidebar-priv-action,
+.sidebar-priv-trigger:not(:disabled):focus-visible .sidebar-priv-action,
+.sidebar-priv-trigger.is-pending .sidebar-priv-action {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.sidebar-priv-trigger.is-pending .sidebar-priv-action {
+  color: var(--text-secondary);
 }
 
 .sidebar-priv-switch {
@@ -653,13 +718,44 @@ textarea,
   align-items: center;
   flex-shrink: 0;
   color: var(--muted);
-  opacity: 0;
-  transition: opacity 0.14s ease;
+  opacity: 0.35;
+  transition: opacity 0.14s ease, color 0.14s ease;
 }
 
 .sidebar-priv-trigger:not(:disabled):hover .sidebar-priv-switch,
 .sidebar-priv-trigger:focus-visible .sidebar-priv-switch {
   opacity: 1;
+  color: var(--text);
+}
+
+@media (hover: none) {
+  .sidebar-priv-text {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sidebar-priv-mode,
+  .sidebar-priv-action {
+    grid-area: auto;
+    opacity: 1;
+    transform: none;
+  }
+
+  .sidebar-priv-action {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .sidebar-priv-trigger:not(:disabled):hover .sidebar-priv-mode,
+  .sidebar-priv-trigger:not(:disabled):focus-visible .sidebar-priv-mode,
+  .sidebar-priv-trigger.is-pending .sidebar-priv-mode {
+    opacity: 1;
+    transform: none;
+  }
+
+  .sidebar-priv-trigger:not(:disabled):focus-visible .sidebar-priv-action {
+    color: var(--accent);
+  }
 }
 
 /* Right Functional Workspace: inset pane with a rounded top-left corner and an
@@ -7161,6 +7257,12 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   .status-dot.is-live,
   .conn-recording-toggle.is-recording .conn-recording-dot {
     animation: none !important;
+  }
+
+  .sidebar-priv-mode,
+  .sidebar-priv-action {
+    transition: none !important;
+    transform: none !important;
   }
 }
 

@@ -1,4 +1,5 @@
 import type { TranslationKey } from "../i18n";
+import type { ProtectState } from "../protectState";
 import type { MihomoProxiesSnapshot } from "../types";
 import { countRealMihomoNodes } from "../pages/DashboardPage";
 import {
@@ -36,9 +37,30 @@ function formatNavCount(count: number): string {
   return `${(count / 1000).toFixed(1).replace(/\.0$/, "")}k`;
 }
 
+const STATE_LABEL_KEY: Record<ProtectState, TranslationKey> = {
+  ok: "titlebar.stateOk",
+  locked: "titlebar.stateLocked",
+  core_down: "titlebar.stateCoreDown",
+  degraded: "titlebar.stateDegraded",
+  paused: "titlebar.statePaused",
+  starting: "titlebar.stateStarting",
+  offline: "titlebar.stateOffline",
+};
+
+const STATE_TOOLTIP_KEY: Record<ProtectState, TranslationKey> = {
+  ok: "sidebar.protectTooltipOk",
+  locked: "sidebar.protectTooltipLocked",
+  core_down: "sidebar.protectTooltipCoreDown",
+  degraded: "sidebar.protectTooltipDegraded",
+  paused: "sidebar.protectTooltipPaused",
+  starting: "sidebar.protectTooltipStarting",
+  offline: "sidebar.protectTooltipOffline",
+};
+
 interface SidebarProps {
   page: NavPage;
   onSelectPage: (page: NavPage) => void;
+  protectState: ProtectState;
   isElevated?: boolean | null;
   proxiesCount: number;
   rulesCount: number;
@@ -58,6 +80,7 @@ interface SidebarProps {
 export function Sidebar({
   page,
   onSelectPage,
+  protectState,
   isElevated,
   proxiesCount,
   rulesCount,
@@ -73,6 +96,12 @@ export function Sidebar({
   onRelaunchAsStandardUser,
   t,
 }: SidebarProps) {
+  const stateLabel = t(STATE_LABEL_KEY[protectState]);
+  const stateDesc = t(STATE_TOOLTIP_KEY[protectState]);
+  const stateTooltip =
+    page === "dashboard"
+      ? stateDesc
+      : t("sidebar.protectTooltipWithAction", { desc: stateDesc });
   const modeLabel = isElevated
     ? t("sidebar.modeAdmin")
     : t("sidebar.modeStandard");
@@ -241,11 +270,32 @@ export function Sidebar({
         </div>
       </nav>
 
-      {isElevated !== null && (
-        <div className="sidebar-footer">
+      <div className="sidebar-footer">
+        <button
+          type="button"
+          className={`sidebar-protect-status is-${protectState} ${
+            page === "dashboard" ? "is-on-dashboard" : ""
+          }`}
+          onClick={() => onSelectPage("dashboard")}
+          title={stateTooltip}
+          aria-label={stateLabel}
+        >
+          <span className="sidebar-protect-dot-wrap" aria-hidden="true">
+            <span
+              className={`status-dot is-state ${
+                protectState === "starting" ? "is-live" : ""
+              }`}
+            />
+          </span>
+          <span className="sidebar-protect-label">{stateLabel}</span>
+        </button>
+
+        {isElevated !== null && (
           <button
             type="button"
-            className={`sidebar-priv-trigger ${isElevated ? "is-admin" : ""}`}
+            className={`sidebar-priv-trigger ${isElevated ? "is-admin" : ""} ${
+              privPending ? "is-pending" : ""
+            }`}
             disabled={privPending}
             onClick={isElevated ? onRelaunchAsStandardUser : onRelaunchAsAdmin}
             title={privTooltip}
@@ -253,21 +303,23 @@ export function Sidebar({
           >
             <span className="sidebar-priv-badge" aria-hidden="true">
               {isElevated ? (
-                <ShieldIcon width={16} height={16} />
+                <ShieldIcon width={14} height={14} />
               ) : (
-                <LockIcon width={16} height={16} />
+                <LockIcon width={14} height={14} />
               )}
             </span>
             <span className="sidebar-priv-text">
-              <span className="sidebar-priv-label">{modeLabel}</span>
-              <span className="sidebar-priv-sub">{actionLabel}</span>
+              <span className="sidebar-priv-mode">{modeLabel}</span>
+              <span className="sidebar-priv-action" aria-hidden="true">
+                {actionLabel}
+              </span>
             </span>
             <span className="sidebar-priv-switch" aria-hidden="true">
-              <ArrowLeftRightIcon width={13} height={13} />
+              <ArrowLeftRightIcon width={12} height={12} />
             </span>
           </button>
-        </div>
-      )}
+        )}
+      </div>
     </aside>
   );
 }

@@ -229,6 +229,14 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "titlebar.statePaused",
     "titlebar.stateStarting",
     "titlebar.stateOffline",
+    "sidebar.protectTooltipOk",
+    "sidebar.protectTooltipLocked",
+    "sidebar.protectTooltipCoreDown",
+    "sidebar.protectTooltipDegraded",
+    "sidebar.protectTooltipPaused",
+    "sidebar.protectTooltipStarting",
+    "sidebar.protectTooltipOffline",
+    "sidebar.protectTooltipWithAction",
     "titlebar.minimize",
     "titlebar.maximize",
     "titlebar.restore",
@@ -436,26 +444,28 @@ describe("api.ts preset/automation wrappers and concurrency tokens", () => {
 describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", () => {
   const t = (k, p) => mod.translate("zh-CN", k, p);
 
-  it("Sidebar renders 6 items under Config with presets badge, clean automation item, and two-line privilege switcher", () => {
+  it("Sidebar renders 6 items under Config with presets badge, clean automation item, and compact 2-row footer", () => {
+    const baseProps = {
+      page: "presets",
+      onSelectPage: () => {},
+      protectState: "ok",
+      isElevated: true,
+      proxiesCount: 10,
+      rulesCount: 5,
+      routingRulesCount: 100,
+      customRulesCount: 0,
+      profilesCount: 2,
+      presetsCount: 4,
+      mihomoProxiesSnap: null,
+      hasUpdate: false,
+      relaunchingAdmin: false,
+      relaunchingStandard: false,
+      onRelaunchAsAdmin: () => {},
+      onRelaunchAsStandardUser: () => {},
+      t,
+    };
     const html = renderToStaticMarkup(
-      React.createElement(mod.Sidebar, {
-        page: "presets",
-        onSelectPage: () => {},
-        isElevated: true,
-        proxiesCount: 10,
-        rulesCount: 5,
-        routingRulesCount: 100,
-        customRulesCount: 0,
-        profilesCount: 2,
-        presetsCount: 4,
-        mihomoProxiesSnap: null,
-        hasUpdate: false,
-        relaunchingAdmin: false,
-        relaunchingStandard: false,
-        onRelaunchAsAdmin: () => {},
-        onRelaunchAsStandardUser: () => {},
-        t,
-      }),
+      React.createElement(mod.Sidebar, baseProps),
     );
 
     assert.ok(html.includes("订阅管理"));
@@ -464,8 +474,19 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(html.includes("自动化"));
     assert.ok(!html.includes("订阅配置"));
     assert.ok(!html.includes("sidebar-service-status"));
-    assert.ok(html.includes("sidebar-priv-label"));
-    assert.ok(html.includes("sidebar-priv-sub"));
+    assert.ok(!html.includes("sidebar-priv-label"));
+    assert.ok(!html.includes("sidebar-priv-sub"));
+    assert.ok(html.includes("sidebar-protect-status is-ok"));
+    assert.ok(html.includes("status-dot is-state"));
+    assert.ok(!html.includes("status-dot is-state is-live"));
+    assert.ok(html.includes("正在保护"));
+    assert.ok(html.includes('title="代理引擎与驱动运行正常，点击查看仪表盘"'));
+    assert.ok(!html.includes('title="仪表盘"'));
+    assert.ok(html.includes("sidebar-priv-mode"));
+    assert.ok(html.includes("管理员模式"));
+    assert.ok(html.includes("sidebar-priv-action"));
+    assert.ok(html.includes("返回普通模式"));
+    assert.ok(!html.includes("管理员模式 · 返回普通模式"));
     // Automation button must have no .nav-count or .nav-update-dot inside it
     const autoBtnMatch =
       /<button[^>]*>(?:(?!<\/button>)[\s\S])*?自动化(?:(?!<\/button>)[\s\S])*?<\/button>/.exec(
@@ -477,18 +498,42 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     // Automation nav uses ZapIcon rather than WifiIcon
     assert.ok(autoBtnMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
     assert.ok(!autoBtnMatch[0].includes("M5 12.55a11 11 0 0 1 14.08 0"));
-    // Brand and service/protection status live in the merged TitleBar
+    // Brand lives in the merged TitleBar
     assert.ok(!html.includes("sidebar-brand"));
-    assert.ok(!html.includes("sidebar-service-status"));
-    assert.ok(!html.includes("status-dot is-state"));
     assert.ok(!html.includes("后台服务运行中"));
+
+    const startingHtml = renderToStaticMarkup(
+      React.createElement(mod.Sidebar, {
+        ...baseProps,
+        protectState: "starting",
+      }),
+    );
+    assert.ok(startingHtml.includes("sidebar-protect-status is-starting"));
+    assert.ok(startingHtml.includes("status-dot is-state is-live"));
+    assert.ok(startingHtml.includes("启动中"));
+
+    const lockedHtml = renderToStaticMarkup(
+      React.createElement(mod.Sidebar, {
+        ...baseProps,
+        page: "dashboard",
+        protectState: "locked",
+        relaunchingStandard: true,
+      }),
+    );
+    assert.ok(lockedHtml.includes("sidebar-protect-status is-locked"));
+    assert.ok(!lockedHtml.includes("status-dot is-state is-live"));
+    assert.ok(lockedHtml.includes("网络锁已接管"));
+    assert.ok(
+      lockedHtml.includes('title="内置内核暂不可用，已开启网络锁的应用将保持阻断"'),
+    );
+    assert.ok(!lockedHtml.includes("点击查看仪表盘"));
+    assert.ok(lockedHtml.includes("is-pending"));
   });
 
-  it("TitleBar renders brand, version, protection state chip, and window controls", () => {
-    const okHtml = renderToStaticMarkup(
+  it("TitleBar renders brand, version, and window controls without status chip", () => {
+    const html = renderToStaticMarkup(
       React.createElement(mod.TitleBar, {
         appVersion: "1.0.1",
-        protectState: "ok",
         isMaximized: false,
         onStartDragging: () => {},
         onMinimize: () => {},
@@ -497,19 +542,19 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         t,
       }),
     );
-    assert.ok(okHtml.includes("Antlane"));
-    assert.ok(okHtml.includes("v1.0.1"));
-    assert.ok(okHtml.includes("titlebar-brand-text"));
-    assert.ok(okHtml.includes("status-dot is-state is-live"));
-    assert.ok(okHtml.includes("正在保护"));
-    assert.ok(okHtml.includes('aria-label="最小化"'));
-    assert.ok(okHtml.includes('aria-label="最大化"'));
-    assert.ok(okHtml.includes('aria-label="关闭"'));
+    assert.ok(html.includes("Antlane"));
+    assert.ok(html.includes("v1.0.1"));
+    assert.ok(html.includes("titlebar-brand-text"));
+    assert.ok(!html.includes("titlebar-state"));
+    assert.ok(!html.includes("正在保护"));
+    assert.ok(!html.includes("网络锁已接管"));
+    assert.ok(html.includes('aria-label="最小化"'));
+    assert.ok(html.includes('aria-label="最大化"'));
+    assert.ok(html.includes('aria-label="关闭"'));
 
-    const lockedMaxHtml = renderToStaticMarkup(
+    const maxHtml = renderToStaticMarkup(
       React.createElement(mod.TitleBar, {
         appVersion: "1.0.1",
-        protectState: "locked",
         isMaximized: true,
         onStartDragging: () => {},
         onMinimize: () => {},
@@ -518,8 +563,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         t,
       }),
     );
-    assert.ok(lockedMaxHtml.includes("网络锁已接管"));
-    assert.ok(lockedMaxHtml.includes('aria-label="还原"'));
+    assert.ok(maxHtml.includes('aria-label="还原"'));
   });
 
   it("DashboardPage renders state hero, lane map, metrics strip and divider-row cards", () => {
@@ -1468,20 +1512,29 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       "locked",
     );
 
-    const coreDownBar = renderToStaticMarkup(
-      React.createElement(mod.TitleBar, {
-        appVersion: "1.0.1",
+    const coreDownSidebar = renderToStaticMarkup(
+      React.createElement(mod.Sidebar, {
+        page: "dashboard",
+        onSelectPage: () => {},
         protectState: "core_down",
-        isMaximized: false,
-        onStartDragging: () => {},
-        onMinimize: () => {},
-        onToggleMaximize: () => {},
-        onClose: () => {},
+        isElevated: true,
+        proxiesCount: 0,
+        rulesCount: 0,
+        routingRulesCount: null,
+        customRulesCount: 0,
+        profilesCount: 0,
+        presetsCount: 0,
+        mihomoProxiesSnap: null,
+        hasUpdate: false,
+        relaunchingAdmin: false,
+        relaunchingStandard: false,
+        onRelaunchAsAdmin: () => {},
+        onRelaunchAsStandardUser: () => {},
         t,
       }),
     );
-    assert.ok(coreDownBar.includes("内核不可用"));
-    assert.ok(!coreDownBar.includes("网络锁已接管"));
+    assert.ok(coreDownSidebar.includes("内核不可用"));
+    assert.ok(!coreDownSidebar.includes("网络锁已接管"));
 
     const coreDownDash = renderToStaticMarkup(
       React.createElement(mod.DashboardPage, {
