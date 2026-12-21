@@ -1906,7 +1906,6 @@ export function RoutingRulesPage({
                 />
 
                 <Button
-                  size="sm"
                   disabled={
                     serviceOffline ||
                     mihomoPending ||
