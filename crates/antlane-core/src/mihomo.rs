@@ -4088,7 +4088,7 @@ use crate::dns_policy::{
     atomic_covers, is_builtin_local_apex_match, is_direct_child_of, is_exact_covered_by_matchers,
     is_strict_subdomain_of, is_subdomains_covered_by_matchers, is_token_covered_by_matchers,
     match_geosite_cn_private_file, parse_atomic_domain_matchers, parse_domain_labels,
-    pin_higher_wildcard_intersections, AtomicDomainMatcher, GeositeQuery, GeositeQueryResult,
+    repair_trie_precedence, AtomicDomainMatcher, GeositeQuery, GeositeQueryResult,
     GeositeSubOverride, MihomoDomainTrie, BUILTIN_LOCAL_APEXES,
 };
 
@@ -4096,8 +4096,6 @@ fn append_non_overlapping_plus_policy(
     policy_map: &mut Mapping,
     covered_trie_keys: &mut HashSet<String>,
     higher_tier_matchers: &[AtomicDomainMatcher],
-    higher_trie: &MihomoDomainTrie<Value>,
-    higher_wildcards: &[AtomicDomainMatcher],
     combined_trie: &mut MihomoDomainTrie<Value>,
     apex: &str,
     val: Value,
@@ -4122,14 +4120,6 @@ fn append_non_overlapping_plus_policy(
         covered_trie_keys.insert(format!(".{emitted_apex}"));
     }
     combined_trie.insert_token(&emitted_lower, val);
-    pin_higher_wildcard_intersections(
-        &emitted_lower,
-        higher_trie,
-        higher_wildcards,
-        combined_trie,
-        policy_map,
-        covered_trie_keys,
-    );
     Some(emitted)
 }
 
@@ -4234,11 +4224,10 @@ fn build_hardened_dns_mapping(
 
     // Track DomainTrie keys covered so far so lower-priority tiers never overwrite higher tiers:
     // User (Tier 1) > Windows NRPT (Tier 2) > Built-in (Tier 3).
-    // `trailing_user_trie` / `trailing_user_wildcards` reflect the contiguous trailing DomainTrie
-    // block of Tier 1 (reset on SpecialExpr because Mihomo flushes earlier tries before Tier 2/3).
+    // `trailing_user_trie` reflects the contiguous trailing DomainTrie block of Tier 1
+    // (reset on SpecialExpr because Mihomo flushes earlier tries before Tier 2/3).
     let mut covered_trie_keys: HashSet<String> = HashSet::new();
     let mut trailing_user_trie: MihomoDomainTrie<Value> = MihomoDomainTrie::new();
-    let mut trailing_user_wildcards: Vec<AtomicDomainMatcher> = Vec::new();
     let mut policy_map = Mapping::new();
     let tag_direct = !matches!(strategy, DnsOutboundStrategy::DirectOnly);
 
@@ -4260,16 +4249,10 @@ fn build_hardened_dns_mapping(
         match normalized {
             NormalizedDnsPolicyPattern::SpecialExpr(_) => {
                 trailing_user_trie.clear();
-                trailing_user_wildcards.clear();
             }
             NormalizedDnsPolicyPattern::Domains(_) => {
                 for tok in normalized.dedup_keys() {
                     trailing_user_trie.insert_token(&tok, srv_val.clone());
-                    for atomic in parse_atomic_domain_matchers(&tok) {
-                        if atomic.has_wildcard() {
-                            trailing_user_wildcards.push(atomic);
-                        }
-                    }
                 }
             }
         }
@@ -4288,7 +4271,6 @@ fn build_hardened_dns_mapping(
     let mut effective_nrpt_policies: Vec<DnsNameserverPolicyEntry> = Vec::new();
     let mut emitted_nrpt_fake_ip_filters: Vec<String> = Vec::new();
     let mut emitted_nrpt_matchers: Vec<AtomicDomainMatcher> = Vec::new();
-    let mut emitted_nrpt_wildcards: Vec<AtomicDomainMatcher> = Vec::new();
     let nrpt_exemption_exact_keys: HashSet<String> = if cfg.dns.sync_windows_nrpt {
         let mut set = HashSet::new();
         for ex in &nrpt_snapshot.exemptions {
@@ -4370,20 +4352,7 @@ fn build_hardened_dns_mapping(
                                 covered_trie_keys.insert(format!(".{emitted_apex}"));
                             }
                             combined_trie.insert_token(&emitted_lower, srv_val.clone());
-                            for atomic in parse_atomic_domain_matchers(&emitted_lower) {
-                                if atomic.has_wildcard() {
-                                    emitted_nrpt_wildcards.push(atomic.clone());
-                                }
-                                emitted_nrpt_matchers.push(atomic);
-                            }
-                            pin_higher_wildcard_intersections(
-                                &emitted_lower,
-                                &trailing_user_trie,
-                                &trailing_user_wildcards,
-                                &mut combined_trie,
-                                &mut policy_map,
-                                &mut covered_trie_keys,
-                            );
+                            emitted_nrpt_matchers.extend(parse_atomic_domain_matchers(&emitted_lower));
                             if !matches!(emitted.as_str(), "*" | "**" | "." | "*." | "+.") {
                                 emitted_nrpt_fake_ip_filters.push(emitted.clone());
                             }
@@ -4408,6 +4377,12 @@ fn build_hardened_dns_mapping(
                 }
             }
         }
+        repair_trie_precedence(
+            &trailing_user_trie,
+            &mut combined_trie,
+            &mut policy_map,
+            &mut covered_trie_keys,
+        )?;
     }
 
     // Tier 2b: Windows NRPT exemption rules restore Antlane's normal DNS fallback for carved-out
@@ -4623,14 +4598,6 @@ fn build_hardened_dns_mapping(
                                 combined_trie.insert_token(&emitted, dom_val.clone());
                                 emitted_exemption_matchers
                                     .extend(parse_atomic_domain_matchers(&emitted));
-                                pin_higher_wildcard_intersections(
-                                    &emitted,
-                                    &trailing_user_trie,
-                                    &trailing_user_wildcards,
-                                    combined_trie,
-                                    policy_map,
-                                    covered_trie_keys,
-                                );
                             }
                         }
                         GeositeSubOverride::Full(sub_host) => {
@@ -4644,14 +4611,6 @@ fn build_hardened_dns_mapping(
                             combined_trie.insert_token(&sub_host, dom_val.clone());
                             emitted_exemption_matchers
                                 .extend(parse_atomic_domain_matchers(&sub_host));
-                            pin_higher_wildcard_intersections(
-                                &sub_host,
-                                &trailing_user_trie,
-                                &trailing_user_wildcards,
-                                combined_trie,
-                                policy_map,
-                                covered_trie_keys,
-                            );
                         }
                     }
                 }
@@ -4687,14 +4646,6 @@ fn build_hardened_dns_mapping(
                     combined_trie.insert_token(&emitted_lower, val);
                     emitted_exemption_matchers
                         .extend(parse_atomic_domain_matchers(&emitted_lower));
-                    pin_higher_wildcard_intersections(
-                        &emitted_lower,
-                        &trailing_user_trie,
-                        &trailing_user_wildcards,
-                        &mut combined_trie,
-                        &mut policy_map,
-                        &mut covered_trie_keys,
-                    );
                 }
                 if !sub_cov && !sub_dom {
                     emit_sub_overrides(
@@ -4712,14 +4663,6 @@ fn build_hardened_dns_mapping(
                 covered_trie_keys.insert(item.tok_lower.clone());
                 combined_trie.insert_token(&item.tok_lower, val);
                 emitted_exemption_matchers.extend(parse_atomic_domain_matchers(&item.tok_lower));
-                pin_higher_wildcard_intersections(
-                    &item.tok_lower,
-                    &trailing_user_trie,
-                    &trailing_user_wildcards,
-                    &mut combined_trie,
-                    &mut policy_map,
-                    &mut covered_trie_keys,
-                );
                 if item.is_suffix && !dom {
                     emit_sub_overrides(
                         item.apex_q_idx,
@@ -4731,6 +4674,12 @@ fn build_hardened_dns_mapping(
                 }
             }
         }
+        repair_trie_precedence(
+            &trailing_user_trie,
+            &mut combined_trie,
+            &mut policy_map,
+            &mut covered_trie_keys,
+        )?;
     }
 
     match strategy {
@@ -4761,8 +4710,6 @@ fn build_hardened_dns_mapping(
             let mut higher_tier_matchers = user_domain_matchers;
             higher_tier_matchers.extend(emitted_nrpt_matchers);
             higher_tier_matchers.extend(emitted_exemption_matchers);
-            let mut higher_tier_wildcards = trailing_user_wildcards;
-            higher_tier_wildcards.extend(emitted_nrpt_wildcards);
 
             let domestic_val = to_seq(domestic_direct);
             for local_apex in BUILTIN_LOCAL_APEXES {
@@ -4770,28 +4717,31 @@ fn build_hardened_dns_mapping(
                     &mut policy_map,
                     &mut covered_trie_keys,
                     &higher_tier_matchers,
-                    &pre_tier3_trie,
-                    &higher_tier_wildcards,
                     &mut combined_trie,
                     local_apex,
                     domestic_val.clone(),
                 );
             }
-            if has_geosite_db {
-                if !covered_trie_keys.contains("geosite:cn,private") {
-                    policy_map.insert(Value::String("geosite:cn,private".into()), domestic_val);
-                }
-            } else {
+            if !has_geosite_db {
                 append_non_overlapping_plus_policy(
                     &mut policy_map,
                     &mut covered_trie_keys,
                     &higher_tier_matchers,
-                    &pre_tier3_trie,
-                    &higher_tier_wildcards,
                     &mut combined_trie,
                     "cn",
-                    domestic_val,
+                    domestic_val.clone(),
                 );
+            }
+            // Repair Tier 3 trie precedence BEFORE appending `geosite:cn,private`, because
+            // Mihomo splits DomainTrie blocks at `geosite:` / `rule-set:` entries.
+            repair_trie_precedence(
+                &pre_tier3_trie,
+                &mut combined_trie,
+                &mut policy_map,
+                &mut covered_trie_keys,
+            )?;
+            if has_geosite_db && !covered_trie_keys.contains("geosite:cn,private") {
+                policy_map.insert(Value::String("geosite:cn,private".into()), domestic_val);
             }
             dns_map.insert(
                 Value::String("nameserver-policy".into()),
@@ -35794,6 +35744,10 @@ rules:
                     servers: vec![format!("127.0.0.1:{nrpt_port}")],
                 },
                 DnsNameserverPolicyEntry {
+                    pattern: "+.stg.corp.org".into(),
+                    servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                },
+                DnsNameserverPolicyEntry {
                     pattern: "+.com".into(),
                     servers: vec![format!("127.0.0.1:{nrpt_port}")],
                 },
@@ -35891,6 +35845,14 @@ rules:
             },
             DnsNameserverPolicyEntry {
                 pattern: "*.*.msftncsi.com".into(),
+                servers: vec![format!("127.0.0.1:{user2_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "+.mid.*.corp.org".into(),
+                servers: vec![format!("127.0.0.1:{user1_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "+.*.*.mid.stg.corp.org".into(),
                 servers: vec![format!("127.0.0.1:{user2_port}")],
             },
         ];
@@ -36081,6 +36043,47 @@ rules:
                     user1_ans,
                     "Level-3 three.two.one.svc.msftncsi.com must keep +.svc.*.com (nrpt={nrpt_on}, mode={mode:?})"
                 );
+                assert_eq!(
+                    query_dns_a_first_record(&udp, dns_port, base + 27, "mid.stg.corp.org").await,
+                    user1_ans,
+                    "Root mid.stg.corp.org must keep +.mid.*.corp.org (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(&udp, dns_port, base + 28, "one.mid.stg.corp.org")
+                        .await,
+                    user1_ans,
+                    "Intermediate level-1 one.mid.stg.corp.org must keep +.mid.*.corp.org (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(
+                        &udp,
+                        dns_port,
+                        base + 29,
+                        "two.one.mid.stg.corp.org"
+                    )
+                    .await,
+                    user2_ans,
+                    "Level-2 two.one.mid.stg.corp.org must keep +.*.*.mid.stg.corp.org (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                assert_eq!(
+                    query_dns_a_first_record(
+                        &udp,
+                        dns_port,
+                        base + 30,
+                        "three.two.one.mid.stg.corp.org"
+                    )
+                    .await,
+                    user2_ans,
+                    "Level-3 three.two.one.mid.stg.corp.org must keep +.*.*.mid.stg.corp.org (nrpt={nrpt_on}, mode={mode:?})"
+                );
+                if nrpt_on {
+                    assert_eq!(
+                        query_dns_a_first_record(&udp, dns_port, base + 31, "other.stg.corp.org")
+                            .await,
+                        nrpt_ans,
+                        "NRPT +.stg.corp.org must handle other.stg.corp.org in {mode:?}"
+                    );
+                }
                 // When NRPT is OFF in Fake-IP mode, non-User domains (e.g. `microsoft.com`) are
                 // not in `fake-ip-filter`, so Mihomo returns a synthetic 198.18.0.0/16 address.
                 // Verify real upstream routing in Redir-Host (both phases) and in Fake-IP when
