@@ -22,7 +22,8 @@ use antlane_common::{
     custom_listener_mihomo_name, custom_proxy_mihomo_name, default_dns_default_nameservers,
     default_dns_fake_ip_filter, default_dns_fallback, default_dns_nameservers,
     parse_custom_proxy_mihomo_name, BackupWarning, ConfigPreset, CustomListenerConfig,
-    CustomListenerRuntimeStatus, DirectBlockReason, DnsEnhancedMode, DnsProxyScope, GeoAssetInfo,
+    CustomListenerRuntimeStatus, DirectBlockReason, DnsEnhancedMode, DnsNameserverPolicyEntry,
+    DnsProxyScope, GeoAssetInfo,
     GroupSelectionsState, InboundListenScope, InboundListenerProtocol, MihomoConfig,
     MihomoCoreChannel, MihomoCoreSource, MihomoCoreUpdatePhase, MihomoDnsConfig, MihomoLogLevel,
     MihomoManagedCoreInfo, MihomoMode, MihomoProfile, MihomoProviderSubscriptionInfo,
@@ -3044,6 +3045,50 @@ pub fn validate_dns_config(dns: &mut MihomoDnsConfig) -> Result<()> {
     normalize_list(&mut dns.fallback, "fallback")?;
     normalize_list(&mut dns.fake_ip_filter, "fake-ip-filter")?;
 
+    if dns.nameserver_policy.len() > 128 {
+        bail!("DNS 分流策略 (nameserver-policy) 数量过多（最多 128 条）");
+    }
+    let mut seen_patterns = HashSet::with_capacity(dns.nameserver_policy.len());
+    let mut cleaned_policies = Vec::with_capacity(dns.nameserver_policy.len());
+    for entry in &dns.nameserver_policy {
+        let normalized = normalize_dns_policy_pattern(&entry.pattern)?;
+        let pattern = normalized.as_policy_key();
+        for key in normalized.dedup_keys() {
+            if !seen_patterns.insert(key.clone()) {
+                bail!("DNS 分流策略 (nameserver-policy) 存在重复域名模式: {key}");
+            }
+        }
+
+        let mut seen_servers = HashSet::with_capacity(entry.servers.len());
+        let mut cleaned_servers = Vec::with_capacity(entry.servers.len());
+        for raw_server in &entry.servers {
+            let srv = raw_server.trim();
+            if srv.is_empty() {
+                continue;
+            }
+            if srv.chars().any(|c| c.is_control()) {
+                bail!("DNS 分流策略 {pattern} 的上游 DNS 包含非法控制字符");
+            }
+            if srv.len() > 256 {
+                bail!("DNS 分流策略 {pattern} 的上游 DNS 长度超出限制");
+            }
+            if seen_servers.insert(srv.to_string()) {
+                cleaned_servers.push(srv.to_string());
+            }
+        }
+        if cleaned_servers.is_empty() {
+            bail!("DNS 分流策略 {pattern} 至少需要一个上游 DNS 服务器");
+        }
+        if cleaned_servers.len() > 16 {
+            bail!("DNS 分流策略 {pattern} 上游 DNS 数量过多（最多 16 个）");
+        }
+        cleaned_policies.push(DnsNameserverPolicyEntry {
+            pattern,
+            servers: cleaned_servers,
+        });
+    }
+    dns.nameserver_policy = cleaned_policies;
+
     if dns.scope != DnsProxyScope::Off {
         if dns.default_nameservers.is_empty() {
             bail!("启用 DNS 代理时 default-nameserver 不能为空");
@@ -3134,6 +3179,7 @@ pub(crate) fn dns_affects_runtime_yaml(a: &MihomoDnsConfig, b: &MihomoDnsConfig)
         || a.nameservers != b.nameservers
         || a.fallback != b.fallback
         || a.fake_ip_filter != b.fake_ip_filter
+        || a.nameserver_policy != b.nameserver_policy
 }
 
 fn config_changes_only_interceptor_dns_flags(
@@ -3230,29 +3276,194 @@ fn encode_dns_outbound_fragment(tag: &str) -> String {
     out
 }
 
+fn bracket_bare_ipv6_dns_base(base: &str) -> String {
+    let trimmed = base.trim();
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return format!("[{trimmed}]");
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if rest.parse::<std::net::Ipv6Addr>().is_ok() {
+            return format!("{scheme}://[{rest}]");
+        }
+    }
+    trimmed.to_string()
+}
+
+fn normalize_dns_server_address(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((base, frag)) = trimmed.split_once('#') {
+        let normalized_base = bracket_bare_ipv6_dns_base(base);
+        let frag_trimmed = frag.trim();
+        if frag_trimmed.is_empty() {
+            normalized_base
+        } else {
+            format!("{normalized_base}#{frag_trimmed}")
+        }
+    } else {
+        bracket_bare_ipv6_dns_base(trimmed)
+    }
+}
+
 fn ensure_dns_outbound_tag(raw: &str, tag: &str) -> String {
     let encoded = encode_dns_outbound_fragment(tag);
     if let Some((base, frag)) = raw.split_once('#') {
+        let normalized_base = bracket_bare_ipv6_dns_base(base);
         let frag_trimmed = frag.trim();
         if frag_trimmed.is_empty() {
-            return format!("{base}#{encoded}");
+            return format!("{normalized_base}#{encoded}");
         }
         if frag_trimmed
             .split('&')
             .next()
             .is_some_and(|first| !first.is_empty() && !first.contains('='))
         {
-            return raw.to_string();
+            return format!("{normalized_base}#{frag_trimmed}");
         }
         let cleaned = frag_trimmed.trim_start_matches('&');
         if cleaned.is_empty() {
-            format!("{base}#{encoded}")
+            format!("{normalized_base}#{encoded}")
         } else {
-            format!("{base}#{encoded}&{cleaned}")
+            format!("{normalized_base}#{encoded}&{cleaned}")
         }
     } else {
-        format!("{raw}#{encoded}")
+        let normalized_base = bracket_bare_ipv6_dns_base(raw);
+        format!("{normalized_base}#{encoded}")
     }
+}
+
+fn ensure_policy_dns_outbound_tag(raw: &str, tag: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "system" || lower.starts_with("rcode://") || lower.starts_with("dhcp://") {
+        trimmed.to_string()
+    } else {
+        ensure_dns_outbound_tag(trimmed, tag)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NormalizedDnsPolicyPattern {
+    /// Complete `geosite:<cat1>,<cat2>` or `rule-set:<set1>,<set2>` expression.
+    SpecialExpr(String),
+    /// One or more normalized Mihomo domain/wildcard tokens.
+    Domains(Vec<String>),
+}
+
+impl NormalizedDnsPolicyPattern {
+    fn as_policy_key(&self) -> String {
+        match self {
+            Self::SpecialExpr(expr) => expr.clone(),
+            Self::Domains(tokens) => tokens.join(","),
+        }
+    }
+
+    fn dedup_keys(&self) -> Vec<String> {
+        match self {
+            Self::SpecialExpr(expr) => vec![expr.to_ascii_lowercase()],
+            Self::Domains(tokens) => tokens.iter().map(|t| t.to_ascii_lowercase()).collect(),
+        }
+    }
+
+    fn fake_ip_filter_entries(&self) -> Vec<String> {
+        match self {
+            Self::SpecialExpr(expr) => vec![expr.clone()],
+            Self::Domains(tokens) => tokens
+                .iter()
+                .filter(|tok| !matches!(tok.as_str(), "*" | "**" | "." | "*." | "+."))
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+fn normalize_dns_policy_pattern(raw: &str) -> Result<NormalizedDnsPolicyPattern> {
+    let raw_pattern = raw.trim();
+    if raw_pattern.is_empty() {
+        bail!("DNS 分流策略 (nameserver-policy) 域名模式不能为空");
+    }
+    if raw_pattern.chars().any(|c| c.is_control()) {
+        bail!("DNS 分流策略 (nameserver-policy) 域名模式包含非法控制字符");
+    }
+    let raw_lower = raw_pattern.to_ascii_lowercase();
+    if raw_lower.starts_with("geosite:") || raw_lower.starts_with("rule-set:") {
+        let (prefix, rest) = raw_pattern
+            .split_once(':')
+            .expect("prefix contains colon");
+        let prefix_lower = prefix.to_ascii_lowercase();
+        let mut items = Vec::new();
+        for item in rest.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                bail!("DNS 分流策略 (nameserver-policy) 规则集合包含空项: {raw_pattern}");
+            }
+            if trimmed.chars().any(|c| c.is_whitespace()) {
+                bail!("DNS 分流策略 (nameserver-policy) 规则集合不能包含空白字符: {trimmed}");
+            }
+            if trimmed.contains(':')
+                || trimmed.starts_with("+.")
+                || trimmed.starts_with("*.")
+                || trimmed.contains('*')
+                || trimmed.starts_with('.')
+            {
+                bail!(
+                    "DNS 分流策略 (nameserver-policy) 中的 {prefix_lower}: 表达式必须单独成行且不能混用域名或通配符: {raw_pattern}"
+                );
+            }
+            items.push(trimmed);
+        }
+        let expr = format!("{prefix_lower}:{}", items.join(","));
+        if expr.len() > 256 {
+            bail!("DNS 分流策略 (nameserver-policy) 域名模式长度超出限制: {expr}");
+        }
+        return Ok(NormalizedDnsPolicyPattern::SpecialExpr(expr));
+    }
+
+    let mut normalized_tokens = Vec::new();
+    for token in raw_pattern.split(',') {
+        let tok = token.trim();
+        if tok.is_empty() {
+            bail!("DNS 分流策略 (nameserver-policy) 域名模式包含空项: {raw_pattern}");
+        }
+        if tok.chars().any(|c| c.is_whitespace()) {
+            bail!("DNS 分流策略 (nameserver-policy) 域名模式不能包含空白字符: {tok}");
+        }
+        if let Some((prefix, rest)) = tok.split_once(':') {
+            let prefix_lower = prefix.to_ascii_lowercase();
+            match prefix_lower.as_str() {
+                "domain" | "suffix" => {
+                    let dom = rest.trim().trim_start_matches('.');
+                    if dom.is_empty() || dom.contains(':') || matches!(dom, "*" | "**") {
+                        bail!("DNS 分流策略 (nameserver-policy) 域名模式无效: {tok}");
+                    }
+                    normalized_tokens.push(format!("+.{dom}"));
+                }
+                "full" => {
+                    let dom = rest.trim().trim_start_matches('.');
+                    if dom.is_empty() || dom.contains(':') || matches!(dom, "*" | "**") {
+                        bail!("DNS 分流策略 (nameserver-policy) 域名模式无效: {tok}");
+                    }
+                    normalized_tokens.push(dom.to_string());
+                }
+                "geosite" | "rule-set" => {
+                    bail!(
+                        "DNS 分流策略 (nameserver-policy) 中的 {prefix_lower}: 表达式必须单独成行，不能与普通域名混用: {raw_pattern}"
+                    );
+                }
+                _ => {
+                    bail!(
+                        "DNS 分流策略 (nameserver-policy) 不支持的前缀语法: {tok}"
+                    );
+                }
+            }
+        } else {
+            normalized_tokens.push(tok.to_string());
+        }
+    }
+    let joined = normalized_tokens.join(",");
+    if joined.len() > 256 {
+        bail!("DNS 分流策略 (nameserver-policy) 域名模式长度超出限制: {joined}");
+    }
+    Ok(NormalizedDnsPolicyPattern::Domains(normalized_tokens))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -3866,13 +4077,37 @@ fn should_disable_find_process_mode(root: &Mapping, cfg: &MihomoConfig) -> bool 
     true
 }
 
+fn append_builtin_plus_policy(
+    policy_map: &mut Mapping,
+    covered_trie_keys: &HashSet<String>,
+    apex: &str,
+    val: Value,
+) {
+    let apex_lower = apex.to_ascii_lowercase();
+    let dot_sub = format!(".{apex_lower}");
+    let apex_covered = covered_trie_keys.contains(&apex_lower);
+    let sub_covered = covered_trie_keys.contains(&dot_sub);
+    match (apex_covered, sub_covered) {
+        (false, false) => {
+            policy_map.insert(Value::String(format!("+.{apex}")), val);
+        }
+        (true, true) => {}
+        (true, false) => {
+            policy_map.insert(Value::String(format!(".{apex}")), val);
+        }
+        (false, true) => {
+            policy_map.insert(Value::String(apex.to_string()), val);
+        }
+    }
+}
+
 fn build_hardened_dns_mapping(
     cfg: &MihomoConfig,
     block_ipv6_on_proxy: bool,
     dns_port: u16,
     has_geosite_db: bool,
     strategy: &DnsOutboundStrategy,
-) -> Mapping {
+) -> Result<Mapping> {
     let mut dns_map = Mapping::new();
 
     dns_map.insert(Value::String("enable".into()), Value::Bool(true));
@@ -3898,25 +4133,73 @@ fn build_hardened_dns_mapping(
     let to_seq = |vals: Vec<String>| -> Value {
         Value::Sequence(vals.into_iter().map(Value::String).collect())
     };
+    let default_ns: Vec<String> = non_empty_or(
+        &cfg.dns.default_nameservers,
+        default_dns_default_nameservers,
+    )
+    .into_iter()
+    .map(|s| normalize_dns_server_address(&s))
+    .collect();
     dns_map.insert(
         Value::String("default-nameserver".into()),
-        to_seq(non_empty_or(
-            &cfg.dns.default_nameservers,
-            default_dns_default_nameservers,
-        )),
+        to_seq(default_ns),
     );
 
-    let domestic_raw = non_empty_or(&cfg.dns.nameservers, default_dns_nameservers);
+    let domestic_raw: Vec<String> = non_empty_or(&cfg.dns.nameservers, default_dns_nameservers)
+        .into_iter()
+        .map(|s| normalize_dns_server_address(&s))
+        .collect();
     let domestic_direct: Vec<String> = domestic_raw
         .iter()
         .map(|s| ensure_dns_outbound_tag(s, "DIRECT"))
         .collect();
-    let overseas_raw = non_empty_or(&cfg.dns.fallback, default_dns_fallback);
+    let overseas_raw: Vec<String> = non_empty_or(&cfg.dns.fallback, default_dns_fallback)
+        .into_iter()
+        .map(|s| normalize_dns_server_address(&s))
+        .collect();
+
+    let mut seen_user_tokens: HashSet<String> = HashSet::new();
+    let mut user_policy_entries: Vec<(NormalizedDnsPolicyPattern, Vec<String>)> =
+        Vec::with_capacity(cfg.dns.nameserver_policy.len());
+    for entry in &cfg.dns.nameserver_policy {
+        let normalized = normalize_dns_policy_pattern(&entry.pattern)?;
+        let pattern_key = normalized.as_policy_key();
+        for key in normalized.dedup_keys() {
+            if !seen_user_tokens.insert(key.clone()) {
+                bail!("DNS 分流策略 (nameserver-policy) 存在重复域名模式: {key}");
+            }
+        }
+        let servers: Vec<String> = entry
+            .servers
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(normalize_dns_server_address)
+            .collect();
+        if servers.is_empty() {
+            bail!("DNS 分流策略 {pattern_key} 至少需要一个上游 DNS 服务器");
+        }
+        user_policy_entries.push((normalized, servers));
+    }
 
     match strategy {
         DnsOutboundStrategy::DirectOnly => {
             dns_map.insert(Value::String("respect-rules".into()), Value::Bool(false));
             dns_map.insert(Value::String("nameserver".into()), to_seq(domestic_raw));
+            if !user_policy_entries.is_empty() {
+                let mut policy_map = Mapping::new();
+                for (normalized, servers) in &user_policy_entries {
+                    let pattern = normalized.as_policy_key();
+                    if let Some(old_k) = mapping_find_key_ci(&policy_map, &pattern) {
+                        policy_map.remove(&old_k);
+                    }
+                    policy_map.insert(Value::String(pattern), to_seq(servers.clone()));
+                }
+                dns_map.insert(
+                    Value::String("nameserver-policy".into()),
+                    Value::Mapping(policy_map),
+                );
+            }
         }
         DnsOutboundStrategy::RespectRules | DnsOutboundStrategy::PinnedProxy(_) => {
             dns_map.insert(Value::String("respect-rules".into()), Value::Bool(true));
@@ -3939,21 +4222,51 @@ fn build_hardened_dns_mapping(
             dns_map.insert(Value::String("nameserver".into()), to_seq(main_nameservers));
 
             let mut policy_map = Mapping::new();
+            // Insert user policies FIRST: Mihomo matches nameserver-policy in declaration order,
+            // so user rules (e.g. +.corp.lan, +.corp.cn, www.baidu.com) must precede built-in rules.
+            for (normalized, servers) in &user_policy_entries {
+                let pattern = normalized.as_policy_key();
+                let tagged: Vec<String> = servers
+                    .iter()
+                    .map(|s| ensure_policy_dns_outbound_tag(s, "DIRECT"))
+                    .collect();
+                if let Some(old_k) = mapping_find_key_ci(&policy_map, &pattern) {
+                    policy_map.remove(&old_k);
+                }
+                policy_map.insert(Value::String(pattern), to_seq(tagged));
+            }
+            // Expand user tokens according to Mihomo DomainTrie semantics: `+.apex` writes both
+            // `apex` and `.apex`, so built-in `+.` rules must only emit whichever half is uncovered.
+            let mut covered_trie_keys: HashSet<String> = HashSet::new();
+            for tok in &seen_user_tokens {
+                covered_trie_keys.insert(tok.clone());
+                if let Some(apex) = tok.strip_prefix("+.") {
+                    covered_trie_keys.insert(apex.to_string());
+                    covered_trie_keys.insert(format!(".{apex}"));
+                }
+            }
             let domestic_val = to_seq(domestic_direct);
-            for local_pat in [
-                "+.lan",
-                "+.local",
-                "+.localhost",
-                "+.home.arpa",
-                "+.msftconnecttest.com",
-                "+.msftncsi.com",
+            for local_apex in [
+                "lan",
+                "local",
+                "localhost",
+                "home.arpa",
+                "msftconnecttest.com",
+                "msftncsi.com",
             ] {
-                policy_map.insert(Value::String(local_pat.into()), domestic_val.clone());
+                append_builtin_plus_policy(
+                    &mut policy_map,
+                    &covered_trie_keys,
+                    local_apex,
+                    domestic_val.clone(),
+                );
             }
             if has_geosite_db {
-                policy_map.insert(Value::String("geosite:cn,private".into()), domestic_val);
+                if !covered_trie_keys.contains("geosite:cn,private") {
+                    policy_map.insert(Value::String("geosite:cn,private".into()), domestic_val);
+                }
             } else {
-                policy_map.insert(Value::String("+.cn".into()), domestic_val);
+                append_builtin_plus_policy(&mut policy_map, &covered_trie_keys, "cn", domestic_val);
             }
             dns_map.insert(
                 Value::String("nameserver-policy".into()),
@@ -3967,16 +4280,26 @@ fn build_hardened_dns_mapping(
             Value::String("fake-ip-range".into()),
             Value::String("198.18.0.1/16".into()),
         );
+        let mut fake_ip_filters =
+            non_empty_or(&cfg.dns.fake_ip_filter, default_dns_fake_ip_filter);
+        let mut seen_filters: HashSet<String> = fake_ip_filters
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        for (normalized, _) in &user_policy_entries {
+            for pat in normalized.fake_ip_filter_entries() {
+                if seen_filters.insert(pat.to_ascii_lowercase()) {
+                    fake_ip_filters.push(pat);
+                }
+            }
+        }
         dns_map.insert(
             Value::String("fake-ip-filter".into()),
-            to_seq(non_empty_or(
-                &cfg.dns.fake_ip_filter,
-                default_dns_fake_ip_filter,
-            )),
+            to_seq(fake_ip_filters),
         );
     }
 
-    dns_map
+    Ok(dns_map)
 }
 
 fn parse_and_harden_profile_mapping(
@@ -6515,7 +6838,7 @@ fn build_runtime_yaml_inner(
             dns_port,
             has_geosite_db,
             &strategy,
-        );
+        )?;
         root.insert(Value::String("dns".into()), Value::Mapping(hardened));
         Some(strategy)
     } else {
@@ -32329,7 +32652,7 @@ rules:
             Some(&Value::Bool(false))
         );
 
-        // 9. ensure_dns_outbound_tag handles #params, explicit tags, and trailing #
+        // 9. ensure_dns_outbound_tag handles #params, explicit tags, trailing #, and bare IPv6
         assert_eq!(
             ensure_dns_outbound_tag("https://dns.alidns.com/dns-query#h3=true", "DIRECT"),
             "https://dns.alidns.com/dns-query#DIRECT&h3=true"
@@ -32345,6 +32668,30 @@ rules:
         assert_eq!(
             ensure_dns_outbound_tag("https://1.1.1.1/dns-query#", "Proxy"),
             "https://1.1.1.1/dns-query#Proxy"
+        );
+        assert_eq!(
+            ensure_dns_outbound_tag("2001:db8::53", "DIRECT"),
+            "[2001:db8::53]#DIRECT"
+        );
+        assert_eq!(
+            ensure_dns_outbound_tag("2001:db8::53#h3=true", "DIRECT"),
+            "[2001:db8::53]#DIRECT&h3=true"
+        );
+        assert_eq!(
+            ensure_dns_outbound_tag("2001:db8::53#CorpProxy", "DIRECT"),
+            "[2001:db8::53]#CorpProxy"
+        );
+        assert_eq!(
+            ensure_dns_outbound_tag("udp://fd7a:115c:a1e0::53", "DIRECT"),
+            "udp://[fd7a:115c:a1e0::53]#DIRECT"
+        );
+        assert_eq!(
+            ensure_dns_outbound_tag("[2001:db8::53]", "DIRECT"),
+            "[2001:db8::53]#DIRECT"
+        );
+        assert_eq!(
+            ensure_dns_outbound_tag("[2001:db8::53]:53", "DIRECT"),
+            "[2001:db8::53]:53#DIRECT"
         );
 
         // 10. Sole select group starting with DIRECT follows actual selection (and nested groups)
@@ -32715,6 +33062,11 @@ rules:
         if geoip_src.is_file() {
             fs::copy(&geoip_src, dir.join("geoip.metadb")).unwrap();
         }
+        let geosite_src = bin.parent().unwrap().join("geosite.dat");
+        let has_geosite = geosite_src.is_file();
+        if has_geosite {
+            fs::copy(&geosite_src, dir.join("geosite.dat")).unwrap();
+        }
 
         let sub_profile = r#"
 proxies:
@@ -32810,6 +33162,115 @@ rules:
             let _ = fs::remove_file(&candidate);
         }
 
+        // Validate user nameserver-policy with bare IPv6, domain:/full:, and geosite:cn,private
+        let mut policy_cfg = MihomoConfig::default();
+        policy_cfg.mode = MihomoMode::Rule;
+        policy_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        policy_cfg.dns.enhanced_mode = DnsEnhancedMode::FakeIp;
+        policy_cfg.dns.nameserver_policy = vec![
+            DnsNameserverPolicyEntry {
+                pattern: "domain:corp.localtest".into(),
+                servers: vec![
+                    "2001:db8::53".into(),
+                    "udp://fd7a:115c:a1e0::53".into(),
+                ],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "full:dc01.corp.localtest".into(),
+                servers: vec!["2001:db8::53#h3=true".into()],
+            },
+        ];
+        if has_geosite {
+            policy_cfg.dns.nameserver_policy.push(DnsNameserverPolicyEntry {
+                pattern: "geosite:cn,private".into(),
+                servers: vec!["10.0.0.53".into()],
+            });
+        }
+        let built_policy = build_runtime_yaml_with_geo_assets(
+            Some(sub_profile),
+            &policy_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            has_geosite,
+        )
+        .unwrap();
+        let policy_candidate = dir.join("rule_sub_user_policy.yaml");
+        if let Err(err) =
+            validate_yaml_with_binary(&bin, &dir, &policy_candidate, &built_policy.yaml).await
+        {
+            let msg = format!("{err:#}");
+            if msg.contains("Access is denied")
+                || msg.contains("PermissionDenied")
+                || msg.contains("拒绝访问")
+            {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            panic!(
+                "mihomo -t failed for user nameserver-policy case: {msg}\nYAML:\n{}",
+                built_policy.yaml
+            );
+        }
+        let _ = fs::remove_file(&policy_candidate);
+
+        // Validate DirectOnly mode normalizes bare IPv6 with #tag and udp:// scheme
+        let mut direct_policy_cfg = MihomoConfig::default();
+        direct_policy_cfg.mode = MihomoMode::Direct;
+        direct_policy_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        direct_policy_cfg.dns.enhanced_mode = DnsEnhancedMode::RedirHost;
+        direct_policy_cfg.dns.nameserver_policy = vec![DnsNameserverPolicyEntry {
+            pattern: "+.corp.localtest".into(),
+            servers: vec![
+                "2001:db8::53".into(),
+                "2001:db8::53#CorpProxy".into(),
+                "udp://fd7a:115c:a1e0::53".into(),
+                "udp://[fd7a:115c:a1e0::53]".into(),
+            ],
+        }];
+        let built_direct_policy = build_runtime_yaml_with_geo_assets(
+            Some(sub_profile),
+            &direct_policy_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            has_geosite,
+        )
+        .unwrap();
+        let direct_policy_candidate = dir.join("direct_sub_user_policy_ipv6.yaml");
+        if let Err(err) = validate_yaml_with_binary(
+            &bin,
+            &dir,
+            &direct_policy_candidate,
+            &built_direct_policy.yaml,
+        )
+        .await
+        {
+            let msg = format!("{err:#}");
+            if msg.contains("Access is denied")
+                || msg.contains("PermissionDenied")
+                || msg.contains("拒绝访问")
+            {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            panic!(
+                "mihomo -t failed for DirectOnly bare IPv6 user nameserver-policy case: {msg}\nYAML:\n{}",
+                built_direct_policy.yaml
+            );
+        }
+        let _ = fs::remove_file(&direct_policy_candidate);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -32883,9 +33344,26 @@ rules:
             nameservers: vec!["https://dns.alidns.com/dns-query".into()],
             fallback: vec![],
             fake_ip_filter: vec!["*.lan".into()],
+            nameserver_policy: vec![
+                DnsNameserverPolicyEntry {
+                    pattern: " +.corp.example.com , +.internal.local ".into(),
+                    servers: vec![" 10.0.0.53 ".into(), "10.0.0.53".into(), " ".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.ts.net".into(),
+                    servers: vec!["100.100.100.100".into()],
+                },
+            ],
         };
         assert!(validate_dns_config(&mut cfg).is_ok());
         assert_eq!(cfg.default_nameservers, vec!["223.5.5.5"]);
+        assert_eq!(
+            cfg.nameserver_policy[0],
+            DnsNameserverPolicyEntry {
+                pattern: "+.corp.example.com,+.internal.local".into(),
+                servers: vec!["10.0.0.53".into()],
+            }
+        );
 
         let mut empty_default = cfg.clone();
         empty_default.default_nameservers.clear();
@@ -32898,6 +33376,568 @@ rules:
         let mut bad_ctrl = cfg.clone();
         bad_ctrl.nameservers = vec!["1.1.1.1\nlisten: 0.0.0.0:53".into()];
         assert!(validate_dns_config(&mut bad_ctrl).is_err());
+
+        let mut dup_policy = cfg.clone();
+        dup_policy.nameserver_policy.push(DnsNameserverPolicyEntry {
+            pattern: "+.TS.NET".into(),
+            servers: vec!["100.100.100.100".into()],
+        });
+        assert!(validate_dns_config(&mut dup_policy).is_err());
+
+        let mut empty_policy_servers = cfg.clone();
+        empty_policy_servers.nameserver_policy = vec![DnsNameserverPolicyEntry {
+            pattern: "+.corp.example.com".into(),
+            servers: vec![" ".into()],
+        }];
+        assert!(validate_dns_config(&mut empty_policy_servers).is_err());
+
+        let mut bad_policy_ctrl = cfg.clone();
+        bad_policy_ctrl.nameserver_policy = vec![DnsNameserverPolicyEntry {
+            pattern: "+.corp.example.com\n*:".into(),
+            servers: vec!["10.0.0.53".into()],
+        }];
+        assert!(validate_dns_config(&mut bad_policy_ctrl).is_err());
+
+        let mut bad_policy_ws = cfg.clone();
+        bad_policy_ws.nameserver_policy = vec![DnsNameserverPolicyEntry {
+            pattern: "+.corp example.com".into(),
+            servers: vec!["10.0.0.53".into()],
+        }];
+        assert!(validate_dns_config(&mut bad_policy_ws).is_err());
+
+        let mut bad_policy_empty_seg = cfg.clone();
+        bad_policy_empty_seg.nameserver_policy = vec![DnsNameserverPolicyEntry {
+            pattern: "+.corp.example.com,,+.ts.net".into(),
+            servers: vec!["10.0.0.53".into()],
+        }];
+        assert!(validate_dns_config(&mut bad_policy_empty_seg).is_err());
+
+        let mut bad_policy_srv_ctrl = cfg.clone();
+        bad_policy_srv_ctrl.nameserver_policy = vec![DnsNameserverPolicyEntry {
+            pattern: "+.corp.example.com".into(),
+            servers: vec!["10.0.0.53\nlisten: 0.0.0.0:53".into()],
+        }];
+        assert!(validate_dns_config(&mut bad_policy_srv_ctrl).is_err());
+
+        // Normalization of domain:/suffix:/full: and geosite:/rule-set: expressions
+        let mut norm_cfg = cfg.clone();
+        norm_cfg.nameserver_policy = vec![
+            DnsNameserverPolicyEntry {
+                pattern: "domain:corp.localtest, suffix:.sub.localtest, full:dc01.corp.localtest"
+                    .into(),
+                servers: vec!["10.0.0.53".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "GeoSite: cn , private ".into(),
+                servers: vec!["10.0.0.54".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "rule-set: corp , internal ".into(),
+                servers: vec!["10.0.0.55".into()],
+            },
+        ];
+        assert!(validate_dns_config(&mut norm_cfg).is_ok());
+        assert_eq!(
+            norm_cfg.nameserver_policy[0].pattern,
+            "+.corp.localtest,+.sub.localtest,dc01.corp.localtest"
+        );
+        assert_eq!(norm_cfg.nameserver_policy[1].pattern, "geosite:cn,private");
+        assert_eq!(
+            norm_cfg.nameserver_policy[2].pattern,
+            "rule-set:corp,internal"
+        );
+
+        // Post-normalization duplicate detection (cross-line, comma-combined, and intra-line)
+        for dup_entries in [
+            vec![
+                DnsNameserverPolicyEntry {
+                    pattern: "domain:corp.localtest".into(),
+                    servers: vec!["10.0.0.53".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.corp.localtest".into(),
+                    servers: vec!["10.0.0.54".into()],
+                },
+            ],
+            vec![
+                DnsNameserverPolicyEntry {
+                    pattern: "+.lan,+.corp.example.com".into(),
+                    servers: vec!["10.0.0.53".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.lan".into(),
+                    servers: vec!["10.0.0.54".into()],
+                },
+            ],
+            vec![DnsNameserverPolicyEntry {
+                pattern: "+.lan,+.LAN".into(),
+                servers: vec!["10.0.0.53".into()],
+            }],
+            vec![DnsNameserverPolicyEntry {
+                pattern: "domain:corp.example.com,+.corp.example.com".into(),
+                servers: vec!["10.0.0.53".into()],
+            }],
+        ] {
+            let mut dup_norm = cfg.clone();
+            dup_norm.nameserver_policy = dup_entries;
+            assert!(
+                validate_dns_config(&mut dup_norm).is_err(),
+                "expected duplicate rejection for {:?}",
+                dup_norm.nameserver_policy
+            );
+        }
+
+        // Unsupported/malformed prefixes rejected
+        for bad in [
+            "keyword:foo",
+            "regexp:.*\\.corp$",
+            "+.a.com,geosite:cn",
+            "geosite:cn,+.a.com",
+            "geosite:",
+            "geosite:cn,",
+            "geosite:cn,domain:foo",
+            "domain:",
+            "full:",
+        ] {
+            let mut bad_cfg = cfg.clone();
+            bad_cfg.nameserver_policy = vec![DnsNameserverPolicyEntry {
+                pattern: bad.into(),
+                servers: vec!["10.0.0.53".into()],
+            }];
+            assert!(
+                validate_dns_config(&mut bad_cfg).is_err(),
+                "expected rejection for pattern: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_yaml_merges_user_nameserver_policy_and_fake_ip_filter() {
+        let sub_profile = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - NodeA
+      - DIRECT
+rules:
+  - GEOIP,CN,DIRECT
+  - MATCH,Proxy
+"#;
+        let seq_strs = |map: &Mapping, key: &str| -> Vec<String> {
+            map.get(Value::String(key.into()))
+                .and_then(|v| v.as_sequence())
+                .map(|seq| {
+                    seq.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let mut cfg = MihomoConfig::default();
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        cfg.dns.enhanced_mode = DnsEnhancedMode::FakeIp;
+        cfg.dns.fake_ip_filter = vec!["*.lan".into(), "+.corp.example.com".into()];
+        let baseline_dns = cfg.dns.clone();
+        cfg.dns.nameserver_policy = vec![
+            DnsNameserverPolicyEntry {
+                pattern: "+.corp.example.com,+.b.internal".into(),
+                servers: vec![
+                    "10.0.0.53".into(),
+                    "https://dns.corp.example/dns-query#h3=true".into(),
+                ],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "+.ts.net".into(),
+                servers: vec!["100.100.100.100".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "+.custom-proxy.example".into(),
+                servers: vec!["https://1.1.1.1/dns-query#CorpProxy".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "domain:corp.local,full:dc01.corp.local".into(),
+                servers: vec![
+                    "system".into(),
+                    "rcode://name_error".into(),
+                    "dhcp://system".into(),
+                ],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "geosite:cn,private".into(),
+                servers: vec![
+                    "2001:db8::53".into(),
+                    "2001:db8::53#h3=true".into(),
+                    "udp://fd7a:115c:a1e0::53".into(),
+                ],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "rule-set:corp,internal".into(),
+                servers: vec!["10.0.0.55".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "+.LAN".into(),
+                servers: vec!["192.168.1.1".into()],
+            },
+        ];
+        assert!(dns_affects_runtime_yaml(&baseline_dns, &cfg.dns));
+
+        // 1. RespectRules / PinnedProxy inserts user policies BEFORE built-in rules,
+        // normalizes patterns consistently, brackets bare IPv6 before #DIRECT, preserves
+        // explicit tags & special values, and syncs complete geosite:/rule-set: expressions.
+        let built_pinned = build_runtime_yaml_with_geo_assets(
+            Some(sub_profile),
+            &cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        let parsed_pinned: Value = serde_yaml::from_str(&built_pinned.yaml).unwrap();
+        let dns_pinned = parsed_pinned.get("dns").unwrap().as_mapping().unwrap();
+        let policy = dns_pinned
+            .get(Value::String("nameserver-policy".into()))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        let policy_keys: Vec<String> = policy
+            .keys()
+            .filter_map(|k| k.as_str().map(str::to_string))
+            .collect();
+        let expected_user_prefix = vec![
+            "+.corp.example.com,+.b.internal",
+            "+.ts.net",
+            "+.custom-proxy.example",
+            "+.corp.local,dc01.corp.local",
+            "geosite:cn,private",
+            "rule-set:corp,internal",
+            "+.LAN",
+        ];
+        assert_eq!(
+            &policy_keys[..expected_user_prefix.len()],
+            expected_user_prefix.as_slice(),
+            "user policy entries must precede built-in entries in user order"
+        );
+        assert_eq!(
+            policy_keys
+                .iter()
+                .filter(|k| k.eq_ignore_ascii_case("+.lan"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            policy_keys
+                .iter()
+                .filter(|k| k.eq_ignore_ascii_case("geosite:cn,private"))
+                .count(),
+            1
+        );
+        assert!(policy_keys.iter().any(|k| k == "+.local"));
+        assert_eq!(
+            seq_strs(policy, "+.corp.example.com,+.b.internal"),
+            vec![
+                "10.0.0.53#DIRECT",
+                "https://dns.corp.example/dns-query#DIRECT&h3=true",
+            ]
+        );
+        assert_eq!(seq_strs(policy, "+.ts.net"), vec!["100.100.100.100#DIRECT"]);
+        assert_eq!(
+            seq_strs(policy, "+.custom-proxy.example"),
+            vec!["https://1.1.1.1/dns-query#CorpProxy"]
+        );
+        assert_eq!(
+            seq_strs(policy, "+.corp.local,dc01.corp.local"),
+            vec!["system", "rcode://name_error", "dhcp://system"]
+        );
+        assert_eq!(
+            seq_strs(policy, "geosite:cn,private"),
+            vec![
+                "[2001:db8::53]#DIRECT",
+                "[2001:db8::53]#DIRECT&h3=true",
+                "udp://[fd7a:115c:a1e0::53]#DIRECT",
+            ]
+        );
+        assert_eq!(
+            seq_strs(policy, "rule-set:corp,internal"),
+            vec!["10.0.0.55#DIRECT"]
+        );
+        assert_eq!(seq_strs(policy, "+.LAN"), vec!["192.168.1.1#DIRECT"]);
+
+        let filters = seq_strs(dns_pinned, "fake-ip-filter");
+        assert!(filters.contains(&"+.b.internal".to_string()));
+        assert!(filters.contains(&"+.ts.net".to_string()));
+        assert!(filters.contains(&"+.corp.local".to_string()));
+        assert!(filters.contains(&"dc01.corp.local".to_string()));
+        assert!(filters.contains(&"geosite:cn,private".to_string()));
+        assert!(filters.contains(&"rule-set:corp,internal".to_string()));
+        assert!(filters.contains(&"+.LAN".to_string()));
+        assert_eq!(
+            filters
+                .iter()
+                .filter(|f| f.eq_ignore_ascii_case("+.corp.example.com"))
+                .count(),
+            1
+        );
+        assert!(!filters.iter().any(|f| f == "private"));
+        assert!(!filters.iter().any(|f| f == "internal"));
+        assert!(!filters.iter().any(|f| f == "*"));
+
+        // 2. DirectOnly emits user policy without #DIRECT
+        let mut direct_cfg = cfg.clone();
+        direct_cfg.mode = MihomoMode::Direct;
+        let built_direct = build_runtime_yaml_with_geo_assets(
+            Some(sub_profile),
+            &direct_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        let parsed_direct: Value = serde_yaml::from_str(&built_direct.yaml).unwrap();
+        let dns_direct = parsed_direct.get("dns").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            dns_direct.get(Value::String("respect-rules".into())),
+            Some(&Value::Bool(false))
+        );
+        let direct_policy = dns_direct
+            .get(Value::String("nameserver-policy".into()))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        assert_eq!(
+            seq_strs(direct_policy, "+.ts.net"),
+            vec!["100.100.100.100"]
+        );
+        assert_eq!(
+            seq_strs(direct_policy, "+.corp.example.com,+.b.internal"),
+            vec![
+                "10.0.0.53",
+                "https://dns.corp.example/dns-query#h3=true",
+            ]
+        );
+        assert_eq!(
+            seq_strs(direct_policy, "geosite:cn,private"),
+            vec![
+                "[2001:db8::53]",
+                "[2001:db8::53]#h3=true",
+                "udp://[fd7a:115c:a1e0::53]",
+            ]
+        );
+
+        // 3. DirectOnly normalizes bare IPv6 with explicit #tag and udp:// scheme
+        let mut direct_v6_cfg = cfg.clone();
+        direct_v6_cfg.mode = MihomoMode::Direct;
+        direct_v6_cfg.dns.nameserver_policy = vec![DnsNameserverPolicyEntry {
+            pattern: "+.corp.localtest".into(),
+            servers: vec![
+                "2001:db8::53".into(),
+                "2001:db8::53#CorpProxy".into(),
+                "udp://fd7a:115c:a1e0::53".into(),
+            ],
+        }];
+        let built_direct_v6 = build_runtime_yaml_with_geo_assets(
+            Some(sub_profile),
+            &direct_v6_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        let parsed_direct_v6: Value = serde_yaml::from_str(&built_direct_v6.yaml).unwrap();
+        let direct_v6_policy = parsed_direct_v6
+            .get("dns")
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .get(Value::String("nameserver-policy".into()))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        assert_eq!(
+            seq_strs(direct_v6_policy, "+.corp.localtest"),
+            vec![
+                "[2001:db8::53]",
+                "[2001:db8::53]#CorpProxy",
+                "udp://[fd7a:115c:a1e0::53]",
+            ]
+        );
+
+        // 4. Comma-combined user key suppresses EVERY covered built-in entry
+        let mut combo_cfg = cfg.clone();
+        combo_cfg.dns.nameserver_policy = vec![DnsNameserverPolicyEntry {
+            pattern: "+.lan,+.local".into(),
+            servers: vec!["10.0.0.53".into()],
+        }];
+        let built_combo = build_runtime_yaml_with_geo_assets(
+            Some(sub_profile),
+            &combo_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        let parsed_combo: Value = serde_yaml::from_str(&built_combo.yaml).unwrap();
+        let combo_policy = parsed_combo
+            .get("dns")
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .get(Value::String("nameserver-policy".into()))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        let combo_keys: Vec<&str> = combo_policy.keys().filter_map(|k| k.as_str()).collect();
+        assert_eq!(combo_keys[0], "+.lan,+.local");
+        assert!(!combo_keys.contains(&"+.lan"));
+        assert!(!combo_keys.contains(&"+.local"));
+        assert!(combo_keys.contains(&"+.localhost"));
+        assert!(combo_keys.contains(&"+.home.arpa"));
+
+        // 4b. Built-in `+.` rules split into apex / `.apex` halves so user exact or subdomain rules
+        // are never overwritten in Mihomo's DomainTrie.
+        let mut partial_cfg = cfg.clone();
+        partial_cfg.dns.nameserver_policy = vec![
+            DnsNameserverPolicyEntry {
+                pattern: "full:home.arpa".into(),
+                servers: vec!["10.0.0.53".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: ".lan".into(),
+                servers: vec!["10.0.0.53".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "full:msftncsi.com".into(),
+                servers: vec!["10.0.0.53".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "local,.local".into(),
+                servers: vec!["10.0.0.53".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: ".cn".into(),
+                servers: vec!["10.0.0.53".into()],
+            },
+        ];
+        let built_partial = build_runtime_yaml_with_geo_assets(
+            Some(sub_profile),
+            &partial_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let parsed_partial: Value = serde_yaml::from_str(&built_partial.yaml).unwrap();
+        let partial_policy = parsed_partial
+            .get("dns")
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .get(Value::String("nameserver-policy".into()))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        let partial_keys: Vec<&str> = partial_policy.keys().filter_map(|k| k.as_str()).collect();
+        assert!(!partial_keys.contains(&"+.home.arpa"));
+        assert!(partial_keys.contains(&".home.arpa"));
+        assert_eq!(
+            partial_keys.iter().filter(|k| **k == "home.arpa").count(),
+            1
+        );
+        assert!(!partial_keys.contains(&"+.lan"));
+        assert!(partial_keys.contains(&"lan"));
+        assert_eq!(partial_keys.iter().filter(|k| **k == ".lan").count(), 1);
+        assert!(!partial_keys.contains(&"+.msftncsi.com"));
+        assert!(partial_keys.contains(&".msftncsi.com"));
+        assert_eq!(
+            partial_keys.iter().filter(|k| **k == "msftncsi.com").count(),
+            1
+        );
+        assert!(!partial_keys.contains(&"+.local"));
+        assert!(!partial_keys.contains(&"local"));
+        assert!(!partial_keys.contains(&".local"));
+        assert!(!partial_keys.contains(&"+.cn"));
+        assert!(partial_keys.contains(&"cn"));
+        assert_eq!(partial_keys.iter().filter(|k| **k == ".cn").count(), 1);
+
+        // 5. Invalid/incompatible saved policies fail loudly instead of being silently dropped
+        for invalid_policy in [
+            vec![DnsNameserverPolicyEntry {
+                pattern: "+.corp.localtest,geosite:cn".into(),
+                servers: vec!["10.0.0.53".into()],
+            }],
+            vec![DnsNameserverPolicyEntry {
+                pattern: "+.corp.localtest".into(),
+                servers: vec![" ".into()],
+            }],
+            vec![
+                DnsNameserverPolicyEntry {
+                    pattern: "+.lan,+.local".into(),
+                    servers: vec!["10.0.0.53".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.local".into(),
+                    servers: vec!["10.0.0.54".into()],
+                },
+            ],
+        ] {
+            let mut bad_cfg = cfg.clone();
+            bad_cfg.dns.nameserver_policy = invalid_policy;
+            assert!(
+                build_runtime_yaml_with_geo_assets(
+                    Some(sub_profile),
+                    &bad_cfg,
+                    true,
+                    19080,
+                    "pass",
+                    19090,
+                    "secret",
+                    Some(19053),
+                    &[],
+                    &[],
+                    true,
+                )
+                .is_err(),
+                "expected error for invalid saved nameserver-policy: {:?}",
+                bad_cfg.dns.nameserver_policy
+            );
+        }
     }
 
     fn build_dns_a_query(tx_id: u16, domain: &str) -> Vec<u8> {
@@ -33101,6 +34141,395 @@ rules:
         println!("REAL_MIHOMO_DNS_FAKE_IP_VERIFIED port={dns_port} pid={pid_before} fake_ip={ip}");
 
         mgr.stop().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    async fn spawn_mock_dns_a_server(
+        answer: std::net::Ipv4Addr,
+    ) -> std::io::Result<(u16, tokio::task::JoinHandle<()>)> {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let port = sock.local_addr()?.port();
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                if n < 12 || (buf[2] & 0x80) != 0 {
+                    continue;
+                }
+                let qd = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+                let mut pos = 12usize;
+                let mut ok = true;
+                for _ in 0..qd {
+                    loop {
+                        let Some(&b) = buf.get(pos) else {
+                            ok = false;
+                            break;
+                        };
+                        if b == 0 {
+                            pos += 1;
+                            break;
+                        }
+                        if (b & 0xC0) == 0xC0 {
+                            pos += 2;
+                            break;
+                        }
+                        pos += 1 + (b as usize);
+                    }
+                    if !ok || pos + 4 > n {
+                        ok = false;
+                        break;
+                    }
+                    pos += 4; // QTYPE + QCLASS
+                }
+                if !ok {
+                    continue;
+                }
+                let mut resp = Vec::with_capacity(pos + 16);
+                resp.extend_from_slice(&buf[0..2]); // TxID
+                resp.extend_from_slice(&[0x81, 0x80]); // QR=1, RD=1, RA=1, NOERROR
+                resp.extend_from_slice(&buf[4..6]); // QDCOUNT
+                resp.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1
+                resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+                resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+                resp.extend_from_slice(&buf[12..pos]); // Question section
+                resp.extend_from_slice(&[0xC0, 0x0C]); // Name pointer
+                resp.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
+                resp.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+                resp.extend_from_slice(&60u32.to_be_bytes()); // TTL 60s
+                resp.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH 4
+                resp.extend_from_slice(&answer.octets());
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        Ok((port, handle))
+    }
+
+    async fn query_dns_a_first_record(
+        udp: &tokio::net::UdpSocket,
+        dns_port: u16,
+        tx_id: u16,
+        domain: &str,
+    ) -> std::net::Ipv4Addr {
+        let query = build_dns_a_query(tx_id, domain);
+        udp.send_to(&query, ("127.0.0.1", dns_port))
+            .await
+            .expect("UDP send_to mihomo DNS failed");
+        let mut resp = [0u8; 1500];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let (n, _) = tokio::time::timeout(remaining, udp.recv_from(&mut resp))
+                .await
+                .unwrap_or_else(|_| panic!("DNS UDP query timed out for {domain}"))
+                .expect("DNS UDP recv_from failed");
+            if n >= 12 && u16::from_be_bytes([resp[0], resp[1]]) == tx_id {
+                return extract_first_a_record(&resp[..n]).unwrap_or_else(|| {
+                    panic!("mihomo DNS response for {domain} did not contain an A record")
+                });
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_real_mihomo_nameserver_policy_routing_and_fake_ip() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        let in_ci = std::env::var_os("CI").is_some();
+        if !bin.is_file() {
+            if in_ci {
+                panic!("Expected bundled runtime/mihomo/x64/mihomo.exe in CI");
+            }
+            println!("SKIP: bundled runtime/mihomo/x64/mihomo.exe not present");
+            return;
+        }
+
+        // Probe loopback UDP bind and loopback TCP connect (blocked inside standard Windows sandbox)
+        let udp = match tokio::net::UdpSocket::bind("127.0.0.1:0").await {
+            Ok(s) => s,
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("UDP bind failed: {e}"),
+        };
+        let tcp_probe = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("TCP probe bind failed: {e}"),
+        };
+        let probe_port = tcp_probe.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let _ = tcp_probe.accept().await;
+        });
+        match TcpStream::connect(("127.0.0.1", probe_port)).await {
+            Ok(mut probe) => {
+                let _ = probe.shutdown().await;
+            }
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                accept_task.abort();
+                return;
+            }
+            Err(e) => panic!("TCP probe connect failed: {e}"),
+        }
+        accept_task.abort();
+
+        let custom_ans = std::net::Ipv4Addr::new(10, 77, 0, 1);
+        let domestic_ans = std::net::Ipv4Addr::new(10, 88, 0, 1);
+        let overseas_ans = std::net::Ipv4Addr::new(10, 99, 0, 1);
+        let (custom_port, custom_task) = spawn_mock_dns_a_server(custom_ans).await.unwrap();
+        let (domestic_port, domestic_task) = spawn_mock_dns_a_server(domestic_ans).await.unwrap();
+        let (overseas_port, overseas_task) = spawn_mock_dns_a_server(overseas_ans).await.unwrap();
+
+        let dir = std::env::temp_dir().join(format!("antlane-mihomo-policy-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let canonical = bin.canonicalize().unwrap();
+        let stripped = canonical
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let home_dir = dir.join("mihomo");
+        fs::create_dir_all(&home_dir).unwrap();
+        let geoip_src = bin.parent().unwrap().join("geoip.metadb");
+        if geoip_src.is_file() {
+            fs::copy(&geoip_src, home_dir.join("geoip.metadb")).unwrap();
+        }
+        let geosite_src = bin.parent().unwrap().join("geosite.dat");
+        let has_geosite = geosite_src.is_file();
+        if has_geosite {
+            fs::copy(&geosite_src, home_dir.join("geosite.dat")).unwrap();
+        }
+
+        let profile_yaml = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 127.0.0.1
+    port: 19999
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - NodeA
+      - DIRECT
+rules:
+  - MATCH,Proxy
+"#;
+        mgr.import_local_yaml("policy-test".into(), profile_yaml.into(), true)
+            .await
+            .unwrap();
+
+        let mut cfg = MihomoConfig {
+            enabled: true,
+            custom_binary_path: Some(stripped),
+            mixed_port_enabled: false,
+            ..Default::default()
+        };
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        cfg.dns.enhanced_mode = DnsEnhancedMode::FakeIp;
+        cfg.dns.default_nameservers = vec![format!("127.0.0.1:{domestic_port}")];
+        cfg.dns.nameservers = vec![format!("127.0.0.1:{domestic_port}")];
+        cfg.dns.fallback = vec![format!("127.0.0.1:{overseas_port}#DIRECT")];
+        cfg.dns.nameserver_policy = vec![
+            DnsNameserverPolicyEntry {
+                pattern: "+.corp.lan".into(),
+                servers: vec![format!("127.0.0.1:{custom_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "+.corp.cn".into(),
+                servers: vec![format!("127.0.0.1:{custom_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "www.baidu.com".into(),
+                servers: vec![format!("127.0.0.1:{custom_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "domain:corp.localtest".into(),
+                servers: vec![format!("127.0.0.1:{custom_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "full:dc01.exact.localtest".into(),
+                servers: vec![format!("127.0.0.1:{custom_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "+.multi-a.localtest,+.multi-b.localtest".into(),
+                servers: vec![format!("127.0.0.1:{custom_port}")],
+            },
+        ];
+
+        if let Err(err) = mgr.save_config(cfg.clone(), true, true).await {
+            let msg = format!("{err:#}");
+            if !in_ci
+                && (msg.contains("Access is denied")
+                    || msg.contains("PermissionDenied")
+                    || msg.contains("拒绝访问"))
+            {
+                println!("SKIP real mihomo policy test in sandboxed test: {msg}");
+                custom_task.abort();
+                domestic_task.abort();
+                overseas_task.abort();
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            custom_task.abort();
+            domestic_task.abort();
+            overseas_task.abort();
+            let _ = fs::remove_dir_all(&dir);
+            panic!("failed starting mihomo with nameserver-policy: {msg}");
+        }
+
+        let dns_port = mgr.runtime_dns_port().expect("runtime_dns_port must be published");
+        // Phase A: user policies beat built-in rules, normalized domain:/full: and comma keys work
+        assert_eq!(
+            query_dns_a_first_record(&udp, dns_port, 0x5101, "test.corp.lan").await,
+            custom_ans,
+            "+.corp.lan must beat built-in +.lan"
+        );
+        assert_eq!(
+            query_dns_a_first_record(&udp, dns_port, 0x5102, "host.corp.cn").await,
+            custom_ans,
+            "+.corp.cn must beat built-in geosite:cn,private / +.cn"
+        );
+        assert_eq!(
+            query_dns_a_first_record(&udp, dns_port, 0x5103, "www.baidu.com").await,
+            custom_ans,
+            "www.baidu.com must beat built-in geosite:cn,private"
+        );
+        assert_eq!(
+            query_dns_a_first_record(&udp, dns_port, 0x5104, "a.corp.localtest").await,
+            custom_ans,
+            "domain:corp.localtest must match in both nameserver-policy and fake-ip-filter"
+        );
+        assert_eq!(
+            query_dns_a_first_record(&udp, dns_port, 0x5105, "dc01.exact.localtest").await,
+            custom_ans,
+            "full:dc01.exact.localtest must match in both nameserver-policy and fake-ip-filter"
+        );
+        assert_eq!(
+            query_dns_a_first_record(&udp, dns_port, 0x5106, "node.multi-b.localtest").await,
+            custom_ans,
+            "comma-separated domain key must match"
+        );
+        assert_eq!(
+            query_dns_a_first_record(&udp, dns_port, 0x5107, "other.lan").await,
+            domestic_ans,
+            "unmatched +.lan must still route to built-in domestic DNS"
+        );
+        let fake_ip =
+            query_dns_a_first_record(&udp, dns_port, 0x5108, "unmatched-overseas.example").await;
+        assert_eq!(fake_ip.octets()[0], 198);
+        assert_eq!(fake_ip.octets()[1], 18);
+
+        // Phase B: complete geosite:cn,private expression works in both nameserver-policy and fake-ip-filter
+        if has_geosite {
+            let mut cfg2 = mgr.config();
+            cfg2.dns.nameserver_policy.push(DnsNameserverPolicyEntry {
+                pattern: "geosite:cn,private".into(),
+                servers: vec![format!("127.0.0.1:{custom_port}")],
+            });
+            mgr.save_config(cfg2, true, false).await.unwrap();
+            let dns_port_2 = mgr.runtime_dns_port().expect("runtime_dns_port after reload");
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_2, 0x5109, "www.qq.com").await,
+                custom_ans,
+                "geosite:cn,private must bypass Fake-IP and route to custom DNS"
+            );
+        }
+
+        // Phase C: comma-combined built-in override (+.lan,+.local) beats built-in rules
+        // in BOTH Fake-IP and Redir-Host modes without being overwritten by Mihomo's trie.
+        for (idx, mode) in [DnsEnhancedMode::FakeIp, DnsEnhancedMode::RedirHost]
+            .into_iter()
+            .enumerate()
+        {
+            let mut cfg_combo = mgr.config();
+            cfg_combo.dns.enhanced_mode = mode;
+            cfg_combo.dns.nameserver_policy = vec![DnsNameserverPolicyEntry {
+                pattern: "+.lan,+.local".into(),
+                servers: vec![format!("127.0.0.1:{custom_port}")],
+            }];
+            mgr.save_config(cfg_combo, true, false).await.unwrap();
+            let dns_port_c = mgr.runtime_dns_port().expect("runtime_dns_port after combo reload");
+            let base_tx = 0x5200 + (idx as u16) * 0x10;
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_c, base_tx + 1, "test.corp.lan").await,
+                custom_ans,
+                "comma-combined +.lan,+.local must beat built-in +.lan in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_c, base_tx + 2, "abc.local").await,
+                custom_ans,
+                "comma-combined +.lan,+.local must beat built-in +.local in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_c, base_tx + 3, "printer.home.arpa").await,
+                domestic_ans,
+                "uncovered built-in +.home.arpa must still route to domestic DNS in {mode:?}"
+            );
+        }
+
+        // Phase D: user exact apex (full:home.arpa, full:msftncsi.com) and subdomain-only (.lan)
+        // rules are NOT overwritten by built-in `+.` rules in either Fake-IP or Redir-Host mode.
+        for (idx, mode) in [DnsEnhancedMode::FakeIp, DnsEnhancedMode::RedirHost]
+            .into_iter()
+            .enumerate()
+        {
+            let mut cfg_partial = mgr.config();
+            cfg_partial.dns.enhanced_mode = mode;
+            cfg_partial.dns.nameserver_policy = vec![
+                DnsNameserverPolicyEntry {
+                    pattern: "full:home.arpa".into(),
+                    servers: vec![format!("127.0.0.1:{custom_port}")],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: ".lan".into(),
+                    servers: vec![format!("127.0.0.1:{custom_port}")],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "full:msftncsi.com".into(),
+                    servers: vec![format!("127.0.0.1:{custom_port}")],
+                },
+            ];
+            mgr.save_config(cfg_partial, true, false).await.unwrap();
+            let dns_port_d = mgr
+                .runtime_dns_port()
+                .expect("runtime_dns_port after partial override reload");
+            let base_tx = 0x5300 + (idx as u16) * 0x10;
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_d, base_tx + 1, "home.arpa").await,
+                custom_ans,
+                "full:home.arpa must beat built-in +.home.arpa in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_d, base_tx + 2, "sub.home.arpa").await,
+                domestic_ans,
+                "sub.home.arpa must still route to built-in domestic DNS in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_d, base_tx + 3, "abc.lan").await,
+                custom_ans,
+                ".lan must beat built-in +.lan in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_d, base_tx + 4, "msftncsi.com").await,
+                custom_ans,
+                "full:msftncsi.com must beat built-in +.msftncsi.com in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_d, base_tx + 5, "www.msftncsi.com").await,
+                domestic_ans,
+                "www.msftncsi.com must still route to built-in domestic DNS in {mode:?}"
+            );
+        }
+
+        mgr.stop().await;
+        custom_task.abort();
+        domestic_task.abort();
+        overseas_task.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 

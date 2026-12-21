@@ -160,6 +160,7 @@ const DEFAULT_MIHOMO_DNS_CONFIG: MihomoDnsConfig = {
     "*.mcdn.bilivideo.cn",
     "WORKGROUP",
   ],
+  nameserver_policy: [],
 };
 
 const VALID_TRAY_NAV_PAGES = new Set<NavPage>([

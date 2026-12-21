@@ -222,6 +222,12 @@ pub fn default_dns_fake_ip_filter() -> Vec<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsNameserverPolicyEntry {
+    pub pattern: String,
+    pub servers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MihomoDnsConfig {
     #[serde(default)]
     pub scope: DnsProxyScope,
@@ -239,6 +245,8 @@ pub struct MihomoDnsConfig {
     pub fallback: Vec<String>,
     #[serde(default = "default_dns_fake_ip_filter")]
     pub fake_ip_filter: Vec<String>,
+    #[serde(default)]
+    pub nameserver_policy: Vec<DnsNameserverPolicyEntry>,
 }
 
 impl Default for MihomoDnsConfig {
@@ -252,6 +260,7 @@ impl Default for MihomoDnsConfig {
             nameservers: default_dns_nameservers(),
             fallback: default_dns_fallback(),
             fake_ip_filter: default_dns_fake_ip_filter(),
+            nameserver_policy: Vec::new(),
         }
     }
 }
@@ -1225,6 +1234,7 @@ mod tests {
     fn mihomo_dns_config_defaults_legacy_fail_closed_and_round_trips() {
         let legacy: MihomoDnsConfig = serde_json::from_str("{}").unwrap();
         assert!(!legacy.fail_closed);
+        assert!(legacy.nameserver_policy.is_empty());
         assert_eq!(
             legacy.fallback,
             vec!["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
@@ -1232,9 +1242,14 @@ mod tests {
 
         let mut cfg = MihomoDnsConfig::default();
         cfg.fail_closed = true;
+        cfg.nameserver_policy = vec![DnsNameserverPolicyEntry {
+            pattern: "+.corp.example.com".to_string(),
+            servers: vec!["10.0.0.53".to_string()],
+        }];
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: MihomoDnsConfig = serde_json::from_str(&json).unwrap();
         assert!(parsed.fail_closed);
+        assert_eq!(parsed.nameserver_policy, cfg.nameserver_policy);
     }
 
     #[test]

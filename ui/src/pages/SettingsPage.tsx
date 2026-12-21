@@ -8,6 +8,10 @@ import {
 } from "../presetConflict";
 import { getWinDivertErrorHintKey } from "../windivertHints";
 import {
+  formatDnsNameserverPolicyInput,
+  parseDnsNameserverPolicyInput,
+} from "../dnsPolicy";
+import {
   customProxyMihomoName,
   parseCustomProxyMihomoName,
   type BackupImportResult,
@@ -101,6 +105,7 @@ const DEFAULT_MIHOMO_DNS_CONFIG: MihomoDnsConfig = {
     "*.mcdn.bilivideo.cn",
     "WORKGROUP",
   ],
+  nameserver_policy: [],
 };
 
 const BUNDLED_RENAME_FORBIDDEN_EXES = new Set([
@@ -369,6 +374,7 @@ export function SettingsPage({
   const [dnsFakeIpFilterInput, setDnsFakeIpFilterInput] = useState(
     DEFAULT_MIHOMO_DNS_CONFIG.fake_ip_filter.join("\n"),
   );
+  const [dnsNameserverPolicyInput, setDnsNameserverPolicyInput] = useState("");
 
   const [geoAssets, setGeoAssets] = useState<GeoAssetInfo[]>([]);
   const [geoUseProxy, setGeoUseProxy] = useState(true);
@@ -432,6 +438,7 @@ export function SettingsPage({
     setDnsNsInput(d.nameservers.join("\n"));
     setDnsFallbackInput(d.fallback.join("\n"));
     setDnsFakeIpFilterInput(d.fake_ip_filter.join("\n"));
+    setDnsNameserverPolicyInput(formatDnsNameserverPolicyInput(d.nameserver_policy));
   }, [status?.mihomo?.config.dns, showDnsAdvanced]);
 
   const refreshGeoAssets = async () => {
@@ -686,6 +693,23 @@ export function SettingsPage({
         .map((line) => line.trim())
         .filter((line) => line.length > 0);
     setDnsActionNotice(null);
+    const parsedPolicy = parseDnsNameserverPolicyInput(dnsNameserverPolicyInput);
+    if (parsedPolicy.error) {
+      const errKeyMap = {
+        missing_separator: "settings.dnsNameserverPolicyErrMissingSep",
+        empty_pattern: "settings.dnsNameserverPolicyErrEmptyPattern",
+        invalid_pattern: "settings.dnsNameserverPolicyErrInvalidPattern",
+        empty_servers: "settings.dnsNameserverPolicyErrEmptyServers",
+        duplicate_pattern: "settings.dnsNameserverPolicyErrDuplicate",
+      } as const;
+      onError(
+        t(errKeyMap[parsedPolicy.error.reason], {
+          line: String(parsedPolicy.error.lineNumber),
+        }),
+      );
+      return;
+    }
+    onError(null);
     const ok = await onSaveMihomoPatch({
       dns: {
         ...currentDnsConfig(),
@@ -693,6 +717,7 @@ export function SettingsPage({
         nameservers: parseLines(dnsNsInput),
         fallback: parseLines(dnsFallbackInput),
         fake_ip_filter: parseLines(dnsFakeIpFilterInput),
+        nameserver_policy: parsedPolicy.entries,
       },
     });
     if (ok) {
@@ -2118,6 +2143,9 @@ export function SettingsPage({
                   setDnsNsInput(d.nameservers.join("\n"));
                   setDnsFallbackInput(d.fallback.join("\n"));
                   setDnsFakeIpFilterInput(d.fake_ip_filter.join("\n"));
+                  setDnsNameserverPolicyInput(
+                    formatDnsNameserverPolicyInput(d.nameserver_policy),
+                  );
                 }
                 setShowDnsAdvanced((v) => !v);
               }}
@@ -2172,6 +2200,21 @@ export function SettingsPage({
                   disabled={controlUnavailable || mihomoPending}
                   onChange={(e) => setDnsFakeIpFilterInput(e.target.value)}
                 />
+              </label>
+              <label className="dns-advanced-field dns-advanced-field-wide">
+                <span className="dns-advanced-label">
+                  {t("settings.dnsNameserverPolicyLabel")}
+                </span>
+                <textarea
+                  className="input mono dns-advanced-textarea"
+                  value={dnsNameserverPolicyInput}
+                  placeholder={"+.corp.example.com = 10.0.0.53\n+.ts.net = 100.100.100.100"}
+                  disabled={controlUnavailable || mihomoPending}
+                  onChange={(e) => setDnsNameserverPolicyInput(e.target.value)}
+                />
+                <span className="dns-advanced-hint">
+                  {t("settings.dnsNameserverPolicyHint")}
+                </span>
               </label>
             </div>
             <div className="dns-advanced-actions">
