@@ -3182,6 +3182,7 @@ export default function App() {
               status={status}
               serviceOffline={userUnavailable}
               adminUnavailable={adminUnavailable}
+              isElevated={isElevated}
               mihomoProxiesSnap={mihomoProxiesSnap}
               mihomoPending={mihomoPending}
               activeRules={mihomoRules ?? []}
@@ -3224,6 +3225,7 @@ export default function App() {
               status={status}
               serviceOffline={userUnavailable}
               adminUnavailable={adminUnavailable}
+              isElevated={isElevated}
               proxySubTab={proxySubTab}
               onSubTabChange={setProxySubTab}
               mihomoProxiesSnap={mihomoProxiesSnap}

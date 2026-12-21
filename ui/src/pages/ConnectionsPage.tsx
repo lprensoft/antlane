@@ -2,6 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  getAdminRequiredTooltip,
+  isStandardUserAdminLocked,
+} from "../adminTooltip";
+import {
   TRAFFIC_MIXED_PORT_KEY,
   parseTrafficCustomListenerKey,
   type ConnectionEvent,
@@ -269,6 +273,8 @@ export function ConnectionsPage({
   onError,
   onScrollContainerChange,
 }: ConnectionsPageProps) {
+  const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
+  const adminTip = getAdminRequiredTooltip(t, adminLocked);
   const [eventSearch, setEventSearch] = useState("");
   const [eventMatchMode, setEventMatchMode] = useState<SearchMatchMode>("include");
   const [decisionFilter, setDecisionFilter] = useState<DecisionFilter>("all");
@@ -502,6 +508,7 @@ export function ConnectionsPage({
           <Button
             size="sm"
             disabled={serviceOffline || isElevated !== true}
+            title={adminTip}
             onClick={async () => {
               onError(null);
               try {

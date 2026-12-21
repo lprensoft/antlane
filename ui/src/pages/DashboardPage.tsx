@@ -7,6 +7,10 @@ import {
   type ReactNode,
 } from "react";
 import type { TranslationKey } from "../i18n";
+import {
+  getAdminRequiredTooltip,
+  isStandardUserAdminLocked,
+} from "../adminTooltip";
 import type { SettingsFocusTarget } from "./SettingsPage";
 import type { ProtectState } from "../protectState";
 import {
@@ -613,6 +617,8 @@ export function DashboardPage({
   onSetMihomoMode,
   onNavigate,
 }: DashboardPageProps) {
+  const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
+  const adminTip = getAdminRequiredTooltip(t, adminLocked);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [maskExitIp, setMaskExitIp] = useState(readStoredMaskExitIp);
   const [copiedExitIp, setCopiedExitIp] = useState(false);
@@ -1293,7 +1299,7 @@ export function DashboardPage({
               size="sm"
               variant={engineEnabled ? "warn" : "primary"}
               disabled={adminUnavailable}
-              title={adminUnavailable ? t("dash.engineToggleAdminTip") : undefined}
+              title={adminTip}
               onClick={onToggleEngine}
             >
               {engineEnabled ? <StopIcon /> : <PlayIcon />}
@@ -1319,7 +1325,7 @@ export function DashboardPage({
                 size="sm"
                 variant="ghost"
                 onClick={openNewRule}
-                title={adminUnavailable ? t("automation.adminOnlyBannerTitle") : undefined}
+                title={adminTip}
               >
                 <PlusIcon width={14} height={14} />
                 <span>{t("rules.newRule")}</span>
@@ -1566,7 +1572,7 @@ export function DashboardPage({
                   onChange={(next) => onSaveMihomoPatch({ mixed_port_enabled: next })}
                   ariaLabel={t("settings.mihomoMixedAria")}
                   title={
-                    mixedToggleLocked
+                    adminLocked && mixedToggleLocked
                       ? t("settings.mihomoMixedPortLanAdminTip")
                       : mixedHintText
                   }

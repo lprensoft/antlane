@@ -2,6 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  getAdminRequiredTooltip,
+  isStandardUserAdminLocked,
+} from "../adminTooltip";
+import {
   formatProviderUpdatedAt,
   isInlineProviderVehicle,
   type ProviderQueueSnapshot,
@@ -69,6 +73,7 @@ interface RoutingRulesPageProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
   adminUnavailable: boolean;
+  isElevated?: boolean | null;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
   mihomoPending: boolean;
   activeRules: MihomoRuleItem[];
@@ -269,6 +274,7 @@ export function RoutingRulesPage({
   status,
   serviceOffline,
   adminUnavailable,
+  isElevated,
   mihomoProxiesSnap,
   mihomoPending,
   activeRules,
@@ -292,6 +298,8 @@ export function RoutingRulesPage({
   onError,
   onScrollContainerChange,
 }: RoutingRulesPageProps) {
+  const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
+  const adminTip = getAdminRequiredTooltip(t, adminLocked);
   const copiedTimerRef = useRef<number | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const setViewportEl = useCallback(
@@ -1147,9 +1155,7 @@ export function RoutingRulesPage({
                     <Button
                       variant="primary"
                       disabled={adminUnavailable || mihomoPending}
-                      title={
-                        adminUnavailable ? t("mihomoProxies.enableCoreAdminTip") : undefined
-                      }
+                      title={adminTip}
                       onClick={() => void onSaveMihomoPatch({ enabled: true })}
                     >
                       {t("routing.enableCoreBtn")}
@@ -1369,11 +1375,7 @@ export function RoutingRulesPage({
                     <Button
                       variant="primary"
                       disabled={adminUnavailable || mihomoPending}
-                      title={
-                        adminUnavailable
-                          ? t("mihomoProxies.enableCoreAdminTip")
-                          : undefined
-                      }
+                      title={adminTip}
                       onClick={() => void onSaveMihomoPatch({ enabled: true })}
                     >
                       {t("routing.enableCoreBtn")}

@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
+import {
+  getAdminRequiredTooltip,
+  isStandardUserAdminLocked,
+} from "../adminTooltip";
 import type {
   EngineStatus,
   Locale,
@@ -278,6 +282,10 @@ export function SystemLogsPage({
   onScrollContainerChange,
   onDataReadyChange,
 }: SystemLogsPageProps) {
+  const adminLocked = isStandardUserAdminLocked(
+    serviceActuallyOffline,
+    isElevated,
+  );
   const [serviceLines, setServiceLines] = useState<string[]>([]);
   const [appLines, setAppLines] = useState<string[]>([]);
   const [mihomoLines, setMihomoLines] = useState<string[]>([]);
@@ -621,6 +629,11 @@ export function SystemLogsPage({
               size="sm"
               variant="warn"
               disabled={activeSubTab === "mihomo" && serviceOffline}
+              title={
+                activeSubTab === "mihomo"
+                  ? getAdminRequiredTooltip(t, adminLocked)
+                  : undefined
+              }
               onClick={() => void handleClearView()}
             >
               <TrashIcon />

@@ -270,7 +270,7 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "rules.blockViaService",
     "rules.blockViaServiceTip",
     "rules.directBypassAdminOnlyBadge",
-    "rules.directBypassAdminOnlyTip",
+    "common.adminRequiredTip",
     "conn.diagSummary",
     "conn.userDiagSummary",
     "presets.title",
@@ -291,7 +291,6 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "automation.fallbackKeep",
     "automation.fallbackDefault",
     "traffic.defaultPolicyLabel",
-    "traffic.appsAdminOnlyTip",
     "dash.heroCoreDownNoKsDesc",
   ];
 
@@ -1527,7 +1526,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     const appsBtn =
       trafficHtml.match(/<button[^>]*>应用<\/button>/)?.[0] ?? "";
     assert.ok(appsBtn.includes("disabled"), `expected disabled Apps tab button: ${appsBtn}`);
-    assert.ok(appsBtn.includes("按应用统计仅在管理员模式下可用"));
+    assert.ok(appsBtn.includes(mod.translate("zh-CN", "common.adminRequiredTip")));
   });
 
   it("distinguishes core_down without Kill Switch from locked with Kill Switch", () => {

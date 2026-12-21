@@ -122,6 +122,7 @@ interface CustomSelectProps<T extends string = string> {
   onChange: (next: T) => void;
   disabled?: boolean;
   ariaLabel?: string;
+  title?: string;
   className?: string;
   size?: "default" | "sm";
   fullWidth?: boolean;
@@ -146,6 +147,7 @@ export function CustomSelect<T extends string = string>({
   onChange,
   disabled,
   ariaLabel,
+  title,
   className = "",
   size = "default",
   fullWidth = false,
@@ -465,6 +467,7 @@ export function CustomSelect<T extends string = string>({
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={ariaLabel}
+        title={title}
         disabled={disabled}
         className={triggerClasses}
         onClick={() => {

@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  getAdminRequiredTooltip,
+  isStandardUserAdminLocked,
+} from "../adminTooltip";
+import {
   formatPresetConflictError,
   getStatusPresetToken,
   isPresetChangedConflict,
@@ -356,6 +360,8 @@ export function SettingsPage({
   onConsumeFocusRequest,
   onGoInbounds,
 }: SettingsPageProps) {
+  const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
+  const adminTip = getAdminRequiredTooltip(t, adminLocked);
   const [highlightedTarget, setHighlightedTarget] =
     useState<SettingsFocusTarget | null>(null);
   const scrollRafRef = useRef<number | null>(null);
@@ -1163,6 +1169,7 @@ export function SettingsPage({
             <ToggleSwitch
               checked={Boolean(status?.config.engine_enabled)}
               disabled={controlUnavailable || !status}
+              title={adminTip}
               onChange={() => void onToggleEngine()}
               ariaLabel={t("settings.masterSwitchAria")}
             />
@@ -1179,6 +1186,7 @@ export function SettingsPage({
             <ToggleSwitch
               checked={Boolean(status?.config.block_ipv6_on_proxy)}
               disabled={controlUnavailable || !status || ipv6Pending}
+              title={adminTip}
               onChange={(next) => {
                 if (ipv6Pending) return;
                 onError(null);
@@ -1321,6 +1329,7 @@ export function SettingsPage({
                   <ToggleSwitch
                     checked={curUpdater.enabled}
                     disabled={controlUnavailable || !status || systemUpdaterPending}
+                    title={adminTip}
                     onChange={(next) => saveSystemUpdater({ enabled: next })}
                     ariaLabel={t("settings.sysUpdaterAria")}
                   />
@@ -1337,6 +1346,7 @@ export function SettingsPage({
                       <CustomSelect
                         value={savedTarget}
                         disabled={controlUnavailable || !status || systemUpdaterPending}
+                        title={adminTip}
                         onChange={(next) =>
                           saveSystemUpdater({ target_override: next || null })
                         }
@@ -1363,6 +1373,7 @@ export function SettingsPage({
                       <ToggleSwitch
                         checked={curUpdater.bypass_microsoft_update}
                         disabled={controlUnavailable || !status || systemUpdaterPending}
+                        title={adminTip}
                         onChange={(next) =>
                           saveSystemUpdater({ bypass_microsoft_update: next })
                         }
@@ -1563,6 +1574,7 @@ export function SettingsPage({
               <ToggleSwitch
                 checked={Boolean(status?.mihomo?.enabled)}
                 disabled={controlUnavailable || !status || mihomoPending}
+                title={adminTip}
                 onChange={(next) => void onSaveMihomoPatch({ enabled: next })}
                 ariaLabel={t("settings.mihomoEnableAria")}
               />
@@ -1699,6 +1711,7 @@ export function SettingsPage({
                   variant={activeCoreMissing ? "primary" : "default"}
                   size="sm"
                   disabled={controlUnavailable || mihomoPending || updateRunning}
+                  title={adminTip}
                   onClick={() => void handleRepairBundledMihomo()}
                 >
                   <DownloadIcon />
@@ -1717,6 +1730,7 @@ export function SettingsPage({
                 <Button
                   size="sm"
                   disabled={controlUnavailable || !status || mihomoPending}
+                  title={adminTip}
                   onClick={handleOpenRenameModal}
                 >
                   <EditIcon />
@@ -1727,6 +1741,7 @@ export function SettingsPage({
                 <Button
                   size="sm"
                   disabled={controlUnavailable || mihomoPending}
+                  title={adminTip}
                   onClick={() =>
                     void onSaveMihomoPatch({ custom_binary_path: null })
                   }
@@ -1737,6 +1752,7 @@ export function SettingsPage({
               <Button
                 size="sm"
                 disabled={controlUnavailable || mihomoPending}
+                title={adminTip}
                 onClick={() => void handlePickCustomMihomoBinary()}
               >
                 <span>{t("settings.mihomoPickBinaryBtn")}</span>
@@ -1830,7 +1846,7 @@ export function SettingsPage({
                       className="input is-sm mono mihomo-port-input"
                       disabled={userUnavailable || mihomoPending || mixedPortLocked}
                       title={
-                        mixedPortLocked
+                        adminLocked && mixedPortLocked
                           ? t("settings.mihomoMixedPortLanAdminTip")
                           : undefined
                       }
@@ -1844,7 +1860,7 @@ export function SettingsPage({
                       size="sm"
                       disabled={userUnavailable || mihomoPending || mixedPortLocked}
                       title={
-                        mixedPortLocked
+                        adminLocked && mixedPortLocked
                           ? t("settings.mihomoMixedPortLanAdminTip")
                           : undefined
                       }
@@ -1865,7 +1881,7 @@ export function SettingsPage({
                         userUnavailable || !status || mihomoPending || mixedToggleLocked
                       }
                       title={
-                        mixedToggleLocked
+                        adminLocked && mixedToggleLocked
                           ? t("settings.mihomoMixedPortLanAdminTip")
                           : undefined
                       }
@@ -1947,11 +1963,7 @@ export function SettingsPage({
                   <ToggleSwitch
                     checked={mixedAllowLan}
                     disabled={controlUnavailable || !status || mihomoPending}
-                    title={
-                      controlUnavailable
-                        ? t("settings.mihomoMixedAllowLanAdminTip")
-                        : undefined
-                    }
+                    title={adminTip}
                     onChange={(next) =>
                       void onSaveMihomoPatch({ mixed_allow_lan: next })
                     }
@@ -1989,6 +2001,7 @@ export function SettingsPage({
             <CustomSelect<MihomoLogLevel>
               ariaLabel={t("settings.mihomoLogLevelAria")}
               disabled={controlUnavailable || mihomoPending}
+              title={adminTip}
               value={status?.mihomo?.config.log_level ?? "info"}
               onChange={(level) => void onChangeMihomoLogLevel(level)}
               options={[
@@ -2051,6 +2064,7 @@ export function SettingsPage({
             <SegmentedControl<DnsProxyScope>
               value={status?.mihomo?.config.dns?.scope ?? "off"}
               disabled={controlUnavailable || !status || mihomoPending}
+              title={adminTip}
               ariaLabel={t("settings.dnsScopeTitle")}
               onChange={(val) => void saveDnsConfigPatch({ scope: val })}
               options={[
@@ -2074,6 +2088,7 @@ export function SettingsPage({
             <SegmentedControl<DnsEnhancedMode>
               value={status?.mihomo?.config.dns?.enhanced_mode ?? "redir_host"}
               disabled={controlUnavailable || !status || mihomoPending}
+              title={adminTip}
               ariaLabel={t("settings.dnsModeTitle")}
               onChange={(val) => void saveDnsConfigPatch({ enhanced_mode: val })}
               options={[
@@ -2094,6 +2109,7 @@ export function SettingsPage({
             <ToggleSwitch
               checked={Boolean(status?.mihomo?.config.dns?.block_dot_853 ?? true)}
               disabled={controlUnavailable || !status || mihomoPending}
+              title={adminTip}
               onChange={(next) => void saveDnsConfigPatch({ block_dot_853: next })}
               ariaLabel={t("settings.dnsBlockDotAria")}
             />
@@ -2111,6 +2127,7 @@ export function SettingsPage({
               <ToggleSwitch
                 checked={Boolean(status?.mihomo?.config.dns?.fail_closed ?? false)}
                 disabled={controlUnavailable || !status || mihomoPending}
+                title={adminTip}
                 onChange={(next) => void saveDnsConfigPatch({ fail_closed: next })}
                 ariaLabel={t("settings.dnsFailClosedAria")}
               />
@@ -2130,6 +2147,7 @@ export function SettingsPage({
             <ToggleSwitch
               checked={Boolean(status?.mihomo?.config.dns?.sync_windows_nrpt ?? false)}
               disabled={controlUnavailable || !status || mihomoPending}
+              title={adminTip}
               onChange={(next) => void saveDnsConfigPatch({ sync_windows_nrpt: next })}
               ariaLabel={t("settings.dnsSyncNrptAria")}
             />
@@ -2190,6 +2208,7 @@ export function SettingsPage({
             <Button
               size="sm"
               disabled={controlUnavailable || !status}
+              title={adminTip}
               onClick={() => {
                 const d = currentDnsConfig();
                 if (!showDnsAdvanced) {
@@ -2281,6 +2300,7 @@ export function SettingsPage({
                 variant="primary"
                 size="sm"
                 disabled={controlUnavailable || mihomoPending}
+                title={adminTip}
                 onClick={() => void handleSaveDnsLists()}
               >
                 {t("settings.dnsSaveUpstreamsBtn")}
@@ -2404,11 +2424,7 @@ export function SettingsPage({
                 <Button
                   size="sm"
                   disabled={controlUnavailable || windivertReloadPending}
-                  title={
-                    controlUnavailable && isElevated === false
-                      ? t("settings.windivertAdminTip")
-                      : undefined
-                  }
+                  title={adminTip}
                   onClick={onReloadWinDivert}
                 >
                   <RefreshIcon />
@@ -2519,6 +2535,7 @@ export function SettingsPage({
             <Button
               size="sm"
               disabled={controlUnavailable || backupPicking}
+              title={adminTip}
               onClick={() => void handlePickImportFile()}
             >
               <DownloadIcon />
@@ -2784,7 +2801,7 @@ export function SettingsPage({
                 value: "plaintext",
                 label: t("settings.backupModePlaintext"),
                 disabled: controlUnavailable,
-                title: controlUnavailable
+                title: adminLocked
                   ? t("settings.backupPlaintextAdminOnlyHint")
                   : undefined,
               },
@@ -3225,6 +3242,7 @@ export function SettingsPage({
         status={status}
         locale={locale}
         controlUnavailable={controlUnavailable}
+        serviceOffline={serviceOffline}
         isElevated={isElevated}
         relaunchingAdmin={relaunchingAdmin}
         mihomoPending={mihomoPending}

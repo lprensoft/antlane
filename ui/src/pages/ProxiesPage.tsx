@@ -8,6 +8,10 @@ import {
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  getAdminRequiredTooltip,
+  isStandardUserAdminLocked,
+} from "../adminTooltip";
+import {
   formatExpireDate,
   formatProviderUpdatedAt,
   formatTrafficBytes,
@@ -69,6 +73,7 @@ interface ProxiesPageProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
   adminUnavailable: boolean;
+  isElevated?: boolean | null;
   proxySubTab: ProxySubTab;
   onSubTabChange: (tab: ProxySubTab) => void;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
@@ -100,6 +105,7 @@ export function ProxiesPage({
   status,
   serviceOffline,
   adminUnavailable,
+  isElevated,
   proxySubTab,
   onSubTabChange,
   mihomoProxiesSnap,
@@ -124,6 +130,8 @@ export function ProxiesPage({
   onScrollTop,
   onError,
 }: ProxiesPageProps) {
+  const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
+  const adminTip = getAdminRequiredTooltip(t, adminLocked);
   const [showProxyForm, setShowProxyForm] = useState(false);
   const [proxyId, setProxyId] = useState<string>(() => crypto.randomUUID());
   const [editingProxy, setEditingProxy] = useState(false);
@@ -454,6 +462,7 @@ export function ProxiesPage({
           loading={mihomoProxiesLoading}
           serviceOffline={serviceOffline}
           adminUnavailable={adminUnavailable}
+          isElevated={isElevated}
           defaultCollapsed={proxyGroupsDefaultCollapsed}
           collapseOverrides={proxyGroupCollapseOverrides}
           onChangeCollapseOverrides={onChangeProxyGroupCollapseOverrides}
@@ -482,11 +491,7 @@ export function ProxiesPage({
                     <Button
                       variant="primary"
                       disabled={adminUnavailable}
-                      title={
-                        adminUnavailable
-                          ? t("mihomoProxies.enableCoreAdminTip")
-                          : undefined
-                      }
+                      title={adminTip}
                       onClick={() => void onSaveMihomoPatch({ enabled: true })}
                     >
                       {t("mihomoProxies.enableCoreBtn")}
@@ -664,7 +669,7 @@ export function ProxiesPage({
                     variant="primary"
                     size="sm"
                     disabled={adminUnavailable}
-                    title={adminUnavailable ? t("mihomoProxies.enableCoreAdminTip") : undefined}
+                    title={adminTip}
                     onClick={() => void onSaveMihomoPatch({ enabled: true })}
                   >
                     {t("mihomoProxies.enableCoreBtn")}
@@ -920,7 +925,7 @@ export function ProxiesPage({
                 const isRuleBound = privilegedBoundProxyIds.has(p.id.toLowerCase());
                 const mutateLocked = serviceOffline || (adminUnavailable && isRuleBound);
                 const mutateLockTip =
-                  adminUnavailable && isRuleBound
+                  adminLocked && isRuleBound
                     ? t("proxies.boundToRuleAdminTip")
                     : undefined;
                 const iconTone = hasTestError

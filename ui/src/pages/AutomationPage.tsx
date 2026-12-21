@@ -1,6 +1,10 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
+import {
+  getAdminRequiredTooltip,
+  isStandardUserAdminLocked,
+} from "../adminTooltip";
 import { isWifiPermissionRequired } from "../presetConflict";
 import {
   DEFAULT_PRESET_ID,
@@ -100,6 +104,8 @@ export function AutomationPage({
     null,
   );
 
+  const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
+  const adminTip = getAdminRequiredTooltip(t, adminLocked);
   const configLoaded = snapshot !== null;
   const writeDisabled =
     serviceOffline || adminUnavailable || saving || !configLoaded;
@@ -290,11 +296,7 @@ export function AutomationPage({
           <Button
             variant="primary"
             disabled={writeDisabled}
-            title={
-              adminUnavailable && isElevated === false
-                ? t("automation.adminOnlyBannerTitle")
-                : undefined
-            }
+            title={adminTip}
             onClick={openAddModal}
           >
             <PlusIcon />
@@ -334,6 +336,7 @@ export function AutomationPage({
             <ToggleSwitch
               checked={config.enabled}
               disabled={writeDisabled}
+              title={adminTip}
               onChange={(next) => {
                 if (snapshot) {
                   void persistConfig({ ...snapshot.config, enabled: next });
@@ -393,6 +396,7 @@ export function AutomationPage({
               size="sm"
               value={config.fallback}
               disabled={writeDisabled}
+              title={adminTip}
               ariaLabel={t("automation.fallbackTitle")}
               onChange={(next) => {
                 if (snapshot) {
@@ -469,6 +473,7 @@ export function AutomationPage({
               <Button
                 variant="primary"
                 disabled={writeDisabled}
+                title={adminTip}
                 onClick={openAddModal}
               >
                 <PlusIcon />
@@ -530,6 +535,7 @@ export function AutomationPage({
                               size="sm"
                               checked={rule.enabled}
                               disabled={writeDisabled}
+                              title={adminTip}
                               onChange={(next) => handleToggleRule(rule, next)}
                               ariaLabel={rule.ssid}
                             />
@@ -540,7 +546,10 @@ export function AutomationPage({
                                 type="button"
                                 className="rule-icon-btn"
                                 disabled={writeDisabled}
-                                title={t("presets.editBtn")}
+                                title={getAdminRequiredTooltip(t, adminLocked, {
+                                  actionLabel: t("presets.editBtn"),
+                                  fallbackTitle: t("presets.editBtn"),
+                                })}
                                 aria-label={t("presets.editBtn")}
                                 onClick={() => openEditModal(rule)}
                               >
@@ -550,7 +559,10 @@ export function AutomationPage({
                                 type="button"
                                 className="rule-icon-btn is-danger"
                                 disabled={writeDisabled}
-                                title={t("presets.deleteBtn")}
+                                title={getAdminRequiredTooltip(t, adminLocked, {
+                                  actionLabel: t("presets.deleteBtn"),
+                                  fallbackTitle: t("presets.deleteBtn"),
+                                })}
                                 aria-label={t("presets.deleteBtn")}
                                 onClick={() => setPendingDelete(rule)}
                               >

@@ -16,6 +16,7 @@ export interface SegmentedControlProps<T extends string = string> {
   size?: "default" | "sm" | "xs";
   disabled?: boolean;
   ariaLabel?: string;
+  title?: string;
   role?: "group" | "radiogroup";
   className?: string;
 }
@@ -85,6 +86,7 @@ export function SegmentedControl<T extends string = string>({
   size = "default",
   disabled = false,
   ariaLabel,
+  title,
   role = "group",
   className = "",
 }: SegmentedControlProps<T>) {
@@ -146,7 +148,7 @@ export function SegmentedControl<T extends string = string>({
             aria-pressed={role === "group" ? isActive : undefined}
             aria-checked={isRadioGroup ? isActive : undefined}
             disabled={optDisabled}
-            title={opt.title}
+            title={opt.title ?? title}
             onClick={() => onChange(opt.value)}
             onKeyDown={
               isRadioGroup ? (ev) => handleRadioKeyDown(index, ev) : undefined

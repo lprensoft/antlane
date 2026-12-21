@@ -9,6 +9,10 @@ import {
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  getAdminRequiredTooltip,
+  isStandardUserAdminLocked,
+} from "../adminTooltip";
+import {
   createTargetPickTracker,
   deriveTargetDisplayName,
   detectCliTargetHint,
@@ -256,6 +260,8 @@ export function RulesPage({
   onScrollTop,
   onError,
 }: RulesPageProps) {
+  const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
+  const adminTip = getAdminRequiredTooltip(t, adminLocked);
   const processReqSeqRef = useRef(0);
   const installedReqSeqRef = useRef(0);
   const inspectPathReqSeqRef = useRef(0);
@@ -2002,8 +2008,8 @@ export function RulesPage({
     adminUnavailable ||
     inboundSaving ||
     customListeners.length >= MAX_CUSTOM_LISTENERS;
-  const inboundAddTitle = adminUnavailable
-    ? t("rules.inboundAdminOnlyTip")
+  const inboundAddTitle = adminLocked
+    ? adminTip
     : customListeners.length >= MAX_CUSTOM_LISTENERS
       ? t("rules.inboundLimitReachedTip", { max: MAX_CUSTOM_LISTENERS })
       : undefined;
@@ -2021,6 +2027,7 @@ export function RulesPage({
               size="sm"
               variant="primary"
               disabled={adminUnavailable || ruleSaving}
+              title={adminTip}
               onClick={() => {
                 if (ruleEditorOpen && !editingRule) {
                   setShowRuleForm(false);
@@ -2086,6 +2093,7 @@ export function RulesPage({
               size="sm"
               variant="primary"
               disabled={adminUnavailable || sysUpdaterQuickPending}
+              title={adminTip}
               onClick={() => void handleEnableSystemUpdaterQuick()}
             >
               <span>{t("rules.msixUpdaterBannerBtn")}</span>
@@ -2867,6 +2875,7 @@ export function RulesPage({
                     variant="primary"
                     size="sm"
                     disabled={adminUnavailable}
+                    title={adminTip}
                     onClick={() => {
                       resetRuleForm();
                       setShowRuleForm(true);
@@ -3150,6 +3159,7 @@ export function RulesPage({
                             size="sm"
                             checked={r.enabled}
                             disabled={adminUnavailable || isPending}
+                            title={adminTip}
                             onChange={() => handleToggleRule(r)}
                             ariaLabel={t("rules.enableAria", { name: r.name })}
                           />
@@ -3161,7 +3171,10 @@ export function RulesPage({
                             type="button"
                             className="rule-icon-btn"
                             disabled={adminUnavailable || isPending || ruleSaving}
-                            title={t("rules.editTitle")}
+                            title={getAdminRequiredTooltip(t, adminLocked, {
+                              actionLabel: t("rules.editTitle"),
+                              fallbackTitle: t("rules.editTitle"),
+                            })}
                             aria-label={t("rules.editTitle")}
                             onClick={() => handleEditRule(r)}
                           >
@@ -3171,7 +3184,10 @@ export function RulesPage({
                             type="button"
                             className="rule-icon-btn is-danger"
                             disabled={adminUnavailable || isPending || ruleSaving}
-                            title={t("rules.deleteTitle")}
+                            title={getAdminRequiredTooltip(t, adminLocked, {
+                              actionLabel: t("rules.deleteTitle"),
+                              fallbackTitle: t("rules.deleteTitle"),
+                            })}
                             aria-label={t("rules.deleteTitle")}
                             onClick={() => void handleDeleteRule(r.id)}
                           >
@@ -3228,11 +3244,10 @@ export function RulesPage({
               <Button
                 size="sm"
                 disabled={adminUnavailable || directBypassRestricted}
-                title={
-                  directBypassRestricted
-                    ? t("rules.directBypassAdminOnlyTip")
-                    : undefined
-                }
+                title={getAdminRequiredTooltip(
+                  t,
+                  adminLocked || (!serviceOffline && directBypassRestricted),
+                )}
                 onClick={handleJumpToDirectBypass}
               >
                 <SettingsIcon />
@@ -3342,7 +3357,7 @@ export function RulesPage({
                         mainMixedToggleLocked
                       }
                       title={
-                        mainMixedToggleLocked
+                        adminLocked && mainMixedToggleLocked
                           ? t("settings.mihomoMixedPortLanAdminTip")
                           : undefined
                       }
@@ -3445,6 +3460,7 @@ export function RulesPage({
                       }
                       options={wslTargetOptions}
                       disabled={adminUnavailable}
+                      title={adminTip}
                     />
                     <Button
                       size="sm"
@@ -3480,6 +3496,7 @@ export function RulesPage({
                     <ToggleSwitch
                       checked={savedWslConfig.enabled}
                       disabled={adminUnavailable || wslSaving}
+                      title={adminTip}
                       onChange={handleToggleWsl}
                       ariaLabel={t("rules.wslTitle")}
                     />
@@ -3705,11 +3722,10 @@ export function RulesPage({
                             type="button"
                             className="rule-icon-btn"
                             disabled={adminUnavailable || inboundSaving || rowPending}
-                            title={
-                              adminUnavailable
-                                ? t("rules.inboundAdminOnlyTip")
-                                : t("rules.inboundEditBtn")
-                            }
+                            title={getAdminRequiredTooltip(t, adminLocked, {
+                              actionLabel: t("rules.inboundEditBtn"),
+                              fallbackTitle: t("rules.inboundEditBtn"),
+                            })}
                             aria-label={t("rules.inboundEditBtn")}
                             onClick={() => handleOpenEditInbound(entry)}
                           >
@@ -3719,6 +3735,7 @@ export function RulesPage({
                             size="sm"
                             checked={entry.enabled}
                             disabled={adminUnavailable || inboundSaving || rowPending}
+                            title={adminTip}
                             onChange={() => void handleToggleInbound(entry)}
                             ariaLabel={t("rules.inboundToggleAria", {
                               name: entry.name,
@@ -3728,11 +3745,10 @@ export function RulesPage({
                             type="button"
                             className="rule-icon-btn is-danger"
                             disabled={adminUnavailable || inboundSaving || rowPending}
-                            title={
-                              adminUnavailable
-                                ? t("rules.inboundAdminOnlyTip")
-                                : t("rules.inboundDeleteBtn")
-                            }
+                            title={getAdminRequiredTooltip(t, adminLocked, {
+                              actionLabel: t("rules.inboundDeleteBtn"),
+                              fallbackTitle: t("rules.inboundDeleteBtn"),
+                            })}
                             aria-label={t("rules.inboundDeleteBtn")}
                             onClick={() => setDeleteInboundTarget(entry)}
                           >
@@ -3996,7 +4012,7 @@ export function RulesPage({
                   serviceOffline || !status || mihomoPending || mainMixedPortLocked
                 }
                 title={
-                  mainMixedPortLocked
+                  adminLocked && mainMixedPortLocked
                     ? t("settings.mihomoMixedPortLanAdminTip")
                     : undefined
                 }
@@ -4033,6 +4049,7 @@ export function RulesPage({
                 size="sm"
                 checked={mixedAllowLanDraft}
                 disabled={adminUnavailable || mihomoPending}
+                title={adminTip}
                 onChange={(next) => {
                   setMixedAllowLanDraft(next);
                   setMixedModalError(null);
@@ -4403,6 +4420,7 @@ export function RulesPage({
             <Button
               variant="primary"
               disabled={adminUnavailable || wslSaving}
+              title={adminTip}
               onClick={handleSaveWslModal}
             >
               {wslSaving ? t("rules.wslSaving") : t("rules.wslSaveBtn")}
@@ -4423,6 +4441,7 @@ export function RulesPage({
                 inputMode="numeric"
                 value={wslPortInput}
                 disabled={adminUnavailable || wslSaving}
+                title={adminTip}
                 onChange={(e) => setWslPortInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
@@ -4444,6 +4463,7 @@ export function RulesPage({
                 size="sm"
                 checked={wslConfig.bypass_lan}
                 disabled={adminUnavailable || wslSaving}
+                title={adminTip}
                 onChange={(bypass_lan) => setWslDraft({ ...wslConfig, bypass_lan })}
                 ariaLabel={t("rules.wslBypassLanTitle")}
               />
@@ -4457,6 +4477,7 @@ export function RulesPage({
             <Button
               size="sm"
               disabled={adminUnavailable || wslRefreshing}
+              title={adminTip}
               onClick={() => void handleRefreshWsl()}
             >
               <RefreshIcon />
