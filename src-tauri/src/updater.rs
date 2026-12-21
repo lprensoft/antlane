@@ -1,8 +1,5 @@
 use crate::ipc_client;
-use antlane_common::{
-    EngineStatus, IpcRequest, IpcResponse, ProxyProtocol, ProxyServerConfig,
-    BUILTIN_MIHOMO_PROXY_ID,
-};
+use antlane_common::{IpcRequest, IpcResponse};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,7 +20,6 @@ const GITHUB_OWNER: &str = "lprensoft";
 const GITHUB_REPO: &str = "antlane";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/lprensoft/antlane/releases?per_page=100";
-const PASSWORD_MASK: &str = "********";
 const MAX_CHECKSUMS_BYTES: usize = 1024 * 1024;
 const MAX_ZIP_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_UNCOMPRESSED_FILE_BYTES: u64 = 128 * 1024 * 1024;
@@ -118,12 +114,12 @@ struct CachedUpdateTarget {
     asset_name: String,
     asset_url: String,
     checksums_url: String,
-    preferred_proxy: Option<ProxyServerConfig>,
 }
 
 #[derive(Debug, Clone)]
 struct CachedCheckResult {
     include_prerelease: bool,
+    use_proxy: bool,
     checked_at: Instant,
     result: UpdateCheckResult,
 }
@@ -153,11 +149,15 @@ pub fn is_in_progress(app: &AppHandle) -> bool {
 fn try_get_cached_check(
     state: &UpdaterState,
     include_prerelease: bool,
+    use_proxy: bool,
     ttl: Duration,
 ) -> Option<UpdateCheckResult> {
     let guard = state.cached_check.lock().ok()?;
     let cached = guard.as_ref()?;
-    if cached.include_prerelease == include_prerelease && cached.checked_at.elapsed() < ttl {
+    if cached.include_prerelease == include_prerelease
+        && cached.use_proxy == use_proxy
+        && cached.checked_at.elapsed() < ttl
+    {
         Some(cached.result.clone())
     } else {
         None
@@ -290,101 +290,14 @@ pub fn validate_release_tag(
     validate_release_tag_inner(tag, current_ver, false)
 }
 
-fn should_use_github_proxy_bridge(proxy: &ProxyServerConfig) -> bool {
-    proxy.password.as_deref() == Some(PASSWORD_MASK) || proxy.tls
+#[derive(Debug, Clone)]
+struct UpdateProxySpec {
+    proxy_url: String,
+    auth: (String, String),
+    proxy_name: String,
 }
 
-fn direct_reqwest_proxy_url(proxy: &ProxyServerConfig) -> Result<String, String> {
-    let scheme = match proxy.protocol {
-        ProxyProtocol::Socks5 => {
-            if proxy.tls {
-                return Err(format!(
-                    "TLS SOCKS5 代理 {} 需要通过本地服务桥接进行更新",
-                    proxy.name
-                ));
-            }
-            "socks5h"
-        }
-        ProxyProtocol::Http => {
-            if proxy.tls {
-                let has_custom_sni = proxy
-                    .tls_server_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some();
-                if has_custom_sni {
-                    return Err(format!(
-                        "带自定义 SNI 的 TLS HTTP 代理 {} 需要通过本地服务桥接进行更新",
-                        proxy.name
-                    ));
-                }
-                "https"
-            } else {
-                "http"
-            }
-        }
-    };
-    let host = proxy.host.trim();
-    let formatted_host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    Ok(format!("{scheme}://{formatted_host}:{}", proxy.port))
-}
-
-async fn resolve_proxy_spec(
-    proxy: &ProxyServerConfig,
-) -> Result<(String, Option<(String, String)>), String> {
-    if should_use_github_proxy_bridge(proxy) {
-        let resp = tokio::time::timeout(
-            Duration::from_secs(3),
-            ipc_client::request(IpcRequest::OpenGitHubProxyBridge { proxy_id: proxy.id }),
-        )
-        .await;
-
-        match resp {
-            Ok(Ok(IpcResponse::GitHubProxyBridge { port, token })) => {
-                return Ok((
-                    format!("http://127.0.0.1:{port}"),
-                    Some(("antlane".to_string(), token)),
-                ));
-            }
-            Ok(Ok(IpcResponse::Error { message })) => {
-                if proxy.password.as_deref() == Some(PASSWORD_MASK) {
-                    return Err(message);
-                }
-            }
-            Ok(Err(e)) => {
-                if proxy.password.as_deref() == Some(PASSWORD_MASK) {
-                    return Err(format!("Failed opening proxy bridge for {}: {e}", proxy.name));
-                }
-            }
-            Err(_) => {
-                if proxy.password.as_deref() == Some(PASSWORD_MASK) {
-                    return Err(format!("Timed out opening proxy bridge for {}", proxy.name));
-                }
-            }
-            Ok(Ok(_)) => {
-                if proxy.password.as_deref() == Some(PASSWORD_MASK) {
-                    return Err("Unexpected IPC response when opening proxy bridge".to_string());
-                }
-            }
-        }
-    }
-
-    let proxy_url = direct_reqwest_proxy_url(proxy)?;
-    let auth = proxy
-        .username
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-        .map(|u| (u.to_string(), proxy.password.clone().unwrap_or_default()));
-    Ok((proxy_url, auth))
-}
-
-async fn build_http_client(proxy: Option<&ProxyServerConfig>) -> Result<reqwest::Client, String> {
+fn build_http_client(proxy: Option<&UpdateProxySpec>) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("Antlane/{}", env!("CARGO_PKG_VERSION")))
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
@@ -402,14 +315,14 @@ async fn build_http_client(proxy: Option<&ProxyServerConfig>) -> Result<reqwest:
             }
         }));
 
-    if let Some(p) = proxy {
-        let (proxy_url, auth) = resolve_proxy_spec(p).await?;
-        let mut req_proxy = reqwest::Proxy::all(&proxy_url)
-            .map_err(|e| format!("Invalid proxy configuration ({proxy_url}): {e}"))?;
-        if let Some((user, pass)) = auth {
-            req_proxy = req_proxy.basic_auth(&user, &pass);
-        }
+    if let Some(spec) = proxy {
+        let mut req_proxy = reqwest::Proxy::all(&spec.proxy_url)
+            .map_err(|e| format!("Invalid proxy configuration ({}): {e}", spec.proxy_url))?;
+        req_proxy = req_proxy.basic_auth(&spec.auth.0, &spec.auth.1);
         builder = builder.proxy(req_proxy);
+    } else {
+        // Explicit direct mode must never inherit stale system proxy settings or loop into Antlane listeners.
+        builder = builder.no_proxy();
     }
 
     builder
@@ -417,61 +330,90 @@ async fn build_http_client(proxy: Option<&ProxyServerConfig>) -> Result<reqwest:
         .map_err(|e| format!("Failed building HTTP client: {e}"))
 }
 
-fn order_proxy_candidates_from_status(data: &EngineStatus) -> Vec<ProxyServerConfig> {
-    let mut candidates = Vec::new();
-    if data.mihomo.running {
-        if let Some(socks_port) = data.mihomo.internal_socks_port {
-            candidates.push(ProxyServerConfig {
-                id: BUILTIN_MIHOMO_PROXY_ID,
-                name: "Built-in Core".to_string(),
-                protocol: ProxyProtocol::Socks5,
-                host: "127.0.0.1".to_string(),
-                port: socks_port,
-                username: Some("antlane".to_string()),
-                password: Some(PASSWORD_MASK.to_string()),
-                udp_enabled: true,
-                probe_target: None,
-                tls: false,
-                tls_server_name: None,
-            });
+fn proxy_service_offline_error(locale: crate::tray::AppLocale) -> String {
+    match locale {
+        crate::tray::AppLocale::ZhCn => {
+            "已开启使用代理更新，但后台服务未运行或暂时不可达。请先启动服务与代理，或关闭「使用代理更新」。"
+                .to_string()
+        }
+        crate::tray::AppLocale::ZhTw => {
+            "已開啟使用代理更新，但背景服務未運作或暫時無法連線。請先啟動服務與代理，或關閉「使用代理更新」。"
+                .to_string()
+        }
+        crate::tray::AppLocale::En => {
+            "Update via Proxy is enabled, but the Antlane background service is offline or unreachable. Start the service and proxy, or disable \"Update via Proxy\"."
+                .to_string()
+        }
+        crate::tray::AppLocale::Ru => {
+            "Включено обновление через прокси, но фоновая служба Antlane не запущена или недоступна. Запустите службу и прокси либо отключите «Обновлять через прокси»."
+                .to_string()
         }
     }
-    candidates.extend(data.config.proxies.iter().cloned());
-    candidates
 }
 
-async fn query_ordered_proxy_candidates() -> Vec<ProxyServerConfig> {
-    let Ok(Ok(IpcResponse::Status { data })) = tokio::time::timeout(
-        Duration::from_millis(800),
-        ipc_client::request(IpcRequest::GetStatus),
+fn no_available_proxy_error(locale: crate::tray::AppLocale) -> String {
+    match locale {
+        crate::tray::AppLocale::ZhCn => {
+            "已开启使用代理更新，但当前无可用代理（内置代理内核未运行且未配置外部代理）。请先启动代理，或关闭「使用代理更新」。"
+                .to_string()
+        }
+        crate::tray::AppLocale::ZhTw => {
+            "已開啟使用代理更新，但目前沒有可用代理（內建代理核心未運作且未設定外部代理）。請先啟動代理，或關閉「使用代理更新」。"
+                .to_string()
+        }
+        crate::tray::AppLocale::En => {
+            "Update via Proxy is enabled, but no proxy is available (the built-in proxy core is not running and no external proxy is configured). Start a proxy or disable \"Update via Proxy\"."
+                .to_string()
+        }
+        crate::tray::AppLocale::Ru => {
+            "Включено обновление через прокси, но доступный прокси не найден (встроенное прокси-ядро не запущено и внешний прокси не настроен). Запустите прокси или отключите «Обновлять через прокси»."
+                .to_string()
+        }
+    }
+}
+
+fn classify_update_proxy_ipc_error(raw: &str, locale: crate::tray::AppLocale) -> String {
+    if raw.contains("Service offline")
+        || raw.contains("pipe unavailable")
+        || raw.contains("timed out")
+    {
+        proxy_service_offline_error(locale)
+    } else {
+        raw.to_string()
+    }
+}
+
+async fn resolve_update_proxy(
+    app: &AppHandle,
+    use_proxy: bool,
+) -> Result<Option<UpdateProxySpec>, String> {
+    if !use_proxy {
+        return Ok(None);
+    }
+    let locale = app
+        .try_state::<crate::tray::AppLifecycleState>()
+        .map(|s| s.locale())
+        .unwrap_or(crate::tray::AppLocale::En);
+    match ipc_client::request_with_timeout(
+        IpcRequest::OpenUpdateGitHubProxyBridge,
+        Duration::from_secs(3),
     )
     .await
-    else {
-        return Vec::new();
-    };
-
-    order_proxy_candidates_from_status(&data)
-}
-
-async fn build_attempt_sequence(
-    preferred_proxy: Option<ProxyServerConfig>,
-) -> Vec<Option<ProxyServerConfig>> {
-    let mut attempts: Vec<Option<ProxyServerConfig>> = Vec::new();
-    if let Some(pref) = preferred_proxy {
-        attempts.push(Some(pref));
-        attempts.push(None);
-    } else {
-        attempts.push(None);
+    {
+        Ok(IpcResponse::UpdateGitHubProxyBridge {
+            port,
+            token,
+            proxy_name,
+        }) => Ok(Some(UpdateProxySpec {
+            proxy_url: format!("http://127.0.0.1:{port}"),
+            auth: ("antlane".to_string(), token),
+            proxy_name,
+        })),
+        Ok(IpcResponse::UpdateGitHubProxyUnavailable) => Err(no_available_proxy_error(locale)),
+        Ok(IpcResponse::Error { message }) => Err(message),
+        Ok(_) => Err("Unexpected IPC response when opening update proxy bridge".to_string()),
+        Err(e) => Err(classify_update_proxy_ipc_error(&e.to_string(), locale)),
     }
-    for p in query_ordered_proxy_candidates().await {
-        if !attempts
-            .iter()
-            .any(|existing| existing.as_ref().is_some_and(|e| e.id == p.id))
-        {
-            attempts.push(Some(p));
-        }
-    }
-    attempts
 }
 
 fn format_http_error(resp: &reqwest::Response) -> String {
@@ -488,52 +430,27 @@ fn format_http_error(resp: &reqwest::Response) -> String {
     format!("GitHub returned HTTP {status}")
 }
 
-async fn get_github_with_fallback(
+async fn get_github(
     url: &str,
     accept: &str,
-    preferred_proxy: Option<ProxyServerConfig>,
+    proxy: Option<&UpdateProxySpec>,
     request_timeout: Option<Duration>,
-) -> Result<(reqwest::Response, Option<ProxyServerConfig>), String> {
+) -> Result<reqwest::Response, String> {
     if !is_allowed_github_url(url) {
         return Err(format!("Blocked non-GitHub URL: {url}"));
     }
 
-    let attempts = build_attempt_sequence(preferred_proxy).await;
-    let mut last_err = String::new();
-
-    for proxy_opt in attempts {
-        let client = match build_http_client(proxy_opt.as_ref()).await {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = e;
-                continue;
-            }
-        };
-        let mut req = client.get(url).header("Accept", accept);
-        if let Some(t) = request_timeout {
-            req = req.timeout(t);
-        }
-
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => return Ok((resp, proxy_opt)),
-            Ok(resp) => {
-                let status = resp.status();
-                last_err = format_http_error(&resp);
-                if status == reqwest::StatusCode::NOT_FOUND {
-                    break;
-                }
-            }
-            Err(e) => {
-                last_err = format!("Network request failed: {e}");
-            }
-        }
+    let client = build_http_client(proxy)?;
+    let mut req = client.get(url).header("Accept", accept);
+    if let Some(t) = request_timeout {
+        req = req.timeout(t);
     }
 
-    Err(if last_err.is_empty() {
-        "Failed contacting GitHub Releases".to_string()
-    } else {
-        last_err
-    })
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => Ok(resp),
+        Ok(resp) => Err(format_http_error(&resp)),
+        Err(e) => Err(format!("Network request failed: {e}")),
+    }
 }
 
 fn parse_release_semver(tag: &str) -> Option<semver::Version> {
@@ -1250,136 +1167,108 @@ fn launch_elevated_updater(
     })
 }
 
-async fn download_zip_with_fallback(
+async fn download_zip(
     app: &AppHandle,
     url: &str,
     zip_path: &Path,
-    preferred_proxy: Option<ProxyServerConfig>,
+    proxy: Option<&UpdateProxySpec>,
 ) -> Result<(u64, Option<u64>, String), String> {
     if !is_allowed_github_url(url) {
         return Err(format!("Blocked non-GitHub URL: {url}"));
     }
 
-    let attempts = build_attempt_sequence(preferred_proxy).await;
-    let mut last_err = String::new();
+    let client = build_http_client(proxy)?;
+    let resp = match client
+        .get(url)
+        .header("Accept", "application/octet-stream")
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => return Err(format_http_error(&r)),
+        Err(e) => return Err(format!("Network request failed: {e}")),
+    };
 
-    for proxy_opt in attempts {
-        let client = match build_http_client(proxy_opt.as_ref()).await {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = e;
-                continue;
-            }
-        };
-        let resp = match client
-            .get(url)
-            .header("Accept", "application/octet-stream")
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                let status = r.status();
-                last_err = format_http_error(&r);
-                if status == reqwest::StatusCode::NOT_FOUND {
-                    break;
-                }
-                continue;
-            }
-            Err(e) => {
-                last_err = format!("Network request failed: {e}");
-                continue;
-            }
-        };
-
-        let total_bytes = resp.content_length().filter(|&len| len > 0);
-        if let Some(total) = total_bytes {
-            if total > MAX_ZIP_BYTES {
-                return Err("Update archive exceeds 256 MB safety limit".to_string());
-            }
+    let total_bytes = resp.content_length().filter(|&len| len > 0);
+    if let Some(total) = total_bytes {
+        if total > MAX_ZIP_BYTES {
+            return Err("Update archive exceeds 256 MB safety limit".to_string());
         }
-
-        let mut zip_file = File::create(zip_path)
-            .map_err(|e| format!("Failed creating {}: {e}", zip_path.display()))?;
-        let mut hasher = Sha256::new();
-        let mut downloaded: u64 = 0;
-        let mut last_emit = Instant::now();
-        let mut last_pct: i32 = -1;
-
-        emit_progress(app, "downloading", 0, total_bytes);
-
-        let mut stream = resp.bytes_stream();
-        let mut stream_err: Option<String> = None;
-        while let Some(chunk_res) = stream.next().await {
-            match chunk_res {
-                Ok(chunk) => {
-                    downloaded = downloaded.saturating_add(chunk.len() as u64);
-                    if downloaded > MAX_ZIP_BYTES {
-                        return Err("Downloaded archive exceeded 256 MB safety limit".to_string());
-                    }
-                    zip_file
-                        .write_all(&chunk)
-                        .map_err(|e| format!("Failed writing update package: {e}"))?;
-                    hasher.update(&chunk);
-
-                    let cur_pct = total_bytes
-                        .filter(|&t| t > 0)
-                        .map(|t| ((downloaded as f64 / t as f64) * 100.0) as i32)
-                        .unwrap_or(-1);
-                    if last_emit.elapsed() >= Duration::from_millis(80) || cur_pct != last_pct {
-                        emit_progress(app, "downloading", downloaded, total_bytes);
-                        last_emit = Instant::now();
-                        last_pct = cur_pct;
-                    }
-                }
-                Err(e) => {
-                    stream_err = Some(format!("Download interrupted: {e}"));
-                    break;
-                }
-            }
-        }
-
-        if let Some(err) = stream_err {
-            drop(zip_file);
-            let _ = fs::remove_file(zip_path);
-            last_err = err;
-            continue;
-        }
-
-        zip_file
-            .flush()
-            .map_err(|e| format!("Failed flushing update package: {e}"))?;
-        drop(zip_file);
-
-        emit_progress(
-            app,
-            "downloading",
-            downloaded,
-            total_bytes.or(Some(downloaded)),
-        );
-        return Ok((
-            downloaded,
-            total_bytes,
-            bytes_to_hex(&hasher.finalize()),
-        ));
     }
 
-    Err(if last_err.is_empty() {
-        "Failed downloading update archive".to_string()
-    } else {
-        last_err
-    })
+    let mut zip_file = File::create(zip_path)
+        .map_err(|e| format!("Failed creating {}: {e}", zip_path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+    let mut last_pct: i32 = -1;
+
+    emit_progress(app, "downloading", 0, total_bytes);
+
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        match chunk_res {
+            Ok(chunk) => {
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if downloaded > MAX_ZIP_BYTES {
+                    drop(zip_file);
+                    let _ = fs::remove_file(zip_path);
+                    return Err("Downloaded archive exceeded 256 MB safety limit".to_string());
+                }
+                if let Err(e) = zip_file.write_all(&chunk) {
+                    drop(zip_file);
+                    let _ = fs::remove_file(zip_path);
+                    return Err(format!("Failed writing update package: {e}"));
+                }
+                hasher.update(&chunk);
+
+                let cur_pct = total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|t| ((downloaded as f64 / t as f64) * 100.0) as i32)
+                    .unwrap_or(-1);
+                if last_emit.elapsed() >= Duration::from_millis(80) || cur_pct != last_pct {
+                    emit_progress(app, "downloading", downloaded, total_bytes);
+                    last_emit = Instant::now();
+                    last_pct = cur_pct;
+                }
+            }
+            Err(e) => {
+                drop(zip_file);
+                let _ = fs::remove_file(zip_path);
+                return Err(format!("Download interrupted: {e}"));
+            }
+        }
+    }
+
+    zip_file
+        .flush()
+        .map_err(|e| format!("Failed flushing update package: {e}"))?;
+    drop(zip_file);
+
+    emit_progress(
+        app,
+        "downloading",
+        downloaded,
+        total_bytes.or(Some(downloaded)),
+    );
+    Ok((
+        downloaded,
+        total_bytes,
+        bytes_to_hex(&hasher.finalize()),
+    ))
 }
 
 pub async fn check_for_updates(
     app: &AppHandle,
     include_prerelease: bool,
     use_cache: bool,
+    use_proxy: bool,
 ) -> Result<UpdateCheckResult, String> {
     if use_cache {
         if let Some(cached) = try_get_cached_check(
             &app.state::<UpdaterState>(),
             include_prerelease,
+            use_proxy,
             AUTO_CHECK_CACHE_TTL,
         ) {
             return Ok(cached);
@@ -1387,15 +1276,23 @@ pub async fn check_for_updates(
     }
 
     crate::app_log::info(&format!(
-        "Checking for updates (include_prerelease={include_prerelease})"
+        "Checking for updates (include_prerelease={include_prerelease}, use_proxy={use_proxy})"
     ));
     let current_ver = app.package_info().version.clone();
     let current_ver_str = current_ver.to_string();
 
-    let (resp, used_proxy) = match get_github_with_fallback(
+    let proxy = match resolve_update_proxy(app, use_proxy).await {
+        Ok(p) => p,
+        Err(err) => {
+            crate::app_log::warn(&format!("Update check failed: {err}"));
+            return Err(err);
+        }
+    };
+
+    let resp = match get_github(
         RELEASES_API_URL,
         "application/vnd.github+json",
-        None,
+        proxy.as_ref(),
         Some(Duration::from_secs(20)),
     )
     .await
@@ -1433,7 +1330,6 @@ pub async fn check_for_updates(
                     asset_name,
                     asset_url,
                     checksums_url,
-                    preferred_proxy: used_proxy.clone(),
                 })
             }
             _ => None,
@@ -1449,12 +1345,13 @@ pub async fn check_for_updates(
         asset_name: selected.asset_name,
         asset_size: selected.asset_size,
         releases: selected.releases,
-        used_proxy_name: used_proxy.map(|p| p.name),
+        used_proxy_name: proxy.map(|p| p.proxy_name),
     };
 
     if let Ok(mut guard) = app.state::<UpdaterState>().cached_check.lock() {
         *guard = Some(CachedCheckResult {
             include_prerelease,
+            use_proxy,
             checked_at: Instant::now(),
             result: result.clone(),
         });
@@ -1478,19 +1375,25 @@ pub fn get_cli_entrypoint_status() -> CliEntrypointStatus {
     }
 }
 
-pub async fn repair_bundled_mihomo(app: AppHandle) -> Result<(), String> {
+pub async fn repair_bundled_mihomo(app: AppHandle, use_proxy: bool) -> Result<(), String> {
     let tag = format!("v{}", app.package_info().version);
-    install_release_tag(app, tag, true, RepairRequirement::BundledMihomo).await
+    install_release_tag(app, tag, use_proxy, true, RepairRequirement::BundledMihomo).await
 }
 
-pub async fn repair_cli_launcher(app: AppHandle) -> Result<(), String> {
+pub async fn repair_cli_launcher(app: AppHandle, use_proxy: bool) -> Result<(), String> {
     let tag = format!("v{}", app.package_info().version);
-    install_release_tag(app, tag, true, RepairRequirement::CliLauncher).await
+    install_release_tag(app, tag, use_proxy, true, RepairRequirement::CliLauncher).await
 }
 
-pub async fn download_and_install_update(app: AppHandle, tag: String) -> Result<(), String> {
-    crate::app_log::info(&format!("Starting update download and install for tag {tag}"));
-    let res = install_release_tag(app, tag.clone(), false, RepairRequirement::None).await;
+pub async fn download_and_install_update(
+    app: AppHandle,
+    tag: String,
+    use_proxy: bool,
+) -> Result<(), String> {
+    crate::app_log::info(&format!(
+        "Starting update download and install for tag {tag} (use_proxy={use_proxy})"
+    ));
+    let res = install_release_tag(app, tag.clone(), use_proxy, false, RepairRequirement::None).await;
     if let Err(ref e) = res {
         crate::app_log::error(&format!("Update install for {tag} failed: {e}"));
     } else {
@@ -1502,6 +1405,7 @@ pub async fn download_and_install_update(app: AppHandle, tag: String) -> Result<
 async fn install_release_tag(
     app: AppHandle,
     tag: String,
+    use_proxy: bool,
     allow_same_version: bool,
     repair_requirement: RepairRequirement,
 ) -> Result<(), String> {
@@ -1517,6 +1421,7 @@ async fn install_release_tag(
 
     let current_ver = app.package_info().version.clone();
     let _validated_ver = validate_release_tag_inner(&tag, &current_ver, allow_same_version)?;
+    let proxy = resolve_update_proxy(&app, use_proxy).await?;
 
     let cached_target = if allow_same_version {
         None
@@ -1534,10 +1439,10 @@ async fn install_release_tag(
     } else {
         let release_url =
             format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tags/{tag}");
-        let (resp, used_proxy) = get_github_with_fallback(
+        let resp = get_github(
             &release_url,
             "application/vnd.github+json",
-            None,
+            proxy.as_ref(),
             Some(Duration::from_secs(20)),
         )
         .await?;
@@ -1555,7 +1460,6 @@ async fn install_release_tag(
             asset_name: zip.name.clone(),
             asset_url: zip.browser_download_url.clone(),
             checksums_url: sums.browser_download_url.clone(),
-            preferred_proxy: used_proxy,
         }
     };
 
@@ -1599,10 +1503,10 @@ async fn install_release_tag(
 
     emit_progress(&app, "downloading", 0, None);
 
-    let (sums_resp, working_proxy) = get_github_with_fallback(
+    let sums_resp = get_github(
         &target.checksums_url,
         "application/octet-stream",
-        target.preferred_proxy.clone(),
+        proxy.as_ref(),
         Some(Duration::from_secs(30)),
     )
     .await?;
@@ -1628,7 +1532,7 @@ async fn install_release_tag(
 
     let zip_path = work_dir.join("package.zip");
     let (downloaded, _, actual_zip_hash) =
-        download_zip_with_fallback(&app, &target.asset_url, &zip_path, working_proxy).await?;
+        download_zip(&app, &target.asset_url, &zip_path, proxy.as_ref()).await?;
 
     emit_progress(&app, "verifying", downloaded, Some(downloaded));
     if actual_zip_hash != expected_zip_hash {
@@ -2138,82 +2042,30 @@ mod tests {
     }
 
     #[test]
-    fn order_proxy_candidates_prefers_running_builtin_mihomo_with_port_then_custom() {
-        let custom = ProxyServerConfig {
-            id: uuid::Uuid::new_v4(),
-            name: "Dedicated".into(),
-            protocol: ProxyProtocol::Socks5,
-            host: "10.0.0.5".into(),
-            port: 1080,
-            username: None,
-            password: None,
-            udp_enabled: true,
-            probe_target: None,
-            tls: false,
-            tls_server_name: None,
-        };
-        let mut status = EngineStatus {
-            service_running: true,
-            engine_enabled: true,
-            windivert_loaded: true,
-            windivert_error: None,
-            config_error: None,
-            wfp_active: false,
-            persistent_kill_switch_rules: 0,
-            wfp_error: None,
-            wfp_filters: vec![],
-            upstream_health: HashMap::new(),
-            active_tracked_pids: 0,
-            active_connections: None,
-            active_apps: None,
-            live_apps: vec![],
-            rules_count: None,
-            enabled_rules_count: None,
-            kill_switch_rules_count: None,
-            builtin_proxy_kill_switch_rules_count: None,
-            total_connections: None,
-            total_proxied: None,
-            total_blocked: None,
-            privileged_proxy_ids: vec![],
-            custom_listener_auth_ids: vec![],
-            user_scoped: false,
-            detected_default_gateways: vec![],
-            config: antlane_common::AppConfig {
-                proxies: vec![custom.clone()],
-                ..Default::default()
-            },
-            diagnostics: None,
-            started_at_ms: 0,
-            mihomo: Default::default(),
-            wsl_status: Default::default(),
-            active_preset_id: antlane_common::DEFAULT_PRESET_ID,
-            active_preset_name: "Default".to_string(),
-            presets_revision: 1,
-            active_default_policy: Default::default(),
-            presets_count: 1,
-            automation: Default::default(),
-        };
+    fn classify_update_proxy_ipc_error_distinguishes_offline_from_permission_errors() {
+        let offline_msg = proxy_service_offline_error(crate::tray::AppLocale::ZhCn);
+        assert_eq!(
+            classify_update_proxy_ipc_error(
+                "Service offline or pipe unavailable (os error 2)",
+                crate::tray::AppLocale::ZhCn
+            ),
+            offline_msg
+        );
+        assert_eq!(
+            classify_update_proxy_ipc_error("IPC request timed out", crate::tray::AppLocale::ZhCn),
+            offline_msg
+        );
 
-        // 1. Stopped mihomo -> only custom server
-        let stopped = order_proxy_candidates_from_status(&status);
-        assert_eq!(stopped.len(), 1);
-        assert_eq!(stopped[0].id, custom.id);
-
-        // 2. Running flag without internal_socks_port -> still omitted
-        status.mihomo.running = true;
-        status.mihomo.internal_socks_port = None;
-        let missing_port = order_proxy_candidates_from_status(&status);
-        assert_eq!(missing_port.len(), 1);
-        assert_eq!(missing_port[0].id, custom.id);
-
-        // 3. Running with port -> built-in mihomo first (masked), custom server second
-        status.mihomo.internal_socks_port = Some(19080);
-        let ready = order_proxy_candidates_from_status(&status);
-        assert_eq!(ready.len(), 2);
-        assert_eq!(ready[0].id, BUILTIN_MIHOMO_PROXY_ID);
-        assert_eq!(ready[0].port, 19080);
-        assert_eq!(ready[0].password.as_deref(), Some(PASSWORD_MASK));
-        assert_eq!(ready[1].id, custom.id);
+        let denied = "无权访问 Antlane 用户操作通道，请确认后台服务正常运行且当前进程未受代理规则管控";
+        assert_eq!(
+            classify_update_proxy_ipc_error(denied, crate::tray::AppLocale::ZhCn),
+            denied
+        );
+        let admin_required = "该操作需要管理员权限，请以管理员身份重启 Antlane 后重试";
+        assert_eq!(
+            classify_update_proxy_ipc_error(admin_required, crate::tray::AppLocale::ZhCn),
+            admin_required
+        );
     }
 
     #[test]
@@ -2276,9 +2128,9 @@ mod tests {
     }
 
     #[test]
-    fn cached_update_check_respects_prerelease_flag_and_ttl() {
+    fn cached_update_check_respects_prerelease_proxy_flag_and_ttl() {
         let state = UpdaterState::new();
-        assert!(try_get_cached_check(&state, false, Duration::from_secs(60)).is_none());
+        assert!(try_get_cached_check(&state, false, false, Duration::from_secs(60)).is_none());
 
         let sample = UpdateCheckResult {
             current_version: "0.3.0".to_string(),
@@ -2293,70 +2145,27 @@ mod tests {
         };
         *state.cached_check.lock().unwrap() = Some(CachedCheckResult {
             include_prerelease: false,
+            use_proxy: false,
             checked_at: Instant::now(),
             result: sample.clone(),
         });
 
-        let hit = try_get_cached_check(&state, false, Duration::from_secs(60)).unwrap();
+        let hit = try_get_cached_check(&state, false, false, Duration::from_secs(60)).unwrap();
         assert_eq!(hit.latest_tag.as_deref(), Some("v0.3.1"));
 
         // Mismatched prerelease channel -> miss
-        assert!(try_get_cached_check(&state, true, Duration::from_secs(60)).is_none());
+        assert!(try_get_cached_check(&state, true, false, Duration::from_secs(60)).is_none());
+
+        // Mismatched use_proxy flag -> miss
+        assert!(try_get_cached_check(&state, false, true, Duration::from_secs(60)).is_none());
 
         // Expired TTL -> miss
         *state.cached_check.lock().unwrap() = Some(CachedCheckResult {
             include_prerelease: false,
+            use_proxy: false,
             checked_at: Instant::now() - Duration::from_secs(120),
             result: sample,
         });
-        assert!(try_get_cached_check(&state, false, Duration::from_secs(60)).is_none());
-    }
-
-    #[test]
-    fn tls_proxies_route_through_github_bridge_and_direct_fallback_respects_protocol() {
-        let base = ProxyServerConfig {
-            id: uuid::Uuid::new_v4(),
-            name: "Edge".into(),
-            protocol: ProxyProtocol::Http,
-            host: "proxy.example.com".into(),
-            port: 8443,
-            username: Some("alice".into()),
-            password: Some("secret".into()),
-            udp_enabled: false,
-            probe_target: None,
-            tls: false,
-            tls_server_name: None,
-        };
-        assert!(!should_use_github_proxy_bridge(&base));
-        assert_eq!(
-            direct_reqwest_proxy_url(&base).unwrap(),
-            "http://proxy.example.com:8443"
-        );
-
-        let tls_http = ProxyServerConfig {
-            tls: true,
-            ..base.clone()
-        };
-        assert!(should_use_github_proxy_bridge(&tls_http));
-        assert_eq!(
-            direct_reqwest_proxy_url(&tls_http).unwrap(),
-            "https://proxy.example.com:8443"
-        );
-
-        let tls_http_custom_sni = ProxyServerConfig {
-            tls: true,
-            tls_server_name: Some("sni.example.com".into()),
-            ..base.clone()
-        };
-        assert!(should_use_github_proxy_bridge(&tls_http_custom_sni));
-        assert!(direct_reqwest_proxy_url(&tls_http_custom_sni).is_err());
-
-        let tls_socks = ProxyServerConfig {
-            protocol: ProxyProtocol::Socks5,
-            tls: true,
-            ..base
-        };
-        assert!(should_use_github_proxy_bridge(&tls_socks));
-        assert!(direct_reqwest_proxy_url(&tls_socks).is_err());
+        assert!(try_get_cached_check(&state, false, false, Duration::from_secs(60)).is_none());
     }
 }

@@ -3508,16 +3508,32 @@ impl AntlaneEngine {
             .unwrap_or_default()
     }
 
-    pub async fn open_github_proxy_bridge(&self, proxy_id: Uuid) -> Result<(u16, String)> {
-        let proxy = {
-            let cfg = self.state.config.read().unwrap();
-            if proxy_id == BUILTIN_MIHOMO_PROXY_ID {
-                self.mihomo.runtime_proxy()
-            } else {
-                cfg.find_proxy(proxy_id).cloned()
+    fn select_update_proxy(
+        mihomo_runtime_proxy: Option<ProxyServerConfig>,
+        cfg: &AppConfig,
+    ) -> Option<(Uuid, String, ProxyServerConfig)> {
+        if let Some(proxy) = mihomo_runtime_proxy {
+            return Some((BUILTIN_MIHOMO_PROXY_ID, "Built-in Core".to_string(), proxy));
+        }
+        if let Some(default_id) = cfg.default_proxy_id {
+            if let Some(default_proxy) = cfg.proxies.iter().find(|p| p.id == default_id) {
+                return Some((
+                    default_proxy.id,
+                    default_proxy.name.clone(),
+                    default_proxy.clone(),
+                ));
             }
-            .ok_or_else(|| anyhow!("未找到 ID 为 {proxy_id} 的上游代理"))?
-        };
+        }
+        cfg.proxies
+            .first()
+            .map(|p| (p.id, p.name.clone(), p.clone()))
+    }
+
+    async fn open_or_reuse_github_proxy_bridge(
+        &self,
+        proxy_id: Uuid,
+        proxy: ProxyServerConfig,
+    ) -> Result<(u16, String)> {
         let mut bridges = self.github_bridges.lock().await;
         let now = std::time::Instant::now();
         bridges.retain(|_, b| b.expires_at > now);
@@ -3546,6 +3562,36 @@ impl AntlaneEngine {
             },
         );
         Ok((port, token))
+    }
+
+    pub async fn open_github_proxy_bridge(&self, proxy_id: Uuid) -> Result<(u16, String)> {
+        let proxy = {
+            let cfg = self.state.config.read().unwrap();
+            if proxy_id == BUILTIN_MIHOMO_PROXY_ID {
+                self.mihomo.runtime_proxy()
+            } else {
+                cfg.find_proxy(proxy_id).cloned()
+            }
+            .ok_or_else(|| anyhow!("未找到 ID 为 {proxy_id} 的上游代理"))?
+        };
+        self.open_or_reuse_github_proxy_bridge(proxy_id, proxy)
+            .await
+    }
+
+    pub async fn open_update_github_proxy_bridge(&self) -> Result<Option<(u16, String, String)>> {
+        // Read runtime proxy before acquiring config lock to avoid unnecessary lock nesting.
+        let mihomo_proxy = self.mihomo.runtime_proxy();
+        let selected = {
+            let cfg = self.state.config.read().unwrap();
+            Self::select_update_proxy(mihomo_proxy, &cfg)
+        };
+        let Some((proxy_id, proxy_name, proxy)) = selected else {
+            return Ok(None);
+        };
+        let (port, token) = self
+            .open_or_reuse_github_proxy_bridge(proxy_id, proxy)
+            .await?;
+        Ok(Some((port, token, proxy_name)))
     }
 
     async fn resolve_exit_probe_proxy(
@@ -14206,6 +14252,83 @@ mod tests {
         };
         assert!(!proxy_bridge_config_eq(&b_plain, &b_tls));
         assert!(proxy_bridge_config_eq(&b_tls, &b_tls_norm));
+    }
+
+    #[test]
+    fn select_update_proxy_prefers_running_builtin_mihomo_then_default_then_first_custom() {
+        let first = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "First".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "10.0.0.5".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let second = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Second".into(),
+            protocol: ProxyProtocol::Http,
+            host: "10.0.0.6".into(),
+            port: 8080,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let builtin = ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Built-in mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 19080,
+            username: Some("antlane".into()),
+            password: Some("secret".into()),
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+
+        let mut cfg = AppConfig {
+            proxies: vec![],
+            default_proxy_id: None,
+            ..Default::default()
+        };
+
+        // 1. No running built-in core and no custom proxies -> None
+        assert!(AntlaneEngine::select_update_proxy(None, &cfg).is_none());
+
+        // 2. Two custom proxies with default_proxy_id = None -> first custom proxy
+        cfg.proxies = vec![first.clone(), second.clone()];
+        let (id, name, _) = AntlaneEngine::select_update_proxy(None, &cfg).unwrap();
+        assert_eq!(id, first.id);
+        assert_eq!(name, "First");
+
+        // 3. Two custom proxies with default_proxy_id = Some(second.id) -> second custom proxy
+        cfg.default_proxy_id = Some(second.id);
+        let (id, name, _) = AntlaneEngine::select_update_proxy(None, &cfg).unwrap();
+        assert_eq!(id, second.id);
+        assert_eq!(name, "Second");
+
+        // 4. Dangling default_proxy_id -> falls back to first custom proxy
+        cfg.default_proxy_id = Some(Uuid::new_v4());
+        let (id, name, _) = AntlaneEngine::select_update_proxy(None, &cfg).unwrap();
+        assert_eq!(id, first.id);
+        assert_eq!(name, "First");
+
+        // 5. Running built-in core takes precedence over custom proxies
+        let (id, name, chosen) =
+            AntlaneEngine::select_update_proxy(Some(builtin), &cfg).unwrap();
+        assert_eq!(id, BUILTIN_MIHOMO_PROXY_ID);
+        assert_eq!(name, "Built-in Core");
+        assert_eq!(chosen.port, 19080);
     }
 
     fn make_test_shared_state(initial_cfg: AppConfig) -> Arc<SharedInterceptorState> {

@@ -952,6 +952,7 @@ export interface BackupUiPrefs {
   theme_mode?: ThemeMode | string | null;
   auto_check_update?: boolean | null;
   include_prerelease?: boolean | null;
+  update_use_proxy?: boolean | null;
   lightweight_mode?: boolean | null;
   proxy_groups_default_collapsed?: boolean | null;
 }

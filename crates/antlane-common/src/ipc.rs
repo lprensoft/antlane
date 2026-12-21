@@ -1282,6 +1282,8 @@ pub struct BackupUiPrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_prerelease: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_use_proxy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lightweight_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_groups_default_collapsed: Option<bool>,
@@ -1490,6 +1492,7 @@ pub enum IpcRequest {
     ReloadWinDivert,
     ListRunningProcesses,
     OpenGitHubProxyBridge { proxy_id: Uuid },
+    OpenUpdateGitHubProxyBridge,
     SaveMihomoConfig {
         config: MihomoConfig,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1767,6 +1770,7 @@ impl IpcRequest {
             | Self::UpdateGeoAsset { .. }
             | Self::CheckMihomoCoreUpdate { .. }
             | Self::GetMihomoCoreUpdateProgress
+            | Self::OpenUpdateGitHubProxyBridge
             | Self::FlushDnsCache
             // Custom standalone proxies (engine additionally guards rule-bound updates/deletes)
             | Self::SaveProxy { .. }
@@ -1843,6 +1847,12 @@ pub enum IpcResponse {
     ProxyTested { result: ProxyHealthStatus },
     RunningProcesses { items: Vec<RunningProcessInfo> },
     GitHubProxyBridge { port: u16, token: String },
+    UpdateGitHubProxyBridge {
+        port: u16,
+        token: String,
+        proxy_name: String,
+    },
+    UpdateGitHubProxyUnavailable,
     MihomoLogs { lines: Vec<String> },
     ServiceLogs { lines: Vec<String> },
     MihomoProfiles {
@@ -2118,6 +2128,7 @@ mod tests {
                 name: "geoip.dat".to_string(),
                 use_proxy: false,
             },
+            IpcRequest::OpenUpdateGitHubProxyBridge,
             IpcRequest::FlushDnsCache,
             IpcRequest::SaveProxy {
                 proxy: dummy_proxy.clone(),

@@ -367,13 +367,23 @@ export const api = {
   getLightweightMode: () => invoke<boolean>("get_lightweight_mode"),
   setLightweightMode: (enabled: boolean) =>
     invoke<boolean>("set_lightweight_mode", { enabled }),
-  checkForUpdates: (includePrerelease: boolean, useCache = false) =>
-    invoke<UpdateCheckResult>("check_for_updates", { includePrerelease, useCache }),
-  downloadAndInstallUpdate: (tag: string) =>
-    invoke<void>("download_and_install_update", { tag }),
-  repairBundledMihomo: () => invoke<void>("repair_bundled_mihomo"),
+  checkForUpdates: (
+    includePrerelease: boolean,
+    useCache = false,
+    useProxy = false,
+  ) =>
+    invoke<UpdateCheckResult>("check_for_updates", {
+      includePrerelease,
+      useCache,
+      useProxy,
+    }),
+  downloadAndInstallUpdate: (tag: string, useProxy = false) =>
+    invoke<void>("download_and_install_update", { tag, useProxy }),
+  repairBundledMihomo: (useProxy = false) =>
+    invoke<void>("repair_bundled_mihomo", { useProxy }),
   getCliEntrypointStatus: () => invoke<CliEntrypointStatus>("get_cli_entrypoint_status"),
-  repairCliLauncher: () => invoke<void>("repair_cli_launcher"),
+  repairCliLauncher: (useProxy = false) =>
+    invoke<void>("repair_cli_launcher", { useProxy }),
   flushDnsCache: () => invoke<void>("flush_dns_cache"),
   takeLastUpdateError: () => invoke<string | null>("take_last_update_error"),
   exportConfigBackup: (params: {
