@@ -4265,7 +4265,7 @@ fn build_hardened_dns_mapping(
         }
     }
 
-    let mut combined_trie = trailing_user_trie.clone();
+    let mut combined_trie = trailing_user_trie.snapshot_clean();
 
     // Tier 2a: Windows NRPT auto-synced server policies (checking Tier 1 parent/wildcard coverage).
     let mut effective_nrpt_policies: Vec<DnsNameserverPolicyEntry> = Vec::new();
@@ -4706,7 +4706,7 @@ fn build_hardened_dns_mapping(
             dns_map.insert(Value::String("nameserver".into()), to_seq(main_nameservers));
 
             // Tier 3: built-in rules fill only the apex/subdomain halves not already covered by User or NRPT.
-            let pre_tier3_trie = combined_trie.clone();
+            let pre_tier3_trie = combined_trie.snapshot_clean();
             let mut higher_tier_matchers = user_domain_matchers;
             higher_tier_matchers.extend(emitted_nrpt_matchers);
             higher_tier_matchers.extend(emitted_exemption_matchers);
@@ -35671,6 +35671,47 @@ rules:
                 domestic_expected
             );
         }
+
+        // 16 equal-length overlapping wildcards with NRPT OFF must complete cleanly without
+        // exponential blowup.
+        let mut perf_cfg = MihomoConfig::default();
+        perf_cfg.mode = MihomoMode::Rule;
+        perf_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        perf_cfg.dns.sync_windows_nrpt = false;
+        for i in 0..16usize {
+            let mut labels: Vec<String> = vec!["*".to_string(); 16];
+            labels[i] = format!("a{i}");
+            perf_cfg
+                .dns
+                .nameserver_policy
+                .push(DnsNameserverPolicyEntry {
+                    pattern: format!("{}.corp.org", labels.join(".")),
+                    servers: vec![format!("10.77.0.{}", i + 1)],
+                });
+        }
+        let started = std::time::Instant::now();
+        let perf_built = build_hardened_dns_mapping(
+            &perf_cfg,
+            false,
+            19053,
+            true,
+            None,
+            &strategy,
+            &crate::nrpt::NrptSnapshot::default(),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "16 overlapping wildcards took too long: {elapsed:?}"
+        );
+        let perf_policy = perf_built
+            .dns_map
+            .get(Value::String("nameserver-policy".into()))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        assert!(perf_policy.contains_key(Value::String("+.home.arpa".into())));
     }
 
     #[tokio::test]

@@ -4,6 +4,13 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TRIE_NODE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_trie_node_id() -> u64 {
+    NEXT_TRIE_NODE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) const BUILTIN_LOCAL_APEXES: [&str; 6] = [
     "lan",
@@ -47,6 +54,8 @@ impl AtomicDomainMatcher {
 
 #[derive(Debug, Clone)]
 struct TrieNode<T> {
+    node_id: u64,
+    dirty_subtree: bool,
     data: Option<T>,
     children: HashMap<String, TrieNode<T>>,
 }
@@ -54,8 +63,22 @@ struct TrieNode<T> {
 impl<T> Default for TrieNode<T> {
     fn default() -> Self {
         Self {
+            node_id: next_trie_node_id(),
+            dirty_subtree: false,
             data: None,
             children: HashMap::new(),
+        }
+    }
+}
+
+impl<T> TrieNode<T> {
+    fn clear_dirty(&mut self) {
+        if !self.dirty_subtree {
+            return;
+        }
+        self.dirty_subtree = false;
+        for child in self.children.values_mut() {
+            child.clear_dirty();
         }
     }
 }
@@ -86,6 +109,13 @@ impl<T: Clone> MihomoDomainTrie<T> {
         self.root = TrieNode::default();
     }
 
+    /// Clears `dirty_subtree` flags on `self` and returns a structural clone sharing the
+    /// same `node_id`s so `repair_trie_precedence()` can prune untouched subtrees in O(1).
+    pub(crate) fn snapshot_clean(&mut self) -> Self {
+        self.root.clear_dirty();
+        self.clone()
+    }
+
     pub(crate) fn insert_atomic(&mut self, atomic: &AtomicDomainMatcher, value: T) {
         match atomic {
             AtomicDomainMatcher::ExactLike(labels) => {
@@ -93,20 +123,25 @@ impl<T: Clone> MihomoDomainTrie<T> {
                     return;
                 }
                 let mut node = &mut self.root;
+                node.dirty_subtree = true;
                 for lbl in labels.iter().rev() {
                     node = node.children.entry(lbl.clone()).or_default();
+                    node.dirty_subtree = true;
                 }
                 node.data = Some(value);
             }
             AtomicDomainMatcher::Suffix(labels) => {
                 let mut node = &mut self.root;
+                node.dirty_subtree = true;
                 for lbl in labels.iter().rev() {
                     node = node.children.entry(lbl.clone()).or_default();
+                    node.dirty_subtree = true;
                 }
                 node = node
                     .children
                     .entry(TRIE_DOT_WILDCARD_KEY.to_string())
                     .or_default();
+                node.dirty_subtree = true;
                 node.data = Some(value);
             }
         }
@@ -244,13 +279,64 @@ pub(crate) fn is_token_covered_by_matchers(
 /// If ever exceeded, return an error instead of silently applying an un-converged configuration.
 const MAX_REPAIR_PINS: usize = 2048;
 
+/// Independent safety guard on visited product-automaton states during precedence repair so
+/// pathological wildcard combinations fail fast instead of stalling config save/reload.
+const MAX_REPAIR_VISITED_NODES: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum StateKey {
+    Node(u64),
+    Plus(usize),
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RepairStats {
+    visited_nodes: usize,
+    emitted_pins: usize,
+}
+
+#[cfg(not(test))]
+#[derive(Debug, Clone, Copy)]
+struct RepairStats;
+
 enum SearchState<'a, T> {
     Node(&'a TrieNode<T>),
     Plus(&'a T),
 }
 
+fn state_keys(states: &[SearchState<'_, Value>]) -> Vec<StateKey> {
+    states
+        .iter()
+        .map(|s| match s {
+            SearchState::Node(node) => StateKey::Node(node.node_id),
+            SearchState::Plus(v) => StateKey::Plus((*v as *const Value) as usize),
+        })
+        .collect()
+}
+
+fn states_c_preserves_states_h(
+    states_h: &[SearchState<'_, Value>],
+    states_c: &[SearchState<'_, Value>],
+) -> bool {
+    if states_c.len() < states_h.len() {
+        return false;
+    }
+    states_h
+        .iter()
+        .zip(states_c.iter())
+        .all(|(sh, sc)| match (sh, sc) {
+            (SearchState::Node(nh), SearchState::Node(nc)) => {
+                !nc.dirty_subtree && nc.node_id == nh.node_id
+            }
+            (SearchState::Plus(vh), SearchState::Plus(vc)) => vh == vc,
+            _ => false,
+        })
+}
+
 fn advance_states<'a, T>(states: &[SearchState<'a, T>], lbl: &str) -> Vec<SearchState<'a, T>> {
     let mut next = Vec::new();
+    let mut seen_nodes: Vec<u64> = Vec::new();
     for state in states {
         match state {
             SearchState::Plus(v) => {
@@ -260,11 +346,17 @@ fn advance_states<'a, T>(states: &[SearchState<'a, T>], lbl: &str) -> Vec<Search
             SearchState::Node(node) => {
                 if lbl != TRIE_PROBE_WILDCARD_LABEL {
                     if let Some(child) = node.children.get(lbl) {
-                        next.push(SearchState::Node(child));
+                        if !seen_nodes.contains(&child.node_id) {
+                            seen_nodes.push(child.node_id);
+                            next.push(SearchState::Node(child));
+                        }
                     }
                 }
                 if let Some(child) = node.children.get("*") {
-                    next.push(SearchState::Node(child));
+                    if !seen_nodes.contains(&child.node_id) {
+                        seen_nodes.push(child.node_id);
+                        next.push(SearchState::Node(child));
+                    }
                 }
                 if let Some(child) = node.children.get(TRIE_DOT_WILDCARD_KEY) {
                     if let Some(ref v) = child.data {
@@ -333,15 +425,42 @@ fn path_to_labels(path: &[String]) -> Vec<String> {
         .collect()
 }
 
+struct RepairContext<'a> {
+    max_pins: usize,
+    max_visited_nodes: usize,
+    visited_nodes: usize,
+    clean_memo: HashSet<(Vec<StateKey>, Vec<StateKey>)>,
+    emitted_pins: &'a mut Vec<(AtomicDomainMatcher, Value)>,
+}
+
 fn repair_node(
     path: &mut Vec<String>,
     states_h: &[SearchState<'_, Value>],
     combined_trie: &mut MihomoDomainTrie<Value>,
-    emitted_pins: &mut Vec<(AtomicDomainMatcher, Value)>,
+    ctx: &mut RepairContext<'_>,
 ) -> Result<()> {
     if states_h.is_empty() {
         return Ok(());
     }
+    let memo_key = {
+        let states_c = states_for_path(combined_trie, path);
+        if states_c_preserves_states_h(states_h, &states_c) {
+            return Ok(());
+        }
+        (state_keys(states_h), state_keys(&states_c))
+    };
+    if ctx.visited_nodes >= ctx.max_visited_nodes {
+        bail!(
+            "DNS 分流策略 (nameserver-policy) 通配符交叉分析节点数超过安全上限 ({})",
+            ctx.max_visited_nodes
+        );
+    }
+    ctx.visited_nodes += 1;
+    if ctx.clean_memo.contains(&memo_key) {
+        return Ok(());
+    }
+    let pins_before = ctx.emitted_pins.len();
+
     if !path.is_empty() {
         let h_exact = eval_at_end(states_h).cloned();
         let c_exact = {
@@ -350,14 +469,16 @@ fn repair_node(
         };
         if let Some(v) = h_exact {
             if c_exact.as_ref() != Some(&v) {
-                if emitted_pins.len() >= MAX_REPAIR_PINS {
+                if ctx.emitted_pins.len() >= ctx.max_pins {
                     bail!(
-                        "DNS 分流策略 (nameserver-policy) 通配符交叉修复规则数超过安全上限 ({MAX_REPAIR_PINS})"
+                        "DNS 分流策略 (nameserver-policy) 通配符交叉修复规则数超过安全上限 ({})",
+                        ctx.max_pins
                     );
                 }
                 let atomic = AtomicDomainMatcher::ExactLike(path_to_labels(path));
                 combined_trie.insert_atomic(&atomic, v.clone());
-                emitted_pins.push((atomic, v));
+                ctx.clean_memo.clear();
+                ctx.emitted_pins.push((atomic, v));
             }
         }
         if has_immediate_plus(states_h) {
@@ -368,14 +489,16 @@ fn repair_node(
             };
             if let Some(v) = deep_h {
                 if deep_c.as_ref() != Some(&v) {
-                    if emitted_pins.len() >= MAX_REPAIR_PINS {
+                    if ctx.emitted_pins.len() >= ctx.max_pins {
                         bail!(
-                            "DNS 分流策略 (nameserver-policy) 通配符交叉修复规则数超过安全上限 ({MAX_REPAIR_PINS})"
+                            "DNS 分流策略 (nameserver-policy) 通配符交叉修复规则数超过安全上限 ({})",
+                            ctx.max_pins
                         );
                     }
                     let atomic = AtomicDomainMatcher::Suffix(path_to_labels(path));
                     combined_trie.insert_atomic(&atomic, v.clone());
-                    emitted_pins.push((atomic, v));
+                    ctx.clean_memo.clear();
+                    ctx.emitted_pins.push((atomic, v));
                 }
             }
         }
@@ -413,7 +536,7 @@ fn repair_node(
         let next_h = advance_states(states_h, TRIE_PROBE_WILDCARD_LABEL);
         if !next_h.is_empty() {
             path.push(TRIE_PROBE_WILDCARD_LABEL.to_string());
-            repair_node(path, &next_h, combined_trie, emitted_pins)?;
+            repair_node(path, &next_h, combined_trie, ctx)?;
             path.pop();
         }
     }
@@ -421,9 +544,12 @@ fn repair_node(
         let next_h = advance_states(states_h, &lbl);
         if !next_h.is_empty() {
             path.push(lbl);
-            repair_node(path, &next_h, combined_trie, emitted_pins)?;
+            repair_node(path, &next_h, combined_trie, ctx)?;
             path.pop();
         }
+    }
+    if ctx.emitted_pins.len() == pins_before {
+        ctx.clean_memo.insert(memo_key);
     }
     Ok(())
 }
@@ -438,13 +564,47 @@ pub(crate) fn repair_trie_precedence(
     policy_map: &mut Mapping,
     covered_trie_keys: &mut HashSet<String>,
 ) -> Result<()> {
+    let _ = repair_trie_precedence_with_limits(
+        higher_trie,
+        combined_trie,
+        policy_map,
+        covered_trie_keys,
+        MAX_REPAIR_PINS,
+        MAX_REPAIR_VISITED_NODES,
+    )?;
+    Ok(())
+}
+
+fn repair_trie_precedence_with_limits(
+    higher_trie: &MihomoDomainTrie<Value>,
+    combined_trie: &mut MihomoDomainTrie<Value>,
+    policy_map: &mut Mapping,
+    covered_trie_keys: &mut HashSet<String>,
+    max_pins: usize,
+    max_visited_nodes: usize,
+) -> Result<RepairStats> {
     let mut emitted_pins: Vec<(AtomicDomainMatcher, Value)> = Vec::new();
     let initial_h = vec![SearchState::Node(&higher_trie.root)];
     let mut path = Vec::new();
-    repair_node(&mut path, &initial_h, combined_trie, &mut emitted_pins)?;
+    let mut ctx = RepairContext {
+        max_pins,
+        max_visited_nodes,
+        visited_nodes: 0,
+        clean_memo: HashSet::new(),
+        emitted_pins: &mut emitted_pins,
+    };
+    repair_node(&mut path, &initial_h, combined_trie, &mut ctx)?;
+    let visited_nodes = ctx.visited_nodes;
     if emitted_pins.is_empty() {
-        return Ok(());
+        #[cfg(test)]
+        return Ok(RepairStats {
+            visited_nodes,
+            emitted_pins: 0,
+        });
+        #[cfg(not(test))]
+        return Ok(RepairStats);
     }
+    let emitted_count = emitted_pins.len();
 
     let mut exact_index: HashMap<Vec<String>, usize> = HashMap::new();
     let mut suffix_index: HashMap<Vec<String>, usize> = HashMap::new();
@@ -509,7 +669,16 @@ pub(crate) fn repair_trie_precedence(
         policy_map.insert(Value::String(key.clone()), val.clone());
         covered_trie_keys.insert(key);
     }
-    Ok(())
+    #[cfg(test)]
+    return Ok(RepairStats {
+        visited_nodes,
+        emitted_pins: emitted_count,
+    });
+    #[cfg(not(test))]
+    {
+        let _ = (visited_nodes, emitted_count);
+        Ok(RepairStats)
+    }
 }
 
 pub(crate) fn is_strict_subdomain_of(domain_lower: &str, ancestor_lower: &str) -> bool {
@@ -861,7 +1030,7 @@ mod tests {
         higher.insert_token("api.*.arpa", v1.clone());
         higher.insert_token("*.home.arpa", v2.clone());
 
-        let mut combined = higher.clone();
+        let mut combined = higher.snapshot_clean();
         combined.insert_token("+.home.arpa", dom);
 
         let mut policy_map = Mapping::new();
@@ -886,7 +1055,7 @@ mod tests {
         let nrpt_v = Value::String("10.66.0.1".into());
         higher.insert_token("+.api.*.corp.org", user_v.clone());
 
-        let mut combined = higher.clone();
+        let mut combined = higher.snapshot_clean();
         combined.insert_token("+.dev.corp.org", nrpt_v.clone());
 
         let mut policy_map = Mapping::new();
@@ -923,7 +1092,7 @@ mod tests {
         let mut higher = MihomoDomainTrie::new();
         higher.insert_token("+.api.*.corp.org", v1.clone());
         higher.insert_token("*.api.dev.corp.org", v2.clone());
-        let mut combined = higher.clone();
+        let mut combined = higher.snapshot_clean();
         combined.insert_token("+.dev.corp.org", nrpt.clone());
 
         let mut policy_map = Mapping::new();
@@ -955,7 +1124,7 @@ mod tests {
         higher_b.insert_token("+.api.*.arpa", v1.clone());
         higher_b.insert_token("*.api.home.arpa", v2.clone());
         higher_b.insert_token("*.*.api.home.arpa", v3.clone());
-        let mut combined_b = higher_b.clone();
+        let mut combined_b = higher_b.snapshot_clean();
         combined_b.insert_token("+.home.arpa", dom.clone());
 
         let mut policy_map_b = Mapping::new();
@@ -996,7 +1165,7 @@ mod tests {
         let mut higher = MihomoDomainTrie::new();
         higher.insert_token("+.api.*.corp.org", v1.clone());
         higher.insert_token("*.*.dev.corp.org", v2.clone());
-        let mut combined = higher.clone();
+        let mut combined = higher.snapshot_clean();
         combined.insert_token("+.dev.corp.org", nrpt.clone());
         let mut policy_map = Mapping::new();
         let mut covered = HashSet::new();
@@ -1034,7 +1203,7 @@ mod tests {
         let mut higher_b = MihomoDomainTrie::new();
         higher_b.insert_token("+.api.*.arpa", v1.clone());
         higher_b.insert_token("*.*.home.arpa", v2.clone());
-        let mut combined_b = higher_b.clone();
+        let mut combined_b = higher_b.snapshot_clean();
         combined_b.insert_token("+.home.arpa", dom.clone());
         let mut policy_map_b = Mapping::new();
         let mut covered_b = HashSet::new();
@@ -1070,7 +1239,7 @@ mod tests {
         higher_c.insert_token("+.api.*.corp.org", v1.clone());
         higher_c.insert_token("foo.*.dev.corp.org", v2.clone());
         higher_c.insert_token("+.sub.*.dev.corp.org", v3.clone());
-        let mut combined_c = higher_c.clone();
+        let mut combined_c = higher_c.snapshot_clean();
         combined_c.insert_token("+.dev.corp.org", nrpt.clone());
         let mut policy_map_c = Mapping::new();
         let mut covered_c = HashSet::new();
@@ -1112,7 +1281,7 @@ mod tests {
         let mut higher = MihomoDomainTrie::new();
         higher.insert_token("+.api.*.corp.org", v1.clone());
         higher.insert_token("+.*.*.api.dev.corp.org", v2.clone());
-        let mut combined = higher.clone();
+        let mut combined = higher.snapshot_clean();
         combined.insert_token("+.dev.corp.org", nrpt.clone());
         let mut policy_map = Mapping::new();
         let mut covered = HashSet::new();
@@ -1141,7 +1310,7 @@ mod tests {
         // Deep wildcard suffix alone must NEVER steal shallower NRPT subdomains.
         let mut higher_deep = MihomoDomainTrie::new();
         higher_deep.insert_token("+.*.*.api.*.corp.org", v2.clone());
-        let mut combined_deep = higher_deep.clone();
+        let mut combined_deep = higher_deep.snapshot_clean();
         combined_deep.insert_token("+.dev.corp.org", nrpt.clone());
         let mut policy_map_deep = Mapping::new();
         let mut covered_deep = HashSet::new();
@@ -1187,7 +1356,7 @@ mod tests {
             }
             labels_rev.push(format!("k{i}"));
         }
-        let mut combined_chain = higher_chain.clone();
+        let mut combined_chain = higher_chain.snapshot_clean();
         combined_chain.insert_token("+.dev.corp.org", nrpt.clone());
         let mut policy_map_chain = Mapping::new();
         let mut covered_chain = HashSet::new();
@@ -1308,7 +1477,7 @@ mod tests {
                 }
                 user_matchers.extend(parse_atomic_domain_matchers(pat));
             }
-            let mut combined_trie = higher_trie.clone();
+            let mut combined_trie = higher_trie.snapshot_clean();
             let emitted_opt = if let Some(apex) = lower_rule.strip_prefix("+.") {
                 let dot_sub = format!(".{apex}");
                 let apex_cov =
@@ -1395,6 +1564,89 @@ mod tests {
         assert!(
             cases_checked >= 2000,
             "expected >= 2000 combinatorial cases, ran {cases_checked}"
+        );
+    }
+
+    #[test]
+    fn overlapping_16_wildcards_prune_subtrees_and_enforce_visit_budget() {
+        let mut higher = MihomoDomainTrie::new();
+        for i in 0..16usize {
+            let mut labels: Vec<String> = vec!["*".to_string(); 16];
+            labels[i] = format!("a{i}");
+            let pat = format!("{}.corp.org", labels.join("."));
+            higher.insert_token(&pat, Value::String(format!("10.77.0.{}", i + 1)));
+        }
+        let mut combined = higher.snapshot_clean();
+        for local_apex in BUILTIN_LOCAL_APEXES {
+            combined.insert_token(&format!("+.{local_apex}"), Value::String("domestic".into()));
+        }
+        let mut policy_map = Mapping::new();
+        let mut covered = HashSet::new();
+        let stats = repair_trie_precedence_with_limits(
+            &higher,
+            &mut combined,
+            &mut policy_map,
+            &mut covered,
+            MAX_REPAIR_PINS,
+            MAX_REPAIR_VISITED_NODES,
+        )
+        .unwrap();
+        assert_eq!(stats.emitted_pins, 0);
+        assert!(
+            stats.visited_nodes < 64,
+            "expected O(1) subtree pruning under corp.org, visited {} nodes",
+            stats.visited_nodes
+        );
+
+        // Same 16 equal-length overlapping wildcards placed directly under `home.arpa`
+        // (which built-in `+.home.arpa` mutates directly at the parent node).
+        let mut higher_home = MihomoDomainTrie::new();
+        for i in 0..16usize {
+            let mut labels: Vec<String> = vec!["*".to_string(); 16];
+            labels[i] = format!("a{i}");
+            let pat = format!("{}.home.arpa", labels.join("."));
+            higher_home.insert_token(&pat, Value::String(format!("10.77.1.{}", i + 1)));
+        }
+        let mut combined_home = higher_home.snapshot_clean();
+        combined_home.insert_token("+.home.arpa", Value::String("domestic".into()));
+        let mut policy_map_home = Mapping::new();
+        let mut covered_home = HashSet::new();
+        let stats_home = repair_trie_precedence_with_limits(
+            &higher_home,
+            &mut combined_home,
+            &mut policy_map_home,
+            &mut covered_home,
+            MAX_REPAIR_PINS,
+            MAX_REPAIR_VISITED_NODES,
+        )
+        .unwrap();
+        assert_eq!(stats_home.emitted_pins, 0);
+        assert!(
+            stats_home.visited_nodes < 128,
+            "expected O(1) subtree pruning under home.arpa, visited {} nodes",
+            stats_home.visited_nodes
+        );
+
+        // Tight visited-node budget must fail loudly instead of silently returning incomplete repair.
+        let mut budget_h = MihomoDomainTrie::new();
+        budget_h.insert_token("+.api.*.corp.org", Value::String("10.0.0.1".into()));
+        budget_h.insert_token("*.*.dev.corp.org", Value::String("10.0.0.2".into()));
+        let mut budget_c = budget_h.snapshot_clean();
+        budget_c.insert_token("+.dev.corp.org", Value::String("10.0.0.5".into()));
+        let mut budget_map = Mapping::new();
+        let mut budget_cov = HashSet::new();
+        let err = repair_trie_precedence_with_limits(
+            &budget_h,
+            &mut budget_c,
+            &mut budget_map,
+            &mut budget_cov,
+            MAX_REPAIR_PINS,
+            2,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("节点数超过安全上限"),
+            "unexpected error: {err:#}"
         );
     }
 
