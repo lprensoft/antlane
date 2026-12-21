@@ -4084,63 +4084,159 @@ struct BuiltHardenedDns {
     effective_nrpt_policies: Vec<DnsNameserverPolicyEntry>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AtomicDomainMatcher {
+    ExactLike(Vec<String>),
+    Suffix(Vec<String>),
+}
+
+fn parse_domain_labels(raw_lower: &str) -> Vec<String> {
+    raw_lower
+        .trim_end_matches('.')
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_atomic_domain_matchers(token_lower: &str) -> Vec<AtomicDomainMatcher> {
+    if let Some(apex) = token_lower.strip_prefix("+.") {
+        let labels = parse_domain_labels(apex);
+        if labels.is_empty() {
+            vec![AtomicDomainMatcher::Suffix(Vec::new())]
+        } else {
+            vec![
+                AtomicDomainMatcher::ExactLike(labels.clone()),
+                AtomicDomainMatcher::Suffix(labels),
+            ]
+        }
+    } else if let Some(apex) = token_lower.strip_prefix('.') {
+        vec![AtomicDomainMatcher::Suffix(parse_domain_labels(apex))]
+    } else {
+        let labels = parse_domain_labels(token_lower);
+        if labels.is_empty() {
+            Vec::new()
+        } else {
+            vec![AtomicDomainMatcher::ExactLike(labels)]
+        }
+    }
+}
+
+fn label_covers(higher: &str, lower: &str) -> bool {
+    higher == "*" || higher == lower
+}
+
+fn atomic_covers(higher: &AtomicDomainMatcher, lower: &AtomicDomainMatcher) -> bool {
+    match (higher, lower) {
+        (AtomicDomainMatcher::ExactLike(h), AtomicDomainMatcher::ExactLike(l)) => {
+            h.len() == l.len() && h.iter().zip(l.iter()).all(|(a, b)| label_covers(a, b))
+        }
+        (AtomicDomainMatcher::Suffix(h), AtomicDomainMatcher::ExactLike(l)) => {
+            l.len() > h.len()
+                && h.iter()
+                    .zip(&l[l.len() - h.len()..])
+                    .all(|(a, b)| label_covers(a, b))
+        }
+        (AtomicDomainMatcher::Suffix(h), AtomicDomainMatcher::Suffix(l)) => {
+            l.len() >= h.len()
+                && h.iter()
+                    .zip(&l[l.len() - h.len()..])
+                    .all(|(a, b)| label_covers(a, b))
+        }
+        (AtomicDomainMatcher::ExactLike(_), AtomicDomainMatcher::Suffix(_)) => false,
+    }
+}
+
+fn is_atomic_covered(lower: &AtomicDomainMatcher, higher: &[AtomicDomainMatcher]) -> bool {
+    higher.iter().any(|h| atomic_covers(h, lower))
+}
+
+fn is_exact_covered_by_matchers(domain_lower: &str, higher: &[AtomicDomainMatcher]) -> bool {
+    let labels = parse_domain_labels(domain_lower);
+    !labels.is_empty() && is_atomic_covered(&AtomicDomainMatcher::ExactLike(labels), higher)
+}
+
+fn is_subdomains_covered_by_matchers(apex_lower: &str, higher: &[AtomicDomainMatcher]) -> bool {
+    is_atomic_covered(
+        &AtomicDomainMatcher::Suffix(parse_domain_labels(apex_lower)),
+        higher,
+    )
+}
+
+fn is_token_covered_by_matchers(token_lower: &str, higher: &[AtomicDomainMatcher]) -> bool {
+    let atomics = parse_atomic_domain_matchers(token_lower);
+    !atomics.is_empty() && atomics.iter().all(|a| is_atomic_covered(a, higher))
+}
+
+fn unify_higher_wildcard_with_lower(
+    higher: &AtomicDomainMatcher,
+    lower: &AtomicDomainMatcher,
+) -> Option<String> {
+    if atomic_covers(higher, lower) {
+        return None;
+    }
+    let AtomicDomainMatcher::ExactLike(h) = higher else {
+        return None;
+    };
+    if !h.iter().any(|lbl| lbl == "*") {
+        return None;
+    }
+    let (prefix_len, h_tail, l_tail) = match lower {
+        AtomicDomainMatcher::ExactLike(l) if h.len() == l.len() => (0, h.as_slice(), l.as_slice()),
+        AtomicDomainMatcher::Suffix(l) if h.len() > l.len() => {
+            let p = h.len() - l.len();
+            (p, &h[p..], l.as_slice())
+        }
+        _ => return None,
+    };
+    let mut had_star_vs_concrete = false;
+    let mut unified = Vec::with_capacity(h.len());
+    for lbl in &h[..prefix_len] {
+        unified.push(lbl.as_str());
+    }
+    for (hl, ll) in h_tail.iter().zip(l_tail.iter()) {
+        if hl == ll {
+            unified.push(hl.as_str());
+        } else if hl == "*" {
+            had_star_vs_concrete = true;
+            unified.push(ll.as_str());
+        } else if ll == "*" {
+            unified.push(hl.as_str());
+        } else {
+            return None;
+        }
+    }
+    had_star_vs_concrete.then(|| unified.join("."))
+}
+
+fn pin_higher_wildcard_intersections(
+    lower_emitted_lower: &str,
+    higher_wildcards: &[(AtomicDomainMatcher, Value)],
+    policy_map: &mut Mapping,
+    covered_trie_keys: &mut HashSet<String>,
+) {
+    if higher_wildcards.is_empty() {
+        return;
+    }
+    for l_atomic in parse_atomic_domain_matchers(lower_emitted_lower) {
+        for (h_matcher, h_val) in higher_wildcards {
+            if let Some(inter) = unify_higher_wildcard_with_lower(h_matcher, &l_atomic) {
+                if covered_trie_keys.insert(inter.clone()) {
+                    policy_map.insert(Value::String(inter), h_val.clone());
+                }
+            }
+        }
+    }
+}
+
 fn is_strict_subdomain_of(domain_lower: &str, ancestor_lower: &str) -> bool {
     domain_lower.len() > ancestor_lower.len()
         && domain_lower.ends_with(ancestor_lower)
         && domain_lower.as_bytes()[domain_lower.len() - ancestor_lower.len() - 1] == b'.'
 }
 
-fn is_direct_child_of(domain_lower: &str, parent_lower: &str) -> bool {
-    is_strict_subdomain_of(domain_lower, parent_lower)
-        && !domain_lower[..domain_lower.len() - parent_lower.len() - 1].contains('.')
-}
-
-fn is_exact_covered_by_tokens(domain_lower: &str, tokens: &HashSet<String>) -> bool {
-    if tokens.contains(domain_lower) {
-        return true;
-    }
-    let plus_self = format!("+.{domain_lower}");
-    if tokens.contains(&plus_self) {
-        return true;
-    }
-    for tok in tokens {
-        if let Some(anc) = tok.strip_prefix("+.").or_else(|| tok.strip_prefix('.')) {
-            if is_strict_subdomain_of(domain_lower, anc) {
-                return true;
-            }
-        } else if let Some(parent) = tok.strip_prefix("*.") {
-            if is_direct_child_of(domain_lower, parent) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_subdomains_covered_by_tokens(apex_lower: &str, tokens: &HashSet<String>) -> bool {
-    if tokens.contains(&format!(".{apex_lower}")) || tokens.contains(&format!("+.{apex_lower}")) {
-        return true;
-    }
-    for tok in tokens {
-        if let Some(anc) = tok.strip_prefix("+.").or_else(|| tok.strip_prefix('.')) {
-            if is_strict_subdomain_of(apex_lower, anc) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_wildcard_covered_by_tokens(apex_lower: &str, tokens: &HashSet<String>) -> bool {
-    tokens.contains(&format!("*.{apex_lower}")) || is_subdomains_covered_by_tokens(apex_lower, tokens)
-}
-
-fn is_builtin_domestic_pattern(pat_lower: &str, has_geosite_db: bool) -> bool {
-    let bare = pat_lower
-        .strip_prefix("+.")
-        .or_else(|| pat_lower.strip_prefix("*."))
-        .or_else(|| pat_lower.strip_prefix('.'))
-        .unwrap_or(pat_lower);
+fn is_builtin_local_apex_match(bare_lower: &str, include_cn_fallback: bool) -> bool {
+    let bare = bare_lower.trim_end_matches('.');
     let matches_apex = |apex: &str| bare == apex || is_strict_subdomain_of(bare, apex);
     matches_apex("lan")
         || matches_apex("local")
@@ -4148,26 +4244,262 @@ fn is_builtin_domestic_pattern(pat_lower: &str, has_geosite_db: bool) -> bool {
         || matches_apex("home.arpa")
         || matches_apex("msftconnecttest.com")
         || matches_apex("msftncsi.com")
-        || (!has_geosite_db && matches_apex("cn"))
+        || (include_cn_fallback && matches_apex("cn"))
+}
+
+const GEOSITE_PRIVATE_SINGLE_LABEL_REGEX: &str = "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$";
+
+fn is_single_label_private_hostname(host_lower: &str) -> bool {
+    let s = host_lower.trim_end_matches('.');
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 || s.contains('.') {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    let last = bytes[bytes.len() - 1];
+    if !last.is_ascii_lowercase() && !last.is_ascii_digit() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn pb_read_varint(buf: &[u8], pos: &mut usize) -> Result<u64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let Some(&b) = buf.get(*pos) else {
+            bail!("unexpected EOF reading protobuf varint");
+        };
+        *pos += 1;
+        if shift == 63 && b > 1 {
+            bail!("protobuf varint overflow");
+        }
+        result |= u64::from(b & 0x7f) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+        if shift > 63 {
+            bail!("protobuf varint exceeded 10 bytes");
+        }
+    }
+}
+
+fn pb_read_len_delimited<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
+    let len = usize::try_from(pb_read_varint(buf, pos)?)
+        .map_err(|_| anyhow!("protobuf length overflow"))?;
+    let end = pos
+        .checked_add(len)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| anyhow!("unexpected EOF reading protobuf bytes"))?;
+    let slice = &buf[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
+fn pb_skip_field(buf: &[u8], pos: &mut usize, wire_type: u64) -> Result<()> {
+    match wire_type {
+        0 => {
+            let _ = pb_read_varint(buf, pos)?;
+            Ok(())
+        }
+        1 => {
+            let end = pos
+                .checked_add(8)
+                .filter(|&e| e <= buf.len())
+                .ok_or_else(|| anyhow!("unexpected EOF skipping 64-bit field"))?;
+            *pos = end;
+            Ok(())
+        }
+        2 => {
+            let _ = pb_read_len_delimited(buf, pos)?;
+            Ok(())
+        }
+        5 => {
+            let end = pos
+                .checked_add(4)
+                .filter(|&e| e <= buf.len())
+                .ok_or_else(|| anyhow!("unexpected EOF skipping 32-bit field"))?;
+            *pos = end;
+            Ok(())
+        }
+        _ => bail!("unsupported protobuf wire type: {wire_type}"),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GeositeQuery {
+    domain_lower: String,
+    is_suffix: bool,
+}
+
+fn match_geosite_cn_private_bytes(data: &[u8], queries: &[GeositeQuery]) -> Result<Vec<bool>> {
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut matched = vec![false; queries.len()];
+    let mut remaining = queries.len();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let tag = pb_read_varint(data, &mut pos)?;
+        let field_num = tag >> 3;
+        let wire_type = tag & 7;
+        if field_num != 1 || wire_type != 2 {
+            pb_skip_field(data, &mut pos, wire_type)?;
+            continue;
+        }
+        let entry = pb_read_len_delimited(data, &mut pos)?;
+        // First pass: identify country_code (field 1) to skip non-CN/non-PRIVATE entries cheaply.
+        let mut epos = 0usize;
+        let mut is_target = false;
+        while epos < entry.len() {
+            let etag = pb_read_varint(entry, &mut epos)?;
+            let efn = etag >> 3;
+            let ewt = etag & 7;
+            if efn == 1 && ewt == 2 {
+                let cc_bytes = pb_read_len_delimited(entry, &mut epos)?;
+                if let Ok(cc) = std::str::from_utf8(cc_bytes) {
+                    if cc.eq_ignore_ascii_case("cn") || cc.eq_ignore_ascii_case("private") {
+                        is_target = true;
+                        break;
+                    }
+                }
+            } else {
+                pb_skip_field(entry, &mut epos, ewt)?;
+            }
+        }
+        if !is_target {
+            continue;
+        }
+        // Second pass: evaluate Domain entries (field 2).
+        let mut dpos = 0usize;
+        while dpos < entry.len() {
+            let etag = pb_read_varint(entry, &mut dpos)?;
+            let efn = etag >> 3;
+            let ewt = etag & 7;
+            if efn != 2 || ewt != 2 {
+                pb_skip_field(entry, &mut dpos, ewt)?;
+                continue;
+            }
+            let dom_msg = pb_read_len_delimited(entry, &mut dpos)?;
+            let mut mpos = 0usize;
+            let mut dom_type = 0u64;
+            let mut value_bytes: &[u8] = &[];
+            while mpos < dom_msg.len() {
+                let mtag = pb_read_varint(dom_msg, &mut mpos)?;
+                let mfn = mtag >> 3;
+                let mwt = mtag & 7;
+                match (mfn, mwt) {
+                    (1, 0) => dom_type = pb_read_varint(dom_msg, &mut mpos)?,
+                    (2, 2) => value_bytes = pb_read_len_delimited(dom_msg, &mut mpos)?,
+                    _ => pb_skip_field(dom_msg, &mut mpos, mwt)?,
+                }
+            }
+            if value_bytes.is_empty() {
+                continue;
+            }
+            let Ok(value) = std::str::from_utf8(value_bytes) else {
+                continue;
+            };
+            let val_lower: std::borrow::Cow<'_, str> = if value.bytes().any(|b| b.is_ascii_uppercase())
+            {
+                std::borrow::Cow::Owned(value.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(value)
+            };
+            for (idx, q) in queries.iter().enumerate() {
+                if matched[idx] {
+                    continue;
+                }
+                let hit = match dom_type {
+                    // Plain (keyword substring)
+                    0 => q.domain_lower.contains(val_lower.as_ref()),
+                    // Regex (handle the known single-label private hostname pattern)
+                    1 => {
+                        !q.is_suffix
+                            && value == GEOSITE_PRIVATE_SINGLE_LABEL_REGEX
+                            && is_single_label_private_hostname(&q.domain_lower)
+                    }
+                    // RootDomain
+                    2 => {
+                        let v = val_lower.trim_end_matches('.');
+                        !v.is_empty()
+                            && (q.domain_lower == v || is_strict_subdomain_of(&q.domain_lower, v))
+                    }
+                    // Full
+                    3 => !q.is_suffix && q.domain_lower == val_lower.trim_end_matches('.'),
+                    _ => false,
+                };
+                if hit {
+                    matched[idx] = true;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return Ok(matched);
+                    }
+                }
+            }
+        }
+    }
+    Ok(matched)
+}
+
+fn match_geosite_cn_private_file(path: &Path, queries: &[GeositeQuery]) -> Vec<bool> {
+    if queries.is_empty() {
+        return Vec::new();
+    }
+    let data = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!("读取 geosite.dat 失败 ({}): {err}", path.display());
+            return vec![false; queries.len()];
+        }
+    };
+    match match_geosite_cn_private_bytes(&data, queries) {
+        Ok(hits) => hits,
+        Err(err) => {
+            tracing::warn!("解析 geosite.dat 失败 ({}): {err:#}", path.display());
+            vec![false; queries.len()]
+        }
+    }
 }
 
 fn append_non_overlapping_plus_policy(
     policy_map: &mut Mapping,
-    covered_trie_keys: &HashSet<String>,
+    covered_trie_keys: &mut HashSet<String>,
+    higher_tier_matchers: &[AtomicDomainMatcher],
+    higher_wildcards: &[(AtomicDomainMatcher, Value)],
     apex: &str,
     val: Value,
 ) -> Option<String> {
     let apex_lower = apex.to_ascii_lowercase();
     let dot_sub = format!(".{apex_lower}");
-    let apex_covered = covered_trie_keys.contains(&apex_lower);
-    let sub_covered = covered_trie_keys.contains(&dot_sub);
+    let apex_covered = covered_trie_keys.contains(&apex_lower)
+        || is_exact_covered_by_matchers(&apex_lower, higher_tier_matchers);
+    let sub_covered = covered_trie_keys.contains(&dot_sub)
+        || is_subdomains_covered_by_matchers(&apex_lower, higher_tier_matchers);
     let emitted = match (apex_covered, sub_covered) {
         (false, false) => format!("+.{apex}"),
         (true, true) => return None,
         (true, false) => format!(".{apex}"),
         (false, true) => apex.to_string(),
     };
+    let emitted_lower = emitted.to_ascii_lowercase();
     policy_map.insert(Value::String(emitted.clone()), val);
+    covered_trie_keys.insert(emitted_lower.clone());
+    if let Some(emitted_apex) = emitted_lower.strip_prefix("+.") {
+        covered_trie_keys.insert(emitted_apex.to_string());
+        covered_trie_keys.insert(format!(".{emitted_apex}"));
+    }
+    pin_higher_wildcard_intersections(
+        &emitted_lower,
+        higher_wildcards,
+        policy_map,
+        covered_trie_keys,
+    );
     Some(emitted)
 }
 
@@ -4176,6 +4508,7 @@ fn build_hardened_dns_mapping(
     block_ipv6_on_proxy: bool,
     dns_port: u16,
     has_geosite_db: bool,
+    geosite_dat_path: Option<&Path>,
     strategy: &DnsOutboundStrategy,
     nrpt_snapshot: &crate::nrpt::NrptSnapshot,
 ) -> Result<BuiltHardenedDns> {
@@ -4239,7 +4572,7 @@ fn build_hardened_dns_mapping(
 
     // Tier 1: user-configured policies (fail loudly on invalid/duplicate saved entries).
     let mut seen_user_tokens: HashSet<String> = HashSet::new();
-    let mut user_domain_tokens: HashSet<String> = HashSet::new();
+    let mut user_domain_matchers: Vec<AtomicDomainMatcher> = Vec::new();
     let mut user_policy_entries: Vec<(NormalizedDnsPolicyPattern, Vec<String>)> =
         Vec::with_capacity(cfg.dns.nameserver_policy.len());
     for entry in &cfg.dns.nameserver_policy {
@@ -4252,7 +4585,8 @@ fn build_hardened_dns_mapping(
         }
         if let NormalizedDnsPolicyPattern::Domains(ref toks) = normalized {
             for tok in toks {
-                user_domain_tokens.insert(tok.to_ascii_lowercase());
+                user_domain_matchers
+                    .extend(parse_atomic_domain_matchers(&tok.to_ascii_lowercase()));
             }
         }
         let servers: Vec<String> = entry
@@ -4271,6 +4605,7 @@ fn build_hardened_dns_mapping(
     // Track DomainTrie keys covered so far so lower-priority tiers never overwrite higher tiers:
     // User (Tier 1) > Windows NRPT (Tier 2) > Built-in (Tier 3).
     let mut covered_trie_keys: HashSet<String> = HashSet::new();
+    let mut user_wildcards: Vec<(AtomicDomainMatcher, Value)> = Vec::new();
     let mut policy_map = Mapping::new();
     let tag_direct = !matches!(strategy, DnsOutboundStrategy::DirectOnly);
 
@@ -4284,30 +4619,48 @@ fn build_hardened_dns_mapping(
         } else {
             servers.clone()
         };
+        let srv_val = to_seq(emitted_servers);
         if let Some(old_k) = mapping_find_key_ci(&policy_map, &pattern) {
             policy_map.remove(&old_k);
         }
-        policy_map.insert(Value::String(pattern), to_seq(emitted_servers));
+        policy_map.insert(Value::String(pattern), srv_val.clone());
         for tok in normalized.dedup_keys() {
             covered_trie_keys.insert(tok.clone());
             if let Some(apex) = tok.strip_prefix("+.") {
                 covered_trie_keys.insert(apex.to_string());
                 covered_trie_keys.insert(format!(".{apex}"));
+            } else if matches!(normalized, NormalizedDnsPolicyPattern::Domains(_)) {
+                for atomic in parse_atomic_domain_matchers(&tok) {
+                    if let AtomicDomainMatcher::ExactLike(ref labels) = atomic {
+                        if labels.iter().any(|lbl| lbl == "*") {
+                            user_wildcards.push((atomic, srv_val.clone()));
+                        }
+                    }
+                }
             }
         }
     }
 
-    // Tier 2a: Windows NRPT auto-synced server policies (checking Tier 1 parent-domain coverage).
+    // Tier 2a: Windows NRPT auto-synced server policies (checking Tier 1 parent/wildcard coverage).
     let mut effective_nrpt_policies: Vec<DnsNameserverPolicyEntry> = Vec::new();
     let mut emitted_nrpt_fake_ip_filters: Vec<String> = Vec::new();
-    let mut emitted_nrpt_domain_tokens: HashSet<String> = HashSet::new();
+    let mut emitted_nrpt_matchers: Vec<AtomicDomainMatcher> = Vec::new();
+    let mut emitted_nrpt_wildcards: Vec<(AtomicDomainMatcher, Value)> = Vec::new();
     let nrpt_exemption_exact_keys: HashSet<String> = if cfg.dns.sync_windows_nrpt {
-        nrpt_snapshot
-            .exemptions
-            .iter()
-            .filter_map(|ex| normalize_dns_policy_pattern(ex).ok())
-            .flat_map(|n| n.dedup_keys())
-            .collect()
+        let mut set = HashSet::new();
+        for ex in &nrpt_snapshot.exemptions {
+            let Ok(normalized) = normalize_dns_policy_pattern(ex) else {
+                continue;
+            };
+            for key in normalized.dedup_keys() {
+                if let Some(apex) = key.strip_prefix("+.") {
+                    set.insert(apex.to_string());
+                    set.insert(format!(".{apex}"));
+                }
+                set.insert(key);
+            }
+        }
+        set
     } else {
         HashSet::new()
     };
@@ -4340,62 +4693,59 @@ fn build_hardened_dns_mapping(
                 NormalizedDnsPolicyPattern::Domains(tokens) => {
                     for tok in tokens {
                         let tok_lower = tok.to_ascii_lowercase();
-                        if let Some(apex_lower) = tok_lower.strip_prefix("+.") {
+                        let emitted_opt = if let Some(apex_lower) = tok_lower.strip_prefix("+.") {
                             let apex = tok.strip_prefix("+.").unwrap_or(&tok);
                             let dot_sub = format!(".{apex_lower}");
                             let apex_covered =
-                                is_exact_covered_by_tokens(apex_lower, &user_domain_tokens)
+                                is_exact_covered_by_matchers(apex_lower, &user_domain_matchers)
                                     || covered_trie_keys.contains(apex_lower)
                                     || nrpt_exemption_exact_keys.contains(apex_lower);
-                            let sub_covered =
-                                is_subdomains_covered_by_tokens(apex_lower, &user_domain_tokens)
-                                    || covered_trie_keys.contains(&dot_sub)
-                                    || nrpt_exemption_exact_keys.contains(&dot_sub);
-                            let emitted_opt = match (apex_covered, sub_covered) {
+                            let sub_covered = is_subdomains_covered_by_matchers(
+                                apex_lower,
+                                &user_domain_matchers,
+                            ) || covered_trie_keys.contains(&dot_sub)
+                                || nrpt_exemption_exact_keys.contains(&dot_sub);
+                            match (apex_covered, sub_covered) {
                                 (false, false) => Some(format!("+.{apex}")),
                                 (true, true) => None,
                                 (true, false) => Some(format!(".{apex}")),
                                 (false, true) => Some(apex.to_string()),
-                            };
-                            if let Some(emitted) = emitted_opt {
-                                policy_map.insert(Value::String(emitted.clone()), srv_val.clone());
-                                let emitted_lower = emitted.to_ascii_lowercase();
-                                covered_trie_keys.insert(emitted_lower.clone());
-                                emitted_nrpt_domain_tokens.insert(emitted_lower.clone());
-                                if let Some(emitted_apex) = emitted_lower.strip_prefix("+.") {
-                                    covered_trie_keys.insert(emitted_apex.to_string());
-                                    covered_trie_keys.insert(format!(".{emitted_apex}"));
-                                }
-                                emitted_nrpt_fake_ip_filters.push(emitted.clone());
-                                effective_nrpt_policies.push(DnsNameserverPolicyEntry {
-                                    pattern: emitted,
-                                    servers: raw_servers.clone(),
-                                });
                             }
-                        } else if let Some(apex_lower) = tok_lower.strip_prefix("*.") {
-                            if !is_wildcard_covered_by_tokens(apex_lower, &user_domain_tokens)
-                                && !covered_trie_keys.contains(&tok_lower)
-                            {
-                                policy_map.insert(Value::String(tok.clone()), srv_val.clone());
-                                covered_trie_keys.insert(tok_lower.clone());
-                                emitted_nrpt_domain_tokens.insert(tok_lower);
-                                emitted_nrpt_fake_ip_filters.push(tok.clone());
-                                effective_nrpt_policies.push(DnsNameserverPolicyEntry {
-                                    pattern: tok,
-                                    servers: raw_servers.clone(),
-                                });
-                            }
-                        } else if !is_exact_covered_by_tokens(&tok_lower, &user_domain_tokens)
+                        } else if !is_token_covered_by_matchers(&tok_lower, &user_domain_matchers)
                             && !covered_trie_keys.contains(&tok_lower)
                         {
-                            policy_map.insert(Value::String(tok.clone()), srv_val.clone());
-                            covered_trie_keys.insert(tok_lower.clone());
-                            emitted_nrpt_domain_tokens.insert(tok_lower);
-                            if !matches!(tok.as_str(), "*" | "**" | "." | "*." | "+.") {
-                                emitted_nrpt_fake_ip_filters.push(tok.clone());
+                            Some(tok)
+                        } else {
+                            None
+                        };
+                        if let Some(emitted) = emitted_opt {
+                            let emitted_lower = emitted.to_ascii_lowercase();
+                            policy_map.insert(Value::String(emitted.clone()), srv_val.clone());
+                            covered_trie_keys.insert(emitted_lower.clone());
+                            if let Some(emitted_apex) = emitted_lower.strip_prefix("+.") {
+                                covered_trie_keys.insert(emitted_apex.to_string());
+                                covered_trie_keys.insert(format!(".{emitted_apex}"));
+                            }
+                            for atomic in parse_atomic_domain_matchers(&emitted_lower) {
+                                if let AtomicDomainMatcher::ExactLike(ref labels) = atomic {
+                                    if labels.iter().any(|lbl| lbl == "*") {
+                                        emitted_nrpt_wildcards
+                                            .push((atomic.clone(), srv_val.clone()));
+                                    }
+                                }
+                                emitted_nrpt_matchers.push(atomic);
+                            }
+                            pin_higher_wildcard_intersections(
+                                &emitted_lower,
+                                &user_wildcards,
+                                &mut policy_map,
+                                &mut covered_trie_keys,
+                            );
+                            if !matches!(emitted.as_str(), "*" | "**" | "." | "*." | "+.") {
+                                emitted_nrpt_fake_ip_filters.push(emitted.clone());
                             }
                             effective_nrpt_policies.push(DnsNameserverPolicyEntry {
-                                pattern: tok,
+                                pattern: emitted,
                                 servers: raw_servers.clone(),
                             });
                         }
@@ -4419,7 +4769,20 @@ fn build_hardened_dns_mapping(
 
     // Tier 2b: Windows NRPT exemption rules restore Antlane's normal DNS fallback for carved-out
     // subdomains under an emitted NRPT server rule (without overriding more-specific Tier 1 rules).
+    let mut emitted_exemption_matchers: Vec<AtomicDomainMatcher> = Vec::new();
     if cfg.dns.sync_windows_nrpt && !nrpt_snapshot.exemptions.is_empty() {
+        struct PendingExemption {
+            tok: String,
+            tok_lower: String,
+            is_plus: bool,
+            apex_lower: String,
+            apex_cov_user: bool,
+            sub_cov_user: bool,
+            apex_q_idx: Option<usize>,
+            sub_q_idx: Option<usize>,
+        }
+        let mut pending: Vec<PendingExemption> = Vec::new();
+        let mut geosite_queries: Vec<GeositeQuery> = Vec::new();
         for ex in &nrpt_snapshot.exemptions {
             let Ok(NormalizedDnsPolicyPattern::Domains(tokens)) = normalize_dns_policy_pattern(ex)
             else {
@@ -4427,65 +4790,163 @@ fn build_hardened_dns_mapping(
             };
             for tok in tokens {
                 let tok_lower = tok.to_ascii_lowercase();
-                let covered_by_user = if let Some(apex) = tok_lower.strip_prefix("+.") {
-                    is_exact_covered_by_tokens(apex, &user_domain_tokens)
-                        && is_subdomains_covered_by_tokens(apex, &user_domain_tokens)
-                } else if let Some(apex) = tok_lower.strip_prefix("*.") {
-                    is_wildcard_covered_by_tokens(apex, &user_domain_tokens)
-                } else if let Some(apex) = tok_lower.strip_prefix('.') {
-                    is_subdomains_covered_by_tokens(apex, &user_domain_tokens)
-                } else {
-                    is_exact_covered_by_tokens(&tok_lower, &user_domain_tokens)
-                };
-                if covered_by_user || covered_trie_keys.contains(&tok_lower) {
+                if covered_trie_keys.contains(&tok_lower) {
                     continue;
                 }
-                let bare = tok_lower
-                    .strip_prefix("+.")
-                    .or_else(|| tok_lower.strip_prefix("*."))
-                    .or_else(|| tok_lower.strip_prefix('.'))
-                    .unwrap_or(&tok_lower);
-                let carves_emitted_nrpt = emitted_nrpt_domain_tokens.iter().any(|p| {
-                    if let Some(parent) = p.strip_prefix("+.").or_else(|| p.strip_prefix('.')) {
-                        bare == parent || is_strict_subdomain_of(bare, parent)
+                if let Some(apex_lower) = tok_lower.strip_prefix("+.") {
+                    let apex_cov_user =
+                        is_exact_covered_by_matchers(apex_lower, &user_domain_matchers);
+                    let sub_cov_user =
+                        is_subdomains_covered_by_matchers(apex_lower, &user_domain_matchers);
+                    if apex_cov_user && sub_cov_user {
+                        continue;
+                    }
+                    let carves = is_exact_covered_by_matchers(apex_lower, &emitted_nrpt_matchers)
+                        || is_subdomains_covered_by_matchers(apex_lower, &emitted_nrpt_matchers);
+                    if !carves {
+                        continue;
+                    }
+                    let apex_q_idx = if tag_direct {
+                        let i = geosite_queries.len();
+                        geosite_queries.push(GeositeQuery {
+                            domain_lower: apex_lower.trim_end_matches('.').to_string(),
+                            is_suffix: false,
+                        });
+                        Some(i)
                     } else {
-                        false
-                    }
-                });
-                if !carves_emitted_nrpt {
-                    continue;
-                }
-                let fallback_val = if tag_direct && is_builtin_domestic_pattern(&tok_lower, has_geosite_db) {
-                    to_seq(domestic_direct.clone())
-                } else {
-                    to_seq(main_nameservers.clone())
-                };
-                if let Some(apex) = tok.strip_prefix("+.") {
-                    let apex_lower = apex.to_ascii_lowercase();
-                    let dot_sub = format!(".{apex_lower}");
-                    let apex_cov = is_exact_covered_by_tokens(&apex_lower, &user_domain_tokens)
-                        || covered_trie_keys.contains(&apex_lower);
-                    let sub_cov = is_subdomains_covered_by_tokens(&apex_lower, &user_domain_tokens)
-                        || covered_trie_keys.contains(&dot_sub);
-                    let emitted_opt = match (apex_cov, sub_cov) {
-                        (false, false) => Some(format!("+.{apex}")),
-                        (true, true) => None,
-                        (true, false) => Some(format!(".{apex}")),
-                        (false, true) => Some(apex.to_string()),
+                        None
                     };
-                    if let Some(emitted) = emitted_opt {
-                        policy_map.insert(Value::String(emitted.clone()), fallback_val);
-                        let emitted_lower = emitted.to_ascii_lowercase();
-                        covered_trie_keys.insert(emitted_lower.clone());
-                        if let Some(emitted_apex) = emitted_lower.strip_prefix("+.") {
-                            covered_trie_keys.insert(emitted_apex.to_string());
-                            covered_trie_keys.insert(format!(".{emitted_apex}"));
-                        }
-                    }
+                    let sub_q_idx = if tag_direct {
+                        let i = geosite_queries.len();
+                        geosite_queries.push(GeositeQuery {
+                            domain_lower: apex_lower.trim_end_matches('.').to_string(),
+                            is_suffix: true,
+                        });
+                        Some(i)
+                    } else {
+                        None
+                    };
+                    pending.push(PendingExemption {
+                        tok,
+                        tok_lower: tok_lower.clone(),
+                        is_plus: true,
+                        apex_lower: apex_lower.to_string(),
+                        apex_cov_user,
+                        sub_cov_user,
+                        apex_q_idx,
+                        sub_q_idx,
+                    });
                 } else {
-                    policy_map.insert(Value::String(tok), fallback_val);
-                    covered_trie_keys.insert(tok_lower);
+                    if is_token_covered_by_matchers(&tok_lower, &user_domain_matchers) {
+                        continue;
+                    }
+                    if !is_token_covered_by_matchers(&tok_lower, &emitted_nrpt_matchers) {
+                        continue;
+                    }
+                    let (q_domain, is_suffix) =
+                        if let Some(apex) = tok_lower.strip_prefix("*.") {
+                            (apex, true)
+                        } else if let Some(apex) = tok_lower.strip_prefix('.') {
+                            (apex, true)
+                        } else {
+                            (tok_lower.as_str(), false)
+                        };
+                    let q_idx = if tag_direct {
+                        let i = geosite_queries.len();
+                        geosite_queries.push(GeositeQuery {
+                            domain_lower: q_domain.trim_end_matches('.').to_string(),
+                            is_suffix,
+                        });
+                        Some(i)
+                    } else {
+                        None
+                    };
+                    pending.push(PendingExemption {
+                        tok,
+                        tok_lower,
+                        is_plus: false,
+                        apex_lower: String::new(),
+                        apex_cov_user: false,
+                        sub_cov_user: false,
+                        apex_q_idx: q_idx,
+                        sub_q_idx: None,
+                    });
                 }
+            }
+        }
+
+        let geosite_hits = if tag_direct && has_geosite_db && !geosite_queries.is_empty() {
+            if let Some(path) = geosite_dat_path {
+                match_geosite_cn_private_file(path, &geosite_queries)
+            } else {
+                vec![false; geosite_queries.len()]
+            }
+        } else {
+            vec![false; geosite_queries.len()]
+        };
+
+        let is_query_domestic = |q_idx: Option<usize>| -> bool {
+            let Some(i) = q_idx else {
+                return false;
+            };
+            is_builtin_local_apex_match(&geosite_queries[i].domain_lower, !has_geosite_db)
+                || geosite_hits.get(i).copied().unwrap_or(false)
+        };
+        let fallback_for = |domestic: bool| -> Value {
+            if domestic {
+                to_seq(domestic_direct.clone())
+            } else {
+                to_seq(main_nameservers.clone())
+            }
+        };
+
+        for item in pending {
+            if item.is_plus {
+                let apex = item.tok.strip_prefix("+.").unwrap_or(&item.tok);
+                let dot_sub = format!(".{}", item.apex_lower);
+                let apex_cov = item.apex_cov_user || covered_trie_keys.contains(&item.apex_lower);
+                let sub_cov = item.sub_cov_user || covered_trie_keys.contains(&dot_sub);
+                let apex_dom = is_query_domestic(item.apex_q_idx);
+                let sub_dom = is_query_domestic(item.sub_q_idx);
+                let mut emitted_list: Vec<(String, Value)> = Vec::new();
+                if !apex_cov && !sub_cov && apex_dom == sub_dom {
+                    emitted_list.push((format!("+.{apex}"), fallback_for(apex_dom)));
+                } else {
+                    if !apex_cov {
+                        emitted_list.push((apex.to_string(), fallback_for(apex_dom)));
+                    }
+                    if !sub_cov {
+                        emitted_list.push((format!(".{apex}"), fallback_for(sub_dom)));
+                    }
+                }
+                for (emitted, val) in emitted_list {
+                    let emitted_lower = emitted.to_ascii_lowercase();
+                    policy_map.insert(Value::String(emitted), val);
+                    covered_trie_keys.insert(emitted_lower.clone());
+                    if let Some(emitted_apex) = emitted_lower.strip_prefix("+.") {
+                        covered_trie_keys.insert(emitted_apex.to_string());
+                        covered_trie_keys.insert(format!(".{emitted_apex}"));
+                    }
+                    emitted_exemption_matchers
+                        .extend(parse_atomic_domain_matchers(&emitted_lower));
+                    pin_higher_wildcard_intersections(
+                        &emitted_lower,
+                        &user_wildcards,
+                        &mut policy_map,
+                        &mut covered_trie_keys,
+                    );
+                }
+            } else {
+                let dom = is_query_domestic(item.apex_q_idx);
+                policy_map.insert(Value::String(item.tok), fallback_for(dom));
+                covered_trie_keys.insert(item.tok_lower.clone());
+                emitted_exemption_matchers.extend(parse_atomic_domain_matchers(&item.tok_lower));
+                pin_higher_wildcard_intersections(
+                    &item.tok_lower,
+                    &user_wildcards,
+                    &mut policy_map,
+                    &mut covered_trie_keys,
+                );
             }
         }
     }
@@ -4514,6 +4975,12 @@ fn build_hardened_dns_mapping(
             dns_map.insert(Value::String("nameserver".into()), to_seq(main_nameservers));
 
             // Tier 3: built-in rules fill only the apex/subdomain halves not already covered by User or NRPT.
+            let mut higher_tier_matchers = user_domain_matchers;
+            higher_tier_matchers.extend(emitted_nrpt_matchers);
+            higher_tier_matchers.extend(emitted_exemption_matchers);
+            let mut higher_tier_wildcards = user_wildcards;
+            higher_tier_wildcards.extend(emitted_nrpt_wildcards);
+
             let domestic_val = to_seq(domestic_direct);
             for local_apex in [
                 "lan",
@@ -4525,7 +4992,9 @@ fn build_hardened_dns_mapping(
             ] {
                 append_non_overlapping_plus_policy(
                     &mut policy_map,
-                    &covered_trie_keys,
+                    &mut covered_trie_keys,
+                    &higher_tier_matchers,
+                    &higher_tier_wildcards,
                     local_apex,
                     domestic_val.clone(),
                 );
@@ -4537,7 +5006,9 @@ fn build_hardened_dns_mapping(
             } else {
                 append_non_overlapping_plus_policy(
                     &mut policy_map,
-                    &covered_trie_keys,
+                    &mut covered_trie_keys,
+                    &higher_tier_matchers,
+                    &higher_tier_wildcards,
                     "cn",
                     domestic_val,
                 );
@@ -7101,6 +7572,7 @@ fn build_runtime_yaml_inner(
         controller_secret,
         internal_dns_port,
         has_geosite_db,
+        None,
         has_geoip_db,
         rule_bindings,
         kill_switch_rules,
@@ -7139,6 +7611,7 @@ fn build_runtime_yaml_inner_with_nrpt(
     _controller_secret: &str,
     internal_dns_port: Option<u16>,
     has_geosite_db: bool,
+    geosite_dat_path: Option<&Path>,
     has_geoip_db: bool,
     rule_bindings: &[RuleTargetBinding],
     kill_switch_rules: &[KillSwitchRulePolicy],
@@ -7192,6 +7665,7 @@ fn build_runtime_yaml_inner_with_nrpt(
             block_ipv6_on_proxy,
             dns_port,
             has_geosite_db,
+            geosite_dat_path,
             &strategy,
             nrpt_snapshot,
         )?;
@@ -14982,6 +15456,9 @@ impl MihomoManager {
             endpoints.internal_dns_port,
         )?;
         let nrpt_snapshot = self.snapshot_nrpt(cfg, block_ipv6_on_proxy).await;
+        let geosite_path = self.home_dir.join("geosite.dat");
+        let has_geosite_db = geosite_path.is_file();
+        let geosite_dat_path = has_geosite_db.then_some(geosite_path.as_path());
         let built = build_runtime_yaml_inner_with_nrpt(
             &mut root,
             has_profile,
@@ -14992,7 +15469,8 @@ impl MihomoManager {
             endpoints.controller_port,
             endpoints.controller_secret,
             endpoints.internal_dns_port,
-            self.has_geosite_database(),
+            has_geosite_db,
+            geosite_dat_path,
             self.has_geoip_database(),
             &bindings,
             &ks_rules,
@@ -17731,6 +18209,9 @@ impl MihomoManager {
             test_dns,
         )?;
         let nrpt_snapshot = self.snapshot_nrpt(cfg, block_ipv6_on_proxy).await;
+        let geosite_path = self.home_dir.join("geosite.dat");
+        let has_geosite_db = geosite_path.is_file();
+        let geosite_dat_path = has_geosite_db.then_some(geosite_path.as_path());
         let candidate_yaml = build_runtime_yaml_inner_with_nrpt(
             &mut root,
             has_profile,
@@ -17741,7 +18222,8 @@ impl MihomoManager {
             test_ctrl,
             "validate-secret",
             test_dns,
-            self.has_geosite_database(),
+            has_geosite_db,
+            geosite_dat_path,
             self.has_geoip_database(),
             bindings,
             ks_rules,
@@ -35052,8 +35534,8 @@ rules:
         };
 
         let strategy = DnsOutboundStrategy::PinnedProxy("Proxy".into());
-        let built =
-            build_hardened_dns_mapping(&cfg, false, 19053, true, &strategy, &nrpt).unwrap();
+        let built = build_hardened_dns_mapping(&cfg, false, 19053, true, None, &strategy, &nrpt)
+            .unwrap();
         let policy = built
             .dns_map
             .get(Value::String("nameserver-policy".into()))
@@ -35139,6 +35621,7 @@ rules:
             true,
             19053,
             true,
+            None,
             &DnsOutboundStrategy::DirectOnly,
             &crate::nrpt::NrptSnapshot {
                 policies: vec![DnsNameserverPolicyEntry {
@@ -35172,6 +35655,7 @@ rules:
             true,
             19053,
             true,
+            None,
             &DnsOutboundStrategy::DirectOnly,
             &crate::nrpt::NrptSnapshot {
                 policies: vec![DnsNameserverPolicyEntry {
@@ -35186,6 +35670,226 @@ rules:
             .dns_map
             .contains_key(Value::String("nameserver-policy".into())));
         assert!(disabled_built.effective_nrpt_policies.is_empty());
+    }
+
+    #[test]
+    fn dns_wildcard_coverage_geosite_exemption_and_builtin_parent_override() {
+        let seq_strs = |map: &Mapping, key: &str| -> Vec<String> {
+            map.get(Value::String(key.into()))
+                .and_then(|v| v.as_sequence())
+                .map(|seq| {
+                    seq.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut cfg = MihomoConfig::default();
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        cfg.dns.sync_windows_nrpt = true;
+        cfg.dns.nameserver_policy = vec![
+            DnsNameserverPolicyEntry {
+                pattern: "api.*.corp.example".into(),
+                servers: vec!["10.77.0.1".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "*.*.multi.example".into(),
+                servers: vec!["10.77.0.2".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "api.*.wild.example".into(),
+                servers: vec!["10.77.0.3".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "*.arpa".into(),
+                servers: vec!["10.77.0.4".into()],
+            },
+        ];
+        let nrpt = crate::nrpt::NrptSnapshot {
+            policies: vec![
+                DnsNameserverPolicyEntry {
+                    pattern: "api.dev.corp.example".into(),
+                    servers: vec!["10.66.0.1".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "a.b.multi.example".into(),
+                    servers: vec!["10.66.0.2".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.dev.wild.example".into(),
+                    servers: vec!["10.66.0.3".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.corp.cn".into(),
+                    servers: vec!["10.66.0.4".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.baidu.com".into(),
+                    servers: vec!["10.66.0.5".into()],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.corp-ex.org".into(),
+                    servers: vec!["10.66.0.6".into()],
+                },
+            ],
+            exemptions: vec![
+                "public.corp.cn".into(),
+                "www.baidu.com".into(),
+                "public.corp-ex.org".into(),
+            ],
+        };
+
+        let geosite_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("geosite.dat");
+        let geosite_opt = geosite_path.is_file().then_some(geosite_path.as_path());
+        let strategy = DnsOutboundStrategy::PinnedProxy("Proxy".into());
+        let built = build_hardened_dns_mapping(
+            &cfg,
+            false,
+            19053,
+            true,
+            geosite_opt,
+            &strategy,
+            &nrpt,
+        )
+        .unwrap();
+        let policy = built
+            .dns_map
+            .get(Value::String("nameserver-policy".into()))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        let keys: Vec<&str> = policy.keys().filter_map(|k| k.as_str()).collect();
+        // Mid-domain & multi-level wildcards suppress covered NRPT exact entries.
+        assert!(!keys.contains(&"api.dev.corp.example"));
+        assert!(!keys.contains(&"a.b.multi.example"));
+        // Wildcard + NRPT suffix intersection is pinned to User's upstream while keeping NRPT suffix.
+        assert_eq!(seq_strs(policy, "api.dev.wild.example"), vec!["10.77.0.3#DIRECT"]);
+        assert_eq!(seq_strs(policy, "+.dev.wild.example"), vec!["10.66.0.3#DIRECT"]);
+        // User *.arpa covers built-in home.arpa apex, leaving only .home.arpa.
+        assert!(!keys.contains(&"+.home.arpa"));
+        assert!(!keys.contains(&"home.arpa"));
+        assert!(keys.contains(&".home.arpa"));
+        // Effective NRPT preview excludes shadowed entries and synthetic intersection pins.
+        assert!(!built
+            .effective_nrpt_policies
+            .iter()
+            .any(|p| p.pattern == "api.dev.corp.example"
+                || p.pattern == "a.b.multi.example"
+                || p.pattern == "api.dev.wild.example"));
+        if geosite_opt.is_some() {
+            let domestic_expected: Vec<String> = default_dns_nameservers()
+                .into_iter()
+                .map(|s| ensure_dns_outbound_tag(&s, "DIRECT"))
+                .collect();
+            let overseas_expected: Vec<String> = default_dns_fallback()
+                .into_iter()
+                .map(|s| ensure_dns_outbound_tag(&s, "Proxy"))
+                .collect();
+            assert_eq!(seq_strs(policy, "public.corp.cn"), domestic_expected);
+            assert_eq!(seq_strs(policy, "www.baidu.com"), domestic_expected);
+            assert_eq!(seq_strs(policy, "public.corp-ex.org"), overseas_expected);
+        }
+
+        // NRPT +.arpa suppresses built-in +.home.arpa completely.
+        let mut arpa_cfg = MihomoConfig::default();
+        arpa_cfg.mode = MihomoMode::Rule;
+        arpa_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        arpa_cfg.dns.sync_windows_nrpt = true;
+        let arpa_built = build_hardened_dns_mapping(
+            &arpa_cfg,
+            false,
+            19053,
+            true,
+            None,
+            &strategy,
+            &crate::nrpt::NrptSnapshot {
+                policies: vec![DnsNameserverPolicyEntry {
+                    pattern: "+.arpa".into(),
+                    servers: vec!["10.66.0.9".into()],
+                }],
+                exemptions: Vec::new(),
+            },
+        )
+        .unwrap();
+        let arpa_policy = arpa_built
+            .dns_map
+            .get(Value::String("nameserver-policy".into()))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        let arpa_keys: Vec<&str> = arpa_policy.keys().filter_map(|k| k.as_str()).collect();
+        assert!(arpa_keys.contains(&"+.arpa"));
+        assert!(!arpa_keys.contains(&"+.home.arpa"));
+        assert!(!arpa_keys.contains(&".home.arpa"));
+        assert!(!arpa_keys.contains(&"home.arpa"));
+
+        // Protobuf matcher unit test covering Plain, Regex, RootDomain, Full, and ignored categories.
+        fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+            while v >= 0x80 {
+                out.push(((v as u8) & 0x7f) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        fn pb_bytes(field: u64, bytes: &[u8], out: &mut Vec<u8>) {
+            pb_varint((field << 3) | 2, out);
+            pb_varint(bytes.len() as u64, out);
+            out.extend_from_slice(bytes);
+        }
+        fn pb_domain(dom_type: u64, val: &str) -> Vec<u8> {
+            let mut m = Vec::new();
+            pb_varint((1 << 3) | 0, &mut m);
+            pb_varint(dom_type, &mut m);
+            pb_bytes(2, val.as_bytes(), &mut m);
+            m
+        }
+        fn pb_site(cc: &str, domains: &[(u64, &str)]) -> Vec<u8> {
+            let mut e = Vec::new();
+            pb_bytes(1, cc.as_bytes(), &mut e);
+            for (t, v) in domains {
+                pb_bytes(2, &pb_domain(*t, v), &mut e);
+            }
+            e
+        }
+        let mut pb = Vec::new();
+        pb_bytes(1, &pb_site("OTHER", &[(2, "ignored.example")]), &mut pb);
+        pb_bytes(
+            1,
+            &pb_site(
+                "CN",
+                &[
+                    (0, "kwcn"),
+                    (2, "example.cn"),
+                    (3, "exact.test"),
+                ],
+            ),
+            &mut pb,
+        );
+        pb_bytes(
+            1,
+            &pb_site("PRIVATE", &[(1, GEOSITE_PRIVATE_SINGLE_LABEL_REGEX)]),
+            &mut pb,
+        );
+        let qs = vec![
+            GeositeQuery { domain_lower: "ignored.example".into(), is_suffix: false },
+            GeositeQuery { domain_lower: "my-kwcn.org".into(), is_suffix: false },
+            GeositeQuery { domain_lower: "a.example.cn".into(), is_suffix: false },
+            GeositeQuery { domain_lower: "exact.test".into(), is_suffix: false },
+            GeositeQuery { domain_lower: "exact.test".into(), is_suffix: true },
+            GeositeQuery { domain_lower: "myhost".into(), is_suffix: false },
+            GeositeQuery { domain_lower: "myhost".into(), is_suffix: true },
+        ];
+        assert_eq!(
+            match_geosite_cn_private_bytes(&pb, &qs).unwrap(),
+            vec![false, true, true, true, false, true, false]
+        );
     }
 
     #[tokio::test]
@@ -35258,7 +35962,11 @@ rules:
                     servers: vec![format!("127.0.0.1:{nrpt_port}")],
                 },
                 DnsNameserverPolicyEntry {
-                    pattern: "+.home.arpa".into(),
+                    pattern: "+.local".into(),
+                    servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.arpa".into(),
                     servers: vec![format!("127.0.0.1:{nrpt_port}")],
                 },
                 DnsNameserverPolicyEntry {
@@ -35270,13 +35978,31 @@ rules:
                     servers: vec![format!("127.0.0.1:{nrpt_port}")],
                 },
                 DnsNameserverPolicyEntry {
-                    pattern: "+.corp-ex.example".into(),
+                    pattern: "api.dev.corp.example".into(),
+                    servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.dev.wild.example".into(),
+                    servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.corp.cn".into(),
+                    servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.baidu.com".into(),
+                    servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "+.corp-ex.org".into(),
                     servers: vec![format!("127.0.0.1:{nrpt_port}")],
                 },
             ],
             exemptions: vec![
-                "public.corp-ex.example".into(),
-                "+.open.corp-ex.example".into(),
+                "public.corp.cn".into(),
+                "www.baidu.com".into(),
+                "public.corp-ex.org".into(),
+                "+.open.corp-ex.org".into(),
             ],
         }));
         let mock_nrpt_reader = Arc::clone(&mock_nrpt);
@@ -35329,11 +36055,19 @@ rules:
         cfg.dns.fallback = vec![format!("127.0.0.1:{overseas_port}#DIRECT")];
         cfg.dns.nameserver_policy = vec![
             DnsNameserverPolicyEntry {
-                pattern: "full:home.arpa".into(),
+                pattern: "full:local".into(),
                 servers: vec![format!("127.0.0.1:{custom_port}")],
             },
             DnsNameserverPolicyEntry {
                 pattern: "+.corp.example".into(),
+                servers: vec![format!("127.0.0.1:{custom_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "api.*.corp.example".into(),
+                servers: vec![format!("127.0.0.1:{custom_port}")],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "api.*.wild.example".into(),
                 servers: vec![format!("127.0.0.1:{custom_port}")],
             },
         ];
@@ -35379,14 +36113,14 @@ rules:
                 "NRPT +.ts.net must route to NRPT DNS in {mode:?}"
             );
             assert_eq!(
-                query_dns_a_first_record(&udp, dns_port, base + 2, "home.arpa").await,
+                query_dns_a_first_record(&udp, dns_port, base + 2, "local").await,
                 custom_ans,
-                "User full:home.arpa must beat NRPT +.home.arpa in {mode:?}"
+                "User full:local must beat NRPT +.local in {mode:?}"
             );
             assert_eq!(
-                query_dns_a_first_record(&udp, dns_port, base + 3, "sub.home.arpa").await,
+                query_dns_a_first_record(&udp, dns_port, base + 3, "sub.local").await,
                 nrpt_ans,
-                "NRPT +.home.arpa must beat built-in +.home.arpa for subdomains in {mode:?}"
+                "NRPT +.local must beat built-in +.local for subdomains in {mode:?}"
             );
             assert_eq!(
                 query_dns_a_first_record(&udp, dns_port, base + 4, "internal.corp.example").await,
@@ -35399,25 +36133,69 @@ rules:
                 "User parent +.corp.example must beat NRPT +.vpn.corp.example in {mode:?}"
             );
             assert_eq!(
-                query_dns_a_first_record(&udp, dns_port, base + 6, "priv.corp-ex.example").await,
+                query_dns_a_first_record(&udp, dns_port, base + 6, "priv.corp-ex.org").await,
                 nrpt_ans,
-                "NRPT +.corp-ex.example must route non-exempt host to NRPT DNS in {mode:?}"
+                "NRPT +.corp-ex.org must route non-exempt host to NRPT DNS in {mode:?}"
             );
             assert_eq!(
-                query_dns_a_first_record(&udp, dns_port, base + 7, "public.corp-ex.example").await,
+                query_dns_a_first_record(&udp, dns_port, base + 7, "public.corp-ex.org").await,
                 overseas_ans,
-                "NRPT exact exemption public.corp-ex.example must use normal fallback DNS in {mode:?}"
+                "NRPT exact exemption public.corp-ex.org must use normal fallback DNS in {mode:?}"
             );
             assert_eq!(
-                query_dns_a_first_record(&udp, dns_port, base + 8, "www.open.corp-ex.example")
-                    .await,
+                query_dns_a_first_record(&udp, dns_port, base + 8, "www.open.corp-ex.org").await,
                 overseas_ans,
-                "NRPT suffix exemption +.open.corp-ex.example must use normal fallback DNS in {mode:?}"
+                "NRPT suffix exemption +.open.corp-ex.org must use normal fallback DNS in {mode:?}"
             );
             assert_eq!(
                 query_dns_a_first_record(&udp, dns_port, base + 9, "other.lan").await,
                 domestic_ans,
                 "Built-in +.lan must still route to domestic DNS in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 10, "api.dev.corp.example").await,
+                custom_ans,
+                "User mid-domain wildcard api.*.corp.example must beat NRPT api.dev.corp.example in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 11, "api.dev.wild.example").await,
+                custom_ans,
+                "User wildcard api.*.wild.example must beat NRPT +.dev.wild.example on intersection in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 12, "web.dev.wild.example").await,
+                nrpt_ans,
+                "NRPT +.dev.wild.example must still handle non-intersecting subdomains in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 13, "home.arpa").await,
+                nrpt_ans,
+                "NRPT +.arpa must beat built-in +.home.arpa apex in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 14, "host.home.arpa").await,
+                nrpt_ans,
+                "NRPT +.arpa must beat built-in +.home.arpa subdomains in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 15, "host.corp.cn").await,
+                nrpt_ans,
+                "NRPT +.corp.cn must route non-exempt CN host to NRPT DNS in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 16, "public.corp.cn").await,
+                domestic_ans,
+                "NRPT exemption public.corp.cn must keep geosite:cn domestic DNS in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 17, "internal.baidu.com").await,
+                nrpt_ans,
+                "NRPT +.baidu.com must route non-exempt host to NRPT DNS in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port, base + 18, "www.baidu.com").await,
+                domestic_ans,
+                "NRPT exemption www.baidu.com must keep geosite:cn domestic DNS in {mode:?}"
             );
 
             // Published preview reflects ONLY actually-effective merged NRPT policies
@@ -35430,11 +36208,27 @@ rules:
                         servers: vec![format!("127.0.0.1:{nrpt_port}")],
                     },
                     DnsNameserverPolicyEntry {
-                        pattern: ".home.arpa".into(),
+                        pattern: ".local".into(),
                         servers: vec![format!("127.0.0.1:{nrpt_port}")],
                     },
                     DnsNameserverPolicyEntry {
-                        pattern: "+.corp-ex.example".into(),
+                        pattern: "+.arpa".into(),
+                        servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                    },
+                    DnsNameserverPolicyEntry {
+                        pattern: "+.dev.wild.example".into(),
+                        servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                    },
+                    DnsNameserverPolicyEntry {
+                        pattern: "+.corp.cn".into(),
+                        servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                    },
+                    DnsNameserverPolicyEntry {
+                        pattern: "+.baidu.com".into(),
+                        servers: vec![format!("127.0.0.1:{nrpt_port}")],
+                    },
+                    DnsNameserverPolicyEntry {
+                        pattern: "+.corp-ex.org".into(),
                         servers: vec![format!("127.0.0.1:{nrpt_port}")],
                     },
                 ],
