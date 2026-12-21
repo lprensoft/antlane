@@ -199,4 +199,25 @@ describe("SegmentedControl markup", () => {
     assert.match(html, /aria-pressed="true"/);
     assert.match(html, /aria-pressed="false"/);
   });
+
+  it("renders group-level title on options and lets opt.title take precedence", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(SegmentedControl, {
+        ariaLabel: "Fallback",
+        title: "Requires admin",
+        disabled: true,
+        value: "a",
+        onChange: () => {},
+        options: [
+          { value: "a", label: "A" },
+          { value: "b", label: "B", title: "Custom option tip" },
+        ],
+      }),
+    );
+
+    const buttons = html.match(/<button\b[^>]*>/g) ?? [];
+    assert.equal(buttons.length, 2);
+    assert.match(buttons[0], /title="Requires admin"/);
+    assert.match(buttons[1], /title="Custom option tip"/);
+  });
 });

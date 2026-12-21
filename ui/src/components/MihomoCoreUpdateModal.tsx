@@ -2,6 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  getAdminRequiredTooltip,
+  isStandardUserAdminLocked,
+} from "../adminTooltip";
+import {
   advancePollFailureCount,
   buildCoreUpdateTarget,
   canSubmitCoreUpdate,
@@ -92,6 +96,7 @@ interface MihomoCoreUpdateModalProps {
   status: EngineStatus | null;
   locale: Locale;
   controlUnavailable: boolean;
+  serviceOffline?: boolean;
   isElevated: boolean | null;
   relaunchingAdmin: boolean;
   mihomoPending?: boolean;
@@ -108,6 +113,7 @@ export function MihomoCoreUpdateModal({
   status,
   locale,
   controlUnavailable,
+  serviceOffline = false,
   isElevated,
   relaunchingAdmin,
   mihomoPending = false,
@@ -346,7 +352,9 @@ export function MihomoCoreUpdateModal({
     aliasName,
     canResetManaged,
   } = resolveModalCurrentCoreState(status, activeCheckResult);
-  const isStandardMode = controlUnavailable && isElevated === false;
+  const adminLocked =
+    controlUnavailable && isStandardUserAdminLocked(serviceOffline, isElevated);
+  const adminTip = getAdminRequiredTooltip(t, adminLocked);
   const canSubmit = canSubmitCoreUpdate({
     activeResult: activeCheckResult,
     busy,
@@ -398,7 +406,7 @@ export function MihomoCoreUpdateModal({
       footer={
         <div className="mihomo-core-modal-footer">
           <div className="update-footer-hint">
-            {isStandardMode ? (
+            {adminLocked ? (
               <div className="mihomo-core-admin-hint">
                 <span>{t("mihomoCore.adminRequiredHint")}</span>
                 <Button
@@ -428,6 +436,7 @@ export function MihomoCoreUpdateModal({
             <Button
               variant="primary"
               disabled={!canSubmit}
+              title={adminTip}
               onClick={() => void handleStartUpdate()}
             >
               <DownloadIcon />
@@ -504,6 +513,7 @@ export function MihomoCoreUpdateModal({
                   disabled={
                     busy || controlUnavailable || mihomoPending || updateRunning
                   }
+                  title={adminTip}
                   onClick={() => void onRepairBundledMihomo()}
                 >
                   <DownloadIcon />
@@ -514,6 +524,7 @@ export function MihomoCoreUpdateModal({
                 variant={coreRecoveryPending ? "primary" : "default"}
                 size="sm"
                 disabled={busy || controlUnavailable || bundledBinaryMissing}
+                title={adminTip}
                 onClick={() => void handleResetToBundled()}
               >
                 <span>

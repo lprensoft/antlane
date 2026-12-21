@@ -8,6 +8,10 @@ import {
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  getAdminRequiredTooltip,
+  isStandardUserAdminLocked,
+} from "../adminTooltip";
+import {
   areAllGroupsCollapsed,
   isProxyGroupCollapsed,
   setAllGroupsCollapsed,
@@ -52,6 +56,7 @@ interface MihomoProxiesPanelProps {
   loading: boolean;
   serviceOffline: boolean;
   adminUnavailable: boolean;
+  isElevated?: boolean | null;
   defaultCollapsed: boolean;
   collapseOverrides: Record<string, boolean>;
   onChangeCollapseOverrides: Dispatch<SetStateAction<Record<string, boolean>>>;
@@ -107,6 +112,7 @@ export function MihomoProxiesPanel({
   loading,
   serviceOffline,
   adminUnavailable,
+  isElevated,
   defaultCollapsed,
   collapseOverrides,
   onChangeCollapseOverrides,
@@ -271,6 +277,8 @@ export function MihomoProxiesPanel({
     }
   };
 
+  const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
+
   if (serviceOffline || !mihomoStatus?.running) {
     return (
       <EmptyState
@@ -283,7 +291,7 @@ export function MihomoProxiesPanel({
               <Button
                 variant="primary"
                 disabled={adminUnavailable}
-                title={adminUnavailable ? t("mihomoProxies.enableCoreAdminTip") : undefined}
+                title={getAdminRequiredTooltip(t, adminLocked)}
                 onClick={() => void onEnableMihomo({ enabled: true })}
               >
                 {t("mihomoProxies.enableCoreBtn")}

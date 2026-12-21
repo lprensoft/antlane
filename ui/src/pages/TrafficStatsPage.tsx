@@ -2,6 +2,10 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  getAdminRequiredTooltip,
+  isStandardUserAdminLocked,
+} from "../adminTooltip";
+import {
   TRAFFIC_APP_RULES_SUMMARY_KEY,
   TRAFFIC_DEFAULT_POLICY_KEY,
   TRAFFIC_MIXED_PORT_KEY,
@@ -277,6 +281,11 @@ export function TrafficStatsPage({
   onError,
   onDataReadyChange,
 }: TrafficStatsPageProps) {
+  const adminLocked = isStandardUserAdminLocked(
+    serviceActuallyOffline,
+    isElevated,
+  );
+  const adminTip = getAdminRequiredTooltip(t, adminLocked);
   const [sortCol, setSortCol] = useState<SortColumn>("download");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
   const [snapshot, setSnapshot] = useState<TrafficStatsSnapshot | null>(null);
@@ -718,7 +727,10 @@ export function TrafficStatsPage({
             size="sm"
             iconOnly
             disabled={serviceOffline || isElevated !== true}
-            title={t("traffic.clearBtnTitle")}
+            title={getAdminRequiredTooltip(t, adminLocked, {
+              actionLabel: t("traffic.clearBtnTitle"),
+              fallbackTitle: t("traffic.clearBtnTitle"),
+            })}
             aria-label={t("traffic.clearBtnTitle")}
             onClick={() => setShowClearModal(true)}
           >
@@ -987,8 +999,7 @@ export function TrafficStatsPage({
                   value: "apps",
                   label: t("traffic.tabApps"),
                   disabled: isElevated === false,
-                  title:
-                    isElevated === false ? t("traffic.appsAdminOnlyTip") : undefined,
+                  title: adminTip,
                 },
               ]}
             />

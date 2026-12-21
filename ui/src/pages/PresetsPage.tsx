@@ -2,6 +2,10 @@ import { useMemo, useState, type FormEvent } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  getAdminRequiredTooltip,
+  isStandardUserAdminLocked,
+} from "../adminTooltip";
+import {
   formatPresetConflictError,
   isPresetChangedConflict,
 } from "../presetConflict";
@@ -79,6 +83,8 @@ export function PresetsPage({
   onRefreshAll,
   onError,
 }: PresetsPageProps) {
+  const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
+  const adminTip = getAdminRequiredTooltip(t, adminLocked);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{
     tone: "accent" | "warn";
@@ -488,11 +494,7 @@ export function PresetsPage({
           <Button
             variant="primary"
             disabled={serviceOffline || adminUnavailable || busyId !== null}
-            title={
-              adminUnavailable && isElevated === false
-                ? t("presets.standardUserNoSwitchTip")
-                : undefined
-            }
+            title={adminTip}
             onClick={openCreateModal}
           >
             <PlusIcon />
@@ -567,7 +569,7 @@ export function PresetsPage({
                 serviceOffline || anyBusy || hasMissingRefs || standardBlocked;
               const activateTitle = hasMissingRefs
                 ? t("presets.cannotActivateMissing")
-                : standardBlocked
+                : !serviceOffline && standardBlocked
                   ? t("presets.standardUserNoSwitchTip")
                   : undefined;
 
@@ -599,16 +601,18 @@ export function PresetsPage({
                 ? t("presets.deleteBuiltinTip")
                 : isActive
                   ? t("presets.deleteActiveTip")
-                  : adminUnavailable && isElevated === false
-                    ? t("presets.standardUserNoSwitchTip")
-                    : t("presets.deleteBtn");
+                  : getAdminRequiredTooltip(t, adminLocked, {
+                      actionLabel: t("presets.deleteBtn"),
+                      fallbackTitle: t("presets.deleteBtn"),
+                    });
 
               const editDuplicateDisabled =
                 serviceOffline || adminUnavailable || anyBusy;
               const editDuplicateTitle = (labelKey: TranslationKey) =>
-                adminUnavailable && isElevated === false
-                  ? t("presets.standardUserNoSwitchTip")
-                  : t(labelKey);
+                getAdminRequiredTooltip(t, adminLocked, {
+                  actionLabel: t(labelKey),
+                  fallbackTitle: t(labelKey),
+                });
 
               const profileLabel = preset.active_profile_id
                 ? preset.active_profile_name || preset.active_profile_id
