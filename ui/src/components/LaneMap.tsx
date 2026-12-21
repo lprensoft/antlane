@@ -240,6 +240,8 @@ export function LaneMap({
       ro = new ResizeObserver(updatePosition);
       if (cardRef.current) ro.observe(cardRef.current);
       if (rootRef.current) ro.observe(rootRef.current);
+      const container = rootRef.current?.closest(".workspace-inner");
+      if (container) ro.observe(container);
     }
     window.addEventListener("scroll", updatePosition, true);
     window.addEventListener("resize", updatePosition);

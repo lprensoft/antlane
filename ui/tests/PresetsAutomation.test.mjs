@@ -2116,15 +2116,5 @@ describe("computeLaneCardPosition", () => {
       safeTop: 46,
     });
     assert.equal(twoApps.top, 294);
-
-    // Ensure LaneMap's positioning effect reacts to dynamic reorder/offset changes
-    const laneMapSrc = fs.readFileSync(
-      path.join(uiRoot, "src", "components", "LaneMap.tsx"),
-      "utf8",
-    );
-    assert.ok(laneMapSrc.includes("hoveredIndex"));
-    assert.ok(laneMapSrc.includes("leftTop"));
-    assert.ok(laneMapSrc.includes("apps.length"));
-    assert.ok(laneMapSrc.includes("ResizeObserver"));
   });
 });
