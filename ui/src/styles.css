@@ -1000,6 +1000,26 @@ textarea,
   color: var(--muted);
 }
 
+.hint-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.hint-line > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.hint-line.setting-hint-warn {
+  margin-top: 0;
+  font-size: 12px;
+  color: var(--warn);
+}
+
 .row-control {
   display: flex;
   align-items: center;
