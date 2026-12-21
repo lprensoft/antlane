@@ -4077,6 +4077,30 @@ fn should_disable_find_process_mode(root: &Mapping, cfg: &MihomoConfig) -> bool 
     true
 }
 
+fn append_builtin_plus_policy(
+    policy_map: &mut Mapping,
+    covered_trie_keys: &HashSet<String>,
+    apex: &str,
+    val: Value,
+) {
+    let apex_lower = apex.to_ascii_lowercase();
+    let dot_sub = format!(".{apex_lower}");
+    let apex_covered = covered_trie_keys.contains(&apex_lower);
+    let sub_covered = covered_trie_keys.contains(&dot_sub);
+    match (apex_covered, sub_covered) {
+        (false, false) => {
+            policy_map.insert(Value::String(format!("+.{apex}")), val);
+        }
+        (true, true) => {}
+        (true, false) => {
+            policy_map.insert(Value::String(format!(".{apex}")), val);
+        }
+        (false, true) => {
+            policy_map.insert(Value::String(apex.to_string()), val);
+        }
+    }
+}
+
 fn build_hardened_dns_mapping(
     cfg: &MihomoConfig,
     block_ipv6_on_proxy: bool,
@@ -4211,28 +4235,38 @@ fn build_hardened_dns_mapping(
                 }
                 policy_map.insert(Value::String(pattern), to_seq(tagged));
             }
-            // Check against individual normalized tokens (not just whole comma-joined YAML keys),
-            // because Mihomo splits comma keys and later duplicate entries overwrite earlier ones in its trie.
-            let domestic_val = to_seq(domestic_direct);
-            for local_pat in [
-                "+.lan",
-                "+.local",
-                "+.localhost",
-                "+.home.arpa",
-                "+.msftconnecttest.com",
-                "+.msftncsi.com",
-            ] {
-                if !seen_user_tokens.contains(local_pat) {
-                    policy_map.insert(Value::String(local_pat.into()), domestic_val.clone());
+            // Expand user tokens according to Mihomo DomainTrie semantics: `+.apex` writes both
+            // `apex` and `.apex`, so built-in `+.` rules must only emit whichever half is uncovered.
+            let mut covered_trie_keys: HashSet<String> = HashSet::new();
+            for tok in &seen_user_tokens {
+                covered_trie_keys.insert(tok.clone());
+                if let Some(apex) = tok.strip_prefix("+.") {
+                    covered_trie_keys.insert(apex.to_string());
+                    covered_trie_keys.insert(format!(".{apex}"));
                 }
             }
-            let builtin_geo_pat = if has_geosite_db {
-                "geosite:cn,private"
+            let domestic_val = to_seq(domestic_direct);
+            for local_apex in [
+                "lan",
+                "local",
+                "localhost",
+                "home.arpa",
+                "msftconnecttest.com",
+                "msftncsi.com",
+            ] {
+                append_builtin_plus_policy(
+                    &mut policy_map,
+                    &covered_trie_keys,
+                    local_apex,
+                    domestic_val.clone(),
+                );
+            }
+            if has_geosite_db {
+                if !covered_trie_keys.contains("geosite:cn,private") {
+                    policy_map.insert(Value::String("geosite:cn,private".into()), domestic_val);
+                }
             } else {
-                "+.cn"
-            };
-            if !seen_user_tokens.contains(builtin_geo_pat) {
-                policy_map.insert(Value::String(builtin_geo_pat.into()), domestic_val);
+                append_builtin_plus_policy(&mut policy_map, &covered_trie_keys, "cn", domestic_val);
             }
             dns_map.insert(
                 Value::String("nameserver-policy".into()),
@@ -33790,6 +33824,78 @@ rules:
         assert!(combo_keys.contains(&"+.localhost"));
         assert!(combo_keys.contains(&"+.home.arpa"));
 
+        // 4b. Built-in `+.` rules split into apex / `.apex` halves so user exact or subdomain rules
+        // are never overwritten in Mihomo's DomainTrie.
+        let mut partial_cfg = cfg.clone();
+        partial_cfg.dns.nameserver_policy = vec![
+            DnsNameserverPolicyEntry {
+                pattern: "full:home.arpa".into(),
+                servers: vec!["10.0.0.53".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: ".lan".into(),
+                servers: vec!["10.0.0.53".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "full:msftncsi.com".into(),
+                servers: vec!["10.0.0.53".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: "local,.local".into(),
+                servers: vec!["10.0.0.53".into()],
+            },
+            DnsNameserverPolicyEntry {
+                pattern: ".cn".into(),
+                servers: vec!["10.0.0.53".into()],
+            },
+        ];
+        let built_partial = build_runtime_yaml_with_geo_assets(
+            Some(sub_profile),
+            &partial_cfg,
+            true,
+            19080,
+            "pass",
+            19090,
+            "secret",
+            Some(19053),
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let parsed_partial: Value = serde_yaml::from_str(&built_partial.yaml).unwrap();
+        let partial_policy = parsed_partial
+            .get("dns")
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .get(Value::String("nameserver-policy".into()))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        let partial_keys: Vec<&str> = partial_policy.keys().filter_map(|k| k.as_str()).collect();
+        assert!(!partial_keys.contains(&"+.home.arpa"));
+        assert!(partial_keys.contains(&".home.arpa"));
+        assert_eq!(
+            partial_keys.iter().filter(|k| **k == "home.arpa").count(),
+            1
+        );
+        assert!(!partial_keys.contains(&"+.lan"));
+        assert!(partial_keys.contains(&"lan"));
+        assert_eq!(partial_keys.iter().filter(|k| **k == ".lan").count(), 1);
+        assert!(!partial_keys.contains(&"+.msftncsi.com"));
+        assert!(partial_keys.contains(&".msftncsi.com"));
+        assert_eq!(
+            partial_keys.iter().filter(|k| **k == "msftncsi.com").count(),
+            1
+        );
+        assert!(!partial_keys.contains(&"+.local"));
+        assert!(!partial_keys.contains(&"local"));
+        assert!(!partial_keys.contains(&".local"));
+        assert!(!partial_keys.contains(&"+.cn"));
+        assert!(partial_keys.contains(&"cn"));
+        assert_eq!(partial_keys.iter().filter(|k| **k == ".cn").count(), 1);
+
         // 5. Invalid/incompatible saved policies fail loudly instead of being silently dropped
         for invalid_policy in [
             vec![DnsNameserverPolicyEntry {
@@ -34363,6 +34469,60 @@ rules:
                 query_dns_a_first_record(&udp, dns_port_c, base_tx + 3, "printer.home.arpa").await,
                 domestic_ans,
                 "uncovered built-in +.home.arpa must still route to domestic DNS in {mode:?}"
+            );
+        }
+
+        // Phase D: user exact apex (full:home.arpa, full:msftncsi.com) and subdomain-only (.lan)
+        // rules are NOT overwritten by built-in `+.` rules in either Fake-IP or Redir-Host mode.
+        for (idx, mode) in [DnsEnhancedMode::FakeIp, DnsEnhancedMode::RedirHost]
+            .into_iter()
+            .enumerate()
+        {
+            let mut cfg_partial = mgr.config();
+            cfg_partial.dns.enhanced_mode = mode;
+            cfg_partial.dns.nameserver_policy = vec![
+                DnsNameserverPolicyEntry {
+                    pattern: "full:home.arpa".into(),
+                    servers: vec![format!("127.0.0.1:{custom_port}")],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: ".lan".into(),
+                    servers: vec![format!("127.0.0.1:{custom_port}")],
+                },
+                DnsNameserverPolicyEntry {
+                    pattern: "full:msftncsi.com".into(),
+                    servers: vec![format!("127.0.0.1:{custom_port}")],
+                },
+            ];
+            mgr.save_config(cfg_partial, true, false).await.unwrap();
+            let dns_port_d = mgr
+                .runtime_dns_port()
+                .expect("runtime_dns_port after partial override reload");
+            let base_tx = 0x5300 + (idx as u16) * 0x10;
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_d, base_tx + 1, "home.arpa").await,
+                custom_ans,
+                "full:home.arpa must beat built-in +.home.arpa in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_d, base_tx + 2, "sub.home.arpa").await,
+                domestic_ans,
+                "sub.home.arpa must still route to built-in domestic DNS in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_d, base_tx + 3, "abc.lan").await,
+                custom_ans,
+                ".lan must beat built-in +.lan in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_d, base_tx + 4, "msftncsi.com").await,
+                custom_ans,
+                "full:msftncsi.com must beat built-in +.msftncsi.com in {mode:?}"
+            );
+            assert_eq!(
+                query_dns_a_first_record(&udp, dns_port_d, base_tx + 5, "www.msftncsi.com").await,
+                domestic_ans,
+                "www.msftncsi.com must still route to built-in domestic DNS in {mode:?}"
             );
         }
 
