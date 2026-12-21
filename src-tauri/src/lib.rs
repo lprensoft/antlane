@@ -2180,19 +2180,36 @@ async fn check_for_updates(
     app: tauri::AppHandle,
     include_prerelease: bool,
     use_cache: Option<bool>,
+    use_proxy: Option<bool>,
 ) -> Result<updater::UpdateCheckResult, String> {
-    updater::check_for_updates(&app, include_prerelease, use_cache.unwrap_or(false)).await
+    updater::check_for_updates(
+        &app,
+        include_prerelease,
+        use_cache.unwrap_or(false),
+        use_proxy.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
-async fn download_and_install_update(app: tauri::AppHandle, tag: String) -> Result<(), String> {
-    updater::download_and_install_update(app, tag).await
+async fn download_and_install_update(
+    app: tauri::AppHandle,
+    tag: String,
+    use_proxy: Option<bool>,
+) -> Result<(), String> {
+    updater::download_and_install_update(app, tag, use_proxy.unwrap_or(false)).await
 }
 
 #[tauri::command]
-async fn repair_bundled_mihomo(app: tauri::AppHandle) -> Result<(), String> {
-    app_log::info("Starting bundled mihomo repair");
-    let res = updater::repair_bundled_mihomo(app).await;
+async fn repair_bundled_mihomo(
+    app: tauri::AppHandle,
+    use_proxy: Option<bool>,
+) -> Result<(), String> {
+    let use_proxy = use_proxy.unwrap_or(false);
+    app_log::info(&format!(
+        "Starting bundled mihomo repair (use_proxy={use_proxy})"
+    ));
+    let res = updater::repair_bundled_mihomo(app, use_proxy).await;
     match &res {
         Ok(()) => app_log::info("Bundled mihomo repair launched updater"),
         Err(e) => app_log::error(&format!("Bundled mihomo repair failed: {e}")),
@@ -2206,9 +2223,15 @@ fn get_cli_entrypoint_status() -> updater::CliEntrypointStatus {
 }
 
 #[tauri::command]
-async fn repair_cli_launcher(app: tauri::AppHandle) -> Result<(), String> {
-    app_log::info("Starting CLI entrypoint antlane.com repair");
-    let res = updater::repair_cli_launcher(app).await;
+async fn repair_cli_launcher(
+    app: tauri::AppHandle,
+    use_proxy: Option<bool>,
+) -> Result<(), String> {
+    let use_proxy = use_proxy.unwrap_or(false);
+    app_log::info(&format!(
+        "Starting CLI entrypoint antlane.com repair (use_proxy={use_proxy})"
+    ));
+    let res = updater::repair_cli_launcher(app, use_proxy).await;
     match &res {
         Ok(()) => app_log::info("CLI entrypoint repair launched updater"),
         Err(e) => app_log::error(&format!("CLI entrypoint repair failed: {e}")),

@@ -99,6 +99,7 @@ import {
 
 const UPDATE_PRERELEASE_STORAGE_KEY = "antlane.update_prerelease";
 const UPDATE_AUTO_CHECK_STORAGE_KEY = "antlane.update_auto_check";
+const UPDATE_USE_PROXY_STORAGE_KEY = "antlane.update_use_proxy";
 const PROXY_GROUPS_DEFAULT_COLLAPSED_STORAGE_KEY =
   "antlane.proxy_groups_default_collapsed";
 const EXIT_IP_CACHE_TTL_MS = 180_000;
@@ -130,6 +131,15 @@ function readStoredAutoCheckPreference(): boolean {
     // ignore storage access issues
   }
   return true;
+}
+
+function readStoredUpdateUseProxyPreference(): boolean {
+  try {
+    return localStorage.getItem(UPDATE_USE_PROXY_STORAGE_KEY) === "true";
+  } catch {
+    // ignore storage access issues
+  }
+  return false;
 }
 
 const DEFAULT_MIHOMO_DNS_CONFIG: MihomoDnsConfig = {
@@ -408,6 +418,9 @@ export default function App() {
   );
   const [includePrerelease, setIncludePrerelease] = useState<boolean>(
     readStoredPrereleasePreference,
+  );
+  const [updateUseProxy, setUpdateUseProxy] = useState<boolean>(
+    readStoredUpdateUseProxyPreference,
   );
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
@@ -1458,7 +1471,11 @@ export default function App() {
     };
   }, [userUnavailable, isElevated, recordingLogs, status?.started_at_ms]);
 
-  const runUpdateCheck = async (includePre: boolean, silent: boolean) => {
+  const runUpdateCheck = async (
+    includePre: boolean,
+    silent: boolean,
+    useProxyOverride?: boolean,
+  ) => {
     if (startupUpdateTimerRef.current !== null) {
       window.clearTimeout(startupUpdateTimerRef.current);
       startupUpdateTimerRef.current = null;
@@ -1469,7 +1486,11 @@ export default function App() {
       setUpdateCheckError(null);
     }
     try {
-      const res = await api.checkForUpdates(includePre, silent);
+      const res = await api.checkForUpdates(
+        includePre,
+        silent,
+        useProxyOverride ?? updateUseProxy,
+      );
       if (seq !== updateCheckSeqRef.current) return;
       setUpdateInfo(res);
       setUpdateCheckError(null);
@@ -1490,7 +1511,7 @@ export default function App() {
     const timer = window.setTimeout(() => {
       startupUpdateTimerRef.current = null;
       if (updateCheckSeqRef.current > 0) return;
-      void runUpdateCheck(includePrerelease, true);
+      void runUpdateCheck(includePrerelease, true, updateUseProxy);
     }, 2000);
     startupUpdateTimerRef.current = timer;
     return () => {
@@ -1760,6 +1781,17 @@ export default function App() {
     void runUpdateCheck(next, false);
   };
 
+  const handleToggleUpdateUseProxy = (next: boolean) => {
+    setUpdateUseProxy(next);
+    setUpdateInfo(null);
+    setUpdateCheckError(null);
+    try {
+      localStorage.setItem(UPDATE_USE_PROXY_STORAGE_KEY, String(next));
+    } catch {
+      // ignore storage access issues
+    }
+  };
+
   const handleBackupRestored = async (
     result: BackupImportResult,
   ): Promise<string | null> => {
@@ -1790,6 +1822,17 @@ export default function App() {
           localStorage.setItem(
             UPDATE_PRERELEASE_STORAGE_KEY,
             String(prefs.include_prerelease),
+          );
+        } catch {
+          // ignore storage access issues
+        }
+      }
+      if (typeof prefs.update_use_proxy === "boolean") {
+        setUpdateUseProxy(prefs.update_use_proxy);
+        try {
+          localStorage.setItem(
+            UPDATE_USE_PROXY_STORAGE_KEY,
+            String(prefs.update_use_proxy),
           );
         } catch {
           // ignore storage access issues
@@ -1850,7 +1893,7 @@ export default function App() {
       percent: 0,
     });
     try {
-      await api.downloadAndInstallUpdate(tag);
+      await api.downloadAndInstallUpdate(tag, updateUseProxy);
     } catch (err) {
       updateRunningRef.current = false;
       setUpdateProgress(null);
@@ -3337,6 +3380,7 @@ export default function App() {
               setMihomoPending={setMihomoPending}
               autoCheckUpdate={autoCheckUpdate}
               includePrerelease={includePrerelease}
+              updateUseProxy={updateUseProxy}
               updateInfo={updateInfo}
               updateChecking={updateChecking}
               updateCheckError={updateCheckError}
@@ -3361,6 +3405,7 @@ export default function App() {
               onOpenUpdateModal={handleOpenUpdateModal}
               onToggleAutoCheckUpdate={handleToggleAutoCheckUpdate}
               onTogglePrerelease={handleTogglePrerelease}
+              onToggleUpdateUseProxy={handleToggleUpdateUseProxy}
               onBackupRestored={handleBackupRestored}
               onError={setErrorMsg}
               focusRequest={settingsFocusRequest}

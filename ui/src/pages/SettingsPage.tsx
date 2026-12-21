@@ -266,6 +266,7 @@ interface SettingsPageProps {
   setMihomoPending: (next: boolean) => void;
   autoCheckUpdate: boolean;
   includePrerelease: boolean;
+  updateUseProxy: boolean;
   updateInfo: UpdateCheckResult | null;
   updateChecking: boolean;
   updateCheckError: string | null;
@@ -288,6 +289,7 @@ interface SettingsPageProps {
   onOpenUpdateModal: () => void;
   onToggleAutoCheckUpdate: (next: boolean) => void;
   onTogglePrerelease: (next: boolean) => void;
+  onToggleUpdateUseProxy: (next: boolean) => void;
   onBackupRestored: (result: BackupImportResult) => Promise<string | null>;
   onError: (msg: string | null) => void;
   focusRequest?: SettingsFocusRequest | null;
@@ -324,6 +326,7 @@ export function SettingsPage({
   setMihomoPending,
   autoCheckUpdate,
   includePrerelease,
+  updateUseProxy,
   updateInfo,
   updateChecking,
   updateCheckError,
@@ -346,6 +349,7 @@ export function SettingsPage({
   onOpenUpdateModal,
   onToggleAutoCheckUpdate,
   onTogglePrerelease,
+  onToggleUpdateUseProxy,
   onBackupRestored,
   onError,
   focusRequest,
@@ -555,7 +559,7 @@ export function SettingsPage({
     onError(null);
     setMihomoPending(true);
     try {
-      await api.repairBundledMihomo();
+      await api.repairBundledMihomo(updateUseProxy);
     } catch (e) {
       onError(String(e));
       setMihomoPending(false);
@@ -567,7 +571,7 @@ export function SettingsPage({
     onError(null);
     setCliRepairPending(true);
     try {
-      await api.repairCliLauncher();
+      await api.repairCliLauncher(updateUseProxy);
     } catch (e) {
       onError(String(e));
       setCliRepairPending(false);
@@ -819,6 +823,7 @@ export function SettingsPage({
           theme_mode: themeMode,
           auto_check_update: autoCheckUpdate,
           include_prerelease: includePrerelease,
+          update_use_proxy: updateUseProxy,
           lightweight_mode: lightweightMode,
           proxy_groups_default_collapsed: proxyGroupsDefaultCollapsed,
         },
@@ -2644,6 +2649,20 @@ export function SettingsPage({
               disabled={updateChecking || updateRunning}
               onChange={onTogglePrerelease}
               ariaLabel={t("settings.prereleaseAria")}
+            />
+          }
+        />
+        <SettingRow
+          icon={<GlobeIcon />}
+          iconTone={updateUseProxy ? "accent" : "neutral"}
+          title={t("settings.updateUseProxyTitle")}
+          description={t("settings.updateUseProxyDesc")}
+          control={
+            <ToggleSwitch
+              checked={updateUseProxy}
+              disabled={updateChecking || updateRunning}
+              onChange={onToggleUpdateUseProxy}
+              ariaLabel={t("settings.updateUseProxyAria")}
             />
           }
         />

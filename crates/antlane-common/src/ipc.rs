@@ -1282,6 +1282,8 @@ pub struct BackupUiPrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_prerelease: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_use_proxy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lightweight_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_groups_default_collapsed: Option<bool>,
