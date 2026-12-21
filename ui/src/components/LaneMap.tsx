@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { isProtectStateLive, type ProtectState } from "../protectState";
 import { LockIcon } from "./Icons";
 
@@ -18,8 +19,6 @@ export interface LaneApp {
   target: LaneKind;
   killSwitch: boolean;
   icon: ReactNode;
-  /** Program path / package family shown in the hover card. */
-  path?: string | null;
   details?: LaneAppDetail[];
   /** Recently active lane retained briefly to prevent flicker; stops animating ants. */
   idle?: boolean;
@@ -64,6 +63,59 @@ function curve(x0: number, y0: number, x1: number, y1: number): string {
   return `M ${x0} ${y0} C ${x0 + dx * 0.55} ${y0}, ${x1 - dx * 0.45} ${y1}, ${x1} ${y1}`;
 }
 
+export interface LaneCardPositionInput {
+  anchorRect: {
+    left: number;
+    top: number;
+    bottom: number;
+    width: number;
+    height: number;
+  };
+  cardHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  safeTop: number;
+  gap?: number;
+  margin?: number;
+}
+
+export interface LaneCardPosition {
+  left: number;
+  top: number;
+  width: number;
+  placement: "bottom" | "top";
+}
+
+export function computeLaneCardPosition(
+  input: LaneCardPositionInput,
+): LaneCardPosition {
+  const { anchorRect, cardHeight, viewportWidth, viewportHeight, safeTop } =
+    input;
+  const gap = input.gap ?? 6;
+  const margin = input.margin ?? 8;
+  const maxBottom = viewportHeight - margin;
+  const spaceBelow = maxBottom - (anchorRect.bottom + gap);
+  const spaceAbove = anchorRect.top - gap - safeTop;
+
+  const placement: "bottom" | "top" =
+    spaceBelow >= cardHeight || spaceBelow >= spaceAbove ? "bottom" : "top";
+  const rawTop =
+    placement === "bottom"
+      ? anchorRect.bottom + gap
+      : anchorRect.top - gap - cardHeight;
+  const top = Math.round(
+    clamp(rawTop, safeTop, Math.max(safeTop, maxBottom - cardHeight)),
+  );
+  const width = Math.round(
+    Math.min(anchorRect.width, Math.max(0, viewportWidth - margin * 2)),
+  );
+  const left = Math.round(
+    clamp(anchorRect.left, margin, Math.max(margin, viewportWidth - width - margin)),
+  );
+
+  return { left, top, width, placement };
+}
+
 /**
  * Dashboard "lane map": every controlled app → Antlane hub → outcome
  * (proxy / direct / block). Marching-ant dots flow along live lanes.
@@ -82,9 +134,12 @@ export function LaneMap({
 }: LaneMapProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const emptyColRef = useRef<HTMLDivElement | null>(null);
+  const nodeRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(0);
   const [emptyHeight, setEmptyHeight] = useState(0);
   const [hoverId, setHoverId] = useState<string | null>(null);
+  const [cardPos, setCardPos] = useState<LaneCardPosition | null>(null);
 
   useLayoutEffect(() => {
     const el = rootRef.current;
@@ -137,6 +192,74 @@ export function LaneMap({
 
   const hovered = hoverId ? apps.find((a) => a.id === hoverId) ?? null : null;
   const hoveredIndex = hovered ? apps.indexOf(hovered) : -1;
+
+  useLayoutEffect(() => {
+    if (!hovered || !hovered.details || hovered.details.length === 0) {
+      setCardPos(null);
+      return;
+    }
+    if (typeof window === "undefined" || typeof document === "undefined") {
+      return;
+    }
+
+    const updatePosition = () => {
+      const anchor = nodeRefs.current.get(hovered.id);
+      const card = cardRef.current;
+      if (!anchor || !card) return;
+      const titlebarBottom =
+        document.querySelector(".titlebar")?.getBoundingClientRect().bottom ?? 38;
+      const safeTop = Math.max(0, titlebarBottom) + 8;
+      const anchorRect = anchor.getBoundingClientRect();
+      if (anchorRect.bottom <= safeTop || anchorRect.top >= window.innerHeight) {
+        setHoverId(null);
+        setCardPos(null);
+        return;
+      }
+      const cardHeight = card.getBoundingClientRect().height;
+      const next = computeLaneCardPosition({
+        anchorRect,
+        cardHeight,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        safeTop,
+      });
+      setCardPos((prev) =>
+        prev &&
+        prev.left === next.left &&
+        prev.top === next.top &&
+        prev.width === next.width &&
+        prev.placement === next.placement
+          ? prev
+          : next,
+      );
+    };
+
+    updatePosition();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(updatePosition);
+      if (cardRef.current) ro.observe(cardRef.current);
+      if (rootRef.current) ro.observe(rootRef.current);
+      const container = rootRef.current?.closest(".workspace-inner");
+      if (container) ro.observe(container);
+    }
+    window.addEventListener("scroll", updatePosition, true);
+    window.addEventListener("resize", updatePosition);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("scroll", updatePosition, true);
+      window.removeEventListener("resize", updatePosition);
+    };
+  }, [
+    hovered?.id,
+    hovered?.details?.length,
+    hoveredIndex,
+    leftTop,
+    height,
+    apps.length,
+    Boolean(overflowLabel),
+    width,
+  ]);
 
   const appLaneLive = (app: LaneApp) =>
     live && !app.idle && !(coreUnavailable && app.target === "proxy");
@@ -218,6 +341,13 @@ export function LaneMap({
         {apps.map((app) => (
           <button
             key={app.id}
+            ref={(el) => {
+              if (el) {
+                nodeRefs.current.set(app.id, el);
+              } else {
+                nodeRefs.current.delete(app.id);
+              }
+            }}
             type="button"
             className={`lane-node is-${app.target} ${app.idle ? "is-idle" : ""} ${
               hovered?.id === app.id ? "is-on" : ""
@@ -249,26 +379,31 @@ export function LaneMap({
         )}
       </div>
 
-      {hovered && (hovered.path || (hovered.details && hovered.details.length > 0)) && (
-        <div
-          className={`lane-card is-${hovered.target}`}
-          role="tooltip"
-          style={(() => {
-            // Anchor below the node (above for the lower half) inside the app
-            // column so the highlighted lane stays fully visible.
-            const nodeTop = leftTop + hoveredIndex * (APP_ROW_H + APP_ROW_GAP);
-            const below = hoveredIndex < Math.ceil(apps.length / 2);
-            return below
-              ? { left: 0, width: leftW, top: nodeTop + APP_ROW_H + 6 }
-              : { left: 0, width: leftW, bottom: height - nodeTop + 6 };
-          })()}
-        >
-          <div className="lane-card-head">
-            <span className="lane-card-dot" />
-            <span className="lane-card-name">{hovered.name}</span>
-          </div>
-          {hovered.path && <div className="lane-card-path mono">{hovered.path}</div>}
-          {hovered.details && hovered.details.length > 0 && (
+      {hovered &&
+        hovered.details &&
+        hovered.details.length > 0 &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={cardRef}
+            className={`lane-card is-${hovered.target}`}
+            role="tooltip"
+            data-placement={cardPos?.placement}
+            style={
+              cardPos
+                ? {
+                    left: cardPos.left,
+                    top: cardPos.top,
+                    width: cardPos.width,
+                    visibility: "visible",
+                  }
+                : { left: 0, top: 0, width: leftW, visibility: "hidden" }
+            }
+          >
+            <div className="lane-card-head">
+              <span className="lane-card-dot" />
+              <span className="lane-card-name">{hovered.name}</span>
+            </div>
             <dl className="lane-card-rows">
               {hovered.details.map((d) => (
                 <div key={d.label} className="lane-card-row">
@@ -277,9 +412,9 @@ export function LaneMap({
                 </div>
               ))}
             </dl>
-          )}
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
       <div
         className="lane-hub"

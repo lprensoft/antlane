@@ -58,7 +58,11 @@ before(async () => {
           formatPresetConflictError,
           getStatusPresetToken,
         } from "./src/presetConflict.ts";
-        export { Sidebar } from "./src/components/Sidebar.tsx";
+        export {
+          resolveSidebarAutomationState,
+          Sidebar,
+        } from "./src/components/Sidebar.tsx";
+        export { computeLaneCardPosition } from "./src/components/LaneMap.tsx";
         export { TitleBar } from "./src/components/TitleBar.tsx";
         export { DashboardPage, orderLanesForDisplay } from "./src/pages/DashboardPage.tsx";
         export {
@@ -237,6 +241,8 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "sidebar.protectTooltipStarting",
     "sidebar.protectTooltipOffline",
     "sidebar.protectTooltipWithAction",
+    "sidebar.automationTooltipActive",
+    "sidebar.automationTooltipWarn",
     "titlebar.minimize",
     "titlebar.maximize",
     "titlebar.restore",
@@ -487,7 +493,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(html.includes("sidebar-priv-action"));
     assert.ok(html.includes("返回普通模式"));
     assert.ok(!html.includes("管理员模式 · 返回普通模式"));
-    // Automation button must have no .nav-count or .nav-update-dot inside it
+    // Automation button must have no .nav-count, .nav-update-dot, or .nav-status-dot when off
     const autoBtnMatch =
       /<button[^>]*>(?:(?!<\/button>)[\s\S])*?自动化(?:(?!<\/button>)[\s\S])*?<\/button>/.exec(
         html,
@@ -495,9 +501,39 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(autoBtnMatch);
     assert.ok(!autoBtnMatch[0].includes("nav-count"));
     assert.ok(!autoBtnMatch[0].includes("nav-update-dot"));
+    assert.ok(!autoBtnMatch[0].includes("nav-status-dot"));
+    assert.ok(!autoBtnMatch[0].includes("title="));
     // Automation nav uses ZapIcon rather than WifiIcon
     assert.ok(autoBtnMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
     assert.ok(!autoBtnMatch[0].includes("M5 12.55a11 11 0 0 1 14.08 0"));
+
+    const autoActiveHtml = renderToStaticMarkup(
+      React.createElement(mod.Sidebar, {
+        ...baseProps,
+        automationState: "active",
+      }),
+    );
+    const autoActiveBtn =
+      /<button[^>]*>(?:(?!<\/button>)[\s\S])*?自动化(?:(?!<\/button>)[\s\S])*?<\/button>/.exec(
+        autoActiveHtml,
+      );
+    assert.ok(autoActiveBtn);
+    assert.ok(autoActiveBtn[0].includes("nav-status-dot is-active"));
+    assert.ok(autoActiveBtn[0].includes('title="自动化运行中"'));
+
+    const autoWarnHtml = renderToStaticMarkup(
+      React.createElement(mod.Sidebar, {
+        ...baseProps,
+        automationState: "warn",
+      }),
+    );
+    const autoWarnBtn =
+      /<button[^>]*>(?:(?!<\/button>)[\s\S])*?自动化(?:(?!<\/button>)[\s\S])*?<\/button>/.exec(
+        autoWarnHtml,
+      );
+    assert.ok(autoWarnBtn);
+    assert.ok(autoWarnBtn[0].includes("nav-status-dot is-warn"));
+    assert.ok(autoWarnBtn[0].includes('title="自动化已启用，但当前不可用"'));
     // Brand lives in the merged TitleBar
     assert.ok(!html.includes("sidebar-brand"));
     assert.ok(!html.includes("后台服务运行中"));
@@ -1898,5 +1934,187 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       ["a1", "a2", "idle-1", "idle-2"],
     );
     assert.equal(r4.overflow, 0);
+  });
+});
+
+describe("resolveSidebarAutomationState", () => {
+  it("resolves off, active, warn, offline, and snapshot fallback states", () => {
+    assert.equal(mod.resolveSidebarAutomationState(null, null, false), "off");
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        { enabled: true, wlan_state: null, current_ssids: [] },
+        null,
+        true,
+      ),
+      "off",
+    );
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        { enabled: false, wlan_state: null, current_ssids: [] },
+        {
+          config: { enabled: true, fallback: "keep_current", wifi_rules: [] },
+          runtime: { wlan_supported: true, current_ssids: [] },
+        },
+        false,
+      ),
+      "off",
+    );
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        { enabled: true, wlan_state: { type: "disconnected" }, current_ssids: [] },
+        null,
+        false,
+      ),
+      "active",
+    );
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        {
+          enabled: true,
+          wlan_state: { type: "unavailable", reason: "wifi_permission_required" },
+          current_ssids: [],
+        },
+        null,
+        false,
+      ),
+      "warn",
+    );
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        {
+          enabled: true,
+          wlan_state: { type: "connected", ssids: ["Home"] },
+          current_ssids: ["Home"],
+          last_error: "switch failed",
+        },
+        null,
+        false,
+      ),
+      "warn",
+    );
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        null,
+        {
+          config: { enabled: true, fallback: "keep_current", wifi_rules: [] },
+          runtime: {
+            wlan_supported: true,
+            wlan_state: { type: "connected", ssids: ["Office"] },
+            current_ssids: ["Office"],
+          },
+        },
+        false,
+      ),
+      "active",
+    );
+    // Regression: when summary recovers and omits last_error, do not fall back to stale snapshot error/unavailable state
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        {
+          enabled: true,
+          wlan_state: { type: "connected", ssids: ["Office"] },
+          current_ssids: ["Office"],
+        },
+        {
+          config: { enabled: true, fallback: "keep_current", wifi_rules: [] },
+          runtime: {
+            wlan_supported: true,
+            wlan_state: { type: "unavailable", reason: "wifi_permission_required" },
+            current_ssids: [],
+            last_error: "previous failure",
+          },
+        },
+        false,
+      ),
+      "active",
+    );
+    // When summary is absent, fall back to snapshot warn state
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        null,
+        {
+          config: { enabled: true, fallback: "keep_current", wifi_rules: [] },
+          runtime: {
+            wlan_supported: true,
+            wlan_state: { type: "connected", ssids: ["Office"] },
+            current_ssids: ["Office"],
+            last_error: "previous failure",
+          },
+        },
+        false,
+      ),
+      "warn",
+    );
+  });
+});
+
+describe("computeLaneCardPosition", () => {
+  it("prefers bottom placement when space fits below, avoiding titlebar clipping", () => {
+    const pos = mod.computeLaneCardPosition({
+      anchorRect: { left: 260, top: 210, bottom: 254, width: 220, height: 44 },
+      cardHeight: 185,
+      viewportWidth: 1120,
+      viewportHeight: 740,
+      safeTop: 46,
+    });
+    assert.equal(pos.placement, "bottom");
+    assert.equal(pos.top, 260);
+    assert.equal(pos.left, 260);
+    assert.equal(pos.width, 220);
+  });
+
+  it("flips to top placement when near bottom viewport edge", () => {
+    const pos = mod.computeLaneCardPosition({
+      anchorRect: { left: 260, top: 510, bottom: 554, width: 220, height: 44 },
+      cardHeight: 185,
+      viewportWidth: 1120,
+      viewportHeight: 580,
+      safeTop: 46,
+    });
+    assert.equal(pos.placement, "top");
+    assert.equal(pos.top, 319);
+  });
+
+  it("clamps top to safeTop and never covers the titlebar in tight viewports", () => {
+    const pos = mod.computeLaneCardPosition({
+      anchorRect: { left: 260, top: 140, bottom: 184, width: 220, height: 44 },
+      cardHeight: 260,
+      viewportWidth: 900,
+      viewportHeight: 320,
+      safeTop: 46,
+    });
+    assert.ok(pos.top >= 46);
+  });
+
+  it("clamps width and left within viewport horizontal margins", () => {
+    const pos = mod.computeLaneCardPosition({
+      anchorRect: { left: 290, top: 100, bottom: 144, width: 320, height: 44 },
+      cardHeight: 180,
+      viewportWidth: 300,
+      viewportHeight: 600,
+      safeTop: 46,
+    });
+    assert.equal(pos.width, 284);
+    assert.equal(pos.left, 8);
+  });
+
+  it("tracks dynamic vertical shifts when live app count changes", () => {
+    const oneApp = mod.computeLaneCardPosition({
+      anchorRect: { left: 260, top: 271, bottom: 315, width: 220, height: 44 },
+      cardHeight: 185,
+      viewportWidth: 1120,
+      viewportHeight: 740,
+      safeTop: 46,
+    });
+    assert.equal(oneApp.top, 321);
+
+    const twoApps = mod.computeLaneCardPosition({
+      anchorRect: { left: 260, top: 244, bottom: 288, width: 220, height: 44 },
+      cardHeight: 185,
+      viewportWidth: 1120,
+      viewportHeight: 740,
+      safeTop: 46,
+    });
+    assert.equal(twoApps.top, 294);
   });
 });

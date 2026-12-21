@@ -1,6 +1,10 @@
 import type { TranslationKey } from "../i18n";
 import type { ProtectState } from "../protectState";
-import type { MihomoProxiesSnapshot } from "../types";
+import type {
+  AutomationRuntimeSummary,
+  AutomationStatusSnapshot,
+  MihomoProxiesSnapshot,
+} from "../types";
 import { countRealMihomoNodes } from "../pages/DashboardPage";
 import {
   ActivityIcon,
@@ -57,10 +61,37 @@ const STATE_TOOLTIP_KEY: Record<ProtectState, TranslationKey> = {
   offline: "sidebar.protectTooltipOffline",
 };
 
+export type SidebarAutomationState = "off" | "active" | "warn";
+
+export function resolveSidebarAutomationState(
+  summary?: AutomationRuntimeSummary | null,
+  snapshot?: AutomationStatusSnapshot | null,
+  serviceOffline = false,
+): SidebarAutomationState {
+  if (serviceOffline) return "off";
+  if (summary) {
+    if (!summary.enabled) return "off";
+    const hasError = Boolean(summary.last_error && summary.last_error.trim());
+    if (hasError || summary.wlan_state?.type === "unavailable") {
+      return "warn";
+    }
+    return "active";
+  }
+  if (!snapshot?.config.enabled) return "off";
+  const hasError = Boolean(
+    snapshot.runtime.last_error && snapshot.runtime.last_error.trim(),
+  );
+  if (hasError || snapshot.runtime.wlan_state?.type === "unavailable") {
+    return "warn";
+  }
+  return "active";
+}
+
 interface SidebarProps {
   page: NavPage;
   onSelectPage: (page: NavPage) => void;
   protectState: ProtectState;
+  automationState?: SidebarAutomationState;
   isElevated?: boolean | null;
   proxiesCount: number;
   rulesCount: number;
@@ -81,6 +112,7 @@ export function Sidebar({
   page,
   onSelectPage,
   protectState,
+  automationState = "off",
   isElevated,
   proxiesCount,
   rulesCount,
@@ -102,6 +134,12 @@ export function Sidebar({
     page === "dashboard"
       ? stateDesc
       : t("sidebar.protectTooltipWithAction", { desc: stateDesc });
+  const automationTooltip =
+    automationState === "active"
+      ? t("sidebar.automationTooltipActive")
+      : automationState === "warn"
+        ? t("sidebar.automationTooltipWarn")
+        : undefined;
   const modeLabel = isElevated
     ? t("sidebar.modeAdmin")
     : t("sidebar.modeStandard");
@@ -205,11 +243,25 @@ export function Sidebar({
               type="button"
               className={`nav-item ${page === "automation" ? "active" : ""}`}
               onClick={() => onSelectPage("automation")}
+              title={automationTooltip}
+              aria-label={
+                automationTooltip
+                  ? `${t("sidebar.navAutomation")} - ${automationTooltip}`
+                  : undefined
+              }
             >
               <span className="nav-item-icon">
                 <ZapIcon />
               </span>
               <span className="nav-item-label">{t("sidebar.navAutomation")}</span>
+              {automationState !== "off" && (
+                <span
+                  className={`nav-status-dot ${
+                    automationState === "warn" ? "is-warn" : "is-active"
+                  }`}
+                  aria-hidden="true"
+                />
+              )}
             </button>
           </div>
         </div>
