@@ -728,6 +728,36 @@ textarea,
   color: var(--text);
 }
 
+@media (hover: none) {
+  .sidebar-priv-text {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sidebar-priv-mode,
+  .sidebar-priv-action {
+    grid-area: auto;
+    opacity: 1;
+    transform: none;
+  }
+
+  .sidebar-priv-action {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .sidebar-priv-trigger:not(:disabled):hover .sidebar-priv-mode,
+  .sidebar-priv-trigger:not(:disabled):focus-visible .sidebar-priv-mode,
+  .sidebar-priv-trigger.is-pending .sidebar-priv-mode {
+    opacity: 1;
+    transform: none;
+  }
+
+  .sidebar-priv-trigger:not(:disabled):focus-visible .sidebar-priv-action {
+    color: var(--accent);
+  }
+}
+
 /* Right Functional Workspace: inset pane with a rounded top-left corner and an
  * ambient glow tinted by the current protection state. */
 .workspace {

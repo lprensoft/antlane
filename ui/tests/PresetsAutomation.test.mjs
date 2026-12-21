@@ -524,7 +524,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(!lockedHtml.includes("status-dot is-state is-live"));
     assert.ok(lockedHtml.includes("网络锁已接管"));
     assert.ok(
-      lockedHtml.includes('title="内置内核暂不可用，网络锁正在拦截受控应用以防泄漏"'),
+      lockedHtml.includes('title="内置内核暂不可用，已开启网络锁的应用将保持阻断"'),
     );
     assert.ok(!lockedHtml.includes("点击查看仪表盘"));
     assert.ok(lockedHtml.includes("is-pending"));
