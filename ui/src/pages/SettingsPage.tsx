@@ -698,6 +698,7 @@ export function SettingsPage({
       const errKeyMap = {
         missing_separator: "settings.dnsNameserverPolicyErrMissingSep",
         empty_pattern: "settings.dnsNameserverPolicyErrEmptyPattern",
+        invalid_pattern: "settings.dnsNameserverPolicyErrInvalidPattern",
         empty_servers: "settings.dnsNameserverPolicyErrEmptyServers",
         duplicate_pattern: "settings.dnsNameserverPolicyErrDuplicate",
       } as const;

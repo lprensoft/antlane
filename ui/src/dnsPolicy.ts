@@ -3,6 +3,7 @@ import type { DnsNameserverPolicyEntry } from "./types";
 export type DnsPolicyParseErrorReason =
   | "missing_separator"
   | "empty_pattern"
+  | "invalid_pattern"
   | "empty_servers"
   | "duplicate_pattern";
 
@@ -26,6 +27,65 @@ export function formatDnsNameserverPolicyInput(
   return entries
     .map((entry) => `${entry.pattern} = ${entry.servers.join(", ")}`)
     .join("\n");
+}
+
+function normalizePolicyPattern(
+  rawPattern: string,
+): { pattern?: string; reason?: "empty_pattern" | "invalid_pattern" } {
+  const lower = rawPattern.toLowerCase();
+  if (lower.startsWith("geosite:") || lower.startsWith("rule-set:")) {
+    const colonIdx = rawPattern.indexOf(":");
+    const prefix = rawPattern.slice(0, colonIdx).toLowerCase();
+    const rest = rawPattern.slice(colonIdx + 1);
+    const items = rest.split(",").map((tok) => tok.trim());
+    if (items.some((tok) => tok.length === 0 || /\s/.test(tok))) {
+      return { reason: "empty_pattern" };
+    }
+    if (
+      items.some(
+        (tok) =>
+          tok.includes(":") ||
+          tok.startsWith("+.") ||
+          tok.startsWith("*.") ||
+          tok.startsWith(".") ||
+          tok.includes("*"),
+      )
+    ) {
+      return { reason: "invalid_pattern" };
+    }
+    return { pattern: `${prefix}:${items.join(",")}` };
+  }
+
+  const rawTokens = rawPattern.split(",").map((tok) => tok.trim());
+  if (rawTokens.some((tok) => tok.length === 0 || /\s/.test(tok))) {
+    return { reason: "empty_pattern" };
+  }
+  const normalized: string[] = [];
+  for (const tok of rawTokens) {
+    const colonIdx = tok.indexOf(":");
+    if (colonIdx >= 0) {
+      const prefix = tok.slice(0, colonIdx).toLowerCase();
+      const rest = tok.slice(colonIdx + 1).trim();
+      if (prefix === "domain" || prefix === "suffix") {
+        const dom = rest.replace(/^\.+/, "");
+        if (dom.length === 0 || dom.includes(":") || dom === "*" || dom === "**") {
+          return { reason: "invalid_pattern" };
+        }
+        normalized.push(`+.${dom}`);
+      } else if (prefix === "full") {
+        const dom = rest.replace(/^\.+/, "");
+        if (dom.length === 0 || dom.includes(":") || dom === "*" || dom === "**") {
+          return { reason: "invalid_pattern" };
+        }
+        normalized.push(dom);
+      } else {
+        return { reason: "invalid_pattern" };
+      }
+    } else {
+      normalized.push(tok);
+    }
+  }
+  return { pattern: normalized.join(",") };
 }
 
 export function parseDnsNameserverPolicyInput(text: string): DnsPolicyParseResult {
@@ -54,14 +114,18 @@ export function parseDnsNameserverPolicyInput(text: string): DnsPolicyParseResul
         error: { lineNumber, line: trimmed, reason: "empty_pattern" },
       };
     }
-    const tokens = rawPattern.split(",").map((tok) => tok.trim());
-    if (tokens.some((tok) => tok.length === 0 || /\s/.test(tok))) {
+    const norm = normalizePolicyPattern(rawPattern);
+    if (!norm.pattern) {
       return {
         entries: [],
-        error: { lineNumber, line: trimmed, reason: "empty_pattern" },
+        error: {
+          lineNumber,
+          line: trimmed,
+          reason: norm.reason ?? "invalid_pattern",
+        },
       };
     }
-    const pattern = tokens.join(",");
+    const pattern = norm.pattern;
     const patternKey = pattern.toLowerCase();
     if (seenPatterns.has(patternKey)) {
       return {

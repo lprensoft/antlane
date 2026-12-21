@@ -128,4 +128,57 @@ describe("dnsPolicy helpers", () => {
       reason: "duplicate_pattern",
     });
   });
+
+  it("normalizes domain:/suffix:/full: and geosite:/rule-set: expressions", () => {
+    const res = parseDnsNameserverPolicyInput(
+      [
+        "domain:corp.localtest, suffix:.sub.localtest, full:dc01.corp.localtest = 10.0.0.53",
+        "GeoSite: cn , private = 10.0.0.54",
+        "rule-set: corp , internal = 10.0.0.55",
+      ].join("\n"),
+    );
+    assert.equal(res.error, undefined);
+    assert.deepEqual(res.entries, [
+      {
+        pattern: "+.corp.localtest,+.sub.localtest,dc01.corp.localtest",
+        servers: ["10.0.0.53"],
+      },
+      {
+        pattern: "geosite:cn,private",
+        servers: ["10.0.0.54"],
+      },
+      {
+        pattern: "rule-set:corp,internal",
+        servers: ["10.0.0.55"],
+      },
+    ]);
+  });
+
+  it("detects duplicates after normalization", () => {
+    const res = parseDnsNameserverPolicyInput(
+      "domain:corp.example.com = 10.0.0.53\n+.corp.example.com = 10.0.0.54",
+    );
+    assert.equal(res.error?.reason, "duplicate_pattern");
+  });
+
+  it("rejects unsupported prefixes and mixed geosite:/rule-set: lines", () => {
+    for (const bad of [
+      "keyword:foo = 10.0.0.53",
+      "regexp:.* = 10.0.0.53",
+      "+.a.com,geosite:cn = 10.0.0.53",
+      "geosite:cn,+.a.com = 10.0.0.53",
+      "geosite:cn,domain:foo = 10.0.0.53",
+      "domain: = 10.0.0.53",
+    ]) {
+      assert.equal(
+        parseDnsNameserverPolicyInput(bad).error?.reason,
+        "invalid_pattern",
+        `expected invalid_pattern for: ${bad}`,
+      );
+    }
+    assert.equal(
+      parseDnsNameserverPolicyInput("geosite: = 10.0.0.53").error?.reason,
+      "empty_pattern",
+    );
+  });
 });
