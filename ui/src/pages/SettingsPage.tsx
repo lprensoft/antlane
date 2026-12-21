@@ -106,6 +106,7 @@ const DEFAULT_MIHOMO_DNS_CONFIG: MihomoDnsConfig = {
     "WORKGROUP",
   ],
   nameserver_policy: [],
+  sync_windows_nrpt: false,
 };
 
 const BUNDLED_RENAME_FORBIDDEN_EXES = new Set([
@@ -2111,6 +2112,54 @@ export function SettingsPage({
             }
           />
         )}
+        <SettingRow
+          icon={<GlobeIcon />}
+          iconTone={
+            (status?.mihomo?.config.dns?.sync_windows_nrpt ?? false)
+              ? "accent"
+              : "neutral"
+          }
+          title={t("settings.dnsSyncNrptTitle")}
+          description={t("settings.dnsSyncNrptDesc")}
+          control={
+            <ToggleSwitch
+              checked={Boolean(status?.mihomo?.config.dns?.sync_windows_nrpt ?? false)}
+              disabled={controlUnavailable || !status || mihomoPending}
+              onChange={(next) => void saveDnsConfigPatch({ sync_windows_nrpt: next })}
+              ariaLabel={t("settings.dnsSyncNrptAria")}
+            />
+          }
+        />
+        {Boolean(status?.mihomo?.config.dns?.sync_windows_nrpt) &&
+          !controlUnavailable && (
+            <div className="dns-nrpt-preview">
+              {(status?.mihomo?.config.dns?.scope ?? "off") === "off" ||
+              !status?.mihomo?.config.enabled ? (
+                <span className="dns-nrpt-preview-empty">
+                  {t("settings.dnsSyncNrptInactiveHint")}
+                </span>
+              ) : (status?.mihomo?.nrpt_synced_policies?.length ?? 0) === 0 ? (
+                <span className="dns-nrpt-preview-empty">
+                  {t("settings.dnsSyncNrptEmptyHint")}
+                </span>
+              ) : (
+                <>
+                  <div className="dns-nrpt-preview-header">
+                    {t("settings.dnsSyncNrptPreviewTitle", {
+                      count: String(status?.mihomo?.nrpt_synced_policies?.length ?? 0),
+                    })}
+                  </div>
+                  <div className="dns-nrpt-preview-list mono">
+                    {(status?.mihomo?.nrpt_synced_policies ?? []).map((entry) => (
+                      <div key={entry.pattern} className="dns-nrpt-preview-item">
+                        {entry.pattern} = {entry.servers.join(", ")}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
         <SettingRow
           icon={<RefreshIcon />}
           iconTone="neutral"

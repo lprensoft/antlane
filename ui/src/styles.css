@@ -1650,6 +1650,42 @@ textarea,
   gap: 10px;
 }
 
+.dns-nrpt-preview {
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dns-nrpt-preview-header {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.dns-nrpt-preview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 140px;
+  overflow-y: auto;
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+
+.dns-nrpt-preview-item {
+  line-height: 1.4;
+  word-break: break-all;
+}
+
+.dns-nrpt-preview-empty {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
 /* Routing Rules Page */
 .routing-toolbar-filters {
   display: flex;

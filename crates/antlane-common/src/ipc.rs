@@ -1,7 +1,8 @@
 use crate::config::{
     AppConfig, AppRule, AutomationConfig, AutomationRuntimeStatus, AutomationRuntimeSummary,
     CustomListenerConfig, CustomListenerRuntimeStatus, DefaultAppPolicy, DirectBypassConfig,
-    DnsEnhancedMode, DnsProxyScope, GroupSelectionsState, InboundListenScope,
+    DnsEnhancedMode, DnsNameserverPolicyEntry, DnsProxyScope, GroupSelectionsState,
+    InboundListenScope,
     InboundListenerProtocol, MihomoConfig, MihomoDnsConfig, MihomoLogLevel, MihomoMode,
     MihomoProfile, MixedDefaultPolicy, ProxyProtocol, ProxyServerConfig,
     RedactedCustomListenerInfo, RoutingTemplate, RoutingTemplateDetail,
@@ -469,6 +470,8 @@ pub struct MihomoStatus {
     pub internal_dns_port: Option<u16>,
     #[serde(default)]
     pub internal_dns_ready: bool,
+    #[serde(default)]
+    pub nrpt_synced_policies: Vec<DnsNameserverPolicyEntry>,
     pub controller_port: Option<u16>,
     pub mixed_port: Option<u16>,
     #[serde(default)]
@@ -756,6 +759,8 @@ pub struct UserMihomoStatus {
     pub dns_enhanced_mode: DnsEnhancedMode,
     pub dns_block_dot_853: bool,
     pub dns_fail_closed: bool,
+    #[serde(default)]
+    pub dns_sync_windows_nrpt: bool,
     pub has_custom_binary: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundled_binary_name: Option<String>,
@@ -1038,6 +1043,7 @@ impl EngineStatus {
                 internal_socks_port: None,
                 internal_dns_port: None,
                 internal_dns_ready: mihomo.internal_dns_ready,
+                nrpt_synced_policies: Vec::new(),
                 controller_port: None,
                 mixed_port: mihomo.mixed_port,
                 mixed_listen_addr: mihomo.mixed_listen_addr,
@@ -1081,6 +1087,7 @@ impl EngineStatus {
                         fallback: Vec::new(),
                         fake_ip_filter: Vec::new(),
                         nameserver_policy: Vec::new(),
+                        sync_windows_nrpt: mihomo.dns_sync_windows_nrpt,
                     },
                     custom_rules: mihomo.custom_rules,
                 },
@@ -2355,6 +2362,7 @@ mod tests {
         assert_eq!(parsed_user.mixed_listen_addr, None);
         assert!(!parsed_user.mixed_firewall_rule_synced);
         assert_eq!(parsed_user.mixed_firewall_error, None);
+        assert!(!parsed_user.dns_sync_windows_nrpt);
 
         let full_status = EngineStatus::from_user_status(UserEngineStatus {
             mihomo: parsed_user,

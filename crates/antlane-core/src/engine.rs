@@ -3225,6 +3225,7 @@ impl AntlaneEngine {
                 dns_enhanced_mode: mihomo.config.dns.enhanced_mode,
                 dns_block_dot_853: mihomo.config.dns.block_dot_853,
                 dns_fail_closed: mihomo.config.dns.fail_closed,
+                dns_sync_windows_nrpt: mihomo.config.dns.sync_windows_nrpt,
                 has_custom_binary: mihomo.has_custom_binary,
                 bundled_binary_name: mihomo.config.bundled_binary_name,
                 core_source: mihomo.core_source,
@@ -15877,6 +15878,7 @@ mod tests {
         mihomo_cfg.dns.scope = DnsProxyScope::SystemTransparent;
         mihomo_cfg.dns.default_nameservers = vec!["192.0.2.53".into()];
         mihomo_cfg.dns.fake_ip_filter = vec!["internal.corp.secret".into()];
+        mihomo_cfg.dns.sync_windows_nrpt = true;
         mihomo_cfg.dns.nameserver_policy = vec![antlane_common::DnsNameserverPolicyEntry {
             pattern: "+.corp-secret.internal".into(),
             servers: vec!["10.99.0.53".into()],
@@ -15884,6 +15886,12 @@ mod tests {
         crate::mihomo::save_mihomo_config_file(&crate::mihomo::mihomo_config_path(&cfg_path), &mihomo_cfg)
             .unwrap();
         let mihomo = MihomoManager::new(&cfg_path, Arc::clone(&mihomo_pid));
+        mihomo.set_published_nrpt_policies_for_test(vec![
+            antlane_common::DnsNameserverPolicyEntry {
+                pattern: "+.nrpt-secret.internal".into(),
+                servers: vec!["10.88.99.53".into()],
+            },
+        ]);
 
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
         let state = Arc::new(SharedInterceptorState {
@@ -15977,6 +15985,10 @@ mod tests {
             bg_tasks: Mutex::new(Vec::new()),
         };
 
+        let admin_nrpt = engine.mihomo.status().await.nrpt_synced_policies;
+        assert_eq!(admin_nrpt.len(), 1);
+        assert_eq!(admin_nrpt[0].pattern, "+.nrpt-secret.internal");
+
         let user_status = engine.get_user_status().await;
         let json = serde_json::to_string(&user_status).unwrap();
         for forbidden in [
@@ -15991,6 +16003,8 @@ mod tests {
             "internal.corp.secret",
             "corp-secret.internal",
             "10.99.0.53",
+            "nrpt-secret.internal",
+            "10.88.99.53",
             "relay_port",
             "nat_entries",
             "udp_flows",

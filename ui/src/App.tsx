@@ -165,6 +165,7 @@ const DEFAULT_MIHOMO_DNS_CONFIG: MihomoDnsConfig = {
     "WORKGROUP",
   ],
   nameserver_policy: [],
+  sync_windows_nrpt: false,
 };
 
 const VALID_TRAY_NAV_PAGES = new Set<NavPage>([
