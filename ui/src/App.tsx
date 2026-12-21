@@ -2662,7 +2662,6 @@ export default function App() {
     <div className="app-layout" data-protect={protectState}>
       <TitleBar
         appVersion={appVersion}
-        protectState={protectState}
         isMaximized={isWindowMaximized}
         onStartDragging={() => void api.windowStartDragging().catch(() => {})}
         onMinimize={() => void api.windowMinimize().catch(() => {})}
@@ -2679,6 +2678,7 @@ export default function App() {
         <Sidebar
           page={page}
           onSelectPage={setPage}
+          protectState={protectState}
           isElevated={isElevated}
           proxiesCount={proxies.length}
         rulesCount={status?.rules_count ?? rules.length}

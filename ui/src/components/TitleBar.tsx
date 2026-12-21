@@ -1,10 +1,8 @@
 import type { MouseEvent } from "react";
 import type { TranslationKey } from "../i18n";
-import { isProtectStateLive, type ProtectState } from "../protectState";
 
 export interface TitleBarProps {
   appVersion: string;
-  protectState: ProtectState;
   isMaximized: boolean;
   onStartDragging: () => void;
   onMinimize: () => void;
@@ -13,20 +11,9 @@ export interface TitleBarProps {
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
 }
 
-const STATE_LABEL_KEY: Record<ProtectState, TranslationKey> = {
-  ok: "titlebar.stateOk",
-  locked: "titlebar.stateLocked",
-  core_down: "titlebar.stateCoreDown",
-  degraded: "titlebar.stateDegraded",
-  paused: "titlebar.statePaused",
-  starting: "titlebar.stateStarting",
-  offline: "titlebar.stateOffline",
-};
-
 /** Custom merged title bar for the undecorated main window (Scheme A). */
 export function TitleBar({
   appVersion,
-  protectState,
   isMaximized,
   onStartDragging,
   onMinimize,
@@ -34,8 +21,6 @@ export function TitleBar({
   onClose,
   t,
 }: TitleBarProps) {
-  const live = isProtectStateLive(protectState);
-  const stateLabel = t(STATE_LABEL_KEY[protectState]);
   const maxLabel = isMaximized ? t("titlebar.restore") : t("titlebar.maximize");
 
   const handleDragMouseDown = (e: MouseEvent<HTMLDivElement>) => {
@@ -65,10 +50,6 @@ export function TitleBar({
           )}
         </span>
         <div className="titlebar-spacer" />
-        <div className={`titlebar-state is-${protectState}`}>
-          <span className={`status-dot is-state ${live ? "is-live" : ""}`} />
-          <span>{stateLabel}</span>
-        </div>
       </div>
 
       <div className="titlebar-controls">
