@@ -47,6 +47,16 @@ const STATE_LABEL_KEY: Record<ProtectState, TranslationKey> = {
   offline: "titlebar.stateOffline",
 };
 
+const STATE_TOOLTIP_KEY: Record<ProtectState, TranslationKey> = {
+  ok: "sidebar.protectTooltipOk",
+  locked: "sidebar.protectTooltipLocked",
+  core_down: "sidebar.protectTooltipCoreDown",
+  degraded: "sidebar.protectTooltipDegraded",
+  paused: "sidebar.protectTooltipPaused",
+  starting: "sidebar.protectTooltipStarting",
+  offline: "sidebar.protectTooltipOffline",
+};
+
 interface SidebarProps {
   page: NavPage;
   onSelectPage: (page: NavPage) => void;
@@ -87,6 +97,11 @@ export function Sidebar({
   t,
 }: SidebarProps) {
   const stateLabel = t(STATE_LABEL_KEY[protectState]);
+  const stateDesc = t(STATE_TOOLTIP_KEY[protectState]);
+  const stateTooltip =
+    page === "dashboard"
+      ? stateDesc
+      : t("sidebar.protectTooltipWithAction", { desc: stateDesc });
   const modeLabel = isElevated
     ? t("sidebar.modeAdmin")
     : t("sidebar.modeStandard");
@@ -262,7 +277,7 @@ export function Sidebar({
             page === "dashboard" ? "is-on-dashboard" : ""
           }`}
           onClick={() => onSelectPage("dashboard")}
-          title={page !== "dashboard" ? t("sidebar.navDashboard") : undefined}
+          title={stateTooltip}
           aria-label={stateLabel}
         >
           <span className="sidebar-protect-dot-wrap" aria-hidden="true">

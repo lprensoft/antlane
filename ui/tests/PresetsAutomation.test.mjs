@@ -229,6 +229,14 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "titlebar.statePaused",
     "titlebar.stateStarting",
     "titlebar.stateOffline",
+    "sidebar.protectTooltipOk",
+    "sidebar.protectTooltipLocked",
+    "sidebar.protectTooltipCoreDown",
+    "sidebar.protectTooltipDegraded",
+    "sidebar.protectTooltipPaused",
+    "sidebar.protectTooltipStarting",
+    "sidebar.protectTooltipOffline",
+    "sidebar.protectTooltipWithAction",
     "titlebar.minimize",
     "titlebar.maximize",
     "titlebar.restore",
@@ -472,6 +480,8 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(html.includes("status-dot is-state"));
     assert.ok(!html.includes("status-dot is-state is-live"));
     assert.ok(html.includes("正在保护"));
+    assert.ok(html.includes('title="代理引擎与驱动运行正常，点击查看仪表盘"'));
+    assert.ok(!html.includes('title="仪表盘"'));
     assert.ok(html.includes("sidebar-priv-mode"));
     assert.ok(html.includes("管理员模式"));
     assert.ok(html.includes("sidebar-priv-action"));
@@ -505,6 +515,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     const lockedHtml = renderToStaticMarkup(
       React.createElement(mod.Sidebar, {
         ...baseProps,
+        page: "dashboard",
         protectState: "locked",
         relaunchingStandard: true,
       }),
@@ -512,6 +523,10 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(lockedHtml.includes("sidebar-protect-status is-locked"));
     assert.ok(!lockedHtml.includes("status-dot is-state is-live"));
     assert.ok(lockedHtml.includes("网络锁已接管"));
+    assert.ok(
+      lockedHtml.includes('title="内置内核暂不可用，网络锁正在拦截受控应用以防泄漏"'),
+    );
+    assert.ok(!lockedHtml.includes("点击查看仪表盘"));
     assert.ok(lockedHtml.includes("is-pending"));
   });
 

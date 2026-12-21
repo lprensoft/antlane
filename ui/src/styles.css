@@ -718,7 +718,7 @@ textarea,
   align-items: center;
   flex-shrink: 0;
   color: var(--muted);
-  opacity: 0.55;
+  opacity: 0.35;
   transition: opacity 0.14s ease, color 0.14s ease;
 }
 
