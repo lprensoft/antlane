@@ -1781,6 +1781,22 @@ fn anthropic_region_policy(cc: &str) -> AiRegionPolicy {
     }
 }
 
+fn gemini_region_policy(cc: &str) -> AiRegionPolicy {
+    if matches!(
+        cc,
+        "BY" | "CN" | "CU" | "HK" | "IR" | "KP" | "MO" | "RU" | "SY"
+    ) {
+        AiRegionPolicy::Unsupported
+    } else if is_shared_supported_country(cc)
+        || is_supported_sovereign_territory(cc)
+        || matches!(cc, "AF" | "MM" | "YE")
+    {
+        AiRegionPolicy::Supported
+    } else {
+        AiRegionPolicy::Unknown
+    }
+}
+
 fn iso_alpha3_to_alpha2(code: &str) -> Option<&'static str> {
     match code {
         "ABW" => Some("AW"),
@@ -2136,6 +2152,113 @@ fn extract_gemini_country_code(html: &str) -> Option<String> {
         }
     }
 
+    for marker in [r#""vXmutd":"%.@.\""#, r#"\"vXmutd\":\"%.@.\\\""#] {
+        for (idx, _) in html.match_indices(marker) {
+            let after = &html[idx + marker.len()..];
+            if let Some(candidate) = after.get(..2) {
+                if after
+                    .get(2..)
+                    .is_some_and(|rest| rest.starts_with(r#"\""#) || rest.starts_with('"'))
+                {
+                    if let Some(cc) = sanitize_country_code(Some(candidate)) {
+                        return Some(cc);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn has_conflicting_gemini_markers(html: &str) -> bool {
+    let has_true = html.contains("45631641,null,true")
+        || html.contains("\\\"45631641\\\":true")
+        || html.contains("\"45631641\":true");
+    let has_false = html.contains("45631641,null,false")
+        || html.contains("\\\"45631641\\\":false")
+        || html.contains("\"45631641\":false");
+    has_true && has_false
+}
+
+fn is_gemini_restricted_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let without_fragment = lower.split('#').next().unwrap_or(&lower);
+    let (path_only, query) = match without_fragment.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_fragment, None),
+    };
+    let restricted_path = ["/unavailable", "/unsupported", "/accessrestricted"]
+        .iter()
+        .any(|prefix| {
+            path_only == *prefix
+                || path_only
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+    if restricted_path {
+        return true;
+    }
+    query.is_some_and(|q| q.split('&').any(|param| param == "p=no_access"))
+}
+
+fn is_gemini_web_app_html(html: &str) -> bool {
+    html.contains("window.WIZ_global_data")
+        && (html.contains("BardChatUi")
+            || html.contains("gemini-web-uiserver")
+            || html.contains("<chat-app-orchestrator"))
+}
+
+fn classify_gemini_html_response(
+    host: &str,
+    path: &str,
+    html: &str,
+) -> Option<(AiServiceProbeStatus, Option<String>, Option<&'static str>, bool)> {
+    if has_conflicting_gemini_markers(html) {
+        return None;
+    }
+    if let Some((status, country_code)) = parse_gemini_html(html) {
+        let detail = if status == AiServiceProbeStatus::Restricted {
+            Some("region_unsupported")
+        } else {
+            None
+        };
+        return Some((status, country_code, detail, false));
+    }
+    let is_gemini_host = host.eq_ignore_ascii_case("gemini.google.com");
+    let country_code = extract_gemini_country_code(html);
+    if is_gemini_host && is_gemini_restricted_path(path) {
+        return Some((
+            AiServiceProbeStatus::Restricted,
+            country_code,
+            Some("region_unsupported"),
+            false,
+        ));
+    }
+    if is_gemini_host && is_gemini_web_app_html(html) {
+        if let Some(cc) = country_code {
+            return match gemini_region_policy(&cc) {
+                AiRegionPolicy::Supported => Some((
+                    AiServiceProbeStatus::Available,
+                    Some(cc),
+                    Some("region_supported"),
+                    true,
+                )),
+                AiRegionPolicy::Unsupported => Some((
+                    AiServiceProbeStatus::Restricted,
+                    Some(cc),
+                    Some("region_unsupported"),
+                    true,
+                )),
+                AiRegionPolicy::Unknown => Some((
+                    AiServiceProbeStatus::Unknown,
+                    Some(cc),
+                    Some("region_unverified"),
+                    true,
+                )),
+            };
+        }
+    }
     None
 }
 
@@ -2227,6 +2350,19 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
                         if let Some((next_host, next_path)) =
                             resolve_allowed_gemini_redirect(&host, loc)
                         {
+                            if next_host == "gemini.google.com"
+                                && is_gemini_restricted_path(&next_path)
+                            {
+                                return AiServiceProbeResult {
+                                    service: "gemini".to_string(),
+                                    status: AiServiceProbeStatus::Restricted,
+                                    country_code: None,
+                                    exit_ip: None,
+                                    latency_ms: started.elapsed().as_millis() as u64,
+                                    detail: Some("region_unsupported".to_string()),
+                                    region_inferred: false,
+                                };
+                            }
                             if next_host == host && next_path == path {
                                 html_error = Some("redirect_loop".to_string());
                                 break;
@@ -2243,19 +2379,17 @@ async fn probe_gemini_exit(proxy: &ProxyServerConfig) -> AiServiceProbeResult {
                 }
                 if (200..300).contains(&resp.status_code) {
                     let html = String::from_utf8_lossy(&resp.body);
-                    if let Some((status, country_code)) = parse_gemini_html(&html) {
+                    if let Some((status, country_code, detail, region_inferred)) =
+                        classify_gemini_html_response(&host, &path, &html)
+                    {
                         return AiServiceProbeResult {
                             service: "gemini".to_string(),
                             status,
                             country_code,
                             exit_ip: None,
                             latency_ms: started.elapsed().as_millis() as u64,
-                            detail: if status == AiServiceProbeStatus::Restricted {
-                                Some("region_unsupported".to_string())
-                            } else {
-                                None
-                            },
-                            region_inferred: false,
+                            detail: detail.map(str::to_string),
+                            region_inferred,
                         };
                     }
                     last_country_code = extract_gemini_country_code(&html);
@@ -3635,6 +3769,113 @@ mod tests {
         assert_eq!(
             parse_gemini_html("...45631641,null,true,2,1,200,\"中\",2,1,200,\"SGP\"..."),
             Some((AiServiceProbeStatus::Available, Some("SG".to_string())))
+        );
+
+        // Modern Gemini HTML (flag 45631641 removed in boq_gemini-web-uiserver_20261218.13_p0)
+        // infers regional availability from real Google-returned region markers on gemini.google.com.
+        assert_eq!(
+            classify_gemini_html_response(
+                "gemini.google.com",
+                "/",
+                r#"<script>window.WIZ_global_data = {"MUE6Ne":"gemini-web-uiserver"};</script>BardChatUi["",2,1,200,"TWN",null]"#
+            ),
+            Some((
+                AiServiceProbeStatus::Available,
+                Some("TW".to_string()),
+                Some("region_supported"),
+                true
+            ))
+        );
+        // Fallback country extraction from WIZ_global_data.vXmutd when ,2,1,200, is absent
+        assert_eq!(
+            classify_gemini_html_response(
+                "gemini.google.com",
+                "/",
+                r#"<script>window.WIZ_global_data = {"vXmutd":"%.@.\"TW\",\"ZZ\",\"abc\"","qwAQke":"BardChatUi"};</script>"#
+            ),
+            Some((
+                AiServiceProbeStatus::Available,
+                Some("TW".to_string()),
+                Some("region_supported"),
+                true
+            ))
+        );
+        // Unsupported regions infer Restricted without 45631641
+        for (alpha3, alpha2) in [("CHN", "CN"), ("HKG", "HK"), ("MAC", "MO"), ("RUS", "RU")] {
+            let html = format!(
+                r#"<script>window.WIZ_global_data = {{}};</script>BardChatUi["",2,1,200,"{alpha3}",null]"#
+            );
+            assert_eq!(
+                classify_gemini_html_response("gemini.google.com", "/", &html),
+                Some((
+                    AiServiceProbeStatus::Restricted,
+                    Some(alpha2.to_string()),
+                    Some("region_unsupported"),
+                    true
+                )),
+                "{alpha3} should be Restricted"
+            );
+        }
+        // Unlisted / ambiguous territories infer Unknown (region_unverified)
+        for (alpha3, alpha2) in [("XKX", "XK"), ("ATA", "AQ")] {
+            let html = format!(
+                r#"<script>window.WIZ_global_data = {{}};</script>BardChatUi["",2,1,200,"{alpha3}",null]"#
+            );
+            assert_eq!(
+                classify_gemini_html_response("gemini.google.com", "/", &html),
+                Some((
+                    AiServiceProbeStatus::Unknown,
+                    Some(alpha2.to_string()),
+                    Some("region_unverified"),
+                    true
+                )),
+                "{alpha3} should be Unknown"
+            );
+        }
+        // Non-Gemini host or non-app HTML must return None
+        assert_eq!(
+            classify_gemini_html_response(
+                "consent.google.com",
+                "/",
+                r#"<script>window.WIZ_global_data = {};</script>BardChatUi["",2,1,200,"TWN",null]"#
+            ),
+            None
+        );
+        assert_eq!(
+            classify_gemini_html_response("gemini.google.com", "/", "<html><body>consent</body></html>"),
+            None
+        );
+        // Conflicting 45631641 markers must still return None even inside BardChatUi HTML
+        assert_eq!(
+            classify_gemini_html_response(
+                "gemini.google.com",
+                "/",
+                r#"<script>window.WIZ_global_data = {};</script>BardChatUi 45631641,null,true "45631641":false ["",2,1,200,"TWN",null]"#
+            ),
+            None
+        );
+        // Explicit restricted paths return Restricted directly; non-matching paths do not
+        assert!(is_gemini_restricted_path("/unavailable"));
+        assert!(is_gemini_restricted_path("/accessRestricted?foo=1"));
+        assert!(is_gemini_restricted_path("/?p=no_access"));
+        assert!(!is_gemini_restricted_path("/?p=no_access_other"));
+        assert!(!is_gemini_restricted_path("/app"));
+        for path in ["/unavailable", "/accessRestricted?foo=1", "/?p=no_access"] {
+            assert_eq!(
+                classify_gemini_html_response("gemini.google.com", path, "<html></html>"),
+                Some((
+                    AiServiceProbeStatus::Restricted,
+                    None,
+                    Some("region_unsupported"),
+                    false
+                )),
+                "{path} should classify as Restricted"
+            );
+        }
+        // UTF-8 multi-byte safety for vXmutd marker
+        assert_eq!(
+            extract_gemini_country_code(r#""vXmutd":"%.@.\"中\"""#),
+            None
         );
     }
 

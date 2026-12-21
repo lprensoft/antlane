@@ -139,14 +139,17 @@ html[data-mica="on"] {
   --shell-bg: transparent;
 }
 
+/* Avoid ultra-low-alpha pure white over transparent Mica: overlapping
+ * translucent tooltip/popover shadows trigger a DWM/WebView2 compositing
+ * brightness spike ("reflection") on low-alpha white pixels. */
 html[data-mica="on"] .sidebar .nav-item:hover,
 html[data-mica="on"] .sidebar .sidebar-priv-trigger:not(:disabled):hover,
 html[data-mica="on"] .titlebar-btn:not(.is-close):hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(54, 58, 56, 0.55);
 }
 
 html[data-mica="on"] .sidebar .nav-item.active {
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(66, 71, 68, 0.65);
 }
 
 html[data-mica="on"] .sidebar .nav-update-dot,
