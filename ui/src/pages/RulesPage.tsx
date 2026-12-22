@@ -34,7 +34,10 @@ import {
   BUILTIN_MIHOMO_PROXY_ID,
   MAX_CUSTOM_LISTENERS,
   PASSWORD_MASK,
+  crossProfileNodeMihomoName,
   customProxyMihomoName,
+  isCrossProfileMihomoName,
+  parseCrossProfileNodeMihomoName,
   parseCustomProxyMihomoName,
   type AppRule,
   type CustomListenerConfig,
@@ -45,8 +48,10 @@ import {
   type InstalledAppInfo,
   type MatchMode,
   type MihomoConfig,
+  type MihomoProfile,
   type MihomoProxiesSnapshot,
   type PresetConcurrencyToken,
+  type ProfileBindableNodesEntry,
   type ProxyServerConfig,
   type ResolvedRuleTarget,
   type RuleAction,
@@ -201,6 +206,8 @@ interface RulesPageProps {
   relaunchingAdmin: boolean;
   onRelaunchAsAdmin: () => void;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
+  profiles?: MihomoProfile[];
+  profileBindableNodes?: ProfileBindableNodesEntry[];
   openNewRuleSignal: number;
   onConsumeOpenNewRule: () => void;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
@@ -249,6 +256,8 @@ export function RulesPage({
   relaunchingAdmin,
   onRelaunchAsAdmin,
   mihomoProxiesSnap,
+  profiles = [],
+  profileBindableNodes = [],
   openNewRuleSignal,
   onConsumeOpenNewRule,
   t,
@@ -285,6 +294,7 @@ export function RulesPage({
   const [matchMode, setMatchMode] = useState<MatchMode>("executable_path");
   const [pattern, setPattern] = useState("");
   const [actionType, setActionType] = useState<"proxy" | "direct" | "block">("proxy");
+  const [ruleTargetSource, setRuleTargetSource] = useState("");
   const [ruleMihomoTarget, setRuleMihomoTarget] = useState("");
   const [includeChildren, setIncludeChildren] = useState(true);
   const [killSwitch, setKillSwitch] = useState(false);
@@ -1180,6 +1190,7 @@ export function RulesPage({
     setMatchMode("executable_path");
     setPattern("");
     setActionType("proxy");
+    setRuleTargetSource("");
     setRuleMihomoTarget(
       !hasActiveProfile && proxies.length > 0
         ? customProxyMihomoName(proxies[0].id)
@@ -1825,6 +1836,10 @@ export function RulesPage({
       action.type === "proxy" && ruleMihomoTarget.trim().length > 0
         ? ruleMihomoTarget
         : null;
+    if (action.type === "proxy" && ruleTargetSource && !mihomoTarget) {
+      onError(t("rules.errSelectCrossProfileNode"));
+      return;
+    }
     const finalKillSwitch =
       actionType === "direct" ? false : actionType === "block" ? true : killSwitch;
     if (
@@ -1920,16 +1935,25 @@ export function RulesPage({
     setKillSwitch(rule.kill_switch);
     if (rule.action.type === "proxy") {
       setActionType("proxy");
-      setRuleMihomoTarget(
-        rule.action.proxy_id !== BUILTIN_MIHOMO_PROXY_ID
-          ? customProxyMihomoName(rule.action.proxy_id)
-          : (rule.mihomo_target ?? ""),
-      );
+      if (rule.action.proxy_id !== BUILTIN_MIHOMO_PROXY_ID) {
+        setRuleTargetSource("");
+        setRuleMihomoTarget(customProxyMihomoName(rule.action.proxy_id));
+      } else {
+        const xp = parseCrossProfileNodeMihomoName(rule.mihomo_target);
+        if (xp) {
+          setRuleTargetSource(xp.profileId);
+          setRuleMihomoTarget(rule.mihomo_target ?? "");
+        } else {
+          setRuleTargetSource("");
+          setRuleMihomoTarget(rule.mihomo_target ?? "");
+        }
+      }
       setAllowQuic(Boolean(rule.allow_quic));
       setBypassTailscale(Boolean(rule.bypass_tailscale));
       setBypassLanDirect(Boolean(rule.bypass_lan_direct));
     } else {
       setActionType(rule.action.type);
+      setRuleTargetSource("");
       setRuleMihomoTarget("");
       setAllowQuic(false);
       setBypassTailscale(false);
@@ -2114,86 +2138,170 @@ export function RulesPage({
           (g) => !g.hidden && g.name !== "GLOBAL",
         );
         const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
-          (n) => !parseCustomProxyMihomoName(n),
+          (n) => !parseCustomProxyMihomoName(n) && !isCrossProfileMihomoName(n),
         );
         const customTargetNames = proxies.map((p) => customProxyMihomoName(p.id));
-        const knownNames = new Set<string>([
-          ...customTargetNames,
-          ...groups.map((g) => g.name),
-          ...bindableNodes,
-          "GLOBAL",
-          "DIRECT",
-          "REJECT",
-        ]);
-        const hasSavedTarget = ruleMihomoTarget.trim().length > 0;
-        const savedTarget = hasSavedTarget ? ruleMihomoTarget : "";
-        const customSavedId = parseCustomProxyMihomoName(savedTarget);
-        const hasMissingSaved = hasSavedTarget && !knownNames.has(savedTarget);
-        const allowDirectTargetOption =
-          !killSwitch || savedTarget.trim().toUpperCase() === "DIRECT";
-
-        const targetOptions: SelectOption[] = [
-          { value: "", label: t("rules.mihomoTargetAuto") },
-          ...proxies.map((p) => ({
-            value: customProxyMihomoName(p.id),
-            group: t("rules.customProxyOptGroup"),
-            label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
-          })),
-          ...groups.map((g) => ({
-            value: g.name,
-            group: t("rules.mihomoGroupOptGroup"),
-            label: `${g.name} (${g.now || g.group_type})`,
-          })),
-          {
-            value: "GLOBAL",
-            group: t("rules.mihomoGroupOptGroup"),
-            label: "GLOBAL",
-          },
-          ...(allowDirectTargetOption
-            ? [
-                {
-                  value: "DIRECT",
-                  group: t("rules.mihomoGroupOptGroup"),
-                  label: "DIRECT",
-                },
-              ]
-            : []),
-          {
-            value: "REJECT",
-            group: t("rules.mihomoGroupOptGroup"),
-            label: "REJECT",
-          },
-          ...bindableNodes.map((nodeName) => {
-            const node = mihomoProxiesSnap?.nodes[nodeName];
-            const suffix = node
-              ? ` (${node.proxy_type}${
-                  typeof node.delay_ms === "number" && node.delay_ms > 0
-                    ? ` · ${node.delay_ms}ms`
-                    : ""
-                })`
-              : "";
+        const activeProfileId = status?.mihomo?.active_profile_id ?? null;
+        const showTargetSourcePicker =
+          profileBindableNodes.length >= 2 || ruleTargetSource !== "";
+        const targetSourceOptions: SelectOption[] = [
+          { value: "", label: t("rules.targetSourceActive") },
+          ...profileBindableNodes.map((entry) => {
+            const tags: string[] = [];
+            if (activeProfileId && entry.profile_id.toLowerCase() === activeProfileId.toLowerCase()) {
+              tags.push(t("rules.targetSourceCurrentTag"));
+            }
+            tags.push(t("rules.targetSourceNodeCount", { count: entry.nodes.length }));
             return {
-              value: nodeName,
-              group: t("rules.mihomoNodeOptGroup"),
-              label: `${nodeName}${suffix}`,
+              value: entry.profile_id,
+              label: `${entry.profile_name} (${tags.join(" · ")})`,
             };
           }),
-          ...(hasMissingSaved
+          ...(ruleTargetSource &&
+          !profileBindableNodes.some(
+            (e) => e.profile_id.toLowerCase() === ruleTargetSource.toLowerCase(),
+          )
             ? [
                 {
-                  value: savedTarget,
-                  label: customSavedId
-                    ? t("rules.unknownProxy")
-                    : mihomoProxiesSnap !== null ||
-                        status?.mihomo?.stale_rule_bindings?.includes(ruleId)
-                      ? t("rules.mihomoTargetStaleOpt", {
-                          name: savedTarget,
-                        })
-                      : savedTarget,
+                  value: ruleTargetSource,
+                  label: t("rules.unknownProfile"),
                 },
               ]
             : []),
         ];
+        const selectedSourceEntry = ruleTargetSource
+          ? profileBindableNodes.find(
+              (e) => e.profile_id.toLowerCase() === ruleTargetSource.toLowerCase(),
+            )
+          : undefined;
+        const hasSavedTarget = ruleMihomoTarget.trim().length > 0;
+        const savedTarget = hasSavedTarget ? ruleMihomoTarget : "";
+        const customSavedId = parseCustomProxyMihomoName(savedTarget);
+        const xpSaved = parseCrossProfileNodeMihomoName(savedTarget);
+
+        let targetOptions: SelectOption[];
+        if (ruleTargetSource !== "") {
+          const isSourceActive = Boolean(
+            activeProfileId &&
+              ruleTargetSource.toLowerCase() === activeProfileId.toLowerCase(),
+          );
+          const sourceNodeOpts: SelectOption[] = [];
+          const sourceKnownValues = new Set<string>();
+          for (const node of selectedSourceEntry?.nodes ?? []) {
+            const encoded = crossProfileNodeMihomoName(
+              selectedSourceEntry!.profile_id,
+              node.name,
+            );
+            if (!encoded) continue;
+            sourceKnownValues.add(encoded);
+            const liveNode = isSourceActive
+              ? mihomoProxiesSnap?.nodes[node.name]
+              : undefined;
+            const typeText = node.proxy_type || liveNode?.proxy_type || "";
+            const delayText =
+              typeof liveNode?.delay_ms === "number" && liveNode.delay_ms > 0
+                ? ` · ${liveNode.delay_ms}ms`
+                : "";
+            const suffix = typeText ? ` (${typeText}${delayText})` : "";
+            sourceNodeOpts.push({
+              value: encoded,
+              group: selectedSourceEntry?.profile_name,
+              label: `${node.name}${suffix}`,
+            });
+          }
+          const hasMissingXpSaved =
+            hasSavedTarget && !sourceKnownValues.has(savedTarget);
+          targetOptions = [
+            ...sourceNodeOpts,
+            ...(hasMissingXpSaved
+              ? [
+                  {
+                    value: savedTarget,
+                    label: xpSaved
+                      ? t("rules.crossProfileTargetStaleOpt", {
+                          name: xpSaved.nodeName,
+                        })
+                      : savedTarget,
+                  },
+                ]
+              : []),
+          ];
+        } else {
+          const knownNames = new Set<string>([
+            ...customTargetNames,
+            ...groups.map((g) => g.name),
+            ...bindableNodes,
+            "GLOBAL",
+            "DIRECT",
+            "REJECT",
+          ]);
+          const hasMissingSaved = hasSavedTarget && !knownNames.has(savedTarget);
+          const allowDirectTargetOption =
+            !killSwitch || savedTarget.trim().toUpperCase() === "DIRECT";
+
+          targetOptions = [
+            { value: "", label: t("rules.mihomoTargetAuto") },
+            ...proxies.map((p) => ({
+              value: customProxyMihomoName(p.id),
+              group: t("rules.customProxyOptGroup"),
+              label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+            })),
+            ...groups.map((g) => ({
+              value: g.name,
+              group: t("rules.mihomoGroupOptGroup"),
+              label: `${g.name} (${g.now || g.group_type})`,
+            })),
+            {
+              value: "GLOBAL",
+              group: t("rules.mihomoGroupOptGroup"),
+              label: "GLOBAL",
+            },
+            ...(allowDirectTargetOption
+              ? [
+                  {
+                    value: "DIRECT",
+                    group: t("rules.mihomoGroupOptGroup"),
+                    label: "DIRECT",
+                  },
+                ]
+              : []),
+            {
+              value: "REJECT",
+              group: t("rules.mihomoGroupOptGroup"),
+              label: "REJECT",
+            },
+            ...bindableNodes.map((nodeName) => {
+              const node = mihomoProxiesSnap?.nodes[nodeName];
+              const suffix = node
+                ? ` (${node.proxy_type}${
+                    typeof node.delay_ms === "number" && node.delay_ms > 0
+                      ? ` · ${node.delay_ms}ms`
+                      : ""
+                  })`
+                : "";
+              return {
+                value: nodeName,
+                group: t("rules.mihomoNodeOptGroup"),
+                label: `${nodeName}${suffix}`,
+              };
+            }),
+            ...(hasMissingSaved
+              ? [
+                  {
+                    value: savedTarget,
+                    label: customSavedId
+                      ? t("rules.unknownProxy")
+                      : mihomoProxiesSnap !== null ||
+                          status?.mihomo?.stale_rule_bindings?.includes(ruleId)
+                        ? t("rules.mihomoTargetStaleOpt", {
+                            name: savedTarget,
+                          })
+                        : savedTarget,
+                  },
+                ]
+              : []),
+          ];
+        }
 
         const activeAdvNetTags: string[] = [];
         if (actionType === "proxy") {
@@ -2568,32 +2676,64 @@ export function RulesPage({
               />
 
               {actionType === "proxy" && (
-                <div className="field">
-                  <label>{t("rules.proxyTargetLabel")}</label>
-                  <CustomSelect
-                    fullWidth
-                    searchable
-                    searchPlaceholder={t("rules.proxyTargetSearchPlaceholder")}
-                    emptySearchText={t("rules.proxyTargetSearchEmpty")}
-                    disabled={formDisabled}
-                    value={ruleMihomoTarget}
-                    onChange={setRuleMihomoTarget}
-                    options={targetOptions}
-                  />
-                  {!serviceOffline && status?.mihomo && !status.mihomo.running && (
-                    <div className="inline-hint warn" style={{ marginTop: 8 }}>
-                      {t("rules.coreNotRunningHint")}
+                <>
+                  {showTargetSourcePicker && (
+                    <div className="field">
+                      <label>{t("rules.targetSourceLabel")}</label>
+                      <CustomSelect
+                        fullWidth
+                        disabled={formDisabled}
+                        value={ruleTargetSource}
+                        onChange={(nextSource) => {
+                          setRuleTargetSource(nextSource);
+                          setRuleMihomoTarget("");
+                        }}
+                        options={targetSourceOptions}
+                      />
                     </div>
                   )}
-                  {!serviceOffline &&
-                    status?.mihomo &&
-                    !status.mihomo.has_profile &&
-                    ruleMihomoTarget.trim() === "" && (
-                      <div className="inline-hint warn" style={{ marginTop: 8 }}>
-                        {t("rules.noProfileAutoWarn")}
+                  <div className="field">
+                    <label>{t("rules.proxyTargetLabel")}</label>
+                    <CustomSelect
+                      fullWidth
+                      searchable
+                      searchPlaceholder={t("rules.proxyTargetSearchPlaceholder")}
+                      emptySearchText={
+                        ruleTargetSource && (selectedSourceEntry?.nodes.length ?? 0) === 0
+                          ? t("rules.crossProfileEmptyNodes")
+                          : t("rules.proxyTargetSearchEmpty")
+                      }
+                      placeholder={
+                        ruleTargetSource
+                          ? t("rules.crossProfileNodePlaceholder")
+                          : ""
+                      }
+                      disabled={formDisabled}
+                      value={ruleMihomoTarget}
+                      onChange={setRuleMihomoTarget}
+                      options={targetOptions}
+                    />
+                    {ruleTargetSource !== "" && (
+                      <div className="inline-hint" style={{ marginTop: 8 }}>
+                        {t("rules.crossProfilePinnedHint")}
                       </div>
                     )}
-                </div>
+                    {!serviceOffline && status?.mihomo && !status.mihomo.running && (
+                      <div className="inline-hint warn" style={{ marginTop: 8 }}>
+                        {t("rules.coreNotRunningHint")}
+                      </div>
+                    )}
+                    {!serviceOffline &&
+                      status?.mihomo &&
+                      !status.mihomo.has_profile &&
+                      ruleTargetSource === "" &&
+                      ruleMihomoTarget.trim() === "" && (
+                        <div className="inline-hint warn" style={{ marginTop: 8 }}>
+                          {t("rules.noProfileAutoWarn")}
+                        </div>
+                      )}
+                  </div>
+                </>
               )}
             </section>
 
@@ -2926,12 +3066,29 @@ export function RulesPage({
                   const customProxyObj = customTargetId
                     ? proxiesMap.get(customTargetId.toLowerCase())
                     : undefined;
+                  const crossProfileTarget =
+                    r.action.type === "proxy" && !customTargetId
+                      ? parseCrossProfileNodeMihomoName(r.mihomo_target)
+                      : null;
+                  const crossProfileObj = crossProfileTarget
+                    ? profiles.find(
+                        (p) =>
+                          p.id.toLowerCase() ===
+                          crossProfileTarget.profileId.toLowerCase(),
+                      )
+                    : undefined;
                   const proxyLabel =
                     r.action.type !== "proxy"
                       ? "—"
                       : customTargetId
                         ? t("rules.customProxyShort")
-                        : t("rules.builtinMihomoName");
+                        : crossProfileTarget
+                          ? t("rules.crossProfileShort", {
+                              profile:
+                                crossProfileObj?.name ??
+                                t("rules.unknownProfile"),
+                            })
+                          : t("rules.builtinMihomoName");
 
                   const killSwitchChecked =
                     r.action.type === "block"
@@ -3049,12 +3206,15 @@ export function RulesPage({
                           }
                           const boundTarget = customTargetId
                             ? (customProxyObj?.name ?? t("rules.unknownProxy"))
-                            : r.mihomo_target
-                              ? r.mihomo_target
-                              : t("rules.mihomoTargetAutoShort");
+                            : crossProfileTarget
+                              ? crossProfileTarget.nodeName
+                              : r.mihomo_target
+                                ? r.mihomo_target
+                                : t("rules.mihomoTargetAutoShort");
                           const targetTitle = `${proxyLabel} · ${boundTarget}`;
                           const isStaleBinding = Boolean(
                             (customTargetId && !customProxyObj) ||
+                              (crossProfileTarget && !crossProfileObj) ||
                               (r.mihomo_target &&
                                 status?.mihomo?.stale_rule_bindings?.includes(r.id)),
                           );

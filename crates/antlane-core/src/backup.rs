@@ -22,6 +22,7 @@ use crate::presets::{
 };
 use antlane_common::{
     custom_proxy_mihomo_name, normalize_and_validate_direct_bypass_config,
+    is_cross_profile_mihomo_name, parse_cross_profile_node_mihomo_name,
     parse_custom_proxy_mihomo_name, AppConfig, AppRule, AutomationConfig, AutomationFallback,
     BackupEnvelopeInfo, BackupPreview, BackupUiPrefs, BackupWarning, ConfigPreset,
     CustomListenerConfig, DefaultAppPolicy, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope,
@@ -1607,6 +1608,10 @@ fn validate_and_normalize_default_app_policy(
                         bail!("{context_label}引用的独立代理服务器（{custom_id}）不存在于备份中");
                     }
                 }
+            } else if is_cross_profile_mihomo_name(target)
+                && parse_cross_profile_node_mihomo_name(target).is_none()
+            {
+                bail!("{context_label}引用的跨订阅节点标识格式无效");
             }
         }
     }
@@ -1737,6 +1742,10 @@ fn validate_and_normalize_rules(
                                 custom_id
                             );
                         }
+                    } else if is_cross_profile_mihomo_name(target)
+                        && parse_cross_profile_node_mihomo_name(target).is_none()
+                    {
+                        bail!("规则「{}」引用的跨订阅节点标识格式无效", rule.name);
                     }
                 }
             }
@@ -1776,6 +1785,7 @@ pub fn reconcile_imported_presets_with_local_registries(
     let active_preset_id = presets.active_preset_id;
     let mut missing_profiles_count = 0usize;
     let mut missing_templates_count = 0usize;
+    let mut missing_cross_profile_refs_count = 0usize;
 
     for preset in &mut presets.presets {
         let is_active = preset.id == active_preset_id;
@@ -1790,6 +1800,28 @@ pub fn reconcile_imported_presets_with_local_registries(
                 }
                 preset.group_selections.clear();
                 preset.group_selections_state = GroupSelectionsState::FreshBlank;
+            }
+        }
+        for rule in &preset.rules {
+            if let Some((pid, _)) = rule
+                .mihomo_target
+                .as_deref()
+                .and_then(parse_cross_profile_node_mihomo_name)
+            {
+                if !valid_profile_ids.contains(&pid) {
+                    missing_cross_profile_refs_count += 1;
+                }
+            }
+        }
+        if let DefaultAppPolicy::Proxy {
+            mihomo_target: Some(ref t),
+            ..
+        } = preset.default_app_policy
+        {
+            if let Some((pid, _)) = parse_cross_profile_node_mihomo_name(t) {
+                if !valid_profile_ids.contains(&pid) {
+                    missing_cross_profile_refs_count += 1;
+                }
             }
         }
         if let Some(tid) = preset.active_routing_template_id {
@@ -1819,6 +1851,14 @@ pub fn reconcile_imported_presets_with_local_registries(
             code: "presets_missing_local_templates".to_string(),
             message: format!(
                 "有 {missing_templates_count} 个预设引用的自定义规则模板在本机不存在（脱敏备份不包含自定义模板）；当前激活方案已对齐到本机现有模板，未激活方案已保留缺失引用，需重新绑定模板后才可切换。"
+            ),
+        });
+    }
+    if missing_cross_profile_refs_count > 0 {
+        warnings.push(BackupWarning {
+            code: "cross_profile_missing_local_profiles".to_string(),
+            message: format!(
+                "有 {missing_cross_profile_refs_count} 条规则或默认策略引用的跨订阅节点来源订阅在本机不存在；已保留原目标（开启防泄露的规则将保持阻断），请重新绑定。"
             ),
         });
     }
@@ -2230,6 +2270,10 @@ pub fn prepare_backup_import(
                     );
                 }
             }
+        } else if is_cross_profile_mihomo_name(target)
+            && parse_cross_profile_node_mihomo_name(target).is_none()
+        {
+            bail!("备份中系统应用更新通道引用的跨订阅节点标识格式无效");
         }
     }
     if let Some(fb_id) = app_config.system_updater.fallback_proxy_id {
@@ -2274,6 +2318,10 @@ pub fn prepare_backup_import(
                     message: "WSL 代理引用的独立代理不存在，已重置为跟随规则".into(),
                 });
             }
+        } else if is_cross_profile_mihomo_name(target)
+            && parse_cross_profile_node_mihomo_name(target).is_none()
+        {
+            bail!("备份中 WSL 代理引用的跨订阅节点标识格式无效");
         }
     }
     if let Some(fb_id) = app_config.wsl_proxy.fallback_proxy_id {
@@ -2453,6 +2501,13 @@ pub fn prepare_backup_import(
                         });
                     }
                 }
+            } else if is_cross_profile_mihomo_name(target)
+                && parse_cross_profile_node_mihomo_name(target).is_none()
+            {
+                bail!(
+                    "备份中自定义入站监听器「{}」引用的跨订阅节点标识格式无效",
+                    listener.name
+                );
             }
         }
 
@@ -2781,6 +2836,43 @@ pub fn prepare_backup_import(
         }
     };
     let _ = &mut presets;
+    if let Some(ref prof_payload) = profiles {
+        let valid_prof_ids: HashSet<Uuid> =
+            prof_payload.items.iter().map(|p| p.id).collect();
+        let mut missing_xp_count = 0usize;
+        for preset in &presets.presets {
+            for rule in &preset.rules {
+                if let Some((pid, _)) = rule
+                    .mihomo_target
+                    .as_deref()
+                    .and_then(parse_cross_profile_node_mihomo_name)
+                {
+                    if !valid_prof_ids.contains(&pid) {
+                        missing_xp_count += 1;
+                    }
+                }
+            }
+            if let DefaultAppPolicy::Proxy {
+                mihomo_target: Some(ref t),
+                ..
+            } = preset.default_app_policy
+            {
+                if let Some((pid, _)) = parse_cross_profile_node_mihomo_name(t) {
+                    if !valid_prof_ids.contains(&pid) {
+                        missing_xp_count += 1;
+                    }
+                }
+            }
+        }
+        if missing_xp_count > 0 {
+            warnings.push(BackupWarning {
+                code: "cross_profile_missing_in_backup".to_string(),
+                message: format!(
+                    "有 {missing_xp_count} 条规则或默认策略引用的跨订阅节点来源订阅不存在于该备份中；已保留原目标（开启防泄露的规则将保持阻断），导入后请检查。"
+                ),
+            });
+        }
+    }
 
     // 8. Validate imported automation config (disabled & sanitized if includes_secrets == false).
     let automation = if let Some(raw_auto) = automation_raw {
@@ -5669,5 +5761,97 @@ mod tests {
         let legacy_json = serde_json::to_string(&val).unwrap();
         let legacy_prepared = prepare_backup_import(&legacy_json, None, 19080, &[], None).unwrap();
         assert!(!legacy_prepared.mihomo_config.mixed_allow_lan);
+    }
+
+    #[test]
+    fn backup_validates_and_warns_missing_cross_profile_node_targets() {
+        let missing_pid = Uuid::new_v4();
+        let valid_xp =
+            antlane_common::cross_profile_node_mihomo_name(missing_pid, "NodeX").unwrap();
+        let rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "CrossProfileRule".to_string(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "curl.exe".to_string(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some(valid_xp.clone()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        let app_cfg = AppConfig {
+            rules: vec![rule],
+            ..AppConfig::default()
+        };
+        let mihomo_cfg = MihomoConfig::default();
+
+        // Sanitized backup export/import preserves target and warns on missing local profile
+        let json = build_backup_json(
+            &app_cfg,
+            &mihomo_cfg,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let mut prepared = prepare_backup_import(&json, None, 19080, &[], None).unwrap();
+        assert_eq!(
+            prepared.presets.presets[0].rules[0].mihomo_target.as_deref(),
+            Some(valid_xp.as_str())
+        );
+        reconcile_imported_presets_with_local_registries(
+            &mut prepared.presets,
+            &MihomoProfileRegistry::default(),
+            &RoutingTemplateRegistry::default(),
+            &mut prepared.preview.warnings,
+        );
+        assert!(prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "cross_profile_missing_local_profiles"));
+        assert_eq!(
+            prepared.presets.presets[0].rules[0].mihomo_target.as_deref(),
+            Some(valid_xp.as_str())
+        );
+
+        // Malformed antlane-xp-* target is rejected
+        let bad_cfg = AppConfig {
+            rules: vec![AppRule {
+                id: Uuid::new_v4(),
+                name: "BadXP".to_string(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "curl.exe".to_string(),
+                include_children: true,
+                kill_switch: false,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some("antlane-xp-n-bad".to_string()),
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+            }],
+            ..AppConfig::default()
+        };
+        let bad_json = build_backup_json(
+            &bad_cfg,
+            &mihomo_cfg,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(prepare_backup_import(&bad_json, None, 19080, &[], None).is_err());
     }
 }

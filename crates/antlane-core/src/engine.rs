@@ -34,14 +34,15 @@ use crate::process_tree::{
 use crate::proxy_client::{lookup_exit_ip_via_proxy, probe_ai_exits_via_proxy, probe_proxy};
 use crate::service_resolver::ServicePidResolver;
 use crate::traffic_stats::{
-    classify_mihomo_chains, traffic_stats_path, TrafficStatsCollector,
+    classify_mihomo_chains_with_profiles, traffic_stats_path, TrafficStatsCollector,
 };
 use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
     compile_valid_lan_targets, custom_proxy_mihomo_name, format_pending_recovery_required,
-    is_run_session_id, is_valid_package_family_name,
-    new_run_session_id, normalize_and_validate_direct_bypass_config, parse_custom_proxy_mihomo_name,
+    is_cross_profile_mihomo_name, is_run_session_id, is_valid_package_family_name,
+    new_run_session_id, normalize_and_validate_direct_bypass_config,
+    parse_cross_profile_node_mihomo_name, parse_custom_proxy_mihomo_name,
     AiServiceProbeResult, AppConfig, AppRule, AutomationConfig, AutomationRuntimeSummary,
     BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning,
     ConfigPreset, ConfigPresetInput, ConnectionEvent, CustomListenerConfig, DefaultAppPolicy,
@@ -53,7 +54,8 @@ use antlane_common::{
     MihomoRuleProviderInfo, MinimalCustomListenerItem, MinimalEngineStatus, MinimalPresetItem,
     PresetRegistry,
     PresetRegistrySnapshot, PresetSaveResult, PresetSummary, PresetSwitchResult,
-    ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RedactedCustomListenerInfo,
+    ProfileBindableNodesEntry, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
+    RedactedCustomListenerInfo,
     RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleDirectBlockInfo,
     RuleSaveResult, RunSessionPolicy, RunningProcessInfo, SubscriptionRoutingSummary,
     SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot, UserEngineStatus,
@@ -1848,6 +1850,7 @@ impl AntlaneEngine {
 
                 let cached_proxies_snap = eng5.mihomo.cached_proxies_snapshot();
                 let cached_proxies_snap_for_events = cached_proxies_snap.clone();
+                eng5.traffic_stats.update_profile_names(eng5.mihomo.profile_names_map());
                 eng5.traffic_stats.update_routing_context(
                     mihomo_mode,
                     cached_proxies_snap,
@@ -3369,11 +3372,15 @@ impl AntlaneEngine {
                 }
                 None
             });
+            let profile_names = self.mihomo.profile_names_map();
             let (decision, rule_name) = if let Some(rej) = reject_hop {
                 ("block", Some(rej))
-            } else if let Some(proxy_name) =
-                classify_mihomo_chains(&conn.chains, proxies_snap, custom_proxies)
-            {
+            } else if let Some(proxy_name) = classify_mihomo_chains_with_profiles(
+                &conn.chains,
+                proxies_snap,
+                custom_proxies,
+                &profile_names,
+            ) {
                 ("proxy", Some(proxy_name))
             } else {
                 ("direct", Some("DIRECT".to_string()))
@@ -5546,6 +5553,21 @@ impl AntlaneEngine {
                                 if !cfg.proxies.iter().any(|p| p.id == custom_id) {
                                     return Err(anyhow!("所选独立代理服务器不存在，请先添加并保存"));
                                 }
+                            } else if is_cross_profile_mihomo_name(target) {
+                                let Some((profile_id, _)) =
+                                    parse_cross_profile_node_mihomo_name(target)
+                                else {
+                                    return Err(anyhow!("所选跨订阅节点标识格式无效"));
+                                };
+                                if !self
+                                    .mihomo
+                                    .list_profiles()
+                                    .0
+                                    .iter()
+                                    .any(|p| p.id == profile_id)
+                                {
+                                    return Err(anyhow!("所选跨订阅节点对应的订阅不存在"));
+                                }
                             }
                         }
                     }
@@ -6910,6 +6932,10 @@ impl AntlaneEngine {
 
     pub fn list_mihomo_profiles(&self) -> (Vec<MihomoProfile>, Option<Uuid>) {
         self.mihomo.list_profiles()
+    }
+
+    pub fn list_profile_bindable_nodes(&self) -> Vec<ProfileBindableNodesEntry> {
+        self.mihomo.list_all_profile_bindable_nodes()
     }
 
     pub async fn add_remote_mihomo_profile(
@@ -8392,6 +8418,70 @@ impl AntlaneEngine {
                 other.name
             ));
         }
+        for preset in &prev.presets {
+            if let Some(rule) = preset.rules.iter().find(|r| {
+                r.mihomo_target
+                    .as_deref()
+                    .and_then(parse_cross_profile_node_mihomo_name)
+                    .is_some_and(|(pid, _)| pid == deleted_profile_id)
+            }) {
+                return Err(anyhow!(
+                    "无法删除该订阅：预设「{}」中的应用规则「{}」正在引用该订阅中的节点，请先修改或删除对应规则",
+                    preset.name,
+                    rule.name
+                ));
+            }
+            if let DefaultAppPolicy::Proxy {
+                mihomo_target: Some(ref t),
+                ..
+            } = preset.default_app_policy
+            {
+                if parse_cross_profile_node_mihomo_name(t)
+                    .is_some_and(|(pid, _)| pid == deleted_profile_id)
+                {
+                    return Err(anyhow!(
+                        "无法删除该订阅：预设「{}」的默认应用策略正在引用该订阅中的节点，请先修改默认策略",
+                        preset.name
+                    ));
+                }
+            }
+        }
+        {
+            let cfg = self.state.config.read().unwrap();
+            if let Some(listener) = cfg.custom_listeners.iter().find(|l| {
+                l.target_override
+                    .as_deref()
+                    .and_then(parse_cross_profile_node_mihomo_name)
+                    .is_some_and(|(pid, _)| pid == deleted_profile_id)
+            }) {
+                return Err(anyhow!(
+                    "无法删除该订阅：自定义入站监听器「{}」正在引用该订阅中的节点，请先修改对应监听器",
+                    listener.name
+                ));
+            }
+            if cfg
+                .wsl_proxy
+                .target_override
+                .as_deref()
+                .and_then(parse_cross_profile_node_mihomo_name)
+                .is_some_and(|(pid, _)| pid == deleted_profile_id)
+            {
+                return Err(anyhow!(
+                    "无法删除该订阅：WSL 代理正在引用该订阅中的节点，请先修改 WSL 代理配置"
+                ));
+            }
+            if cfg
+                .system_updater
+                .target_override
+                .as_deref()
+                .and_then(parse_cross_profile_node_mihomo_name)
+                .is_some_and(|(pid, _)| pid == deleted_profile_id)
+            {
+                return Err(anyhow!(
+                    "无法删除该订阅：系统应用更新通道正在引用该订阅中的节点，请先修改对应配置"
+                ));
+            }
+        }
         let active_references_it = prev
             .presets
             .iter()
@@ -8594,6 +8684,19 @@ impl AntlaneEngine {
                         return Err(anyhow!(
                             "默认策略引用的独立代理服务器 ({custom_id}) 不存在，请先添加并保存"
                         ));
+                    }
+                } else if is_cross_profile_mihomo_name(target) {
+                    let Some((profile_id, _)) = parse_cross_profile_node_mihomo_name(target) else {
+                        return Err(anyhow!("默认策略引用的跨订阅节点标识格式无效"));
+                    };
+                    if !self
+                        .mihomo
+                        .list_profiles()
+                        .0
+                        .iter()
+                        .any(|p| p.id == profile_id)
+                    {
+                        return Err(anyhow!("默认策略引用的跨订阅节点对应的订阅不存在"));
                     }
                 }
             }
@@ -28829,6 +28932,103 @@ rules:
         assert_eq!(ensure_count, 1);
         assert_eq!(remove_after, remove_before + 1);
         assert!(!engine.mihomo.has_installed_lan_firewall_rules());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cross_profile_rule_validation_and_profile_delete_protection() {
+        let dir = std::env::temp_dir().join(format!("antlane-eng-xp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let prof_a = engine
+            .import_mihomo_local_yaml(
+                "SubA".into(),
+                "proxies:\n  - name: A1\n    type: ss\n    server: 192.0.2.1\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,A1\n".into(),
+            )
+            .await
+            .unwrap();
+        let prof_b = engine
+            .import_mihomo_local_yaml(
+                "SubB".into(),
+                "proxies:\n  - name: B1\n    type: ss\n    server: 198.51.100.1\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,B1\n".into(),
+            )
+            .await
+            .unwrap();
+        let _ = prof_a;
+
+        // Invalid cross-profile format rejected
+        let bad_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "BadXP".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "curl.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("antlane-xp-n-invalid".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        assert!(engine.save_rule_with_result(bad_rule).await.is_err());
+
+        // Nonexistent source profile rejected
+        let missing_target =
+            antlane_common::cross_profile_node_mihomo_name(Uuid::new_v4(), "B1").unwrap();
+        let missing_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "MissingXP".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "curl.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some(missing_target),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        assert!(engine.save_rule_with_result(missing_rule).await.is_err());
+
+        // Valid cross-profile binding succeeds and protects SubB from deletion
+        let valid_target = antlane_common::cross_profile_node_mihomo_name(prof_b.id, "B1").unwrap();
+        let rule_id = Uuid::new_v4();
+        let valid_rule = AppRule {
+            id: rule_id,
+            name: "AppUsesSubB".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "curl.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some(valid_target),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        engine.save_rule_with_result(valid_rule).await.unwrap();
+
+        let nodes_by_prof = engine.list_profile_bindable_nodes();
+        assert_eq!(nodes_by_prof.len(), 2);
+
+        let del_err = engine.delete_mihomo_profile(prof_b.id).await.unwrap_err();
+        assert!(del_err.to_string().contains("AppUsesSubB"));
+
+        // Deleting the rule allows deleting SubB cleanly
+        engine.delete_rule(rule_id).await.unwrap();
+        engine.delete_mihomo_profile(prof_b.id).await.unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

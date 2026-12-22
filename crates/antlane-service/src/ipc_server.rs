@@ -716,6 +716,9 @@ impl RequestHandler for AntlaneEngine {
                         active_profile_id,
                     }
                 }
+                IpcRequest::ListProfileBindableNodes => IpcResponse::ProfileBindableNodes {
+                    items: self.list_profile_bindable_nodes(),
+                },
                 IpcRequest::AddRemoteMihomoProfile {
                     name,
                     url,
@@ -2673,6 +2676,9 @@ mod tests {
                         items: vec![],
                         active_profile_id: None,
                     },
+                    IpcRequest::ListProfileBindableNodes => {
+                        IpcResponse::ProfileBindableNodes { items: vec![] }
+                    }
                     IpcRequest::ListRoutingTemplates => IpcResponse::RoutingTemplates {
                         items: vec![],
                         active_template_id: None,

@@ -11,6 +11,8 @@ export const PENDING_RECOVERY_REQUIRED = "PENDING_RECOVERY_REQUIRED";
 export const WIFI_PERMISSION_REQUIRED = "wifi_permission_required";
 
 export const CUSTOM_PROXY_MIHOMO_PREFIX = "antlane-custom-";
+export const CROSS_PROFILE_NODE_PREFIX = "antlane-xp-";
+export const CROSS_PROFILE_NODE_KIND_PREFIX = "antlane-xp-n-";
 export const CUSTOM_LISTENER_PREFIX = "antlane-in-";
 export const MAX_CUSTOM_LISTENERS = 16;
 export const PASSWORD_MASK = "********";
@@ -71,6 +73,134 @@ export function parseCustomProxyMihomoName(name?: string | null): string | null 
   if (!/^[0-9a-f]{32}$/i.test(hex)) return null;
   const lower = hex.toLowerCase();
   return `${lower.slice(0, 8)}-${lower.slice(8, 12)}-${lower.slice(12, 16)}-${lower.slice(16, 20)}-${lower.slice(20)}`;
+}
+
+export interface ProfileBindableNode {
+  name: string;
+  proxy_type: string;
+}
+
+export interface ProfileBindableNodesEntry {
+  profile_id: string;
+  profile_name: string;
+  nodes: ProfileBindableNode[];
+}
+
+export interface ParsedCrossProfileNodeTarget {
+  profileId: string;
+  nodeName: string;
+}
+
+function utf8ToBase64UrlNoPad(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlNoPadToUtf8(input: string): string | null {
+  if (!input || !/^[A-Za-z0-9\-_]+$/.test(input) || input.length % 4 === 1) {
+    return null;
+  }
+  const padded = input.replace(/-/g, "+").replace(/_/g, "/");
+  const padLen = (4 - (padded.length % 4)) % 4;
+  const b64 = padded + "=".repeat(padLen);
+  let binary: string;
+  try {
+    binary = atob(b64);
+  } catch {
+    return null;
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  let decoded: string;
+  try {
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+  if (utf8ToBase64UrlNoPad(decoded) !== input) {
+    return null;
+  }
+  return decoded;
+}
+
+function hasControlChars(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValidCrossProfileRawNodeName(nodeName: string): boolean {
+  if (nodeName.trim().length === 0 || hasControlChars(nodeName)) {
+    return false;
+  }
+  const lower = nodeName.trim().toLowerCase();
+  return (
+    !lower.startsWith(CUSTOM_PROXY_MIHOMO_PREFIX) &&
+    !lower.startsWith(CROSS_PROFILE_NODE_PREFIX)
+  );
+}
+
+export function isCrossProfileMihomoName(name?: string | null): boolean {
+  if (!name) return false;
+  return name.trim().toLowerCase().startsWith(CROSS_PROFILE_NODE_PREFIX);
+}
+
+export function crossProfileNodeMihomoName(
+  profileId: string,
+  nodeName: string,
+): string | null {
+  const cleanHex = profileId.replace(/-/g, "").toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(cleanHex)) return null;
+  if (!isValidCrossProfileRawNodeName(nodeName)) return null;
+  const encoded = utf8ToBase64UrlNoPad(nodeName);
+  const candidate = `${CROSS_PROFILE_NODE_KIND_PREFIX}${cleanHex}-${encoded}`;
+  if (Array.from(candidate).length > 512) return null;
+  return candidate;
+}
+
+export function parseCrossProfileNodeMihomoName(
+  name?: string | null,
+): ParsedCrossProfileNodeTarget | null {
+  if (!name) return null;
+  const trimmed = name.trim();
+  if (Array.from(trimmed).length > 512) return null;
+  if (!trimmed.startsWith(CROSS_PROFILE_NODE_KIND_PREFIX)) return null;
+  const rest = trimmed.slice(CROSS_PROFILE_NODE_KIND_PREFIX.length);
+  if (rest.length <= 33) return null;
+  const hex = rest.slice(0, 32);
+  if (!/^[0-9a-f]{32}$/i.test(hex) || rest[32] !== "-") return null;
+  const encoded = rest.slice(33);
+  const nodeName = base64UrlNoPadToUtf8(encoded);
+  if (!nodeName || !isValidCrossProfileRawNodeName(nodeName)) return null;
+  const lower = hex.toLowerCase();
+  const profileId = `${lower.slice(0, 8)}-${lower.slice(8, 12)}-${lower.slice(12, 16)}-${lower.slice(16, 20)}-${lower.slice(20)}`;
+  return { profileId, nodeName };
+}
+
+export function formatCrossProfileTargetDisplay(
+  target: string | null | undefined,
+  profiles?: Array<{ id: string; name: string }>,
+): string | null {
+  const parsed = parseCrossProfileNodeMihomoName(target);
+  if (!parsed) return null;
+  const found = profiles?.find(
+    (p) => p.id.toLowerCase() === parsed.profileId.toLowerCase(),
+  );
+  if (found && found.name.trim().length > 0) {
+    return `${found.name.trim()} / ${parsed.nodeName}`;
+  }
+  return parsed.nodeName;
 }
 
 export type ProxyProtocol = "socks5" | "http";

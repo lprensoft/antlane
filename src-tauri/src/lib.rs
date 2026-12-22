@@ -21,7 +21,8 @@ use antlane_common::{
     MihomoCoreUpdateCheckResult, MihomoCoreUpdateProgress, MihomoCoreUpdateTarget, MihomoLogLevel,
     MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem,
     MihomoRuleProviderInfo, MinimalEngineStatus, PresetRegistrySnapshot, PresetSaveResult,
-    PresetSwitchResult, ProxyHealthStatus, ProxyServerConfig, RoutingTemplate,
+    PresetSwitchResult, ProfileBindableNodesEntry, ProxyHealthStatus, ProxyServerConfig,
+    RoutingTemplate,
     RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleSaveResult, RunningProcessInfo,
     SubscriptionRoutingSummary, SystemUpdaterProxyConfig, TrafficBucketWindow,
     TrafficStatsSnapshot, UserMihomoConfigPatch, WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID,
@@ -982,6 +983,18 @@ async fn list_mihomo_profiles() -> Result<MihomoProfilesResult, String> {
             items,
             active_profile_id,
         }),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn list_profile_bindable_nodes() -> Result<Vec<ProfileBindableNodesEntry>, String> {
+    match ipc_client::request(IpcRequest::ListProfileBindableNodes)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::ProfileBindableNodes { items } => Ok(items),
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
     }
@@ -2629,6 +2642,7 @@ pub fn run() {
             preview_config_backup,
             import_config_backup,
             list_mihomo_profiles,
+            list_profile_bindable_nodes,
             add_remote_mihomo_profile,
             update_mihomo_profile_meta,
             refresh_mihomo_profile,

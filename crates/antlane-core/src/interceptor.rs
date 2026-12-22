@@ -25,7 +25,8 @@ use crate::windivert_ffi::{
 };
 use antlane_common::{
     custom_proxy_mihomo_name, is_run_session_id, is_tailscale_ipv4, is_tailscale_ipv6,
-    parse_custom_proxy_mihomo_name, AppConfig, AppRule, ConnectionEvent, DefaultAppPolicy,
+    parse_cross_profile_node_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
+    ConnectionEvent, DefaultAppPolicy,
     DnsEnhancedMode, DnsProxyScope, MatchMode, ParsedLanTarget, ProxyHealthStatus, ProxyProtocol,
     ProxyServerConfig, RuleAction, WslRuntimeStatus, BUILTIN_MIHOMO_PROXY_ID,
     DEFAULT_POLICY_RULE_ID, SYSTEM_UPDATER_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID,
@@ -1976,7 +1977,9 @@ impl SharedInterceptorState {
             if let Some(target) = explicit_target {
                 if let Some(&port) = self.mihomo_target_ports.read().unwrap().get(target) {
                     proxy.port = port;
-                } else if parse_custom_proxy_mihomo_name(target).is_some() {
+                } else if parse_custom_proxy_mihomo_name(target).is_some()
+                    || parse_cross_profile_node_mihomo_name(target).is_some()
+                {
                     return None;
                 }
             } else if allow_quic {
