@@ -2800,6 +2800,7 @@ where
 {
     let mut profile_cache: HashMap<Uuid, Option<Mapping>> = HashMap::new();
     let mut resolved_map: HashMap<String, Mapping> = HashMap::new();
+    let mut resolved_depths: HashMap<String, usize> = HashMap::new();
     let mut resolved_order: Vec<String> = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
@@ -2810,20 +2811,22 @@ where
         visiting: &mut HashSet<String>,
         profile_cache: &mut HashMap<Uuid, Option<Mapping>>,
         resolved_map: &mut HashMap<String, Mapping>,
+        resolved_depths: &mut HashMap<String, usize>,
         resolved_order: &mut Vec<String>,
         load_profile_yaml: &F,
-    ) -> bool {
+    ) -> Option<usize> {
         if depth > MAX_CROSS_PROFILE_DIALER_DEPTH {
-            return false;
+            return None;
         }
-        let Some(encoded_name) = cross_profile_node_mihomo_name(profile_id, node_name) else {
-            return false;
-        };
-        if resolved_map.contains_key(&encoded_name) {
-            return true;
+        let encoded_name = cross_profile_node_mihomo_name(profile_id, node_name)?;
+        if let Some(&remaining) = resolved_depths.get(&encoded_name) {
+            return depth
+                .checked_add(remaining)
+                .is_some_and(|total| total <= MAX_CROSS_PROFILE_DIALER_DEPTH)
+                .then_some(remaining);
         }
         if !visiting.insert(encoded_name.clone()) {
-            return false;
+            return None;
         }
 
         let cloned_proxy_and_dialer = {
@@ -2840,41 +2843,50 @@ where
             });
             let Some(profile_root) = entry.as_ref() else {
                 visiting.remove(&encoded_name);
-                return false;
+                return None;
             };
             let Some(proxy_map) = find_static_proxy_mapping(profile_root, node_name) else {
                 visiting.remove(&encoded_name);
-                return false;
+                return None;
             };
             let Ok(dialer) = checked_yaml_dialer_proxy(proxy_map) else {
                 visiting.remove(&encoded_name);
-                return false;
+                return None;
             };
             (proxy_map.clone(), dialer)
         };
 
         let (mut new_map, dialer_opt) = cloned_proxy_and_dialer;
-        let rewritten_dialer = if let Some(dialer_name) = dialer_opt {
-            if !resolve_one(
+        let (rewritten_dialer, remaining_hops) = if let Some(dialer_name) = dialer_opt {
+            let Some(dialer_remaining) = resolve_one(
                 profile_id,
                 &dialer_name,
                 depth + 1,
                 visiting,
                 profile_cache,
                 resolved_map,
+                resolved_depths,
                 resolved_order,
                 load_profile_yaml,
-            ) {
+            ) else {
                 visiting.remove(&encoded_name);
-                return false;
+                return None;
+            };
+            let remaining = dialer_remaining + 1;
+            if depth
+                .checked_add(remaining)
+                .is_none_or(|total| total > MAX_CROSS_PROFILE_DIALER_DEPTH)
+            {
+                visiting.remove(&encoded_name);
+                return None;
             }
             let Some(rewritten) = cross_profile_node_mihomo_name(profile_id, &dialer_name) else {
                 visiting.remove(&encoded_name);
-                return false;
+                return None;
             };
-            Some(rewritten)
+            (Some(rewritten), remaining)
         } else {
-            None
+            (None, 0)
         };
 
         let name_keys: Vec<Value> = new_map
@@ -2910,8 +2922,9 @@ where
 
         visiting.remove(&encoded_name);
         resolved_order.push(encoded_name.clone());
+        resolved_depths.insert(encoded_name.clone(), remaining_hops);
         resolved_map.insert(encoded_name, new_map);
-        true
+        Some(remaining_hops)
     }
 
     let mut visiting = HashSet::new();
@@ -2924,6 +2937,7 @@ where
                 &mut visiting,
                 &mut profile_cache,
                 &mut resolved_map,
+                &mut resolved_depths,
                 &mut resolved_order,
                 &load_profile_yaml,
             );
@@ -76439,5 +76453,80 @@ proxies:
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_profile_runtime_resolution_enforces_depth_with_shared_relays() {
+        let prof_id = Uuid::new_v4();
+        // Chain 1: Z -> A -> B -> C -> D -> E -> F -> G -> H -> I(leaf) (9 hops from Z, 8 from A)
+        // Plus branch M -> B (1 + 7 = 8 hops, valid)
+        // Chain 2 (reversed sort order): A_TooDeep -> Z_Relay -> R1 -> ... -> R8(leaf)
+        let yaml = r#"
+proxies:
+  - { name: Z, type: socks5, server: 203.0.113.1, port: 1080, dialer-proxy: A }
+  - { name: M, type: socks5, server: 203.0.113.2, port: 1080, dialer-proxy: B }
+  - { name: A, type: socks5, server: 203.0.113.10, port: 1080, dialer-proxy: B }
+  - { name: B, type: socks5, server: 203.0.113.11, port: 1080, dialer-proxy: C }
+  - { name: C, type: socks5, server: 203.0.113.12, port: 1080, dialer-proxy: D }
+  - { name: D, type: socks5, server: 203.0.113.13, port: 1080, dialer-proxy: E }
+  - { name: E, type: socks5, server: 203.0.113.14, port: 1080, dialer-proxy: F }
+  - { name: F, type: socks5, server: 203.0.113.15, port: 1080, dialer-proxy: G }
+  - { name: G, type: socks5, server: 203.0.113.16, port: 1080, dialer-proxy: H }
+  - { name: H, type: socks5, server: 203.0.113.17, port: 1080, dialer-proxy: I }
+  - { name: I, type: socks5, server: 203.0.113.18, port: 1080 }
+  - { name: A_TooDeep, type: socks5, server: 203.0.113.30, port: 1080, dialer-proxy: Z_Relay }
+  - { name: Z_Relay, type: socks5, server: 203.0.113.31, port: 1080, dialer-proxy: R1 }
+  - { name: R1, type: socks5, server: 203.0.113.32, port: 1080, dialer-proxy: R2 }
+  - { name: R2, type: socks5, server: 203.0.113.33, port: 1080, dialer-proxy: R3 }
+  - { name: R3, type: socks5, server: 203.0.113.34, port: 1080, dialer-proxy: R4 }
+  - { name: R4, type: socks5, server: 203.0.113.35, port: 1080, dialer-proxy: R5 }
+  - { name: R5, type: socks5, server: 203.0.113.36, port: 1080, dialer-proxy: R6 }
+  - { name: R6, type: socks5, server: 203.0.113.37, port: 1080, dialer-proxy: R7 }
+  - { name: R7, type: socks5, server: 203.0.113.38, port: 1080, dialer-proxy: R8 }
+  - { name: R8, type: socks5, server: 203.0.113.39, port: 1080 }
+"#;
+        let xp = |name: &str| cross_profile_node_mihomo_name(prof_id, name).unwrap();
+        let resolve = |names: &[&str]| -> HashSet<String> {
+            let targets: BTreeSet<String> = names.iter().map(|n| xp(n)).collect();
+            resolve_cross_profile_proxies_from_targets(&targets, |id| {
+                (id == prof_id).then(|| yaml.to_string())
+            })
+            .into_iter()
+            .filter_map(|m| {
+                mapping_get_ci(&m, "name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect()
+        };
+
+        // 1. Z alone (9 hops) -> rejected
+        assert!(resolve(&["Z"]).is_empty());
+
+        // 2. A alone (8 hops) -> allowed (A..I = 9 proxies)
+        let only_a = resolve(&["A"]);
+        assert_eq!(only_a.len(), 9);
+        assert!(only_a.contains(&xp("A")));
+        assert!(only_a.contains(&xp("I")));
+
+        // 3. A and Z together (A resolves first) -> A..I allowed, Z strictly rejected
+        let a_and_z = resolve(&["A", "Z"]);
+        assert_eq!(a_and_z.len(), 9);
+        assert!(a_and_z.contains(&xp("A")));
+        assert!(!a_and_z.contains(&xp("Z")));
+
+        // 4. Reversed sort order (A_TooDeep sorts before Z_Relay) -> Z_Relay..R8 allowed, A_TooDeep rejected
+        assert!(xp("A_TooDeep") < xp("Z_Relay"));
+        let rev = resolve(&["A_TooDeep", "Z_Relay"]);
+        assert_eq!(rev.len(), 9);
+        assert!(rev.contains(&xp("Z_Relay")));
+        assert!(!rev.contains(&xp("A_TooDeep")));
+
+        // 5. A (8 hops), M (M -> B = 8 hops), and Z (Z -> A = 9 hops) together -> A..I + M (10), Z excluded
+        let combined = resolve(&["A", "M", "Z"]);
+        assert_eq!(combined.len(), 10);
+        assert!(combined.contains(&xp("A")));
+        assert!(combined.contains(&xp("M")));
+        assert!(!combined.contains(&xp("Z")));
     }
 }
