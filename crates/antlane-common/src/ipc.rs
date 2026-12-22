@@ -21,6 +21,21 @@ pub const PRESET_CHANGED_CONFLICT: &str = "PRESET_CHANGED_CONFLICT";
 pub const PENDING_RECOVERY_REQUIRED: &str = "PENDING_RECOVERY_REQUIRED";
 pub const WIFI_PERMISSION_REQUIRED: &str = "wifi_permission_required";
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileBindableNode {
+    pub name: String,
+    #[serde(default)]
+    pub proxy_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileBindableNodesEntry {
+    pub profile_id: Uuid,
+    pub profile_name: String,
+    #[serde(default)]
+    pub nodes: Vec<ProfileBindableNode>,
+}
+
 pub fn format_preset_changed_conflict(
     active_preset_name: &str,
     active_preset_id: Uuid,
@@ -1527,6 +1542,7 @@ pub enum IpcRequest {
     GetServiceLogs { limit: usize },
     ClearServiceLogs,
     ListMihomoProfiles,
+    ListProfileBindableNodes,
     AddRemoteMihomoProfile {
         name: Option<String>,
         url: String,
@@ -1737,6 +1753,7 @@ impl IpcRequest {
             | Self::GetUserStatus
             // Subscriptions & Profiles
             | Self::ListMihomoProfiles
+            | Self::ListProfileBindableNodes
             | Self::AddRemoteMihomoProfile { .. }
             | Self::UpdateMihomoProfileMeta { .. }
             | Self::RefreshMihomoProfile { .. }
@@ -1858,6 +1875,9 @@ pub enum IpcResponse {
     MihomoProfiles {
         items: Vec<MihomoProfile>,
         active_profile_id: Option<Uuid>,
+    },
+    ProfileBindableNodes {
+        items: Vec<ProfileBindableNodesEntry>,
     },
     MihomoProfileSaved { profile: Box<MihomoProfile> },
     RoutingTemplates {
@@ -2025,6 +2045,7 @@ mod tests {
             IpcRequest::Ping,
             IpcRequest::GetUserStatus,
             IpcRequest::ListMihomoProfiles,
+            IpcRequest::ListProfileBindableNodes,
             IpcRequest::AddRemoteMihomoProfile {
                 name: None,
                 url: "https://example.com/sub".to_string(),

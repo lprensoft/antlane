@@ -13,6 +13,8 @@ import {
   BUILTIN_TEMPLATE_CLASH_FILTER_ID,
   BUILTIN_TEMPLATE_CLASH_MINIMAL_ID,
   MAX_PRESET_NAME_CHARS,
+  formatCrossProfileTargetDisplay,
+  isCrossProfileMihomoName,
   parseCustomProxyMihomoName,
   type AutomationConfig,
   type DefaultAppPolicy,
@@ -161,7 +163,7 @@ export function PresetsPage({
       (g) => !g.hidden && g.name !== "GLOBAL",
     );
     const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
-      (n) => !parseCustomProxyMihomoName(n),
+      (n) => !parseCustomProxyMihomoName(n) && !isCrossProfileMihomoName(n),
     );
     const opts: SelectOption[] = [
       { value: "", label: t("presets.proxyTargetAuto") },
@@ -182,10 +184,15 @@ export function PresetsPage({
     ];
     const trimmedTarget = policyTarget.trim();
     if (trimmedTarget && !opts.some((o) => o.value === trimmedTarget)) {
-      opts.push({ value: trimmedTarget, label: trimmedTarget });
+      opts.push({
+        value: trimmedTarget,
+        label:
+          formatCrossProfileTargetDisplay(trimmedTarget, profiles) ??
+          trimmedTarget,
+      });
     }
     return opts;
-  }, [mihomoProxiesSnap, policyTarget, t]);
+  }, [mihomoProxiesSnap, policyTarget, profiles, t]);
 
   const profileOptions = useMemo<SelectOption[]>(() => {
     const opts: SelectOption[] = [
@@ -587,7 +594,11 @@ export function PresetsPage({
                     : t("dash.defaultPolicyDirectBadge");
               const proxyTargetLabel =
                 preset.default_app_policy.type === "proxy"
-                  ? preset.default_app_policy.mihomo_target ||
+                  ? formatCrossProfileTargetDisplay(
+                      preset.default_app_policy.mihomo_target,
+                      profiles,
+                    ) ||
+                    preset.default_app_policy.mihomo_target ||
                     t("presets.proxyTargetAuto")
                   : null;
 

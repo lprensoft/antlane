@@ -42,6 +42,7 @@ import type {
   PresetRegistrySnapshot,
   PresetSaveResult,
   PresetSwitchResult,
+  ProfileBindableNodesEntry,
   ProxyHealthStatus,
   ProxyServerConfig,
   ResolvedRuleTarget,
@@ -167,6 +168,8 @@ export const api = {
     invoke<string | null>("export_diagnostic_logs", { content, defaultName }),
   listMihomoProfiles: () =>
     invoke<MihomoProfilesResult>("list_mihomo_profiles"),
+  listProfileBindableNodes: () =>
+    invoke<ProfileBindableNodesEntry[]>("list_profile_bindable_nodes"),
   addRemoteMihomoProfile: (params: {
     name: string | null;
     url: string;

@@ -88,6 +88,7 @@ import {
   type MinimalEngineStatus,
   type PresetConcurrencyToken,
   type PresetRegistrySnapshot,
+  type ProfileBindableNodesEntry,
   type RoutingTemplate,
   type SubscriptionRoutingSummary,
   type TrafficRange,
@@ -365,6 +366,9 @@ export default function App() {
     Array.from({ length: 30 }, () => ({ up: 0, down: 0 })),
   );
   const [mihomoProfiles, setMihomoProfiles] = useState<MihomoProfile[]>([]);
+  const [profileBindableNodes, setProfileBindableNodes] = useState<
+    ProfileBindableNodesEntry[]
+  >([]);
   const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
   const [routingTemplates, setRoutingTemplates] = useState<RoutingTemplate[]>([]);
   const [activeRoutingTemplateId, setActiveRoutingTemplateId] = useState<string | null>(null);
@@ -539,7 +543,10 @@ export default function App() {
       }
     }
     try {
-      const res = await api.listMihomoProfiles();
+      const [res, bindableNodesRes] = await Promise.all([
+        api.listMihomoProfiles(),
+        api.listProfileBindableNodes().catch(() => null),
+      ]);
       if (seq !== mihomoProfilesReqSeqRef.current) {
         return;
       }
@@ -567,6 +574,9 @@ export default function App() {
         return p;
       });
       setMihomoProfiles(items);
+      if (bindableNodesRes !== null) {
+        setProfileBindableNodes(bindableNodesRes);
+      }
       setActiveProfileId(res.active_profile_id ?? null);
     } catch {
       // ignore if service offline
@@ -911,6 +921,7 @@ export default function App() {
       setMihomoProxiesSnapToken(null);
       setMihomoProxiesLoading(false);
       setMihomoProfilesSettled(false);
+      setProfileBindableNodes([]);
       setRoutingTemplatesSettled(false);
       setSubscriptionRouting(null);
       setPresetsSnapshot(null);
@@ -3162,6 +3173,8 @@ export default function App() {
               relaunchingAdmin={relaunchingAdmin}
               onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
               mihomoProxiesSnap={mihomoProxiesSnap}
+              profiles={mihomoProfiles}
+              profileBindableNodes={profileBindableNodes}
               openNewRuleSignal={openNewRuleSignal}
               onConsumeOpenNewRule={() => setOpenNewRuleSignal(0)}
               t={t}

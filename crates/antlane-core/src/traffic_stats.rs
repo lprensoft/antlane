@@ -1,8 +1,9 @@
 use crate::engine::{harden_program_data_dir, harden_program_data_path};
 use crate::mihomo::MihomoConnectionsSnapshot;
 use antlane_common::{
-    parse_custom_listener_mihomo_name, parse_custom_proxy_mihomo_name,
-    parse_traffic_custom_listener_key, traffic_custom_listener_key, AppConfig, LiveAppLane,
+    parse_cross_profile_node_mihomo_name, parse_custom_listener_mihomo_name,
+    parse_custom_proxy_mihomo_name, parse_traffic_custom_listener_key,
+    traffic_custom_listener_key, AppConfig, LiveAppLane,
     LiveLaneOutboundKind, MihomoMode, MihomoProxiesSnapshot, ProxyServerConfig, TrafficAppStat,
     TrafficBucketPoint, TrafficBucketWindow, TrafficProxyStat, TrafficRuleStat,
     TrafficStatsSnapshot, CUSTOM_LISTENER_PREFIX, DEFAULT_POLICY_RULE_ID, KS_AUTO_GROUP_PREFIX,
@@ -335,6 +336,7 @@ pub struct TrafficStatsCollector {
     active_udp_conns: Mutex<HashMap<String, MixedConnTracker>>,
     routing_context: RwLock<RoutingContext>,
     custom_listener_names: RwLock<HashMap<Uuid, String>>,
+    profile_names: RwLock<HashMap<Uuid, String>>,
     next_flow_id: AtomicU64,
     clear_epoch: AtomicU64,
     live_outbounds: RwLock<HashMap<u64, FlowLiveOutbound>>,
@@ -354,6 +356,7 @@ impl TrafficStatsCollector {
             active_udp_conns: Mutex::new(HashMap::new()),
             routing_context: RwLock::new(RoutingContext::default()),
             custom_listener_names: RwLock::new(HashMap::new()),
+            profile_names: RwLock::new(HashMap::new()),
             next_flow_id: AtomicU64::new(1),
             clear_epoch: AtomicU64::new(0),
             live_outbounds: RwLock::new(HashMap::new()),
@@ -417,6 +420,7 @@ impl TrafficStatsCollector {
             active_udp_conns: Mutex::new(HashMap::new()),
             routing_context: RwLock::new(RoutingContext::default()),
             custom_listener_names: RwLock::new(HashMap::new()),
+            profile_names: RwLock::new(HashMap::new()),
             next_flow_id: AtomicU64::new(1),
             clear_epoch: AtomicU64::new(0),
             live_outbounds: RwLock::new(HashMap::new()),
@@ -457,6 +461,10 @@ impl TrafficStatsCollector {
 
     pub fn update_custom_listener_names(&self, names: HashMap<Uuid, String>) {
         *self.custom_listener_names.write().unwrap() = names;
+    }
+
+    pub fn update_profile_names(&self, names: HashMap<Uuid, String>) {
+        *self.profile_names.write().unwrap() = names;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -796,6 +804,7 @@ impl TrafficStatsCollector {
         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
         let mut next_live_outbounds: HashMap<u64, FlowLiveOutbound> = HashMap::new();
         let proxies_snap = self.routing_context.read().unwrap().proxies_snap.clone();
+        let profile_names = self.profile_names.read().unwrap().clone();
         let mut seen_mixed_ids = HashSet::new();
         let mut seen_udp_ids = HashSet::new();
         let mut wsl_seen_count = 0usize;
@@ -823,10 +832,11 @@ impl TrafficStatsCollector {
                     wsl_seen_count += 1;
                     wsl_up = wsl_up.saturating_add(conn.upload);
                     wsl_down = wsl_down.saturating_add(conn.download);
-                    let live_out = classify_mihomo_chain_live_outbound(
+                    let live_out = classify_mihomo_chain_live_outbound_with_profiles(
                         &conn.chains,
                         proxies_snap.as_deref(),
                         custom_proxies,
+                        &profile_names,
                     );
                     let conn_bytes = conn.upload.saturating_add(conn.download);
                     if should_replace_live_outbound(
@@ -837,10 +847,11 @@ impl TrafficStatsCollector {
                         wsl_live_best = Some((conn_bytes, live_out));
                     }
                 }
-                let Some(proxy_name) = classify_mihomo_chains(
+                let Some(proxy_name) = classify_mihomo_chains_with_profiles(
                     &conn.chains,
                     proxies_snap.as_deref(),
                     custom_proxies,
+                    &profile_names,
                 ) else {
                     continue;
                 };
@@ -921,10 +932,11 @@ impl TrafficStatsCollector {
                 if proto == Some(FlowProto::Udp) {
                     flow.udp_seen_by_mihomo.store(true, Ordering::Release);
                     seen_udp_ids.insert(conn.id.clone());
-                    let live_out = classify_mihomo_chain_live_outbound(
+                    let live_out = classify_mihomo_chain_live_outbound_with_profiles(
                         &conn.chains,
                         proxies_snap.as_deref(),
                         custom_proxies,
+                        &profile_names,
                     );
                     let conn_bytes = conn.upload.saturating_add(conn.download);
                     match udp_flow_best.get_mut(&flow.flow_id) {
@@ -943,10 +955,11 @@ impl TrafficStatsCollector {
                                 .insert(flow.flow_id, (Arc::clone(&flow), conn_bytes, live_out));
                         }
                     }
-                    let Some(proxy_name) = classify_mihomo_chains(
+                    let Some(proxy_name) = classify_mihomo_chains_with_profiles(
                         &conn.chains,
                         proxies_snap.as_deref(),
                         custom_proxies,
+                        &profile_names,
                     ) else {
                         continue;
                     };
@@ -985,15 +998,17 @@ impl TrafficStatsCollector {
                     continue;
                 }
 
-                let classified = classify_mihomo_chains_borrowed(
+                let classified = classify_mihomo_chains_borrowed_with_profiles(
                     &conn.chains,
                     proxies_snap.as_deref(),
                     custom_proxies,
+                    Some(&profile_names),
                 );
-                let live_out = classify_mihomo_chain_live_outbound(
+                let live_out = classify_mihomo_chain_live_outbound_with_profiles(
                     &conn.chains,
                     proxies_snap.as_deref(),
                     custom_proxies,
+                    &profile_names,
                 );
                 let _guard = flow.commit_lock.lock().unwrap();
                 next_live_outbounds.insert(flow.flow_id, live_out);
@@ -1152,12 +1167,14 @@ impl TrafficStatsCollector {
             Some(FlowOutbound::Proxy(name)) => Some(name),
             None => {
                 let ctx = self.routing_context.read().unwrap();
-                resolve_fallback_proxy_name(
+                let profile_names = self.profile_names.read().unwrap();
+                resolve_fallback_proxy_name_with_profiles(
                     flow.mihomo_target.as_deref(),
                     flow.kill_switch,
                     ctx.mihomo_mode,
                     ctx.proxies_snap.as_deref(),
                     &ctx.custom_proxies,
+                    &profile_names,
                 )
             }
         };
@@ -1830,10 +1847,11 @@ fn is_reject_proxy_type(proxy_type: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("reject-drop")
 }
 
-fn classify_mihomo_chains_borrowed<'a>(
+fn classify_mihomo_chains_borrowed_with_profiles<'a>(
     chains: &'a [String],
     proxies_snap: Option<&MihomoProxiesSnapshot>,
     custom_proxies: &'a [ProxyServerConfig],
+    profile_names: Option<&HashMap<Uuid, String>>,
 ) -> Option<Cow<'a, str>> {
     if chains.is_empty() {
         return None;
@@ -1881,13 +1899,24 @@ fn classify_mihomo_chains_borrowed<'a>(
             .unwrap_or("Custom Proxy");
         return Some(Cow::Borrowed(name));
     }
+    if let Some((profile_id, node_name)) = parse_cross_profile_node_mihomo_name(leaf) {
+        if let Some(profile_name) = profile_names
+            .and_then(|m| m.get(&profile_id))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(Cow::Owned(format!("{profile_name} / {node_name}")));
+        }
+        return Some(Cow::Owned(node_name));
+    }
     Some(Cow::Borrowed(leaf))
 }
 
-fn classify_mihomo_chain_live_outbound(
+fn classify_mihomo_chain_live_outbound_with_profiles(
     chains: &[String],
     proxies_snap: Option<&MihomoProxiesSnapshot>,
     custom_proxies: &[ProxyServerConfig],
+    profile_names: &HashMap<Uuid, String>,
 ) -> FlowLiveOutbound {
     if chains.is_empty() {
         return FlowLiveOutbound::Unknown;
@@ -1903,8 +1932,12 @@ fn classify_mihomo_chain_live_outbound(
             }
         }
     }
-    if let Some(proxy_name) = classify_mihomo_chains_borrowed(chains, proxies_snap, custom_proxies)
-    {
+    if let Some(proxy_name) = classify_mihomo_chains_borrowed_with_profiles(
+        chains,
+        proxies_snap,
+        custom_proxies,
+        Some(profile_names),
+    ) {
         return FlowLiveOutbound::Proxy(proxy_name.into_owned());
     }
     for hop in chains {
@@ -1929,7 +1962,23 @@ pub fn classify_mihomo_chains(
     proxies_snap: Option<&MihomoProxiesSnapshot>,
     custom_proxies: &[ProxyServerConfig],
 ) -> Option<String> {
-    classify_mihomo_chains_borrowed(chains, proxies_snap, custom_proxies).map(Cow::into_owned)
+    classify_mihomo_chains_borrowed_with_profiles(chains, proxies_snap, custom_proxies, None)
+        .map(Cow::into_owned)
+}
+
+pub fn classify_mihomo_chains_with_profiles(
+    chains: &[String],
+    proxies_snap: Option<&MihomoProxiesSnapshot>,
+    custom_proxies: &[ProxyServerConfig],
+    profile_names: &HashMap<Uuid, String>,
+) -> Option<String> {
+    classify_mihomo_chains_borrowed_with_profiles(
+        chains,
+        proxies_snap,
+        custom_proxies,
+        Some(profile_names),
+    )
+    .map(Cow::into_owned)
 }
 
 pub fn resolve_fallback_proxy_name(
@@ -1938,6 +1987,25 @@ pub fn resolve_fallback_proxy_name(
     mode: MihomoMode,
     proxies_snap: Option<&MihomoProxiesSnapshot>,
     custom_proxies: &[ProxyServerConfig],
+) -> Option<String> {
+    let empty = HashMap::new();
+    resolve_fallback_proxy_name_with_profiles(
+        target,
+        kill_switch,
+        mode,
+        proxies_snap,
+        custom_proxies,
+        &empty,
+    )
+}
+
+pub fn resolve_fallback_proxy_name_with_profiles(
+    target: Option<&str>,
+    kill_switch: bool,
+    mode: MihomoMode,
+    proxies_snap: Option<&MihomoProxiesSnapshot>,
+    custom_proxies: &[ProxyServerConfig],
+    profile_names: &HashMap<Uuid, String>,
 ) -> Option<String> {
     if mode == MihomoMode::Direct {
         return None;
@@ -1954,8 +2022,15 @@ pub fn resolve_fallback_proxy_name(
         {
             return None;
         }
-        if parse_custom_proxy_mihomo_name(t).is_some() {
-            return classify_mihomo_chains(&[t.to_string()], proxies_snap, custom_proxies);
+        if parse_custom_proxy_mihomo_name(t).is_some()
+            || parse_cross_profile_node_mihomo_name(t).is_some()
+        {
+            return classify_mihomo_chains_with_profiles(
+                &[t.to_string()],
+                proxies_snap,
+                custom_proxies,
+                profile_names,
+            );
         }
     }
 
@@ -2005,7 +2080,9 @@ pub fn resolve_fallback_proxy_name(
         }
     }
 
-    if parse_custom_proxy_mihomo_name(&current).is_none() {
+    if parse_custom_proxy_mihomo_name(&current).is_none()
+        && parse_cross_profile_node_mihomo_name(&current).is_none()
+    {
         let still_group = snap.groups.iter().any(|g| g.name == current);
         let known_node = snap.nodes.contains_key(&current);
         if still_group || !known_node {
@@ -2013,7 +2090,7 @@ pub fn resolve_fallback_proxy_name(
         }
     }
 
-    classify_mihomo_chains(&[current], Some(snap), custom_proxies)
+    classify_mihomo_chains_with_profiles(&[current], Some(snap), custom_proxies, profile_names)
 }
 
 #[cfg(test)]
@@ -4368,5 +4445,38 @@ mod tests {
         );
 
         drop(win_tcp);
+    }
+
+    #[test]
+    fn classify_and_fallback_resolve_cross_profile_target_names() {
+        let pid = Uuid::new_v4();
+        let encoded = antlane_common::cross_profile_node_mihomo_name(pid, "🇯🇵 东京 01").unwrap();
+        let mut profile_names = HashMap::new();
+        profile_names.insert(pid, "BackupSub".to_string());
+
+        assert_eq!(
+            classify_mihomo_chains_with_profiles(
+                &[encoded.clone(), "GLOBAL".into()],
+                None,
+                &[],
+                &profile_names,
+            ),
+            Some("BackupSub / 🇯🇵 东京 01".to_string())
+        );
+        assert_eq!(
+            classify_mihomo_chains(&[encoded.clone()], None, &[]),
+            Some("🇯🇵 东京 01".to_string())
+        );
+        assert_eq!(
+            resolve_fallback_proxy_name_with_profiles(
+                Some(&encoded),
+                true,
+                MihomoMode::Rule,
+                None,
+                &[],
+                &profile_names,
+            ),
+            Some("BackupSub / 🇯🇵 东京 01".to_string())
+        );
     }
 }

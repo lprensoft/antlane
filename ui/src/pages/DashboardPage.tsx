@@ -27,6 +27,7 @@ import {
   TRAFFIC_RUN_SESSION_KEY,
   TRAFFIC_SYSTEM_UPDATER_KEY,
   TRAFFIC_WSL_PROXY_KEY,
+  formatCrossProfileTargetDisplay,
   parseCustomProxyMihomoName,
   type AiServiceProbeResult,
   type AppRule,
@@ -984,7 +985,9 @@ export function DashboardPage({
       if (rule.action.type !== "proxy") return null;
       const proxyId = rule.action.proxy_id;
       return proxyId === BUILTIN_MIHOMO_PROXY_ID
-        ? rule.mihomo_target?.trim() || t("rules.mihomoTargetAutoShort")
+        ? formatCrossProfileTargetDisplay(rule.mihomo_target, profiles) ||
+            rule.mihomo_target?.trim() ||
+            t("rules.mihomoTargetAutoShort")
         : (proxies.find((p) => p.id === proxyId)?.name ?? proxyId);
     };
 
@@ -1063,7 +1066,10 @@ export function DashboardPage({
           lane.rule_key === TRAFFIC_SYSTEM_UPDATER_KEY
             ? t("dash.laneRuleSystemUpdater")
             : lane.app_name || specialLabel || lane.rule_name;
-        proxyTargetLabel = lane.mihomo_target?.trim() || null;
+        proxyTargetLabel =
+          formatCrossProfileTargetDisplay(lane.mihomo_target, profiles) ||
+          lane.mihomo_target?.trim() ||
+          null;
         icon = lane.exe_path ? (
           <RuleAppIcon
             matchMode="executable_path"

@@ -57,6 +57,8 @@ pub const KS_QUIC_SUBRULE_PREFIX: &str = "antlane-ks-quic-sub-";
 pub const MAX_LAN_DIRECT_TARGETS: usize = 32;
 
 pub const CUSTOM_PROXY_MIHOMO_PREFIX: &str = "antlane-custom-";
+pub const CROSS_PROFILE_NODE_PREFIX: &str = "antlane-xp-";
+pub const CROSS_PROFILE_NODE_KIND_PREFIX: &str = "antlane-xp-n-";
 pub const MAX_CUSTOM_LISTENERS: usize = 16;
 pub const CUSTOM_LISTENER_PREFIX: &str = "antlane-in-";
 pub const TRAFFIC_CUSTOM_LISTENER_PREFIX: &str = "__inbound__:";
@@ -81,6 +83,150 @@ pub fn parse_custom_proxy_mihomo_name(name: &str) -> Option<Uuid> {
         return None;
     }
     Uuid::parse_str(hex).ok()
+}
+
+const B64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn base64url_encode_nopad(input: &[u8]) -> String {
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = (u32::from(input[i]) << 16)
+            | (u32::from(input[i + 1]) << 8)
+            | u32::from(input[i + 2]);
+        out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[(n & 0x3f) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = u32::from(input[i]) << 16;
+        out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+    } else if rem == 2 {
+        let n = (u32::from(input[i]) << 16) | (u32::from(input[i + 1]) << 8);
+        out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+    }
+    out
+}
+
+fn b64url_val(b: u8) -> Option<u32> {
+    match b {
+        b'A'..=b'Z' => Some(u32::from(b - b'A')),
+        b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
+        b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64url_decode_nopad(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let a = b64url_val(bytes[i])?;
+        let b = b64url_val(bytes[i + 1])?;
+        let c = b64url_val(bytes[i + 2])?;
+        let d = b64url_val(bytes[i + 3])?;
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+        i += 4;
+    }
+    let rem = bytes.len() - i;
+    if rem == 2 {
+        let a = b64url_val(bytes[i])?;
+        let b = b64url_val(bytes[i + 1])?;
+        if (b & 0x0f) != 0 {
+            return None;
+        }
+        let n = (a << 18) | (b << 12);
+        out.push(((n >> 16) & 0xff) as u8);
+    } else if rem == 3 {
+        let a = b64url_val(bytes[i])?;
+        let b = b64url_val(bytes[i + 1])?;
+        let c = b64url_val(bytes[i + 2])?;
+        if (c & 0x03) != 0 {
+            return None;
+        }
+        let n = (a << 18) | (b << 12) | (c << 6);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+    }
+    // Enforce canonical encoding
+    if base64url_encode_nopad(&out) != input {
+        return None;
+    }
+    Some(out)
+}
+
+/// Returns whether `name` starts with the reserved cross-profile node prefix (`antlane-xp-`).
+pub fn is_cross_profile_mihomo_name(name: &str) -> bool {
+    name.trim()
+        .to_ascii_lowercase()
+        .starts_with(CROSS_PROFILE_NODE_PREFIX)
+}
+
+fn is_valid_cross_profile_raw_node_name(node_name: &str) -> bool {
+    if node_name.trim().is_empty() || node_name.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = node_name.trim().to_ascii_lowercase();
+    !lower.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+        && !lower.starts_with(CROSS_PROFILE_NODE_PREFIX)
+}
+
+/// Deterministic internal proxy node name injected into built-in mihomo's `runtime.yaml`
+/// for a static node referenced from another (or pinned) subscription profile.
+pub fn cross_profile_node_mihomo_name(profile_id: Uuid, node_name: &str) -> Option<String> {
+    if !is_valid_cross_profile_raw_node_name(node_name) {
+        return None;
+    }
+    let encoded = base64url_encode_nopad(node_name.as_bytes());
+    let candidate = format!(
+        "{CROSS_PROFILE_NODE_KIND_PREFIX}{}-{encoded}",
+        profile_id.simple()
+    );
+    if candidate.chars().count() > 512 {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Parses an injected cross-profile static node name (`antlane-xp-n-<32-hex>-<base64url>`)
+/// back into `(profile_id, node_name)`.
+pub fn parse_cross_profile_node_mihomo_name(name: &str) -> Option<(Uuid, String)> {
+    let trimmed = name.trim();
+    if trimmed.chars().count() > 512 {
+        return None;
+    }
+    let rest = trimmed.strip_prefix(CROSS_PROFILE_NODE_KIND_PREFIX)?;
+    if rest.len() <= 33 {
+        return None;
+    }
+    let (hex, tail) = rest.split_at_checked(32)?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let encoded = tail.strip_prefix('-')?;
+    let profile_id = Uuid::parse_str(hex).ok()?;
+    let decoded_bytes = base64url_decode_nopad(encoded)?;
+    let node_name = String::from_utf8(decoded_bytes).ok()?;
+    if !is_valid_cross_profile_raw_node_name(&node_name) {
+        return None;
+    }
+    Some((profile_id, node_name))
 }
 
 /// Deterministic listener name injected into built-in mihomo's `runtime.yaml`
@@ -1930,5 +2076,103 @@ mod tests {
             None,
             &make_rt(true, Some("127.0.0.1:0"), None, None)
         ));
+    }
+
+    #[test]
+    fn cross_profile_node_mihomo_name_round_trips_and_rejects_invalid_inputs() {
+        let pid = Uuid::new_v4();
+
+        for raw in [
+            "HK-01",
+            "🇯🇵 东京 01",
+            "Node, With, Commas & Spaces",
+            " LeadingAndTrailing ",
+            "a",
+            "ab",
+            "abc",
+        ] {
+            let encoded = cross_profile_node_mihomo_name(pid, raw)
+                .unwrap_or_else(|| panic!("expected valid encoding for {raw:?}"));
+            assert!(is_cross_profile_mihomo_name(&encoded));
+            assert!(encoded.starts_with(CROSS_PROFILE_NODE_KIND_PREFIX));
+            assert!(!encoded.contains(','));
+            assert!(!encoded.contains('='));
+            assert_eq!(
+                parse_cross_profile_node_mihomo_name(&encoded),
+                Some((pid, raw.to_string()))
+            );
+            assert_eq!(
+                parse_cross_profile_node_mihomo_name(&format!("  {encoded}  ")),
+                Some((pid, raw.to_string()))
+            );
+        }
+
+        // Invalid raw names
+        assert_eq!(cross_profile_node_mihomo_name(pid, ""), None);
+        assert_eq!(cross_profile_node_mihomo_name(pid, "   "), None);
+        assert_eq!(cross_profile_node_mihomo_name(pid, "bad\nname"), None);
+        assert_eq!(
+            cross_profile_node_mihomo_name(pid, "antlane-custom-123"),
+            None
+        );
+        assert_eq!(cross_profile_node_mihomo_name(pid, "antlane-xp-n-123"), None);
+        assert_eq!(cross_profile_node_mihomo_name(pid, &"x".repeat(400)), None);
+
+        // Invalid encoded strings
+        assert_eq!(parse_cross_profile_node_mihomo_name(""), None);
+        assert_eq!(parse_cross_profile_node_mihomo_name("HK-01"), None);
+        assert_eq!(
+            parse_cross_profile_node_mihomo_name("antlane-xp-n-short-YQ"),
+            None
+        );
+        assert_eq!(
+            parse_cross_profile_node_mihomo_name(&format!(
+                "{CROSS_PROFILE_NODE_KIND_PREFIX}{}",
+                pid.simple()
+            )),
+            None
+        );
+        // Padding or non-canonical trailing bits must be rejected
+        assert_eq!(
+            parse_cross_profile_node_mihomo_name(&format!(
+                "{CROSS_PROFILE_NODE_KIND_PREFIX}{}-YQ==",
+                pid.simple()
+            )),
+            None
+        );
+        assert_eq!(
+            parse_cross_profile_node_mihomo_name(&format!(
+                "{CROSS_PROFILE_NODE_KIND_PREFIX}{}-YR",
+                pid.simple()
+            )),
+            None
+        );
+        // Single trailing base64 char (len % 4 == 1)
+        assert_eq!(
+            parse_cross_profile_node_mihomo_name(&format!(
+                "{CROSS_PROFILE_NODE_KIND_PREFIX}{}-Y",
+                pid.simple()
+            )),
+            None
+        );
+        // Non-lowercase prefix rejected
+        assert_eq!(
+            parse_cross_profile_node_mihomo_name(&format!(
+                "ANTLANE-XP-N-{}-YQ",
+                pid.simple()
+            )),
+            None
+        );
+        assert!(is_cross_profile_mihomo_name(&format!(
+            "ANTLANE-XP-N-{}-YQ",
+            pid.simple()
+        )));
+        // Multi-byte UTF-8 straddling byte index 32 must return None without panicking
+        let cjk_mid = format!("{CROSS_PROFILE_NODE_KIND_PREFIX}{}", "中文".repeat(20));
+        assert_eq!(parse_cross_profile_node_mihomo_name(&cjk_mid), None);
+        let cjk_offset = format!("{CROSS_PROFILE_NODE_KIND_PREFIX}a{}", "中".repeat(20));
+        assert_eq!(parse_cross_profile_node_mihomo_name(&cjk_offset), None);
+        let emoji_mid = format!("{CROSS_PROFILE_NODE_KIND_PREFIX}{}", "🏠".repeat(15));
+        assert_eq!(parse_cross_profile_node_mihomo_name(&emoji_mid), None);
     }
 }

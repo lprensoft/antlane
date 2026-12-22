@@ -23,6 +23,7 @@ import {
 } from "../presetConflict";
 import {
   customProxyMihomoName,
+  isCrossProfileMihomoName,
   type MihomoConfig,
   type MihomoMode,
   type MihomoProxiesSnapshot,
@@ -182,13 +183,14 @@ export function MihomoProxiesPanel({
 
   const sortMembers = (group: MihomoProxyGroup): string[] => {
     const q = search.trim().toLowerCase();
+    const baseMembers = group.all.filter((m) => !isCrossProfileMihomoName(m));
     const members = q && !group.name.toLowerCase().includes(q)
-      ? group.all.filter((m) => {
+      ? baseMembers.filter((m) => {
           if (m.toLowerCase().includes(q)) return true;
           const custom = customProxyByMihomoName.get(m);
           return Boolean(custom && custom.name.toLowerCase().includes(q));
         })
-      : [...group.all];
+      : baseMembers;
 
     if (sortMode === "name") {
       members.sort((a, b) =>
