@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { api } from "./api";
 import type { ResolvedTheme, ThemeMode } from "./types";
 
@@ -31,6 +31,45 @@ export function resolveTheme(mode: ThemeMode): ResolvedTheme {
   return mode === "system" ? getSystemTheme() : mode;
 }
 
+const resolvedThemeListeners = new Set<() => void>();
+let currentResolvedTheme: ResolvedTheme = resolveTheme(getStoredThemeMode());
+
+export function subscribeResolvedTheme(listener: () => void): () => void {
+  resolvedThemeListeners.add(listener);
+  return () => {
+    resolvedThemeListeners.delete(listener);
+  };
+}
+
+export function getResolvedThemeSnapshot(): ResolvedTheme {
+  if (typeof document !== "undefined") {
+    const attr = document.documentElement.dataset.theme;
+    if (attr === "light" || attr === "dark") {
+      return attr;
+    }
+  }
+  return currentResolvedTheme;
+}
+
+export function applyResolvedTheme(theme: ResolvedTheme): void {
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.style.colorScheme = theme;
+  }
+  currentResolvedTheme = theme;
+  for (const listener of resolvedThemeListeners) {
+    listener();
+  }
+}
+
+export function useResolvedTheme(): ResolvedTheme {
+  return useSyncExternalStore(
+    subscribeResolvedTheme,
+    getResolvedThemeSnapshot,
+    () => currentResolvedTheme,
+  );
+}
+
 export function useTheme() {
   const [themeMode, setThemeMode] = useState<ThemeMode>(getStoredThemeMode);
   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(getSystemTheme);
@@ -57,8 +96,7 @@ export function useTheme() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = resolvedTheme;
-    document.documentElement.style.colorScheme = resolvedTheme;
+    applyResolvedTheme(resolvedTheme);
   }, [resolvedTheme]);
 
   useEffect(() => {

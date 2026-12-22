@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
-import type { MatchMode } from "../types";
+import { useResolvedTheme } from "../theme";
+import type { IconBackplate, MatchMode, ResolvedAppIcon, ResolvedTheme } from "../types";
 import type { IconTone } from "./Controls";
 import { CpuIcon, RulesIcon } from "./Icons";
 
 interface IconCacheEntry {
-  url: string | null;
+  icon: ResolvedAppIcon | null;
   expiresAt: number | null;
 }
 
@@ -21,33 +22,38 @@ const NEGATIVE_CACHE_TTL_MS = 60_000;
 const POSITIVE_CACHE_TTL_MS = 5 * 60_000;
 
 const iconCache = new Map<string, IconCacheEntry>();
-const inflightRequests = new Map<string, Promise<string | null>>();
+const inflightRequests = new Map<string, Promise<ResolvedAppIcon | null>>();
 
-function getCacheKey(kind: AppIconKind, value: string): string {
+function getCacheKey(kind: AppIconKind, value: string, theme: ResolvedTheme): string {
   const trimmed = value.trim();
   if (kind === "package") {
-    return `pfn:${trimmed.toLowerCase()}`;
+    return `pfn:${theme}:${trimmed.toLowerCase()}`;
   }
-  return `exe:${trimmed.replace(/\//g, "\\").toLowerCase()}`;
+  return `exe:${theme}:${trimmed.replace(/\//g, "\\").toLowerCase()}`;
 }
 
-function targetCacheKey(target: AppIconTarget | null | undefined): string {
-  return target ? getCacheKey(target.kind, target.value) : "";
+export { getCacheKey as getAppIconCacheKey };
+
+function targetCacheKey(
+  target: AppIconTarget | null | undefined,
+  theme: ResolvedTheme,
+): string {
+  return target ? getCacheKey(target.kind, target.value, theme) : "";
 }
 
-function getFreshCachedIcon(key: string): { hit: boolean; url: string | null } {
+function getFreshCachedIcon(key: string): { hit: boolean; icon: ResolvedAppIcon | null } {
   const entry = iconCache.get(key);
   if (!entry) {
-    return { hit: false, url: null };
+    return { hit: false, icon: null };
   }
   if (entry.expiresAt !== null && Date.now() >= entry.expiresAt) {
     iconCache.delete(key);
-    return { hit: false, url: null };
+    return { hit: false, icon: null };
   }
-  return { hit: true, url: entry.url };
+  return { hit: true, icon: entry.icon };
 }
 
-function setCachedIcon(key: string, url: string | null) {
+function setCachedIcon(key: string, icon: ResolvedAppIcon | null) {
   if (iconCache.size >= MAX_CACHE_ENTRIES && !iconCache.has(key)) {
     const oldestKey = iconCache.keys().next().value;
     if (oldestKey !== undefined) {
@@ -55,27 +61,38 @@ function setCachedIcon(key: string, url: string | null) {
     }
   }
   const expiresAt =
-    url === null
+    icon === null
       ? Date.now() + NEGATIVE_CACHE_TTL_MS
       : Date.now() + POSITIVE_CACHE_TTL_MS;
-  iconCache.set(key, { url, expiresAt });
+  iconCache.set(key, { icon, expiresAt });
 }
 
-function loadAppIcon(kind: AppIconKind, value: string): Promise<string | null> {
-  const key = getCacheKey(kind, value);
+export function clearAppIconCache() {
+  iconCache.clear();
+  inflightRequests.clear();
+}
+
+export function loadAppIcon(
+  kind: AppIconKind,
+  value: string,
+  theme: ResolvedTheme,
+): Promise<ResolvedAppIcon | null> {
+  const key = getCacheKey(kind, value, theme);
   const cached = getFreshCachedIcon(key);
   if (cached.hit) {
-    return Promise.resolve(cached.url);
+    return Promise.resolve(cached.icon);
   }
   const existing = inflightRequests.get(key);
   if (existing) {
     return existing;
   }
   const promise =
-    kind === "package" ? api.getPackageIcon(value) : api.getExeIcon(value);
+    kind === "package"
+      ? api.getPackageIcon(value, theme)
+      : api.getExeIcon(value, theme);
   const req = promise
     .then((res) => {
-      const val = res || null;
+      const val = res && res.dataUrl ? res : null;
       setCachedIcon(key, val);
       inflightRequests.delete(key);
       return val;
@@ -89,29 +106,30 @@ function loadAppIcon(kind: AppIconKind, value: string): Promise<string | null> {
   return req;
 }
 
-function resolveSyncCachedUrl(
+export function resolveSyncCachedIcon(
   primary: AppIconTarget | null,
   fallback: AppIconTarget | null,
-): { resolved: boolean; url: string | null } {
+  theme: ResolvedTheme,
+): { resolved: boolean; icon: ResolvedAppIcon | null } {
   if (!primary) {
-    return { resolved: true, url: null };
+    return { resolved: true, icon: null };
   }
-  const primaryKey = targetCacheKey(primary);
+  const primaryKey = targetCacheKey(primary, theme);
   const cached = getFreshCachedIcon(primaryKey);
   if (cached.hit) {
-    if (cached.url !== null) {
-      return { resolved: true, url: cached.url };
+    if (cached.icon !== null) {
+      return { resolved: true, icon: cached.icon };
     }
-    const fallbackKey = targetCacheKey(fallback);
+    const fallbackKey = targetCacheKey(fallback, theme);
     if (!fallback || fallbackKey === primaryKey) {
-      return { resolved: true, url: null };
+      return { resolved: true, icon: null };
     }
     const fbCached = getFreshCachedIcon(fallbackKey);
     if (fbCached.hit) {
-      return { resolved: true, url: fbCached.url };
+      return { resolved: true, icon: fbCached.icon };
     }
   }
-  return { resolved: false, url: null };
+  return { resolved: false, icon: null };
 }
 
 interface RuleAppIconProps {
@@ -127,16 +145,17 @@ function useAppIcon(
   fallback: AppIconTarget | null = null,
   enabled = true,
 ) {
-  const primaryKey = targetCacheKey(primary);
-  const fallbackKey = targetCacheKey(fallback);
+  const theme = useResolvedTheme();
+  const primaryKey = targetCacheKey(primary, theme);
+  const fallbackKey = targetCacheKey(fallback, theme);
   const requestKey = primary ? `${primaryKey}|${fallbackKey}` : "";
 
   const [iconState, setIconState] = useState<{
     requestKey: string;
-    url: string | null;
+    icon: ResolvedAppIcon | null;
   }>(() => ({
     requestKey,
-    url: resolveSyncCachedUrl(primary, fallback).url,
+    icon: resolveSyncCachedIcon(primary, fallback, theme).icon,
   }));
   const [failedKey, setFailedKey] = useState("");
 
@@ -147,32 +166,32 @@ function useAppIcon(
 
   useEffect(() => {
     if (!primaryKind) {
-      setIconState({ requestKey: "", url: null });
+      setIconState({ requestKey: "", icon: null });
       return;
     }
     const pTarget: AppIconTarget = { kind: primaryKind, value: primaryValue };
     const fbTarget: AppIconTarget | null = fallbackKind
       ? { kind: fallbackKind, value: fallbackValue }
       : null;
-    const sync = resolveSyncCachedUrl(pTarget, fbTarget);
+    const sync = resolveSyncCachedIcon(pTarget, fbTarget, theme);
     if (sync.resolved) {
-      setIconState({ requestKey, url: sync.url });
+      setIconState({ requestKey, icon: sync.icon });
       return;
     }
     if (!enabled) {
-      setIconState({ requestKey, url: null });
+      setIconState({ requestKey, icon: null });
       return;
     }
 
     let active = true;
-    setIconState({ requestKey, url: null });
+    setIconState({ requestKey, icon: null });
     (async () => {
-      let url = await loadAppIcon(pTarget.kind, pTarget.value);
-      if (!url && fbTarget && fallbackKey !== primaryKey) {
-        url = await loadAppIcon(fbTarget.kind, fbTarget.value);
+      let icon = await loadAppIcon(pTarget.kind, pTarget.value, theme);
+      if (!icon && fbTarget && fallbackKey !== primaryKey) {
+        icon = await loadAppIcon(fbTarget.kind, fbTarget.value, theme);
       }
       if (active) {
-        setIconState({ requestKey, url });
+        setIconState({ requestKey, icon });
       }
     })();
     return () => {
@@ -186,17 +205,21 @@ function useAppIcon(
     primaryValue,
     fallbackKind,
     fallbackValue,
+    theme,
     enabled,
   ]);
 
-  const currentUrl =
+  const currentIcon =
     iconState.requestKey === requestKey
-      ? iconState.url
-      : resolveSyncCachedUrl(primary, fallback).url;
+      ? iconState.icon
+      : resolveSyncCachedIcon(primary, fallback, theme).icon;
   const hasError = failedKey === requestKey;
+  const validIcon = currentIcon && !hasError ? currentIcon : null;
+  const backplate: IconBackplate = validIcon ? validIcon.backplate : "none";
 
   return {
-    iconUrl: currentUrl && !hasError ? currentUrl : null,
+    iconUrl: validIcon ? validIcon.dataUrl : null,
+    backplate,
     onError: () => setFailedKey(requestKey),
   };
 }
@@ -254,11 +277,15 @@ export function RuleAppIcon({
       ? { kind: "package", value: trimmedFallbackPkg }
       : null;
 
-  const { iconUrl, onError } = useAppIcon(primary, fallback, !lazy || inViewport);
+  const { iconUrl, backplate, onError } = useAppIcon(primary, fallback, !lazy || inViewport);
 
   if (iconUrl) {
+    const className =
+      backplate !== "none"
+        ? `rule-app-icon has-image icon-backplate-${backplate}`
+        : "rule-app-icon has-image";
     return (
-      <div ref={wrapperRef} className="rule-app-icon has-image">
+      <div ref={wrapperRef} className={className}>
         <img
           src={iconUrl}
           alt=""
@@ -299,11 +326,15 @@ export function CompactProcessIcon({
       ? { kind: "exe", value: trimmedExe }
       : null;
 
-  const { iconUrl, onError } = useAppIcon(primary, fallback);
+  const { iconUrl, backplate, onError } = useAppIcon(primary, fallback);
 
   if (iconUrl) {
+    const className =
+      backplate !== "none"
+        ? `conn-app-icon has-image icon-backplate-${backplate}`
+        : "conn-app-icon has-image";
     return (
-      <span className="conn-app-icon has-image">
+      <span className={className}>
         <img
           src={iconUrl}
           alt=""

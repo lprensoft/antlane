@@ -45,6 +45,7 @@ import type {
   ProfileBindableNodesEntry,
   ProxyHealthStatus,
   ProxyServerConfig,
+  ResolvedAppIcon,
   ResolvedRuleTarget,
   ResolvedTheme,
   RoutingTemplateDetail,
@@ -336,9 +337,10 @@ export const api = {
     }),
   resetMihomoManagedCore: () => invoke<void>("reset_mihomo_managed_core"),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
-  getExeIcon: (path: string) => invoke<string | null>("get_exe_icon", { path }),
-  getPackageIcon: (packageFamily: string) =>
-    invoke<string | null>("get_package_icon", { packageFamily }),
+  getExeIcon: (path: string, theme: ResolvedTheme) =>
+    invoke<ResolvedAppIcon | null>("get_exe_icon", { path, theme }),
+  getPackageIcon: (packageFamily: string, theme: ResolvedTheme) =>
+    invoke<ResolvedAppIcon | null>("get_package_icon", { packageFamily, theme }),
   listInstalledApps: () =>
     invoke<InstalledAppInfo[]>("list_installed_apps"),
   listRunningProcesses: () =>
