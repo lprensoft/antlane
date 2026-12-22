@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [1.4.0] - 2026-12-22
+
+### 中文说明
+
+#### 新增
+
+- **应用规则跨订阅绑定静态节点**：应用规则（及默认应用策略、配置方案）现已支持直接绑定任意已导入订阅中的静态代理节点，无需手动合并订阅配置。运行时自动注入对应节点及其静态链式前置依赖（支持最多 8 跳并严格校验环引用、深度上限与合并语法，自动从包含全部节点的策略组与面板选择列表中隔离）；当来源订阅中的目标节点缺失或不可用时，即使未开启网络锁也会直接阻断该规则连接以防止出口漂移，并在界面提供独立的失效提示。同时接入未激活来源订阅的刷新预校验与热重载、订阅删除引用保护、DNS 出站策略对齐、仪表盘与流量统计展示以及备份导入导出校验。
+- **应用更新支持显式「使用代理更新」开关**：在设置页新增「使用代理更新」开关以取代原先的隐式代理自动回退；开启后通过运行中的内置代理内核或已配置的外部代理检查与下载应用更新及修复包（普通用户模式下同样经由服务代理桥接生效），关闭时直接连接 GitHub，并同步持久化至配置备份与启动自动检查偏好。
+
+#### 变更
+
+- **普通用户模式权限受限提示统一**：统一各页面（含下拉选择器、分段控件及内置内核更新弹窗）在普通用户模式下禁用管理类操作时的悬停提示文案，提供一致的提权说明。
+- **项目开源许可证变更**：项目开源许可证由 MIT 调整为 MITNC-1.0。
+
+#### 修复
+
+- **分流规则编辑器新增按钮高度对齐**：修复分流规则编辑器中新增按钮与相邻表单控件高度不一致的问题。
+
+---
+
+### English
+
+#### Added
+
+- **Cross-Profile Static Node Binding for Application Rules**: Application rules (as well as the default app policy and presets) can now bind directly to static proxy nodes from any imported subscription profile without manual YAML merging. The runtime automatically injects referenced nodes together with their static `dialer-proxy` chains (up to 8 hops, enforcing cycle detection, depth limits, and YAML merge validation, while isolating injected nodes from `include-all` groups and proxy selector lists). When a cross-profile target is missing or unavailable, connections for that rule are blocked fail-closed even without Kill Switch to prevent exit IP jumps, accompanied by a dedicated stale-target tooltip. Also integrates with non-active referenced profile refresh validation and hot reload, profile deletion reference protection, DNS outbound strategy alignment, Dashboard and Traffic Statistics displays, and backup/restore validation.
+- **Explicit Update via Proxy Toggle for App Updates**: Replaces implicit proxy auto-fallback with an explicit **Update via Proxy** toggle in **Settings** for checking and downloading app updates and repair packages via the running built-in core or a configured external proxy (including standard-user mode via the service proxy bridge); connects directly to GitHub when disabled, with fresh startup check preferences and backup/restore persistence.
+
+#### Changed
+
+- **Unified Standard-User Elevation Tooltips**: Unifies hover tooltips across disabled administrator-only controls on all pages (including dropdowns, segmented controls, and the built-in core update dialog) in standard-user mode with a consistent elevation prompt.
+- **Project License Updated to MITNC-1.0**: Updates the project license from MIT to MITNC-1.0.
+
+#### Fixed
+
+- **Routing Rule Composer Button Height Alignment**: Aligns the add button height in the routing rule composer with adjacent form controls.
+
+---
+
 ## [1.3.0] - 2026-12-21
 
 ### 中文说明
