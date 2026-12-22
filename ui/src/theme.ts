@@ -34,14 +34,14 @@ export function resolveTheme(mode: ThemeMode): ResolvedTheme {
 const resolvedThemeListeners = new Set<() => void>();
 let currentResolvedTheme: ResolvedTheme = resolveTheme(getStoredThemeMode());
 
-function subscribeResolvedTheme(listener: () => void): () => void {
+export function subscribeResolvedTheme(listener: () => void): () => void {
   resolvedThemeListeners.add(listener);
   return () => {
     resolvedThemeListeners.delete(listener);
   };
 }
 
-function getResolvedThemeSnapshot(): ResolvedTheme {
+export function getResolvedThemeSnapshot(): ResolvedTheme {
   if (typeof document !== "undefined") {
     const attr = document.documentElement.dataset.theme;
     if (attr === "light" || attr === "dark") {
@@ -49,6 +49,17 @@ function getResolvedThemeSnapshot(): ResolvedTheme {
     }
   }
   return currentResolvedTheme;
+}
+
+export function applyResolvedTheme(theme: ResolvedTheme): void {
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.style.colorScheme = theme;
+  }
+  currentResolvedTheme = theme;
+  for (const listener of resolvedThemeListeners) {
+    listener();
+  }
 }
 
 export function useResolvedTheme(): ResolvedTheme {
@@ -85,12 +96,7 @@ export function useTheme() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = resolvedTheme;
-    document.documentElement.style.colorScheme = resolvedTheme;
-    currentResolvedTheme = resolvedTheme;
-    for (const listener of resolvedThemeListeners) {
-      listener();
-    }
+    applyResolvedTheme(resolvedTheme);
   }, [resolvedTheme]);
 
   useEffect(() => {

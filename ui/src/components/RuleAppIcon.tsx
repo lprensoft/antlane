@@ -32,6 +32,8 @@ function getCacheKey(kind: AppIconKind, value: string, theme: ResolvedTheme): st
   return `exe:${theme}:${trimmed.replace(/\//g, "\\").toLowerCase()}`;
 }
 
+export { getCacheKey as getAppIconCacheKey };
+
 function targetCacheKey(
   target: AppIconTarget | null | undefined,
   theme: ResolvedTheme,
@@ -65,7 +67,12 @@ function setCachedIcon(key: string, icon: ResolvedAppIcon | null) {
   iconCache.set(key, { icon, expiresAt });
 }
 
-function loadAppIcon(
+export function clearAppIconCache() {
+  iconCache.clear();
+  inflightRequests.clear();
+}
+
+export function loadAppIcon(
   kind: AppIconKind,
   value: string,
   theme: ResolvedTheme,
@@ -99,7 +106,7 @@ function loadAppIcon(
   return req;
 }
 
-function resolveSyncCachedIcon(
+export function resolveSyncCachedIcon(
   primary: AppIconTarget | null,
   fallback: AppIconTarget | null,
   theme: ResolvedTheme,

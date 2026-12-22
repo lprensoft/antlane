@@ -418,19 +418,21 @@ pub fn get_package_icon(raw_pfn: &str, theme: IconTheme) -> Option<ResolvedAppIc
         });
     }
 
-    // 1. Prefer explicit theme-matched MRT PNG assets from AppxManifest.xml so light/dark
-    //    app themes receive native dual-theme icons independent of Windows system theme.
+    // 1. Prefer explicit theme-matched MRT PNG assets from AppxManifest.xml for the primary
+    //    visible app so light/dark app themes receive native dual-theme icons independent of
+    //    Windows system theme without jumping to a secondary app's icon.
     let mut resolved = None;
     for pkg in &packages {
         if let (Some(install_dir), Some(manifest)) =
             (pkg.install_dir.as_deref(), pkg.manifest.as_ref())
         {
-            if let Some(bytes) = extract_themed_manifest_logo_png_bytes(install_dir, manifest, theme)
-            {
-                resolved = adapt_png_bytes_for_theme(bytes, theme);
-                if resolved.is_some() {
-                    break;
-                }
+            let has_visible_app = manifest.apps.iter().any(|a| !a.hidden);
+            if let Some(icon) = extract_themed_manifest_logo_icon(install_dir, manifest, theme) {
+                resolved = Some(icon);
+                break;
+            }
+            if has_visible_app {
+                break;
             }
         }
     }
@@ -1236,14 +1238,14 @@ fn score_manifest_png_candidate(
     Some((score + size_score, is_explicit_theme_match))
 }
 
-fn find_best_manifest_logo_png_bytes(
+fn find_best_manifest_logo_icon(
     install_dir: &Path,
     canon_dir: &Path,
     canon_dir_prefix: &str,
     rel_raw: &str,
     theme: IconTheme,
     require_explicit_theme_match: bool,
-) -> Option<Vec<u8>> {
+) -> Option<ResolvedAppIcon> {
     let rel_path = clean_manifest_rel_path(rel_raw)?;
     let file_name = rel_path.file_name()?.to_str()?;
     let stem_lower = Path::new(file_name)
@@ -1305,7 +1307,9 @@ fn find_best_manifest_logo_png_bytes(
             continue;
         };
         if bytes.len() <= MAX_MANIFEST_PNG_BYTES && bytes.starts_with(PNG_MAGIC) {
-            return Some(bytes);
+            if let Some(icon) = adapt_png_bytes_for_theme(bytes, theme) {
+                return Some(icon);
+            }
         }
     }
     None
@@ -1317,8 +1321,6 @@ fn collect_visible_manifest_logos(manifest: &ParsedAppxManifest) -> Vec<&str> {
         if let Some(logo) = app.square44_logo.as_deref() {
             visible_logos.push(logo);
         }
-    }
-    for app in manifest.apps.iter().filter(|a| !a.hidden) {
         if let Some(logo) = app.square150_logo.as_deref() {
             visible_logos.push(logo);
         }
@@ -1329,16 +1331,28 @@ fn collect_visible_manifest_logos(manifest: &ParsedAppxManifest) -> Vec<&str> {
     visible_logos
 }
 
-fn extract_themed_manifest_logo_png_bytes(
+fn extract_themed_manifest_logo_icon(
     install_dir: &Path,
     manifest: &ParsedAppxManifest,
     theme: IconTheme,
-) -> Option<Vec<u8>> {
+) -> Option<ResolvedAppIcon> {
     let canon_dir = std::fs::canonicalize(install_dir).ok()?;
     let canon_dir_prefix = format!("{}\\", normalize_win_path(&canon_dir).trim_end_matches('\\'));
-    let visible_logos = collect_visible_manifest_logos(manifest);
-    for logo in visible_logos {
-        if let Some(bytes) = find_best_manifest_logo_png_bytes(
+    let primary_logos: Vec<&str> = if let Some(primary_app) =
+        manifest.apps.iter().find(|a| !a.hidden)
+    {
+        [
+            primary_app.square44_logo.as_deref(),
+            primary_app.square150_logo.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        manifest.properties_logos.iter().map(String::as_str).collect()
+    };
+    for logo in primary_logos {
+        if let Some(icon) = find_best_manifest_logo_icon(
             install_dir,
             &canon_dir,
             &canon_dir_prefix,
@@ -1346,7 +1360,7 @@ fn extract_themed_manifest_logo_png_bytes(
             theme,
             true,
         ) {
-            return Some(bytes);
+            return Some(icon);
         }
     }
     None
@@ -1379,7 +1393,7 @@ fn extract_icon_from_parsed_manifest(
 
     let try_logos = |logos: &[&str]| -> Option<ResolvedAppIcon> {
         for logo in logos {
-            if let Some(bytes) = find_best_manifest_logo_png_bytes(
+            if let Some(icon) = find_best_manifest_logo_icon(
                 install_dir,
                 &canon_dir,
                 &canon_dir_prefix,
@@ -1387,9 +1401,7 @@ fn extract_icon_from_parsed_manifest(
                 theme,
                 false,
             ) {
-                if let Some(icon) = adapt_png_bytes_for_theme(bytes, theme) {
-                    return Some(icon);
-                }
+                return Some(icon);
             }
         }
         None
@@ -1427,8 +1439,7 @@ fn extract_icon_from_parsed_manifest(
 #[cfg(test)]
 fn extract_icon_from_install_dir(install_dir: &Path, theme: IconTheme) -> Option<ResolvedAppIcon> {
     let manifest = parse_appx_manifest(install_dir)?;
-    extract_themed_manifest_logo_png_bytes(install_dir, &manifest, theme)
-        .and_then(|bytes| adapt_png_bytes_for_theme(bytes, theme))
+    extract_themed_manifest_logo_icon(install_dir, &manifest, theme)
         .or_else(|| extract_icon_from_parsed_manifest(install_dir, &manifest, theme))
 }
 
@@ -1620,7 +1631,7 @@ fn decode_png_to_rgba(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     );
     let mut reader = decoder.read_info().ok()?;
     let info = reader.info();
-    if info.width == 0 || info.height == 0 || info.width > 512 || info.height > 512 {
+    if info.width == 0 || info.height == 0 || info.width > 1024 || info.height > 1024 {
         return None;
     }
     let buf_size = reader.output_buffer_size()?;
@@ -1639,6 +1650,10 @@ fn decode_png_to_rgba(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         _ => return None,
     };
     Some((output_info.width, output_info.height, rgba))
+}
+
+fn has_visible_rgba_pixels(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).any(|px| px[3] >= 8)
 }
 
 fn srgb_to_linear(channel: u8) -> f32 {
@@ -1669,6 +1684,7 @@ fn analyze_rgba_contrast(rgba: &[u8], theme: IconTheme) -> ContrastAdaptation {
     let mut strong_contrast_weight = 0.0_f32;
     let mut chroma_weighted_sum = 0.0_f32;
     let mut colorful_weight = 0.0_f32;
+    let mut accent_weight = 0.0_f32;
 
     for px in rgba.chunks_exact(4) {
         let a = px[3];
@@ -1691,6 +1707,9 @@ fn analyze_rgba_contrast(rgba: &[u8], theme: IconTheme) -> ContrastAdaptation {
         if chroma > 0.15 {
             colorful_weight += w;
         }
+        if chroma >= 0.25 {
+            accent_weight += w;
+        }
     }
 
     if alpha_weight_sum <= 0.0 {
@@ -1705,7 +1724,8 @@ fn analyze_rgba_contrast(rgba: &[u8], theme: IconTheme) -> ContrastAdaptation {
 
     let mean_chroma = chroma_weighted_sum / alpha_weight_sum;
     let colorful_frac = colorful_weight / alpha_weight_sum;
-    if mean_chroma <= 0.08 && colorful_frac <= 0.10 {
+    let accent_frac = accent_weight / alpha_weight_sum;
+    if mean_chroma <= 0.05 && colorful_frac <= 0.02 && accent_frac <= 0.005 {
         ContrastAdaptation::InvertMonochrome
     } else {
         ContrastAdaptation::AddBackplate(match theme {
@@ -1731,6 +1751,9 @@ fn adapt_rgba_for_theme(
     mut rgba: Vec<u8>,
     theme: IconTheme,
 ) -> Option<ResolvedAppIcon> {
+    if !has_visible_rgba_pixels(&rgba) {
+        return None;
+    }
     let adaptation = analyze_rgba_contrast(&rgba, theme);
     let backplate = match adaptation {
         ContrastAdaptation::Keep => IconBackplate::None,
@@ -1748,12 +1771,10 @@ fn adapt_rgba_for_theme(
 }
 
 fn adapt_png_bytes_for_theme(png_bytes: Vec<u8>, theme: IconTheme) -> Option<ResolvedAppIcon> {
-    let Some((width, height, mut rgba)) = decode_png_to_rgba(&png_bytes) else {
-        return Some(ResolvedAppIcon {
-            data_url: encode_png_bytes_data_url(&png_bytes),
-            backplate: IconBackplate::None,
-        });
-    };
+    let (width, height, mut rgba) = decode_png_to_rgba(&png_bytes)?;
+    if !has_visible_rgba_pixels(&rgba) {
+        return None;
+    }
 
     match analyze_rgba_contrast(&rgba, theme) {
         ContrastAdaptation::Keep => Some(ResolvedAppIcon {
@@ -2492,6 +2513,147 @@ mod tests {
         assert_eq!(decoded, main_png);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_logo_skips_corrupt_and_fully_transparent_png_candidates() {
+        let root = std::env::temp_dir().join(format!(
+            "antlane_msix_corrupt_transparent_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let assets_dir = root.join("Assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+
+        let mut corrupt = PNG_MAGIC.to_vec();
+        corrupt.extend_from_slice(b"not-a-valid-png-chunk-payload");
+        let transparent_png = make_rgba_png_bytes(2, 2, &[0u8; 16]);
+        let valid_96 = make_rgba_png_bytes(1, 1, &[240, 240, 240, 255]);
+
+        std::fs::write(
+            assets_dir.join("AppList.targetsize-48_altform-unplated.png"),
+            &corrupt,
+        )
+        .unwrap();
+        std::fs::write(
+            assets_dir.join("AppList.targetsize-64_altform-unplated.png"),
+            &transparent_png,
+        )
+        .unwrap();
+        let valid_path = assets_dir.join("AppList.targetsize-96_altform-unplated.png");
+        std::fs::write(&valid_path, &valid_96).unwrap();
+
+        let manifest = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package>
+  <Applications>
+    <Application Id="App" Executable="missing.exe">
+      <uap:VisualElements Square44x44Logo="Assets\AppList.png" />
+    </Application>
+  </Applications>
+</Package>"#;
+        std::fs::write(root.join("AppxManifest.xml"), manifest).unwrap();
+
+        let icon = extract_icon_from_install_dir(&root, IconTheme::Dark)
+            .expect("should skip corrupt 48px and transparent 64px to select 96px PNG");
+        let decoded = STANDARD
+            .decode(icon.data_url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        assert_eq!(decoded, valid_96);
+
+        std::fs::remove_file(&valid_path).unwrap();
+        assert_eq!(
+            extract_icon_from_install_dir(&root, IconTheme::Dark),
+            None,
+            "corrupt and fully transparent PNG candidates must not resolve"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_entry_manifest_preserves_primary_app_identity_across_themes() {
+        let root = std::env::temp_dir().join(format!(
+            "antlane_msix_multi_entry_identity_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let assets_dir = root.join("Assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+
+        let app_a_png = make_rgba_png_bytes(1, 1, &[56, 183, 120, 255]);
+        let app_b_dark_png = make_rgba_png_bytes(1, 1, &[240, 240, 240, 255]);
+        std::fs::write(assets_dir.join("AppA.png"), &app_a_png).unwrap();
+        std::fs::write(
+            assets_dir.join("AppB.targetsize-48_altform-unplated.png"),
+            &app_b_dark_png,
+        )
+        .unwrap();
+
+        let manifest_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package>
+  <Applications>
+    <Application Id="AppA" Executable="missing-a.exe">
+      <uap:VisualElements Square44x44Logo="Assets\AppA.png" />
+    </Application>
+    <Application Id="AppB" Executable="missing-b.exe">
+      <uap:VisualElements Square44x44Logo="Assets\AppB.png" />
+    </Application>
+  </Applications>
+</Package>"#;
+        std::fs::write(root.join("AppxManifest.xml"), manifest_xml).unwrap();
+        let parsed = parse_appx_manifest_str(manifest_xml);
+
+        assert_eq!(
+            extract_themed_manifest_logo_icon(&root, &parsed, IconTheme::Dark),
+            None,
+            "themed lookup must not jump from primary AppA to secondary AppB"
+        );
+
+        let light_icon = extract_icon_from_install_dir(&root, IconTheme::Light).unwrap();
+        let dark_icon = extract_icon_from_install_dir(&root, IconTheme::Dark).unwrap();
+        let light_bytes = STANDARD
+            .decode(light_icon.data_url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let dark_bytes = STANDARD
+            .decode(dark_icon.data_url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        assert_eq!(light_bytes, app_a_png);
+        assert_eq!(dark_bytes, app_a_png);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn contrast_adaptation_preserves_brand_accent_color_with_backplate() {
+        // 95% white + 5% pure red (#FF0000) on light theme -> Dark backplate, pixels preserved
+        let mut white_with_red = Vec::with_capacity(20 * 4);
+        for _ in 0..19 {
+            white_with_red.extend_from_slice(&[255, 255, 255, 255]);
+        }
+        white_with_red.extend_from_slice(&[255, 0, 0, 255]);
+        let white_red_png = make_rgba_png_bytes(20, 1, &white_with_red);
+        let light_res = adapt_png_bytes_for_theme(white_red_png.clone(), IconTheme::Light)
+            .expect("white icon with red accent should adapt");
+        assert_eq!(light_res.backplate, IconBackplate::Dark);
+        let light_decoded = STANDARD
+            .decode(light_res.data_url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        assert_eq!(light_decoded, white_red_png);
+
+        // 95% black + 5% vivid blue (#0066FF) on dark theme -> Light backplate, pixels preserved
+        let mut black_with_blue = Vec::with_capacity(20 * 4);
+        for _ in 0..19 {
+            black_with_blue.extend_from_slice(&[0, 0, 0, 255]);
+        }
+        black_with_blue.extend_from_slice(&[0, 102, 255, 255]);
+        let black_blue_png = make_rgba_png_bytes(20, 1, &black_with_blue);
+        let dark_res = adapt_png_bytes_for_theme(black_blue_png.clone(), IconTheme::Dark)
+            .expect("black icon with blue accent should adapt");
+        assert_eq!(dark_res.backplate, IconBackplate::Light);
+        let dark_decoded = STANDARD
+            .decode(dark_res.data_url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        assert_eq!(dark_decoded, black_blue_png);
     }
 
     #[test]
