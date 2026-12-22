@@ -680,7 +680,36 @@ fn has_unavailable_relevant_source(
     any_unavailable(old_config) || any_unavailable(new_config)
 }
 
-fn first_relevant_probe_error(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProbeAvailability {
+    wlan_ok: bool,
+    gateways_ok: bool,
+    adapters_ok: bool,
+    categories_ok: bool,
+}
+
+impl ProbeAvailability {
+    fn from_snapshot(ctx: &NetworkContextSnapshot) -> Self {
+        Self {
+            wlan_ok: !matches!(ctx.wlan_state, WlanProbeState::Unavailable { .. }),
+            gateways_ok: ctx.gateways_error.is_none(),
+            adapters_ok: ctx.adapters_error.is_none(),
+            categories_ok: !matches!(
+                ctx.category_state,
+                NetworkCategoryProbeState::Unavailable { .. }
+            ),
+        }
+    }
+
+    fn any_recovered_from(&self, prev: Self) -> bool {
+        (!prev.wlan_ok && self.wlan_ok)
+            || (!prev.gateways_ok && self.gateways_ok)
+            || (!prev.adapters_ok && self.adapters_ok)
+            || (!prev.categories_ok && self.categories_ok)
+    }
+}
+
+fn first_rule_probe_error(
     config: &AutomationConfig,
     ctx: &NetworkContextSnapshot,
 ) -> Option<String> {
@@ -709,9 +738,50 @@ fn first_relevant_probe_error(
             return Some(err.clone());
         }
     }
-    if config.lan_guard.enabled || has_enabled(ConditionKind::NetworkCategory) {
+    if has_enabled(ConditionKind::NetworkCategory) {
         if let NetworkCategoryProbeState::Unavailable { reason } = &ctx.category_state {
             return Some(reason.clone());
+        }
+    }
+    None
+}
+
+fn lan_guard_probe_error(
+    config: &AutomationConfig,
+    ctx: &NetworkContextSnapshot,
+) -> Option<String> {
+    if !config.lan_guard.enabled {
+        return None;
+    }
+    if let NetworkCategoryProbeState::Unavailable { reason } = &ctx.category_state {
+        return Some(reason.clone());
+    }
+    if config.lan_guard.mode == LanGuardMode::StrictTrustedOnly {
+        let effective = config.effective_rules();
+        for rule in effective.iter() {
+            if !rule.enabled || !rule.trusted_for_lan {
+                continue;
+            }
+            match &rule.condition {
+                NetworkTriggerCondition::WifiSsid { .. } => {
+                    if let WlanProbeState::Unavailable { reason } = &ctx.wlan_state {
+                        return Some(reason.clone());
+                    }
+                }
+                NetworkTriggerCondition::DefaultGateway { .. } => {
+                    if let Some(ref err) = ctx.gateways_error {
+                        return Some(err.clone());
+                    }
+                }
+                NetworkTriggerCondition::LocalSubnet { .. }
+                | NetworkTriggerCondition::Adapter { .. }
+                | NetworkTriggerCondition::DnsSuffix { .. } => {
+                    if let Some(ref err) = ctx.adapters_error {
+                        return Some(err.clone());
+                    }
+                }
+                NetworkTriggerCondition::NetworkCategory { .. } => {}
+            }
         }
     }
     None
@@ -721,6 +791,7 @@ fn first_relevant_probe_error(
 pub struct AutomationStateMachine {
     last_evaluated_ssids: Option<BTreeSet<String>>,
     last_fingerprint: Option<NetworkContextFingerprint>,
+    last_probe_availability: Option<ProbeAvailability>,
     last_matched_rule_id: Option<Uuid>,
     last_matched_condition_kind: Option<ConditionKind>,
     pre_automation_preset_id: Option<Uuid>,
@@ -729,6 +800,7 @@ pub struct AutomationStateMachine {
     pending_config_reeval_baseline: Option<AutomationConfig>,
     pending_manual_override_clear: bool,
     runtime_status: AutomationRuntimeStatus,
+    network_context_revision: u64,
     last_triggered_rule_label: Option<String>,
     last_error_from_switch: bool,
 }
@@ -758,14 +830,29 @@ impl AutomationStateMachine {
         &self.runtime_status
     }
 
+    pub fn network_context_revision(&self) -> u64 {
+        self.network_context_revision
+    }
+
+    pub fn apply_lan_guard_runtime_state(
+        &mut self,
+        config: &AutomationConfig,
+        active: bool,
+        reason: Option<LanGuardReason>,
+        apply_error: Option<String>,
+    ) {
+        self.runtime_status.lan_guard_active = active;
+        self.runtime_status.lan_guard_reason = reason;
+        self.runtime_status.lan_guard_apply_error = apply_error;
+        self.runtime_status.has_enabled_wifi_rules = config.has_enabled_wifi_rules();
+    }
+
     pub fn apply_lan_guard_decision(
         &mut self,
         config: &AutomationConfig,
         decision: &LanGuardDecision,
     ) {
-        self.runtime_status.lan_guard_active = decision.suppressed;
-        self.runtime_status.lan_guard_reason = decision.reason;
-        self.runtime_status.has_enabled_wifi_rules = config.has_enabled_wifi_rules();
+        self.apply_lan_guard_runtime_state(config, decision.suppressed, decision.reason, None);
     }
 
     pub fn runtime_summary(&self, config: &AutomationConfig) -> AutomationRuntimeSummary {
@@ -795,8 +882,10 @@ impl AutomationStateMachine {
             lan_guard_enabled: config.lan_guard.enabled,
             lan_guard_active: self.runtime_status.lan_guard_active,
             lan_guard_reason: self.runtime_status.lan_guard_reason,
+            lan_guard_apply_error: self.runtime_status.lan_guard_apply_error.clone(),
             has_enabled_wifi_rules: config.has_enabled_wifi_rules(),
             network_categories,
+            network_context_revision: self.network_context_revision,
         }
     }
 
@@ -808,6 +897,9 @@ impl AutomationStateMachine {
     }
 
     fn update_runtime_from_context(&mut self, ctx: &NetworkContextSnapshot) {
+        if self.runtime_status.network.as_ref() != Some(ctx) {
+            self.network_context_revision = self.network_context_revision.saturating_add(1);
+        }
         self.runtime_status.wlan_supported = ctx.wlan_supported;
         self.runtime_status.network = Some(ctx.clone());
         match &ctx.wlan_state {
@@ -872,6 +964,7 @@ impl AutomationStateMachine {
             Some(prev) => fp.merge_over(prev),
             None => fp,
         });
+        self.last_probe_availability = Some(ProbeAvailability::from_snapshot(ctx));
         if matches!(ctx.wlan_state, WlanProbeState::Unavailable { .. }) {
             // Preserve legacy behavior only when switch error isn't already recorded
             if !self.last_error_from_switch {
@@ -924,6 +1017,7 @@ impl AutomationStateMachine {
         self.pending_manual_override_clear = false;
         self.last_evaluated_ssids = None;
         self.last_fingerprint = None;
+        self.last_probe_availability = None;
         self.evaluate_context_inner(config, active_preset_id, ctx, true)
     }
 
@@ -1132,11 +1226,15 @@ impl AutomationStateMachine {
         self.update_runtime_from_context(ctx);
         self.runtime_status.has_enabled_wifi_rules = config.has_enabled_wifi_rules();
 
-        let relevant_probe_err = first_relevant_probe_error(config, ctx);
+        let rule_probe_err = first_rule_probe_error(config, ctx);
+        let lan_guard_err = lan_guard_probe_error(config, ctx);
+        let display_probe_err = rule_probe_err.clone().or(lan_guard_err);
+        let curr_avail = ProbeAvailability::from_snapshot(ctx);
 
         if !config.enabled {
             self.last_evaluated_ssids = None;
             self.last_fingerprint = None;
+            self.last_probe_availability = None;
             self.manual_override_active = false;
             self.pending_config_reeval_baseline = None;
             self.pending_manual_override_clear = false;
@@ -1152,6 +1250,11 @@ impl AutomationStateMachine {
             self.last_error_from_switch = false;
             return AutomationDecision::Noop;
         }
+
+        let source_recovered = self
+            .last_probe_availability
+            .is_some_and(|prev| curr_avail.any_recovered_from(prev));
+        self.last_probe_availability = Some(curr_avail);
 
         let new_fp = NetworkContextFingerprint::from_snapshot(ctx);
         let fp_changed = match &self.last_fingerprint {
@@ -1186,52 +1289,50 @@ impl AutomationStateMachine {
 
         let matched_rule = find_matching_effective_rule(config, ctx);
 
-        // Partial-probe safety: if the previously matched rule's required source is currently
-        // unavailable and no other rule matched, preserve matched state & manual override
-        // without triggering fallback.
+        // Partial-probe safety: only freeze fallback when the previously matched rule's own
+        // required source is unavailable (never due to LAN Guard or unrelated rule errors).
         if matched_rule.is_none()
             && self
                 .last_matched_condition_kind
                 .is_some_and(|kind| required_source_unavailable(kind, ctx))
         {
-            if let Some(err) = relevant_probe_err {
+            if let Some(err) = display_probe_err {
                 self.runtime_status.last_error = Some(err);
                 self.last_error_from_switch = false;
             }
             return AutomationDecision::Noop;
         }
 
-        if let Some(ref err) = relevant_probe_err {
-            // If all enabled rules' sources are unavailable and no rule matches, avoid clearing state.
-            if matched_rule.is_none() {
+        if matched_rule.is_none() && self.last_matched_rule_id.is_none() {
+            if let Some(ref err) = rule_probe_err {
                 self.runtime_status.last_error = Some(err.clone());
                 self.last_error_from_switch = false;
                 return AutomationDecision::Noop;
             }
         }
 
-        if !fp_changed && !effective_force_re_eval {
+        if !fp_changed && !effective_force_re_eval && !source_recovered {
             if !self.last_error_from_switch {
-                self.runtime_status.last_error = relevant_probe_err;
+                self.runtime_status.last_error = display_probe_err;
             }
             return AutomationDecision::Noop;
         }
 
         if self.manual_override_active {
             if !self.last_error_from_switch {
-                self.runtime_status.last_error = relevant_probe_err;
+                self.runtime_status.last_error = display_probe_err;
             }
             self.last_fingerprint = Some(merged_fp);
             return AutomationDecision::Noop;
         }
 
-        self.runtime_status.last_error = relevant_probe_err;
+        self.runtime_status.last_error = display_probe_err;
         self.last_error_from_switch = false;
         self.last_fingerprint = Some(merged_fp);
 
         if let Some(rule) = matched_rule {
             if rule.target_preset_id != active_preset_id {
-                if self.last_matched_rule_id.is_none() {
+                if self.last_matched_rule_id.is_none() || self.pre_automation_preset_id.is_none() {
                     self.pending_pre_automation_preset_id = Some(active_preset_id);
                 } else {
                     self.pending_pre_automation_preset_id = None;
@@ -1241,7 +1342,7 @@ impl AutomationStateMachine {
                     matched_rule_id: Some(rule.id),
                 };
             }
-            if self.last_matched_rule_id.is_none() && self.pre_automation_preset_id.is_none() {
+            if self.pre_automation_preset_id.is_none() {
                 self.pre_automation_preset_id = Some(active_preset_id);
                 self.runtime_status.pre_automation_preset_id = self.pre_automation_preset_id;
             }
@@ -1263,9 +1364,10 @@ impl AutomationStateMachine {
                     }
                 }
                 AutomationFallback::RestorePrevious => {
-                    let target = self.pre_automation_preset_id.unwrap_or(DEFAULT_PRESET_ID);
-                    if target != active_preset_id {
-                        return AutomationDecision::RestorePreviousPreset { preset_id: target };
+                    if let Some(target) = self.pre_automation_preset_id {
+                        if target != active_preset_id {
+                            return AutomationDecision::RestorePreviousPreset { preset_id: target };
+                        }
                     }
                 }
                 AutomationFallback::KeepCurrent => {}
@@ -2729,5 +2831,353 @@ mod tests {
             AutomationDecision::Noop
         );
         assert!(sm.is_manual_override_active());
+    }
+
+    #[test]
+    fn restore_previous_after_manual_override_restores_manual_or_stays_on_manual() {
+        let initial = Uuid::new_v4();
+        let office_preset = Uuid::new_v4();
+        let manual_preset = Uuid::new_v4();
+        let mobile_preset = Uuid::new_v4();
+
+        let office_rule = make_rule(
+            NetworkTriggerCondition::WifiSsid {
+                ssid: "Office".into(),
+            },
+            office_preset,
+        );
+        let mobile_rule = make_rule(
+            NetworkTriggerCondition::WifiSsid {
+                ssid: "Mobile".into(),
+            },
+            mobile_preset,
+        );
+        let cfg = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::RestorePrevious,
+            rules: vec![office_rule.clone(), mobile_rule.clone()],
+            wifi_rules: Vec::new(),
+            lan_guard: LanGuardConfig::default(),
+        };
+
+        let ctx_office = NetworkContextSnapshot {
+            wlan_supported: true,
+            wlan_state: WlanProbeState::Connected {
+                ssids: vec!["Office".into()],
+            },
+            ..NetworkContextSnapshot::default()
+        };
+        let ctx_mobile = NetworkContextSnapshot {
+            wlan_supported: true,
+            wlan_state: WlanProbeState::Connected {
+                ssids: vec!["Mobile".into()],
+            },
+            ..NetworkContextSnapshot::default()
+        };
+        let ctx_unmatched = NetworkContextSnapshot {
+            wlan_supported: true,
+            wlan_state: WlanProbeState::Disconnected,
+            ..NetworkContextSnapshot::default()
+        };
+
+        // Case 1: Office -> manual Manual -> Mobile -> unmatch restores Manual (NOT Default/initial)
+        let mut sm1 = AutomationStateMachine::new();
+        let d1 = sm1.evaluate_context(&cfg, initial, &ctx_office);
+        sm1.record_switch_success(&d1, &cfg, 100);
+        assert_eq!(sm1.pre_automation_preset_id(), Some(initial));
+
+        sm1.notify_manual_preset_switch_with_context(manual_preset, &ctx_office);
+        assert_eq!(sm1.pre_automation_preset_id(), None);
+        assert_eq!(sm1.last_matched_rule_id(), Some(office_rule.id));
+
+        let d2 = sm1.evaluate_context(&cfg, manual_preset, &ctx_mobile);
+        assert_eq!(
+            d2,
+            AutomationDecision::SwitchPreset {
+                preset_id: mobile_preset,
+                matched_rule_id: Some(mobile_rule.id),
+            }
+        );
+        sm1.record_switch_success(&d2, &cfg, 200);
+        assert_eq!(sm1.pre_automation_preset_id(), Some(manual_preset));
+
+        let d3 = sm1.evaluate_context(&cfg, mobile_preset, &ctx_unmatched);
+        assert_eq!(
+            d3,
+            AutomationDecision::RestorePreviousPreset {
+                preset_id: manual_preset,
+            }
+        );
+
+        // Case 2: Office -> manual Manual -> unmatch stays on Manual (does NOT jump to Default)
+        let mut sm2 = AutomationStateMachine::new();
+        let d4 = sm2.evaluate_context(&cfg, initial, &ctx_office);
+        sm2.record_switch_success(&d4, &cfg, 100);
+        sm2.notify_manual_preset_switch_with_context(manual_preset, &ctx_office);
+        assert_eq!(sm2.pre_automation_preset_id(), None);
+
+        let d5 = sm2.evaluate_context(&cfg, manual_preset, &ctx_unmatched);
+        assert_eq!(d5, AutomationDecision::Noop);
+        assert_eq!(sm2.last_matched_rule_id(), None);
+        assert_eq!(sm2.pre_automation_preset_id(), None);
+    }
+
+    #[test]
+    fn probe_source_recovery_re_evaluates_rule_priority_without_clearing_manual_override() {
+        let wifi_preset = Uuid::new_v4();
+        let gw_preset = Uuid::new_v4();
+        let manual_preset = Uuid::new_v4();
+
+        let wifi_rule = make_rule(
+            NetworkTriggerCondition::WifiSsid {
+                ssid: "Office".into(),
+            },
+            wifi_preset,
+        );
+        let gw_rule = make_rule(
+            NetworkTriggerCondition::DefaultGateway {
+                gateway: "10.0.0.1".into(),
+            },
+            gw_preset,
+        );
+        let cfg = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::KeepCurrent,
+            rules: vec![wifi_rule.clone(), gw_rule.clone()],
+            wifi_rules: Vec::new(),
+            lan_guard: LanGuardConfig::default(),
+        };
+
+        let ctx_both_priv = NetworkContextSnapshot {
+            wlan_supported: true,
+            wlan_state: WlanProbeState::Connected {
+                ssids: vec!["Office".into()],
+            },
+            gateways_v4: vec!["10.0.0.1".into()],
+            category_state: NetworkCategoryProbeState::Resolved {
+                categories: vec![NetworkProfileCategory::Private],
+                profiles: Vec::new(),
+            },
+            ..NetworkContextSnapshot::default()
+        };
+        let ctx_wifi_down_domain = NetworkContextSnapshot {
+            wlan_supported: true,
+            wlan_state: WlanProbeState::Unavailable {
+                reason: "wlan_query_failed: busy".into(),
+            },
+            gateways_v4: vec!["10.0.0.1".into()],
+            category_state: NetworkCategoryProbeState::Resolved {
+                categories: vec![NetworkProfileCategory::Domain],
+                profiles: Vec::new(),
+            },
+            ..NetworkContextSnapshot::default()
+        };
+        let ctx_recovered_same_domain = NetworkContextSnapshot {
+            wlan_supported: true,
+            wlan_state: WlanProbeState::Connected {
+                ssids: vec!["Office".into()],
+            },
+            gateways_v4: vec!["10.0.0.1".into()],
+            category_state: NetworkCategoryProbeState::Resolved {
+                categories: vec![NetworkProfileCategory::Domain],
+                profiles: Vec::new(),
+            },
+            ..NetworkContextSnapshot::default()
+        };
+
+        // 1) Wi-Fi > Gateway; Wi-Fi fails + category changes -> Gateway; Wi-Fi recovers with SAME SSID -> Wi-Fi reclaims
+        let mut sm = AutomationStateMachine::new();
+        let d1 = sm.evaluate_context(&cfg, DEFAULT_PRESET_ID, &ctx_both_priv);
+        assert_eq!(
+            d1,
+            AutomationDecision::SwitchPreset {
+                preset_id: wifi_preset,
+                matched_rule_id: Some(wifi_rule.id),
+            }
+        );
+        sm.record_switch_success(&d1, &cfg, 100);
+
+        let d2 = sm.evaluate_context(&cfg, wifi_preset, &ctx_wifi_down_domain);
+        assert_eq!(
+            d2,
+            AutomationDecision::SwitchPreset {
+                preset_id: gw_preset,
+                matched_rule_id: Some(gw_rule.id),
+            }
+        );
+        sm.record_switch_success(&d2, &cfg, 200);
+
+        // Now Wi-Fi recovers with the exact same SSID ("Office") that was cached in merged_fp.
+        let d3 = sm.evaluate_context(&cfg, gw_preset, &ctx_recovered_same_domain);
+        assert_eq!(
+            d3,
+            AutomationDecision::SwitchPreset {
+                preset_id: wifi_preset,
+                matched_rule_id: Some(wifi_rule.id),
+            }
+        );
+        sm.record_switch_success(&d3, &cfg, 300);
+        assert_eq!(sm.runtime_status().last_error, None);
+
+        // 2) Manual override must NOT be cleared by source_recovered alone.
+        let mut sm2 = AutomationStateMachine::new();
+        let d4 = sm2.evaluate_context(&cfg, DEFAULT_PRESET_ID, &ctx_wifi_down_domain);
+        sm2.record_switch_success(&d4, &cfg, 100);
+        sm2.notify_manual_preset_switch_with_context(manual_preset, &ctx_wifi_down_domain);
+        // Pre-seed SSID so recovery produces fp_changed == false, source_recovered == true
+        sm2.last_fingerprint = Some(NetworkContextFingerprint::from_snapshot(
+            &ctx_recovered_same_domain,
+        ));
+        assert!(sm2.is_manual_override_active());
+        assert_eq!(
+            sm2.evaluate_context(&cfg, manual_preset, &ctx_recovered_same_domain),
+            AutomationDecision::Noop
+        );
+        assert!(sm2.is_manual_override_active());
+    }
+
+    #[test]
+    fn lan_guard_category_unavailable_does_not_block_rule_restore_previous() {
+        let original = Uuid::new_v4();
+        let work = Uuid::new_v4();
+        let gw_rule = make_rule(
+            NetworkTriggerCondition::DefaultGateway {
+                gateway: "10.0.0.1".into(),
+            },
+            work,
+        );
+        let cfg = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::RestorePrevious,
+            rules: vec![gw_rule.clone()],
+            wifi_rules: Vec::new(),
+            lan_guard: LanGuardConfig {
+                enabled: true,
+                mode: LanGuardMode::PublicNetworkOnly,
+            },
+        };
+
+        let ctx_gw = NetworkContextSnapshot {
+            gateways_v4: vec!["10.0.0.1".into()],
+            category_state: NetworkCategoryProbeState::Resolved {
+                categories: vec![NetworkProfileCategory::Private],
+                profiles: Vec::new(),
+            },
+            ..NetworkContextSnapshot::default()
+        };
+        let ctx_gw_gone_cat_unavail = NetworkContextSnapshot {
+            gateways_v4: Vec::new(),
+            gateways_error: None,
+            category_state: NetworkCategoryProbeState::Unavailable {
+                reason: "nlm_probe_failed: service stopped".into(),
+            },
+            ..NetworkContextSnapshot::default()
+        };
+
+        let mut sm = AutomationStateMachine::new();
+        let d1 = sm.evaluate_context(&cfg, original, &ctx_gw);
+        sm.record_switch_success(&d1, &cfg, 100);
+        assert_eq!(sm.pre_automation_preset_id(), Some(original));
+
+        // Category probe failed (LAN Guard error), but gateway rule source succeeded and GW is gone -> must STILL restore!
+        let d2 = sm.evaluate_context(&cfg, work, &ctx_gw_gone_cat_unavail);
+        assert_eq!(
+            d2,
+            AutomationDecision::RestorePreviousPreset {
+                preset_id: original,
+            }
+        );
+        assert!(sm
+            .runtime_status()
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("nlm_probe_failed")));
+    }
+
+    #[test]
+    fn network_context_revision_increments_and_apply_lan_guard_runtime_state_surfaces_error() {
+        let cfg = AutomationConfig {
+            enabled: true,
+            lan_guard: LanGuardConfig {
+                enabled: true,
+                mode: LanGuardMode::PublicNetworkOnly,
+            },
+            ..AutomationConfig::default()
+        };
+        let base_ctx = NetworkContextSnapshot {
+            wlan_supported: true,
+            wlan_state: WlanProbeState::Connected {
+                ssids: vec!["Home".into()],
+            },
+            gateways_v4: vec!["192.168.1.1".into()],
+            adapters: vec![sample_adapter(
+                "Ethernet",
+                "Intel NIC",
+                &["192.168.1.0/24"],
+                &[],
+                Some("home.local"),
+            )],
+            category_state: NetworkCategoryProbeState::Resolved {
+                categories: vec![NetworkProfileCategory::Private],
+                profiles: Vec::new(),
+            },
+            ..NetworkContextSnapshot::default()
+        };
+
+        let mut sm = AutomationStateMachine::new();
+        assert_eq!(sm.network_context_revision(), 0);
+        sm.evaluate_context(&cfg, DEFAULT_PRESET_ID, &base_ctx);
+        let r1 = sm.network_context_revision();
+        assert_eq!(r1, 1);
+
+        // Identical snapshot does not increment revision
+        sm.evaluate_context(&cfg, DEFAULT_PRESET_ID, &base_ctx);
+        assert_eq!(sm.network_context_revision(), r1);
+
+        // Adding VPN adapter with same SSID & category increments revision
+        let mut with_vpn = base_ctx.clone();
+        with_vpn.adapters.push(sample_adapter(
+            "WireGuard",
+            "WireGuard Tunnel",
+            &["10.8.0.0/24"],
+            &[],
+            None,
+        ));
+        sm.evaluate_context(&cfg, DEFAULT_PRESET_ID, &with_vpn);
+        assert_eq!(sm.network_context_revision(), r1 + 1);
+
+        // Gateway change with same SSID & category increments revision
+        let mut new_gw = with_vpn.clone();
+        new_gw.gateways_v4 = vec!["192.168.2.1".into()];
+        sm.evaluate_context(&cfg, DEFAULT_PRESET_ID, &new_gw);
+        assert_eq!(sm.network_context_revision(), r1 + 2);
+
+        // DNS suffix change increments revision
+        let mut new_dns = new_gw.clone();
+        new_dns.adapters[0].dns_suffix = Some("corp.example.com".into());
+        sm.evaluate_context(&cfg, DEFAULT_PRESET_ID, &new_dns);
+        assert_eq!(sm.network_context_revision(), r1 + 3);
+
+        // Subnet change increments revision
+        let mut new_subnet = new_dns.clone();
+        new_subnet.adapters[0].ipv4_cidrs = vec!["10.20.0.0/16".into()];
+        sm.evaluate_context(&cfg, DEFAULT_PRESET_ID, &new_subnet);
+        assert_eq!(sm.network_context_revision(), r1 + 4);
+
+        // apply_lan_guard_runtime_state surfaces apply error & revision in runtime_summary
+        sm.apply_lan_guard_runtime_state(
+            &cfg,
+            false,
+            None,
+            Some("hot-reload failed".into()),
+        );
+        let summary = sm.runtime_summary(&cfg);
+        assert!(!summary.lan_guard_active);
+        assert_eq!(summary.lan_guard_reason, None);
+        assert_eq!(
+            summary.lan_guard_apply_error.as_deref(),
+            Some("hot-reload failed")
+        );
+        assert_eq!(summary.network_context_revision, r1 + 4);
     }
 }

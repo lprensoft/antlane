@@ -304,6 +304,9 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "automation.lanGuardModePublic",
     "automation.lanGuardModeStrict",
     "automation.lanGuardActiveBadge",
+    "automation.lanGuardStatusApplyError",
+    "automation.lanGuardApplyErrorTitle",
+    "automation.lanGuardApplyErrorDesc",
     "automation.badgeMatched",
     "automation.badgeLanTrusted",
     "automation.condWifiSsid",
@@ -2335,6 +2338,54 @@ describe("network automation helpers, LAN guard UI states, and i18n parity", () 
     assert.deepEqual(new Set(enKeys), new Set(zhCNKeys));
     assert.deepEqual(new Set(ruKeys), new Set(zhCNKeys));
   });
+
+  it("AutomationPage displays LAN Guard apply error banner instead of active/allowing badge", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(mod.AutomationPage, {
+        snapshot: {
+          config: {
+            enabled: false,
+            fallback: "keep_current",
+            rules: [],
+            lan_guard: { enabled: true, mode: "public_network_only" },
+          },
+          runtime: {
+            wlan_supported: true,
+            wlan_state: { type: "disconnected" },
+            current_ssids: [],
+            lan_guard_active: false,
+            lan_guard_reason: null,
+            lan_guard_apply_error: "reload PUT /configs returned 500",
+            has_enabled_wifi_rules: false,
+          },
+        },
+        presets: [makePreset()],
+        locale: "zh-CN",
+        serviceOffline: false,
+        adminUnavailable: false,
+        isElevated: true,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        t,
+        onRefreshAutomation: async () => {},
+        onSnapshotUpdated: () => {},
+        onRefreshStatus: async () => {},
+        onError: () => {},
+      }),
+    );
+
+    assert.ok(html.includes(t("automation.lanGuardStatusApplyError")));
+    assert.ok(html.includes(t("automation.lanGuardApplyErrorTitle")));
+    assert.ok(html.includes("reload PUT /configs returned 500"));
+    assert.ok(!html.includes(t("automation.lanGuardStatusActive")));
+    assert.ok(!html.includes(t("automation.lanGuardStatusAllow")));
+
+    const appSrc = fs.readFileSync(path.join(uiRoot, "src/App.tsx"), "utf8");
+    const keyBlock = /const automationRuntimeKey =[\s\S]*?: "";/.exec(appSrc);
+    assert.ok(keyBlock, "missing automationRuntimeKey in App.tsx");
+    assert.ok(keyBlock[0].includes("network_context_revision"));
+    assert.ok(keyBlock[0].includes("lan_guard_apply_error"));
+  });
 });
 
 describe("resolveSidebarAutomationState", () => {
@@ -2410,6 +2461,43 @@ describe("resolveSidebarAutomationState", () => {
         false,
       ),
       "active",
+    );
+    // LAN Guard apply error triggers warn state in both summary and snapshot paths
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        {
+          enabled: false,
+          lan_guard_enabled: true,
+          lan_guard_active: false,
+          lan_guard_apply_error: "mihomo reload failed",
+          wlan_state: null,
+          current_ssids: [],
+        },
+        null,
+        false,
+      ),
+      "warn",
+    );
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        null,
+        {
+          config: {
+            enabled: false,
+            fallback: "keep_current",
+            rules: [],
+            lan_guard: { enabled: true, mode: "public_network_only" },
+          },
+          runtime: {
+            wlan_supported: true,
+            current_ssids: [],
+            lan_guard_active: false,
+            lan_guard_apply_error: "mihomo reload failed",
+          },
+        },
+        false,
+      ),
+      "warn",
     );
     assert.equal(
       mod.resolveSidebarAutomationState(

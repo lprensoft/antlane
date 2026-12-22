@@ -876,28 +876,37 @@ fn startup_reconcile_config_and_presets(
         default_fallback_preset_registry()
     };
 
-    let loaded_auto = load_automation_config_if_exists(config_path).ok().flatten();
-    let lan_guard_enabled = loaded_auto
-        .as_ref()
-        .is_some_and(|a| a.lan_guard.enabled);
+    let (auto_enabled, lan_guard_enabled, has_enabled_wifi_rules, auto_load_error) =
+        match load_automation_config_if_exists(config_path) {
+            Ok(Some(auto)) => (
+                auto.enabled && !resuming_emergency_unlock,
+                auto.lan_guard.enabled,
+                auto.has_enabled_wifi_rules(),
+                None,
+            ),
+            Ok(None) => (false, false, false, None),
+            Err(err) => {
+                // Fail-Closed: corrupted/unreadable automation.json must clamp LAN inbounds
+                // until the user repairs or replaces the file.
+                let msg = format!(
+                    "读取自动化配置失败，已启用安全保护（LAN 防护已收紧）：{err}"
+                );
+                warn!("{}", msg);
+                (false, true, false, Some(msg))
+            }
+        };
     if lan_guard_enabled {
         // Fail-Closed boot: clamp LAN inbounds to 127.0.0.1 before mihomo starts
         // or LAN firewall rules are synced; cleared only after the watcher probes context.
-        mihomo.set_lan_inbound_suppressed(true, Some(LanGuardReason::Initializing));
+        mihomo.set_lan_inbound_suppressed_before_start(true, Some(LanGuardReason::Initializing));
     }
-    let auto_enabled = loaded_auto
-        .as_ref()
-        .map(|a| a.enabled && !resuming_emergency_unlock)
-        .unwrap_or(false);
-    let has_enabled_wifi_rules = loaded_auto
-        .as_ref()
-        .is_some_and(|a| a.has_enabled_wifi_rules());
     let automation_summary = AutomationRuntimeSummary {
         enabled: auto_enabled,
         lan_guard_enabled,
         lan_guard_active: lan_guard_enabled,
         lan_guard_reason: lan_guard_enabled.then_some(LanGuardReason::Initializing),
         has_enabled_wifi_rules,
+        last_error: auto_load_error,
         ..Default::default()
     };
 
@@ -2960,6 +2969,7 @@ impl AntlaneEngine {
             let mut automation = self.automation_summary.read().unwrap().clone();
             automation.lan_guard_active = mihomo.lan_guard_active;
             automation.lan_guard_reason = mihomo.lan_guard_reason;
+            automation.lan_guard_apply_error = mihomo.lan_guard_apply_error.clone();
             (
                 cfg,
                 reg.active_preset_id,
@@ -3097,6 +3107,7 @@ impl AntlaneEngine {
             let mut automation = self.automation_summary.read().unwrap().clone();
             automation.lan_guard_active = mihomo.lan_guard_active;
             automation.lan_guard_reason = mihomo.lan_guard_reason;
+            automation.lan_guard_apply_error = mihomo.lan_guard_apply_error.clone();
             (
                 cfg,
                 reg.active_preset_id,
@@ -3323,6 +3334,7 @@ impl AntlaneEngine {
             mixed_allow_lan: mihomo.config.mixed_allow_lan,
             lan_guard_active: mihomo.lan_guard_active,
             lan_guard_reason: mihomo.lan_guard_reason,
+            lan_guard_apply_error: mihomo.lan_guard_apply_error,
             started_at_ms: self.started_at_ms,
             active_preset_id,
             active_preset_name,
@@ -6502,47 +6514,50 @@ impl AntlaneEngine {
         }
     }
 
+    pub fn get_lan_guard_runtime_state(
+        &self,
+    ) -> (bool, Option<LanGuardReason>, Option<String>) {
+        (
+            self.mihomo.is_lan_guard_effectively_active(),
+            self.mihomo.effective_lan_guard_reason(),
+            self.mihomo.lan_guard_apply_error(),
+        )
+    }
+
     pub async fn set_lan_inbound_suppressed(
         &self,
         suppressed: bool,
         reason: Option<LanGuardReason>,
     ) -> Result<()> {
         let effective_reason = if suppressed { reason } else { None };
-        let changed = self
+        let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
+        let apply_res = self
             .mihomo
-            .set_lan_inbound_suppressed(suppressed, effective_reason);
+            .apply_lan_inbound_suppressed(suppressed, effective_reason, block_ipv6)
+            .await;
+        if let Err(ref e) = apply_res {
+            warn!("LAN Guard hot-reload of mihomo runtime failed: {}", e);
+        }
+        if suppressed {
+            self.mihomo.close_non_loopback_lan_inbound_connections().await;
+        }
+        // Defense-in-depth: firewall sync reads desired state so LAN firewall rules are removed
+        // even if hot-reload failed.
+        self.sync_custom_listeners_firewall_rules().await;
+        let (applied_active, applied_reason, apply_err) = self.get_lan_guard_runtime_state();
         {
             let mut summary = self.automation_summary.write().unwrap();
-            summary.lan_guard_active = suppressed;
-            summary.lan_guard_reason = effective_reason;
+            summary.lan_guard_active = applied_active;
+            summary.lan_guard_reason = applied_reason;
+            summary.lan_guard_apply_error = apply_err;
         }
-        if changed && self.mihomo.runtime_pid() != 0 {
-            let has_lan_cfg = self.mihomo.has_any_lan_listener_configured(
-                &self.state.config.read().unwrap().custom_listeners,
-            );
-            if has_lan_cfg {
-                let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
-                if let Err(e) = self.mihomo.reload_if_running(block_ipv6).await {
-                    warn!("LAN Guard hot-reload of mihomo runtime failed: {}", e);
-                    if suppressed {
-                        self.mihomo.close_non_loopback_lan_inbound_connections().await;
-                    }
-                    self.sync_custom_listeners_firewall_rules().await;
-                    return Err(e);
-                }
-            }
-            if suppressed {
-                self.mihomo.close_non_loopback_lan_inbound_connections().await;
-            }
-            self.sync_custom_listeners_firewall_rules().await;
-        }
-        Ok(())
+        apply_res.map(|_| ())
     }
 
     async fn sync_custom_listeners_firewall_rules(&self) {
         let fw_guard = self.mihomo.lock_lan_firewall_sync_owned().await;
         let shutting_down = self.shutting_down.load(Ordering::Acquire);
-        let lan_suppressed = self.mihomo.is_lan_inbound_suppressed();
+        let lan_suppressed = self.mihomo.is_lan_inbound_desired_suppressed();
         let listeners = self.state.config.read().unwrap().custom_listeners.clone();
         let mihomo_cfg = self.mihomo.config();
         let mixed_lan_active = !lan_suppressed
@@ -10332,6 +10347,10 @@ impl AntlaneEngine {
             .routing_templates
             .map(crate::backup::into_template_registry_and_yamls);
 
+        let prev_lan_guard_desired = self.mihomo.lan_guard_desired_snapshot();
+        let incoming_lan_guard_override = (prepared.automation.lan_guard.enabled
+            && !prev_lan_guard_desired.0)
+            .then_some((true, Some(LanGuardReason::Initializing)));
         let mihomo_restore_warnings = match self
             .mihomo
             .restore_from_backup_with_quic_locked(
@@ -10349,6 +10368,7 @@ impl AntlaneEngine {
                 prepared.app_config.custom_listeners.clone(),
                 prepared.app_config.block_ipv6_on_proxy,
                 prev_app_config.block_ipv6_on_proxy,
+                incoming_lan_guard_override,
             )
             .await
         {
@@ -10362,6 +10382,14 @@ impl AntlaneEngine {
                     custom_listener_names_map(&self.state.config.read().unwrap().custom_listeners),
                 );
                 self.sync_custom_listeners_firewall_rules().await;
+                let (applied_active, applied_reason, apply_err) =
+                    self.get_lan_guard_runtime_state();
+                {
+                    let mut summary = self.automation_summary.write().unwrap();
+                    summary.lan_guard_active = applied_active;
+                    summary.lan_guard_reason = applied_reason;
+                    summary.lan_guard_apply_error = apply_err;
+                }
                 let mihomo_rollback_incomplete = active_journal.mihomo_rollback_incomplete
                     || e.downcast_ref::<MihomoBackupRestoreError>()
                         .is_some_and(|m| m.rollback_incomplete);
@@ -10483,6 +10511,11 @@ impl AntlaneEngine {
                         expected_sha,
                     ) {
                         Ok(snap) => {
+                            self.mihomo.set_desired_lan_inbound_suppressed_locked(
+                                &mihomo_life_guard,
+                                prev_lan_guard_desired.0,
+                                prev_lan_guard_desired.1,
+                            );
                             self.mihomo
                                 .set_custom_listeners(prev_app_config.custom_listeners.clone());
                             self.mihomo
@@ -10511,6 +10544,13 @@ impl AntlaneEngine {
                 custom_listener_names_map(&prev_app_config.custom_listeners),
             );
             self.sync_custom_listeners_firewall_rules().await;
+            let (applied_active, applied_reason, apply_err) = self.get_lan_guard_runtime_state();
+            {
+                let mut summary = self.automation_summary.write().unwrap();
+                summary.lan_guard_active = applied_active;
+                summary.lan_guard_reason = applied_reason;
+                summary.lan_guard_apply_error = apply_err;
+            }
 
             let mihomo_rollback_incomplete =
                 active_journal.mihomo_rollback_incomplete || mihomo_rollback_res.is_err();
@@ -10582,11 +10622,15 @@ impl AntlaneEngine {
             return Err(rollback_err);
         }
         let pending_presets = Mutex::new(Some(prepared.presets));
+        let (applied_active, applied_reason, apply_err) = self.get_lan_guard_runtime_state();
         {
             let mut summary = self.automation_summary.write().unwrap();
             summary.enabled = prepared.automation.enabled;
             summary.lan_guard_enabled = prepared.automation.lan_guard.enabled;
             summary.has_enabled_wifi_rules = prepared.automation.has_enabled_wifi_rules();
+            summary.lan_guard_active = applied_active;
+            summary.lan_guard_reason = applied_reason;
+            summary.lan_guard_apply_error = apply_err;
         }
         let _ = remove_preset_switch_journal(&self.config_path);
         self.mihomo.clear_pending_deferred_post_apply();
@@ -10647,6 +10691,9 @@ impl AntlaneEngine {
         self.traffic_stats.update_custom_listener_names(
             custom_listener_names_map(&self.state.config.read().unwrap().custom_listeners),
         );
+        if incoming_lan_guard_override.is_some() {
+            self.mihomo.close_non_loopback_lan_inbound_connections().await;
+        }
         self.sync_custom_listeners_firewall_rules().await;
         let _ = self.flush_dns_cache();
 
@@ -29227,9 +29274,10 @@ rules:
         .unwrap();
 
         let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
-        assert!(engine.mihomo.is_lan_inbound_suppressed());
+        assert!(engine.mihomo.is_lan_inbound_desired_suppressed());
+        assert!(engine.mihomo.is_lan_guard_effectively_active());
         assert_eq!(
-            engine.mihomo.lan_guard_reason(),
+            engine.mihomo.effective_lan_guard_reason(),
             Some(LanGuardReason::Initializing)
         );
         let summary = engine.get_automation_runtime_summary();
@@ -29278,8 +29326,9 @@ rules:
 
         // Unsuppressing restores firewall rules and clears guard state.
         let _ = engine.set_lan_inbound_suppressed(false, None).await;
-        assert!(!engine.mihomo.is_lan_inbound_suppressed());
-        assert_eq!(engine.mihomo.lan_guard_reason(), None);
+        assert!(!engine.mihomo.is_lan_inbound_desired_suppressed());
+        assert!(!engine.mihomo.is_lan_guard_effectively_active());
+        assert_eq!(engine.mihomo.effective_lan_guard_reason(), None);
         let ensure_after_release = match engine.custom_listeners_fw.as_ref() {
             CustomListenersFirewallBackend::Mock { ensure_calls, .. } => {
                 ensure_calls.lock().unwrap().clone()
@@ -29294,9 +29343,10 @@ rules:
         let _ = engine
             .set_lan_inbound_suppressed(true, Some(LanGuardReason::PublicNetwork))
             .await;
-        assert!(engine.mihomo.is_lan_inbound_suppressed());
+        assert!(engine.mihomo.is_lan_inbound_desired_suppressed());
+        assert!(engine.mihomo.is_lan_guard_effectively_active());
         assert_eq!(
-            engine.mihomo.lan_guard_reason(),
+            engine.mihomo.effective_lan_guard_reason(),
             Some(LanGuardReason::PublicNetwork)
         );
         assert!(engine.mihomo.config().mixed_allow_lan);
@@ -29345,6 +29395,139 @@ rules:
         let err = engine.delete_preset(work_id).await.unwrap_err();
         assert!(err.to_string().contains("Office GW"));
         assert!(err.to_string().contains("网络自动化规则"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_guard_corrupted_automation_json_fails_closed_on_startup_while_missing_stays_off() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-lan-guard-corrupt-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+
+        // Missing automation.json -> LAN Guard off, no error.
+        let clean_eng = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        assert!(!clean_eng.mihomo.is_lan_inbound_desired_suppressed());
+        assert!(!clean_eng.mihomo.is_lan_guard_effectively_active());
+        assert_eq!(clean_eng.get_automation_runtime_summary().last_error, None);
+        drop(clean_eng);
+
+        // Corrupted automation.json -> Fail-Closed LAN Guard Initializing + error surfaced.
+        std::fs::write(automation_config_path(&cfg_path), "{not-valid-json").unwrap();
+        let corrupt_eng = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        assert!(corrupt_eng.mihomo.is_lan_inbound_desired_suppressed());
+        assert!(corrupt_eng.mihomo.is_lan_guard_effectively_active());
+        assert_eq!(
+            corrupt_eng.mihomo.effective_lan_guard_reason(),
+            Some(LanGuardReason::Initializing)
+        );
+        let summary = corrupt_eng.get_automation_runtime_summary();
+        assert!(!summary.enabled);
+        assert!(summary.lan_guard_enabled);
+        assert!(summary.lan_guard_active);
+        assert!(summary
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("读取自动化配置失败")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_guard_backup_import_pre_clamps_and_rolls_back_desired_state_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-lan-guard-import-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+
+        // Prepare source backup with mixed_allow_lan=true and lan_guard.enabled=true.
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_cfg_path = src_dir.join("config.json");
+        save_config(&src_cfg_path, &AppConfig::default()).unwrap();
+        let src_eng = AntlaneEngine::new_offline_for_test(src_cfg_path);
+        src_eng
+            .save_mihomo_config(
+                MihomoConfig {
+                    enabled: false,
+                    mixed_port_enabled: true,
+                    mixed_port: 7897,
+                    mixed_allow_lan: true,
+                    ..MihomoConfig::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        src_eng
+            .save_automation_config(AutomationConfig {
+                enabled: false,
+                lan_guard: antlane_common::LanGuardConfig {
+                    enabled: true,
+                    mode: antlane_common::LanGuardMode::PublicNetworkOnly,
+                },
+                ..AutomationConfig::default()
+            })
+            .await
+            .unwrap();
+        let backup_json = src_eng
+            .export_backup(false, None, None, true)
+            .await
+            .unwrap();
+
+        // Target starts unguarded with a fake mihomo exe.
+        let dst_eng = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        let fake_exe = dir.join("mihomo.exe");
+        std::fs::write(&fake_exe, b"fake").unwrap();
+        assert!(!dst_eng.mihomo.is_lan_inbound_desired_suppressed());
+
+        let (_, imported_auto) = dst_eng
+            .import_backup_with_automation(backup_json.clone(), None)
+            .await
+            .unwrap();
+        assert!(imported_auto.lan_guard.enabled);
+        assert!(dst_eng.mihomo.is_lan_inbound_desired_suppressed());
+        assert!(dst_eng.mihomo.is_lan_guard_effectively_active());
+        assert_eq!(
+            dst_eng.mihomo.effective_lan_guard_reason(),
+            Some(LanGuardReason::Initializing)
+        );
+        let ensure_calls = match dst_eng.custom_listeners_fw.as_ref() {
+            CustomListenersFirewallBackend::Mock { ensure_calls, .. } => {
+                ensure_calls.lock().unwrap().len()
+            }
+            CustomListenersFirewallBackend::Live => panic!("expected mock backend"),
+        };
+        assert_eq!(
+            ensure_calls, 0,
+            "import of LAN + lan_guard backup must never install LAN firewall rules"
+        );
+
+        // Now test failed import restores previous unguarded desired state.
+        let fail_dir = dir.join("fail");
+        std::fs::create_dir_all(&fail_dir).unwrap();
+        let fail_cfg_path = fail_dir.join("config.json");
+        save_config(&fail_cfg_path, &AppConfig::default()).unwrap();
+        let fail_eng = AntlaneEngine::new_offline_for_test(fail_cfg_path.clone());
+        assert!(!fail_eng.mihomo.is_lan_inbound_desired_suppressed());
+        // Block automation.json write with a directory so post-restore save fails and rolls back.
+        std::fs::create_dir_all(automation_config_path(&fail_cfg_path)).unwrap();
+        let _err = fail_eng
+            .import_backup_with_automation(backup_json, None)
+            .await
+            .unwrap_err();
+        assert!(
+            !fail_eng.mihomo.is_lan_inbound_desired_suppressed(),
+            "failed import must roll back pre-clamped desired LAN Guard state"
+        );
+        assert!(!fail_eng.mihomo.is_lan_guard_effectively_active());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -968,8 +968,10 @@ export default function App() {
         lan_guard_enabled: status.automation.lan_guard_enabled ?? false,
         lan_guard_active: status.automation.lan_guard_active ?? false,
         lan_guard_reason: status.automation.lan_guard_reason ?? null,
+        lan_guard_apply_error: status.automation.lan_guard_apply_error ?? null,
         has_enabled_wifi_rules: status.automation.has_enabled_wifi_rules ?? false,
         network_categories: status.automation.network_categories ?? [],
+        network_context_revision: status.automation.network_context_revision ?? 0,
       })
     : "";
   const prevAutomationRuntimeKeyRef = useRef<string>("");

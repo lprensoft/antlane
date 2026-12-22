@@ -547,11 +547,14 @@ export function AutomationPage({
   }, [wlanState, connectedSsids, t]);
 
   const lanGuardActive = Boolean(runtime?.lan_guard_active);
+  const lanGuardApplyError = runtime?.lan_guard_apply_error?.trim() || null;
   const lanGuardStatusLabel = !lanGuard.enabled
     ? t("automation.lanGuardStatusOff")
-    : lanGuardActive
-      ? t("automation.lanGuardStatusActive")
-      : t("automation.lanGuardStatusAllow");
+    : lanGuardApplyError && !lanGuardActive
+      ? t("automation.lanGuardStatusApplyError")
+      : lanGuardActive
+        ? t("automation.lanGuardStatusActive")
+        : t("automation.lanGuardStatusAllow");
 
   const persistConfig = async (
     nextConfig: AutomationConfig,
@@ -945,7 +948,13 @@ export function AutomationPage({
         <SettingRow
           icon={<ShieldIcon />}
           iconTone={
-            lanGuard.enabled ? (lanGuardActive ? "warn" : "accent") : "neutral"
+            lanGuardApplyError
+              ? "danger"
+              : lanGuard.enabled
+                ? lanGuardActive
+                  ? "warn"
+                  : "accent"
+                : "neutral"
           }
           title={
             <span className="rules-other-row-title">
@@ -954,9 +963,11 @@ export function AutomationPage({
                 tone={
                   !lanGuard.enabled
                     ? "neutral"
-                    : lanGuardActive
-                      ? "warn"
-                      : "accent"
+                    : lanGuardApplyError && !lanGuardActive
+                      ? "danger"
+                      : lanGuardActive
+                        ? "warn"
+                        : "accent"
                 }
               >
                 {lanGuardStatusLabel}
@@ -1104,6 +1115,32 @@ export function AutomationPage({
           }
         />
       </SettingGroup>
+
+      {lanGuardApplyError && (
+        <Banner
+          tone="danger"
+          icon={<AlertIcon />}
+          title={t("automation.lanGuardApplyErrorTitle")}
+          description={
+            <>
+              <div>{t("automation.lanGuardApplyErrorDesc")}</div>
+              <div className="mono" style={{ marginTop: 4 }}>
+                {lanGuardApplyError}
+              </div>
+            </>
+          }
+          actions={
+            <Button
+              size="sm"
+              disabled={serviceOffline || refreshingWifi}
+              onClick={() => void handleRefreshWifi()}
+            >
+              <RefreshIcon />
+              <span>{t("automation.refreshBtn")}</span>
+            </Button>
+          }
+        />
+      )}
 
       {permissionRequired && (
         <Banner

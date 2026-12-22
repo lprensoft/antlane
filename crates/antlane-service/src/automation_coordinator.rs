@@ -1,6 +1,6 @@
 use antlane_common::{
-    AutomationConfig, AutomationStatusSnapshot, LanGuardReason, NetworkCategoryProbeState,
-    NetworkContextSnapshot, WlanProbeState, DEFAULT_PRESET_ID,
+    AutomationConfig, AutomationStatusSnapshot, LanGuardConfig, LanGuardMode, LanGuardReason,
+    NetworkCategoryProbeState, NetworkContextSnapshot, WlanProbeState, DEFAULT_PRESET_ID,
 };
 use antlane_core::automation::{
     evaluate_lan_guard, normalize_and_validate_automation_config, AutomationDecision,
@@ -27,6 +27,7 @@ fn now_unix_ms() -> u64 {
 
 struct CoordinatorState {
     config: AutomationConfig,
+    config_load_error: Option<String>,
     sm: AutomationStateMachine,
     last_probe: Option<NetworkContextSnapshot>,
     last_probe_seq: u64,
@@ -49,17 +50,43 @@ impl AutomationCoordinator {
     }
 
     pub fn new_with_probe(engine: Arc<AntlaneEngine>, probe_fn: NetworkProbeFn) -> Self {
-        let mut config = engine.load_automation_config().unwrap_or_default();
-        let _ = config.migrate_legacy_wifi_rules();
+        let (config, config_load_error) = match engine.load_automation_config() {
+            Ok(mut cfg) => {
+                let _ = cfg.migrate_legacy_wifi_rules();
+                (cfg, None)
+            }
+            Err(err) => {
+                let msg = format!("读取自动化配置失败，已启用安全保护（LAN 防护已收紧）：{err}");
+                warn!("{}", msg);
+                (
+                    AutomationConfig {
+                        enabled: false,
+                        lan_guard: LanGuardConfig {
+                            enabled: true,
+                            mode: LanGuardMode::PublicNetworkOnly,
+                        },
+                        ..Default::default()
+                    },
+                    Some(msg),
+                )
+            }
+        };
         let mut sm = AutomationStateMachine::new();
-        if config.lan_guard.enabled {
-            sm.apply_lan_guard_decision(
-                &config,
-                &LanGuardDecision {
-                    suppressed: true,
-                    reason: Some(LanGuardReason::Initializing),
-                },
-            );
+        if config.lan_guard.enabled || config_load_error.is_some() {
+            let (active, reason, apply_error) = engine.get_lan_guard_runtime_state();
+            if active || apply_error.is_some() {
+                sm.apply_lan_guard_runtime_state(&config, active, reason, apply_error);
+            } else {
+                sm.apply_lan_guard_runtime_state(
+                    &config,
+                    true,
+                    Some(LanGuardReason::Initializing),
+                    None,
+                );
+            }
+        }
+        if let Some(ref msg) = config_load_error {
+            sm.record_switch_failure(&AutomationDecision::Noop, msg.clone());
         }
         engine.update_automation_runtime_summary(sm.runtime_summary(&config));
         Self {
@@ -68,6 +95,7 @@ impl AutomationCoordinator {
             next_event_seq: AtomicU64::new(0),
             state: Mutex::new(CoordinatorState {
                 config,
+                config_load_error,
                 sm,
                 last_probe: None,
                 last_probe_seq: 0,
@@ -111,22 +139,36 @@ impl AutomationCoordinator {
         state: &mut CoordinatorState,
         lan_decision: &LanGuardDecision,
     ) -> Option<String> {
-        state
-            .sm
-            .apply_lan_guard_decision(&state.config, lan_decision);
-        if let Err(e) = self
+        let apply_res = self
             .engine
             .set_lan_inbound_suppressed(lan_decision.suppressed, lan_decision.reason)
-            .await
-        {
-            let msg = format!("LAN Guard 应用失败: {e}");
-            warn!(
-                "LAN Guard apply failed (suppressed={}, reason={:?}): {}",
-                lan_decision.suppressed, lan_decision.reason, e
-            );
-            return Some(msg);
-        }
-        None
+            .await;
+        let (active, reason, engine_apply_error) = self.engine.get_lan_guard_runtime_state();
+        let err_msg = match (apply_res, engine_apply_error) {
+            (Err(e), Some(engine_err)) => {
+                warn!(
+                    "LAN Guard apply failed (suppressed={}, reason={:?}): {}",
+                    lan_decision.suppressed, lan_decision.reason, e
+                );
+                Some(engine_err)
+            }
+            (Err(e), None) => {
+                warn!(
+                    "LAN Guard apply failed (suppressed={}, reason={:?}): {}",
+                    lan_decision.suppressed, lan_decision.reason, e
+                );
+                Some(e.to_string())
+            }
+            (Ok(()), Some(engine_err)) => Some(engine_err),
+            (Ok(()), None) => None,
+        };
+        state.sm.apply_lan_guard_runtime_state(
+            &state.config,
+            active,
+            reason,
+            err_msg.clone(),
+        );
+        err_msg.map(|e| format!("LAN Guard 应用失败: {e}"))
     }
 
     async fn apply_lan_guard(
@@ -134,7 +176,14 @@ impl AutomationCoordinator {
         state: &mut CoordinatorState,
         snapshot: &NetworkContextSnapshot,
     ) -> Option<String> {
-        let lan_decision = evaluate_lan_guard(&state.config, snapshot);
+        let lan_decision = if state.config_load_error.is_some() {
+            LanGuardDecision {
+                suppressed: true,
+                reason: Some(LanGuardReason::CategoryUnavailable),
+            }
+        } else {
+            evaluate_lan_guard(&state.config, snapshot)
+        };
         self.apply_lan_guard_decision(state, &lan_decision).await
     }
 
@@ -148,6 +197,12 @@ impl AutomationCoordinator {
                 state
                     .sm
                     .record_switch_failure(&AutomationDecision::Noop, err);
+            }
+        } else if let Some(load_err) = state.config_load_error.clone() {
+            if state.sm.runtime_status().last_error.is_none() {
+                state
+                    .sm
+                    .record_switch_failure(&AutomationDecision::Noop, load_err);
             }
         }
     }
@@ -363,6 +418,7 @@ impl AutomationCoordinator {
         }
         let saved = self.engine.save_automation_config(normalized).await?;
         state.last_config_write_seq = write_seq;
+        state.config_load_error = None;
         let old_config = std::mem::replace(&mut state.config, saved);
         let (probe_seq, snapshot) = self.probe_now_sequenced().await;
         state.min_probe_seq = state.min_probe_seq.max(probe_seq);
@@ -451,12 +507,20 @@ impl AutomationCoordinator {
         state.min_probe_seq = state.min_probe_seq.max(probe_seq);
         state.last_config_write_seq = state.last_config_write_seq.max(finish_seq);
         state.last_probe_seq = probe_seq;
-        if let Ok(mut cfg) = self.engine.load_automation_config() {
-            let _ = cfg.migrate_legacy_wifi_rules();
-            state.config = cfg;
-        } else {
-            // Preserve lan_guard settings even if reading automation.json fails after unlock.
-            state.config.enabled = false;
+        match self.engine.load_automation_config() {
+            Ok(mut cfg) => {
+                let _ = cfg.migrate_legacy_wifi_rules();
+                state.config = cfg;
+                state.config_load_error = None;
+            }
+            Err(err) => {
+                let msg = format!("紧急解锁后读取自动化配置失败，已启用安全保护（LAN 防护已收紧）：{err}");
+                warn!("{}", msg);
+                // Preserve existing lan_guard mode while forcing enabled=true and fail-closed.
+                state.config.enabled = false;
+                state.config.lan_guard.enabled = true;
+                state.config_load_error = Some(msg);
+            }
         }
         state.last_probe = Some(snapshot.clone());
         let preset_snap = self.engine.list_presets();
@@ -481,8 +545,6 @@ impl AutomationCoordinator {
         // so newer network events completed while the recovery probe was in flight are preserved.
         state.min_probe_seq = state.min_probe_seq.max(probe_seq);
         state.last_config_write_seq = state.last_config_write_seq.max(finish_seq);
-        let prev_lan_guard_active =
-            state.config.lan_guard.enabled || self.engine.get_automation_runtime_summary().lan_guard_active;
         // Always reset the state machine so pre-backup match history, manual overrides,
         // pre-automation preset tracking, and deferred config re-evals cannot leak.
         state.sm = AutomationStateMachine::new();
@@ -497,6 +559,7 @@ impl AutomationCoordinator {
             Ok(mut cfg) => {
                 let _ = cfg.migrate_legacy_wifi_rules();
                 state.config = cfg;
+                state.config_load_error = None;
                 let preset_snap = self.engine.list_presets();
                 let decision = state.sm.evaluate_context(
                     &state.config,
@@ -510,29 +573,28 @@ impl AutomationCoordinator {
                 self.sync_summary(state);
             }
             Err(err) => {
-                let msg = format!("备份恢复后读取自动化配置失败，已暂停自动化：{err}");
+                let msg = format!("备份恢复后读取自动化配置失败，已启用安全保护（LAN 防护已收紧）：{err}");
                 warn!("{}", msg);
-                state.config = AutomationConfig::default();
+                state.config_load_error = Some(msg.clone());
+                state.config = AutomationConfig {
+                    enabled: false,
+                    lan_guard: LanGuardConfig {
+                        enabled: true,
+                        mode: LanGuardMode::PublicNetworkOnly,
+                    },
+                    ..Default::default()
+                };
                 let preset_snap = self.engine.list_presets();
                 let _ = state.sm.evaluate_context(
                     &state.config,
                     preset_snap.active_preset_id,
                     &snapshot,
                 );
-                if prev_lan_guard_active {
-                    let _ = self
-                        .apply_lan_guard_decision(
-                            state,
-                            &LanGuardDecision {
-                                suppressed: true,
-                                reason: Some(LanGuardReason::Initializing),
-                            },
-                        )
-                        .await;
-                }
+                let lan_err = self.apply_lan_guard(state, &snapshot).await;
                 state
                     .sm
                     .record_switch_failure(&AutomationDecision::Noop, msg);
+                self.record_lan_guard_err_if_clear(state, lan_err);
                 self.sync_summary(state);
             }
         }
@@ -556,9 +618,8 @@ mod tests {
     use super::*;
     use antlane_common::{
         ActiveNetworkAdapter, AdapterMatchMode, AutomationFallback, ConfigPresetInput,
-        ConnectedNetworkProfile, DefaultAppPolicy, LanGuardConfig, LanGuardMode,
-        NetworkAutomationRule, NetworkProfileCategory, NetworkTriggerCondition,
-        DEFAULT_PRESET_ID,
+        ConnectedNetworkProfile, DefaultAppPolicy, NetworkAutomationRule, NetworkProfileCategory,
+        NetworkTriggerCondition, DEFAULT_PRESET_ID,
     };
 
     fn ctx_disconnected() -> NetworkContextSnapshot {
@@ -1322,7 +1383,10 @@ mod tests {
         assert!(snap.config.wifi_rules.is_empty());
         assert!(snap.runtime.last_error.is_some());
         assert!(snap.runtime.lan_guard_active);
-        assert_eq!(snap.runtime.lan_guard_reason, Some(LanGuardReason::Initializing));
+        assert_eq!(
+            snap.runtime.lan_guard_reason,
+            Some(LanGuardReason::CategoryUnavailable)
+        );
         assert!(!dst_engine.get_automation_runtime_summary().enabled);
 
         coord.evaluate_current_network().await;
@@ -1931,5 +1995,131 @@ mod tests {
         assert!(!engine.get_status().await.mihomo.lan_guard_active);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn corrupted_automation_json_fails_closed_even_on_private_network_until_saved() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-coord-corrupt-auto-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let auto_path = antlane_core::presets::automation_config_path(&cfg_path);
+        std::fs::write(&auto_path, "{corrupted-json!!!").unwrap();
+
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(cfg_path));
+        engine.set_mock_wfp_sync_error_for_test(None);
+        let boot = engine.get_status().await;
+        assert!(boot.mihomo.lan_guard_active);
+        assert!(boot.automation.last_error.is_some());
+
+        let coord = AutomationCoordinator::new_with_probe(
+            Arc::clone(&engine),
+            Arc::new(|| ctx_with_category(NetworkProfileCategory::Private)),
+        );
+        let init_snap = coord.get_status().await;
+        assert!(init_snap.config.lan_guard.enabled);
+        assert!(init_snap.runtime.lan_guard_active);
+        assert!(init_snap.runtime.last_error.is_some());
+
+        // Even on a Private network, corrupted config keeps LAN Guard clamped Fail-Closed.
+        let priv_snap = coord.evaluate_current_network().await;
+        assert!(priv_snap.runtime.lan_guard_active);
+        assert_eq!(
+            priv_snap.runtime.lan_guard_reason,
+            Some(LanGuardReason::CategoryUnavailable)
+        );
+        assert!(priv_snap.runtime.last_error.is_some());
+        assert!(engine.get_status().await.mihomo.lan_guard_active);
+
+        // Saving a valid config clears config_load_error and restores normal evaluation.
+        let cleared = coord
+            .save_config(AutomationConfig {
+                enabled: false,
+                fallback: AutomationFallback::KeepCurrent,
+                lan_guard: LanGuardConfig {
+                    enabled: false,
+                    mode: LanGuardMode::PublicNetworkOnly,
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!cleared.runtime.lan_guard_active);
+        assert_eq!(cleared.runtime.lan_guard_reason, None);
+        assert_eq!(cleared.runtime.last_error, None);
+        assert!(!engine.get_status().await.mihomo.lan_guard_active);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_import_with_lan_guard_enabled_pre_clamps_and_stays_clamped_on_public_network() {
+        let src_dir = std::env::temp_dir().join(format!(
+            "antlane-coord-import-lg-src-{}",
+            Uuid::new_v4()
+        ));
+        let dst_dir = std::env::temp_dir().join(format!(
+            "antlane-coord-import-lg-dst-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_engine = Arc::new(AntlaneEngine::new_offline_for_test(src_dir.join("config.json")));
+        src_engine.set_mock_wfp_sync_error_for_test(None);
+        src_engine
+            .save_automation_config(AutomationConfig {
+                enabled: false,
+                fallback: AutomationFallback::KeepCurrent,
+                lan_guard: LanGuardConfig {
+                    enabled: true,
+                    mode: LanGuardMode::PublicNetworkOnly,
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let backup_json = src_engine
+            .export_backup(true, Some("BackupPass123!".into()), None, true)
+            .await
+            .unwrap();
+        drop(src_engine);
+
+        let dst_engine = Arc::new(AntlaneEngine::new_offline_for_test(dst_dir.join("config.json")));
+        dst_engine.set_mock_wfp_sync_error_for_test(None);
+        let shared_ctx = Arc::new(std::sync::Mutex::new(ctx_with_category(
+            NetworkProfileCategory::Public,
+        )));
+        let reader = Arc::clone(&shared_ctx);
+        let coord = AutomationCoordinator::new_with_probe(
+            Arc::clone(&dst_engine),
+            Arc::new(move || reader.lock().unwrap().clone()),
+        );
+        assert!(!dst_engine.get_status().await.mihomo.lan_guard_active);
+
+        coord
+            .import_backup(backup_json, Some("BackupPass123!".into()))
+            .await
+            .unwrap();
+
+        let after_import = coord.get_status().await;
+        assert!(after_import.config.lan_guard.enabled);
+        assert!(after_import.runtime.lan_guard_active);
+        assert_eq!(
+            after_import.runtime.lan_guard_reason,
+            Some(LanGuardReason::PublicNetwork)
+        );
+        assert!(dst_engine.get_status().await.mihomo.lan_guard_active);
+
+        // Changing to Private releases LAN Guard cleanly.
+        *shared_ctx.lock().unwrap() = ctx_with_category(NetworkProfileCategory::Private);
+        let after_priv = coord.evaluate_current_network().await;
+        assert!(!after_priv.runtime.lan_guard_active);
+        assert_eq!(after_priv.runtime.lan_guard_reason, None);
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
     }
 }

@@ -531,6 +531,7 @@ export interface MihomoStatus {
   mixed_firewall_error?: string | null;
   lan_guard_active?: boolean;
   lan_guard_reason?: LanGuardReason | null;
+  lan_guard_apply_error?: string | null;
   last_error?: string | null;
   stale_rule_bindings?: string[];
   direct_blocked_rules?: RuleDirectBlockInfo[];
@@ -885,6 +886,7 @@ export interface AutomationRuntimeStatus {
   network?: NetworkContextSnapshot | null;
   lan_guard_active?: boolean;
   lan_guard_reason?: LanGuardReason | null;
+  lan_guard_apply_error?: string | null;
   pre_automation_preset_id?: string | null;
   has_enabled_wifi_rules?: boolean;
 }
@@ -898,8 +900,10 @@ export interface AutomationRuntimeSummary {
   lan_guard_enabled?: boolean;
   lan_guard_active?: boolean;
   lan_guard_reason?: LanGuardReason | null;
+  lan_guard_apply_error?: string | null;
   has_enabled_wifi_rules?: boolean;
   network_categories?: NetworkProfileCategory[];
+  network_context_revision?: number;
 }
 
 export interface AutomationStatusSnapshot {
@@ -1109,6 +1113,7 @@ export interface MinimalEngineStatus {
   mixed_allow_lan?: boolean;
   lan_guard_active?: boolean;
   lan_guard_reason?: LanGuardReason | null;
+  lan_guard_apply_error?: string | null;
   started_at_ms: number;
   active_preset_id?: string;
   active_preset_name?: string;

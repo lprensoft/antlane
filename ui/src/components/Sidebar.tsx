@@ -73,7 +73,10 @@ export function resolveSidebarAutomationState(
   if (summary) {
     const enabled = Boolean(summary.enabled || summary.lan_guard_enabled);
     if (!enabled) return "off";
-    const hasError = Boolean(summary.last_error && summary.last_error.trim());
+    const hasError = Boolean(
+      (summary.last_error && summary.last_error.trim()) ||
+        (summary.lan_guard_apply_error && summary.lan_guard_apply_error.trim()),
+    );
     if (hasError) return "warn";
     const hasWifiRules = Boolean(summary.has_enabled_wifi_rules);
     if (
@@ -91,7 +94,9 @@ export function resolveSidebarAutomationState(
   );
   if (!enabled) return "off";
   const hasError = Boolean(
-    snapshot.runtime.last_error && snapshot.runtime.last_error.trim(),
+    (snapshot.runtime.last_error && snapshot.runtime.last_error.trim()) ||
+      (snapshot.runtime.lan_guard_apply_error &&
+        snapshot.runtime.lan_guard_apply_error.trim()),
   );
   if (hasError) return "warn";
   const hasWifiRules =

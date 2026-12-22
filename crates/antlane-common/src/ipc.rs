@@ -499,6 +499,8 @@ pub struct MihomoStatus {
     pub lan_guard_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_guard_reason: Option<LanGuardReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_guard_apply_error: Option<String>,
     pub last_error: Option<String>,
     #[serde(default)]
     pub stale_rule_bindings: Vec<Uuid>,
@@ -979,6 +981,7 @@ impl EngineStatus {
         let mihomo = u.mihomo;
         let lan_guard_active = u.automation.lan_guard_active;
         let lan_guard_reason = u.automation.lan_guard_reason;
+        let lan_guard_apply_error = u.automation.lan_guard_apply_error.clone();
         Self {
             service_running: u.service_running,
             engine_enabled: u.engine_enabled,
@@ -1072,6 +1075,7 @@ impl EngineStatus {
                 mixed_firewall_error: mihomo.mixed_firewall_error,
                 lan_guard_active,
                 lan_guard_reason,
+                lan_guard_apply_error,
                 last_error: mihomo.last_error,
                 stale_rule_bindings: Vec::new(),
                 direct_blocked_rules: Vec::new(),
@@ -1160,6 +1164,8 @@ pub struct MinimalEngineStatus {
     pub lan_guard_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_guard_reason: Option<LanGuardReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_guard_apply_error: Option<String>,
     pub started_at_ms: u64,
     #[serde(default = "default_preset_id")]
     pub active_preset_id: Uuid,
@@ -1190,6 +1196,7 @@ impl Default for MinimalEngineStatus {
             mixed_allow_lan: false,
             lan_guard_active: false,
             lan_guard_reason: None,
+            lan_guard_apply_error: None,
             started_at_ms: 0,
             active_preset_id: default_preset_id(),
             active_preset_name: default_preset_name(),
@@ -2463,6 +2470,7 @@ mod tests {
         assert_eq!(parsed_admin.mixed_firewall_error, None);
         assert!(!parsed_admin.lan_guard_active);
         assert_eq!(parsed_admin.lan_guard_reason, None);
+        assert_eq!(parsed_admin.lan_guard_apply_error, None);
     }
 
     #[test]
@@ -2806,6 +2814,18 @@ mod tests {
         assert_eq!(minimal.presets_revision, None);
         assert!(!minimal.lan_guard_active);
         assert_eq!(minimal.lan_guard_reason, None);
+        assert_eq!(minimal.lan_guard_apply_error, None);
+
+        let minimal_err = MinimalEngineStatus {
+            lan_guard_apply_error: Some("reload failed".into()),
+            ..MinimalEngineStatus::default()
+        };
+        let minimal_err_json = serde_json::to_string(&minimal_err).unwrap();
+        let minimal_err_dec: MinimalEngineStatus = serde_json::from_str(&minimal_err_json).unwrap();
+        assert_eq!(
+            minimal_err_dec.lan_guard_apply_error.as_deref(),
+            Some("reload failed")
+        );
 
         let legacy_user: UserEngineStatus = serde_json::from_str(
             r#"{"service_running":true,"engine_enabled":true,"windivert_loaded":true,"wfp_active":false,"persistent_kill_switch_rules":0,"block_ipv6_on_proxy":true,"system_updater_enabled":false,"rules_count":0}"#,
@@ -2835,8 +2855,10 @@ mod tests {
             lan_guard_enabled: true,
             lan_guard_active: true,
             lan_guard_reason: Some(LanGuardReason::PublicNetwork),
+            lan_guard_apply_error: Some("mihomo reload timeout".into()),
             has_enabled_wifi_rules: true,
             network_categories: vec![crate::config::NetworkProfileCategory::Public],
+            network_context_revision: 7,
         };
         let mapped = EngineStatus::from_user_status(custom_user);
         assert_eq!(mapped.active_preset_id, preset_id);
@@ -2853,15 +2875,24 @@ mod tests {
             mapped.automation.lan_guard_reason,
             Some(LanGuardReason::PublicNetwork)
         );
+        assert_eq!(
+            mapped.automation.lan_guard_apply_error.as_deref(),
+            Some("mihomo reload timeout")
+        );
         assert!(mapped.automation.has_enabled_wifi_rules);
         assert_eq!(
             mapped.automation.network_categories,
             vec![crate::config::NetworkProfileCategory::Public]
         );
+        assert_eq!(mapped.automation.network_context_revision, 7);
         assert!(mapped.mihomo.lan_guard_active);
         assert_eq!(
             mapped.mihomo.lan_guard_reason,
             Some(LanGuardReason::PublicNetwork)
+        );
+        assert_eq!(
+            mapped.mihomo.lan_guard_apply_error.as_deref(),
+            Some("mihomo reload timeout")
         );
 
         let legacy_engine_json = serde_json::to_string(&mapped).unwrap();

@@ -1381,16 +1381,44 @@ impl RequestHandler for AntlaneEngine {
                     }
                 }
                 IpcRequest::GetAutomationStatus => {
-                    let config = self.load_automation_config().unwrap_or_default();
+                    let (config, load_err) = match self.load_automation_config() {
+                        Ok(mut cfg) => {
+                            let _ = cfg.migrate_legacy_wifi_rules();
+                            (cfg, None)
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "读取自动化配置失败，已启用安全保护（LAN 防护已收紧）：{err}"
+                            );
+                            warn!("{}", msg);
+                            (
+                                antlane_common::AutomationConfig {
+                                    enabled: false,
+                                    lan_guard: antlane_common::LanGuardConfig {
+                                        enabled: true,
+                                        mode: antlane_common::LanGuardMode::PublicNetworkOnly,
+                                    },
+                                    ..Default::default()
+                                },
+                                Some(msg),
+                            )
+                        }
+                    };
                     let mut sm = AutomationStateMachine::new();
                     let ctx = tokio::task::spawn_blocking(probe_network_context)
                         .await
                         .ok();
                     if let Some(ref c) = ctx {
-                        let lan_decision = evaluate_lan_guard(&config, c);
-                        sm.apply_lan_guard_decision(&config, &lan_decision);
                         let active_id = self.list_presets().active_preset_id;
                         let _ = sm.evaluate_context(&config, active_id, c);
+                    }
+                    let (active, reason, apply_error) = self.get_lan_guard_runtime_state();
+                    sm.apply_lan_guard_runtime_state(&config, active, reason, apply_error);
+                    if let Some(err) = load_err {
+                        sm.record_switch_failure(
+                            &antlane_core::automation::AutomationDecision::Noop,
+                            err,
+                        );
                     }
                     let mut snapshot = sm.status_snapshot(&config);
                     let summary = self.get_automation_runtime_summary();
@@ -1427,16 +1455,31 @@ impl RequestHandler for AntlaneEngine {
                                 tokio::task::spawn_blocking(probe_network_context).await
                             {
                                 let lan_decision = evaluate_lan_guard(&saved, &snapshot);
-                                sm.apply_lan_guard_decision(&saved, &lan_decision);
-                                if let Err(e) = self
+                                let apply_res = self
                                     .set_lan_inbound_suppressed(
                                         lan_decision.suppressed,
                                         lan_decision.reason,
                                     )
-                                    .await
-                                {
-                                    warn!("LAN Guard apply failed: {}", e);
-                                }
+                                    .await;
+                                let (active, reason, engine_apply_error) =
+                                    self.get_lan_guard_runtime_state();
+                                let apply_err_msg = match (apply_res, engine_apply_error) {
+                                    (Err(e), Some(err)) => {
+                                        warn!("LAN Guard apply failed: {}", e);
+                                        Some(err)
+                                    }
+                                    (Err(e), None) => {
+                                        warn!("LAN Guard apply failed: {}", e);
+                                        Some(e.to_string())
+                                    }
+                                    (Ok(()), err) => err,
+                                };
+                                sm.apply_lan_guard_runtime_state(
+                                    &saved,
+                                    active,
+                                    reason,
+                                    apply_err_msg.clone(),
+                                );
                                 let active_id = self.list_presets().active_preset_id;
                                 let decision = sm.evaluate_context(&saved, active_id, &snapshot);
                                 match decision {
@@ -1484,6 +1527,14 @@ impl RequestHandler for AntlaneEngine {
                                     }
                                     antlane_core::automation::AutomationDecision::Noop => {}
                                 }
+                                if let Some(err) = apply_err_msg {
+                                    if sm.runtime_status().last_error.is_none() {
+                                        sm.record_switch_failure(
+                                            &antlane_core::automation::AutomationDecision::Noop,
+                                            format!("LAN Guard 应用失败: {err}"),
+                                        );
+                                    }
+                                }
                             }
                             self.update_automation_runtime_summary(sm.runtime_summary(&saved));
                             IpcResponse::AutomationStatus {
@@ -1496,20 +1547,64 @@ impl RequestHandler for AntlaneEngine {
                     }
                 }
                 IpcRequest::RefreshWifiStatus => {
-                    let config = self.load_automation_config().unwrap_or_default();
+                    let (config, load_err) = match self.load_automation_config() {
+                        Ok(mut cfg) => {
+                            let _ = cfg.migrate_legacy_wifi_rules();
+                            (cfg, None)
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "读取自动化配置失败，已启用安全保护（LAN 防护已收紧）：{err}"
+                            );
+                            warn!("{}", msg);
+                            (
+                                antlane_common::AutomationConfig {
+                                    enabled: false,
+                                    lan_guard: antlane_common::LanGuardConfig {
+                                        enabled: true,
+                                        mode: antlane_common::LanGuardMode::PublicNetworkOnly,
+                                    },
+                                    ..Default::default()
+                                },
+                                Some(msg),
+                            )
+                        }
+                    };
                     let mut sm = AutomationStateMachine::new();
                     if let Ok(snapshot) = tokio::task::spawn_blocking(probe_network_context).await {
-                        let lan_decision = evaluate_lan_guard(&config, &snapshot);
-                        sm.apply_lan_guard_decision(&config, &lan_decision);
-                        if let Err(e) = self
+                        let lan_decision = if load_err.is_some() {
+                            antlane_core::automation::LanGuardDecision {
+                                suppressed: true,
+                                reason: Some(antlane_common::LanGuardReason::CategoryUnavailable),
+                            }
+                        } else {
+                            evaluate_lan_guard(&config, &snapshot)
+                        };
+                        let apply_res = self
                             .set_lan_inbound_suppressed(
                                 lan_decision.suppressed,
                                 lan_decision.reason,
                             )
-                            .await
-                        {
-                            warn!("LAN Guard apply failed: {}", e);
-                        }
+                            .await;
+                        let (active, reason, engine_apply_error) =
+                            self.get_lan_guard_runtime_state();
+                        let apply_err_msg = match (apply_res, engine_apply_error) {
+                            (Err(e), Some(err)) => {
+                                warn!("LAN Guard apply failed: {}", e);
+                                Some(err)
+                            }
+                            (Err(e), None) => {
+                                warn!("LAN Guard apply failed: {}", e);
+                                Some(e.to_string())
+                            }
+                            (Ok(()), err) => err,
+                        };
+                        sm.apply_lan_guard_runtime_state(
+                            &config,
+                            active,
+                            reason,
+                            apply_err_msg.clone(),
+                        );
                         let active_id = self.list_presets().active_preset_id;
                         let decision = sm.refresh_evaluate_context(&config, active_id, &snapshot);
                         match decision {
@@ -1557,6 +1652,26 @@ impl RequestHandler for AntlaneEngine {
                             }
                             antlane_core::automation::AutomationDecision::Noop => {}
                         }
+                        if let Some(err) = apply_err_msg {
+                            if sm.runtime_status().last_error.is_none() {
+                                sm.record_switch_failure(
+                                    &antlane_core::automation::AutomationDecision::Noop,
+                                    format!("LAN Guard 应用失败: {err}"),
+                                );
+                            }
+                        } else if let Some(err) = load_err {
+                            if sm.runtime_status().last_error.is_none() {
+                                sm.record_switch_failure(
+                                    &antlane_core::automation::AutomationDecision::Noop,
+                                    err,
+                                );
+                            }
+                        }
+                    } else if let Some(err) = load_err {
+                        sm.record_switch_failure(
+                            &antlane_core::automation::AutomationDecision::Noop,
+                            err,
+                        );
                     }
                     self.update_automation_runtime_summary(sm.runtime_summary(&config));
                     IpcResponse::AutomationStatus {

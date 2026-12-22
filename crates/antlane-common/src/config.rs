@@ -1379,6 +1379,8 @@ pub struct AutomationRuntimeStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_guard_reason: Option<LanGuardReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_guard_apply_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_automation_preset_id: Option<Uuid>,
     #[serde(default)]
     pub has_enabled_wifi_rules: bool,
@@ -1402,10 +1404,14 @@ pub struct AutomationRuntimeSummary {
     pub lan_guard_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_guard_reason: Option<LanGuardReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_guard_apply_error: Option<String>,
     #[serde(default)]
     pub has_enabled_wifi_rules: bool,
     #[serde(default)]
     pub network_categories: Vec<NetworkProfileCategory>,
+    #[serde(default)]
+    pub network_context_revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2128,8 +2134,17 @@ mod tests {
         assert_eq!(rt.network, None);
         assert!(!rt.lan_guard_active);
         assert_eq!(rt.lan_guard_reason, None);
+        assert_eq!(rt.lan_guard_apply_error, None);
         assert_eq!(rt.pre_automation_preset_id, None);
         assert!(!rt.has_enabled_wifi_rules);
+
+        let rt_err = AutomationRuntimeStatus {
+            lan_guard_apply_error: Some("reload failed".into()),
+            ..AutomationRuntimeStatus::default()
+        };
+        let rt_err_json = serde_json::to_string(&rt_err).unwrap();
+        let rt_err_dec: AutomationRuntimeStatus = serde_json::from_str(&rt_err_json).unwrap();
+        assert_eq!(rt_err_dec.lan_guard_apply_error.as_deref(), Some("reload failed"));
 
         let summary: AutomationRuntimeSummary = serde_json::from_str("{}").unwrap();
         assert!(!summary.enabled);
@@ -2140,8 +2155,20 @@ mod tests {
         assert!(!summary.lan_guard_enabled);
         assert!(!summary.lan_guard_active);
         assert_eq!(summary.lan_guard_reason, None);
+        assert_eq!(summary.lan_guard_apply_error, None);
         assert!(!summary.has_enabled_wifi_rules);
         assert!(summary.network_categories.is_empty());
+        assert_eq!(summary.network_context_revision, 0);
+
+        let summary_full = AutomationRuntimeSummary {
+            lan_guard_apply_error: Some("bind failed".into()),
+            network_context_revision: 42,
+            ..AutomationRuntimeSummary::default()
+        };
+        let summary_json = serde_json::to_string(&summary_full).unwrap();
+        let summary_dec: AutomationRuntimeSummary = serde_json::from_str(&summary_json).unwrap();
+        assert_eq!(summary_dec.lan_guard_apply_error.as_deref(), Some("bind failed"));
+        assert_eq!(summary_dec.network_context_revision, 42);
     }
 
     #[test]

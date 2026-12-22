@@ -12454,6 +12454,8 @@ struct GeneratedRuntimeYaml {
     has_auto_selector_groups: bool,
     has_proxy_providers: bool,
     stale_rule_ids: Vec<Uuid>,
+    lan_suppressed_snapshot: bool,
+    lan_guard_reason_snapshot: Option<LanGuardReason>,
 }
 
 struct CommittedHotReloadState {
@@ -12563,8 +12565,12 @@ pub struct MihomoManager {
     published_mixed_firewall_error: RwLock<Option<String>>,
     lan_firewall_rules_installed: AtomicBool,
     lan_firewall_sync_lock: Arc<AsyncMutex<()>>,
-    lan_inbound_suppressed: AtomicBool,
-    lan_guard_reason: RwLock<Option<LanGuardReason>>,
+    desired_lan_inbound_suppressed: AtomicBool,
+    desired_lan_guard_reason: RwLock<Option<LanGuardReason>>,
+    applied_lan_inbound_suppressed: AtomicBool,
+    applied_lan_guard_reason: RwLock<Option<LanGuardReason>>,
+    lan_guard_apply_pending: AtomicBool,
+    lan_guard_apply_error: RwLock<Option<String>>,
     published_telemetry: Arc<RwLock<MihomoTelemetry>>,
     telemetry_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     last_error: RwLock<Option<String>>,
@@ -13043,8 +13049,12 @@ impl MihomoManager {
             published_mixed_firewall_error: RwLock::new(None),
             lan_firewall_rules_installed: AtomicBool::new(false),
             lan_firewall_sync_lock: Arc::new(AsyncMutex::new(())),
-            lan_inbound_suppressed: AtomicBool::new(false),
-            lan_guard_reason: RwLock::new(None),
+            desired_lan_inbound_suppressed: AtomicBool::new(false),
+            desired_lan_guard_reason: RwLock::new(None),
+            applied_lan_inbound_suppressed: AtomicBool::new(false),
+            applied_lan_guard_reason: RwLock::new(None),
+            lan_guard_apply_pending: AtomicBool::new(false),
+            lan_guard_apply_error: RwLock::new(None),
             published_telemetry: Arc::new(RwLock::new(MihomoTelemetry::default())),
             telemetry_tasks: Mutex::new(Vec::new()),
             last_error: RwLock::new(initial_last_error),
@@ -14224,24 +14234,128 @@ impl MihomoManager {
             .any(|st| st.listening)
     }
 
-    pub fn set_lan_inbound_suppressed(
+    /// Sets desired and applied LAN Guard state before Mihomo starts (Fail-Closed boot).
+    pub fn set_lan_inbound_suppressed_before_start(
         &self,
         suppressed: bool,
         reason: Option<LanGuardReason>,
-    ) -> bool {
-        let prev = self
-            .lan_inbound_suppressed
+    ) {
+        let effective_reason = if suppressed { reason } else { None };
+        self.desired_lan_inbound_suppressed
+            .store(suppressed, Ordering::Release);
+        *self.desired_lan_guard_reason.write().unwrap() = effective_reason;
+        self.applied_lan_inbound_suppressed
+            .store(suppressed, Ordering::Release);
+        *self.applied_lan_guard_reason.write().unwrap() = effective_reason;
+        self.lan_guard_apply_pending.store(false, Ordering::Release);
+        *self.lan_guard_apply_error.write().unwrap() = None;
+    }
+
+    /// Updates only desired LAN Guard state while `lifecycle_lock` is already held,
+    /// returning the previous `(desired_suppressed, desired_reason)` for atomic rollback.
+    pub fn set_desired_lan_inbound_suppressed_locked(
+        &self,
+        _life_guard: &tokio::sync::MutexGuard<'_, ()>,
+        suppressed: bool,
+        reason: Option<LanGuardReason>,
+    ) -> (bool, Option<LanGuardReason>) {
+        let effective_reason = if suppressed { reason } else { None };
+        let prev_suppressed = self
+            .desired_lan_inbound_suppressed
             .swap(suppressed, Ordering::AcqRel);
-        *self.lan_guard_reason.write().unwrap() = if suppressed { reason } else { None };
-        prev != suppressed
+        let prev_reason =
+            std::mem::replace(&mut *self.desired_lan_guard_reason.write().unwrap(), effective_reason);
+        (prev_suppressed, prev_reason)
     }
 
-    pub fn is_lan_inbound_suppressed(&self) -> bool {
-        self.lan_inbound_suppressed.load(Ordering::Acquire)
+    fn commit_applied_lan_guard_snapshot(
+        &self,
+        suppressed: bool,
+        reason: Option<LanGuardReason>,
+    ) {
+        let effective_reason = if suppressed { reason } else { None };
+        self.applied_lan_inbound_suppressed
+            .store(suppressed, Ordering::Release);
+        *self.applied_lan_guard_reason.write().unwrap() = effective_reason;
+        self.lan_guard_apply_pending.store(false, Ordering::Release);
+        *self.lan_guard_apply_error.write().unwrap() = None;
     }
 
-    pub fn lan_guard_reason(&self) -> Option<LanGuardReason> {
-        *self.lan_guard_reason.read().unwrap()
+    pub fn lan_guard_desired_snapshot(&self) -> (bool, Option<LanGuardReason>) {
+        let suppressed = self.desired_lan_inbound_suppressed.load(Ordering::Acquire);
+        let reason = *self.desired_lan_guard_reason.read().unwrap();
+        (suppressed, if suppressed { reason } else { None })
+    }
+
+    pub fn is_lan_inbound_desired_suppressed(&self) -> bool {
+        self.desired_lan_inbound_suppressed.load(Ordering::Acquire)
+    }
+
+    pub fn is_lan_guard_effectively_active(&self) -> bool {
+        self.applied_lan_inbound_suppressed.load(Ordering::Acquire)
+            && !self.lan_guard_apply_pending.load(Ordering::Acquire)
+    }
+
+    pub fn effective_lan_guard_reason(&self) -> Option<LanGuardReason> {
+        if self.is_lan_guard_effectively_active() {
+            *self.applied_lan_guard_reason.read().unwrap()
+        } else {
+            None
+        }
+    }
+
+    pub fn is_lan_guard_apply_pending(&self) -> bool {
+        self.lan_guard_apply_pending.load(Ordering::Acquire)
+    }
+
+    pub fn lan_guard_apply_error(&self) -> Option<String> {
+        self.lan_guard_apply_error.read().unwrap().clone()
+    }
+
+    /// Serializes LAN Guard state transitions against `start`/`reload`/`backup restore`
+    /// under `lifecycle_lock`, keeping `applied` truthful on reload failure so callers retry.
+    pub async fn apply_lan_inbound_suppressed(
+        &self,
+        suppressed: bool,
+        reason: Option<LanGuardReason>,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<bool> {
+        let _life = self.lifecycle_lock.lock().await;
+        let effective_reason = if suppressed { reason } else { None };
+        self.desired_lan_inbound_suppressed
+            .store(suppressed, Ordering::Release);
+        *self.desired_lan_guard_reason.write().unwrap() = effective_reason;
+
+        let running = self.is_sidecar_running_locked().await;
+        let has_lan_cfg =
+            self.has_any_lan_listener_configured(&self.custom_listeners.read().unwrap());
+        if !running || !has_lan_cfg {
+            self.commit_applied_lan_guard_snapshot(suppressed, effective_reason);
+            return Ok(true);
+        }
+
+        let applied = self.applied_lan_inbound_suppressed.load(Ordering::Acquire);
+        let pending = self.lan_guard_apply_pending.load(Ordering::Acquire);
+        let needs_reload = applied != suppressed || pending;
+        if needs_reload {
+            match self.reload_locked(block_ipv6_on_proxy).await {
+                Ok(()) => {
+                    if !self.is_sidecar_running_locked().await {
+                        self.commit_applied_lan_guard_snapshot(suppressed, effective_reason);
+                    }
+                    Ok(true)
+                }
+                Err(e) => {
+                    self.lan_guard_apply_pending.store(true, Ordering::Release);
+                    *self.lan_guard_apply_error.write().unwrap() = Some(e.to_string());
+                    Err(e)
+                }
+            }
+        } else {
+            *self.applied_lan_guard_reason.write().unwrap() = effective_reason;
+            *self.lan_guard_apply_error.write().unwrap() = None;
+            Ok(false)
+        }
     }
 
     pub fn has_any_lan_listener_configured(
@@ -14333,7 +14447,7 @@ impl MihomoManager {
         synced_ids: &HashSet<Uuid>,
         error: Option<String>,
     ) {
-        let lan_suppressed = self.is_lan_inbound_suppressed();
+        let lan_suppressed = self.is_lan_inbound_desired_suppressed();
         let lan_ids: HashSet<Uuid> = if lan_suppressed {
             HashSet::new()
         } else {
@@ -14480,13 +14594,29 @@ impl MihomoManager {
         Some((exe_path.to_path_buf(), tcp_norm, udp_norm))
     }
 
+    #[cfg(test)]
     fn apply_cached_lan_firewall_status(
         &self,
         exe_path: Option<&Path>,
         runtime: &mut [CustomListenerRuntimeStatus],
         mixed_lan_port: Option<u16>,
     ) {
-        if self.is_lan_inbound_suppressed() {
+        self.apply_cached_lan_firewall_status_with_suppressed(
+            exe_path,
+            runtime,
+            mixed_lan_port,
+            self.is_lan_inbound_desired_suppressed(),
+        );
+    }
+
+    fn apply_cached_lan_firewall_status_with_suppressed(
+        &self,
+        exe_path: Option<&Path>,
+        runtime: &mut [CustomListenerRuntimeStatus],
+        mixed_lan_port: Option<u16>,
+        lan_suppressed: bool,
+    ) {
+        if lan_suppressed {
             for st in runtime.iter_mut() {
                 st.firewall_rule_synced = false;
             }
@@ -15734,7 +15864,7 @@ impl MihomoManager {
             &HashMap::new(),
             &crate::nrpt::NrptSnapshot::default(),
             &cross_profile_proxies,
-            self.is_lan_inbound_suppressed(),
+            self.is_lan_inbound_desired_suppressed(),
             &mut used_ports,
             |used| {
                 let mut candidate = 31000u16;
@@ -15856,6 +15986,8 @@ impl MihomoManager {
             &system_updater,
             None,
         );
+        let (lan_suppressed_snapshot, lan_guard_reason_snapshot) =
+            self.lan_guard_desired_snapshot();
         let built = build_runtime_yaml_inner_with_nrpt(
             &mut root,
             has_profile,
@@ -15890,7 +16022,7 @@ impl MihomoManager {
             existing_ks_target_ports,
             &nrpt_snapshot,
             &cross_profile_proxies,
-            self.is_lan_inbound_suppressed(),
+            lan_suppressed_snapshot,
             &mut used_ports,
             allocate_loopback_tcp_udp_port,
         )?;
@@ -15958,6 +16090,8 @@ impl MihomoManager {
             has_auto_selector_groups: built.has_auto_selector_groups,
             has_proxy_providers: built.has_proxy_providers,
             stale_rule_ids: built.stale_rule_ids,
+            lan_suppressed_snapshot,
+            lan_guard_reason_snapshot,
         })
     }
 
@@ -16481,6 +16615,8 @@ impl MihomoManager {
         let wsl_listen_ips = generated.wsl_listen_ips;
         let wsl_target_stale = generated.wsl_target_stale;
         let wsl_runtime_route = generated.wsl_runtime_route;
+        let lan_suppressed_snapshot = generated.lan_suppressed_snapshot;
+        let lan_guard_reason_snapshot = generated.lan_guard_reason_snapshot;
         let mut custom_listeners_runtime = generated.custom_listeners_runtime;
         let new_dns_strategy = generated.dns_strategy;
         let nrpt_snapshot = generated.nrpt_snapshot;
@@ -16540,13 +16676,13 @@ impl MihomoManager {
         self.wsl_target_stale
             .store(wsl_target_stale, Ordering::Release);
         let current_bin_path = self.published_binary_path.read().unwrap().clone();
-        let lan_suppressed = self.is_lan_inbound_suppressed();
-        let effective_mixed_lan = cfg.mixed_allow_lan && !lan_suppressed;
+        let effective_mixed_lan = cfg.mixed_allow_lan && !lan_suppressed_snapshot;
         let mixed_lan_port = mixed_effective.filter(|_| effective_mixed_lan);
-        self.apply_cached_lan_firewall_status(
+        self.apply_cached_lan_firewall_status_with_suppressed(
             current_bin_path.as_deref(),
             &mut custom_listeners_runtime,
             mixed_lan_port,
+            lan_suppressed_snapshot,
         );
         *self.published_custom_listeners_runtime.write().unwrap() = custom_listeners_runtime;
         *self.published_mixed_listen_addr.write().unwrap() = mixed_effective.map(|p| {
@@ -16559,6 +16695,10 @@ impl MihomoManager {
                 }
             )
         });
+        self.commit_applied_lan_guard_snapshot(
+            lan_suppressed_snapshot,
+            lan_guard_reason_snapshot,
+        );
         *self.published_ports.write().unwrap() =
             (Some(socks_port), Some(ctrl_port), mixed_effective);
         *self.last_dns_strategy.write().unwrap() = new_dns_strategy.clone();
@@ -16936,6 +17076,8 @@ impl MihomoManager {
         let wsl_listen_ips = generated.wsl_listen_ips;
         let wsl_target_stale = generated.wsl_target_stale;
         let wsl_runtime_route = generated.wsl_runtime_route;
+        let lan_suppressed_snapshot = generated.lan_suppressed_snapshot;
+        let lan_guard_reason_snapshot = generated.lan_guard_reason_snapshot;
         let mut custom_listeners_runtime = generated.custom_listeners_runtime;
         let initial_dns_strategy = generated.dns_strategy;
         let nrpt_snapshot = generated.nrpt_snapshot;
@@ -17032,13 +17174,13 @@ impl MihomoManager {
         } else {
             None
         };
-        let lan_suppressed = self.is_lan_inbound_suppressed();
-        let effective_mixed_lan = cfg.mixed_allow_lan && !lan_suppressed;
+        let effective_mixed_lan = cfg.mixed_allow_lan && !lan_suppressed_snapshot;
         let mixed_lan_port = mixed_effective.filter(|_| effective_mixed_lan);
-        self.apply_cached_lan_firewall_status(
+        self.apply_cached_lan_firewall_status_with_suppressed(
             Some(binary_path.as_path()),
             &mut custom_listeners_runtime,
             mixed_lan_port,
+            lan_suppressed_snapshot,
         );
         *self.published_custom_listeners_runtime.write().unwrap() = custom_listeners_runtime;
         *self.published_controller.write().unwrap() =
@@ -17053,6 +17195,10 @@ impl MihomoManager {
                 }
             )
         });
+        self.commit_applied_lan_guard_snapshot(
+            lan_suppressed_snapshot,
+            lan_guard_reason_snapshot,
+        );
         *self.published_ports.write().unwrap() = (
             Some(internal_socks_port),
             Some(controller_port),
@@ -18397,6 +18543,8 @@ impl MihomoManager {
             }
         } else {
             self.stop_locked().await;
+            let (cur_sup, cur_reason) = self.lan_guard_desired_snapshot();
+            self.commit_applied_lan_guard_snapshot(cur_sup, cur_reason);
             self.stale_rule_bindings.write().unwrap().clear();
             *self.last_error.write().unwrap() = None;
         }
@@ -18663,7 +18811,7 @@ impl MihomoManager {
             &HashMap::new(),
             &nrpt_snapshot,
             &cross_profile_proxies,
-            self.is_lan_inbound_suppressed(),
+            self.is_lan_inbound_desired_suppressed(),
             &mut used_ports,
             |used| {
                 let mut candidate = 31000u16;
@@ -18905,6 +19053,7 @@ impl MihomoManager {
             current_custom_listeners,
             block_ipv6_on_proxy,
             prev_block_ipv6_on_proxy,
+            None,
         )
         .await
     }
@@ -18926,6 +19075,7 @@ impl MihomoManager {
         new_custom_listeners: Vec<CustomListenerConfig>,
         block_ipv6_on_proxy: bool,
         prev_block_ipv6_on_proxy: bool,
+        incoming_lan_guard_override: Option<(bool, Option<LanGuardReason>)>,
     ) -> Result<Vec<BackupWarning>> {
         let existing_cfg = self.config.read().unwrap().clone();
         let existing_config_load_failed = self.config_load_failed.load(Ordering::Acquire);
@@ -18944,6 +19094,27 @@ impl MihomoManager {
         let existing_wsl_proxy = self.wsl_proxy.read().unwrap().clone();
         let existing_wsl_listen_ips = self.wsl_listen_ips.read().unwrap().clone();
         let existing_custom_listeners = self.custom_listeners.read().unwrap().clone();
+        struct LanGuardDesiredRollbackGuard<'a> {
+            mgr: &'a MihomoManager,
+            prev: Option<(bool, Option<LanGuardReason>)>,
+        }
+        impl Drop for LanGuardDesiredRollbackGuard<'_> {
+            fn drop(&mut self) {
+                if let Some((sup, reason)) = self.prev.take() {
+                    let effective_reason = if sup { reason } else { None };
+                    self.mgr
+                        .desired_lan_inbound_suppressed
+                        .store(sup, Ordering::Release);
+                    *self.mgr.desired_lan_guard_reason.write().unwrap() = effective_reason;
+                }
+            }
+        }
+        let mut lan_guard_override_guard = LanGuardDesiredRollbackGuard {
+            mgr: self,
+            prev: incoming_lan_guard_override.map(|(sup, reason)| {
+                self.set_desired_lan_inbound_suppressed_locked(_life, sup, reason)
+            }),
+        };
 
         // Always keep target machine's local binary paths/aliases; never restore them from backups.
         new_cfg.custom_binary_path = existing_cfg.custom_binary_path.clone();
@@ -19469,6 +19640,15 @@ impl MihomoManager {
                                 skip_reload = true;
                             }
                             if !skip_reload {
+                                if let Some((prev_sup, prev_reason)) =
+                                    lan_guard_override_guard.prev.take()
+                                {
+                                    self.set_desired_lan_inbound_suppressed_locked(
+                                        _life,
+                                        prev_sup,
+                                        prev_reason,
+                                    );
+                                }
                                 if let Err(re_err) =
                                     self.reload_locked(prev_block_ipv6_on_proxy).await
                                 {
@@ -19479,6 +19659,15 @@ impl MihomoManager {
                             }
                         } else {
                             self.stop_locked().await;
+                            if let Some((prev_sup, prev_reason)) =
+                                lan_guard_override_guard.prev.take()
+                            {
+                                self.set_desired_lan_inbound_suppressed_locked(
+                                    _life,
+                                    prev_sup,
+                                    prev_reason,
+                                );
+                            }
                         }
                         return Err(self.report_backup_rollback_failure(
                             "还原备份并重载内核",
@@ -19494,9 +19683,12 @@ impl MihomoManager {
             }
         } else {
             self.stop_locked().await;
+            let (cur_sup, cur_reason) = self.lan_guard_desired_snapshot();
+            self.commit_applied_lan_guard_snapshot(cur_sup, cur_reason);
             self.stale_rule_bindings.write().unwrap().clear();
             *self.last_error.write().unwrap() = None;
         }
+        lan_guard_override_guard.prev = None;
 
         let mut restore_warnings = Vec::new();
         if let Some((ref reg, _)) = new_profiles {
@@ -19647,6 +19839,8 @@ impl MihomoManager {
             }
         } else {
             self.stop_locked().await;
+            let (cur_sup, cur_reason) = self.lan_guard_desired_snapshot();
+            self.commit_applied_lan_guard_snapshot(cur_sup, cur_reason);
             self.stale_rule_bindings.write().unwrap().clear();
             *self.last_error.write().unwrap() = None;
         }
@@ -20119,7 +20313,7 @@ impl MihomoManager {
             &HashMap::new(),
             &nrpt_snapshot,
             &cross_profile_proxies,
-            self.is_lan_inbound_suppressed(),
+            self.is_lan_inbound_desired_suppressed(),
             &mut used_ports,
             |used| {
                 let mut candidate = 31000u16;
@@ -24233,8 +24427,9 @@ impl MihomoManager {
             bundled_version,
             core_recovery_pending,
             custom_listeners_runtime: self.custom_listeners_runtime(),
-            lan_guard_active: self.is_lan_inbound_suppressed(),
-            lan_guard_reason: self.lan_guard_reason(),
+            lan_guard_active: self.is_lan_guard_effectively_active(),
+            lan_guard_reason: self.effective_lan_guard_reason(),
+            lan_guard_apply_error: self.lan_guard_apply_error(),
             telemetry: self.published_telemetry.read().unwrap().clone(),
             config: cfg,
         }
@@ -27453,7 +27648,7 @@ impl MihomoManager {
             &HashMap::new(),
             &crate::nrpt::NrptSnapshot::default(),
             &cross_profile_proxies,
-            self.is_lan_inbound_suppressed(),
+            self.is_lan_inbound_desired_suppressed(),
             &mut used_ports,
             |used| {
                 let mut candidate = 31000u16;
@@ -30716,6 +30911,7 @@ rules:
                 new_custom_listeners.clone(),
                 false,
                 false,
+                None,
             )
             .await
             .unwrap_err();
@@ -76942,12 +77138,22 @@ proxies:
         let pid = Arc::new(AtomicU32::new(0));
         let mgr = MihomoManager::new(&cfg_path, pid);
 
-        assert!(!mgr.is_lan_inbound_suppressed());
-        assert_eq!(mgr.lan_guard_reason(), None);
-        assert!(mgr.set_lan_inbound_suppressed(true, Some(LanGuardReason::PublicNetwork)));
-        assert!(!mgr.set_lan_inbound_suppressed(true, Some(LanGuardReason::CategoryUnavailable)));
-        assert!(mgr.is_lan_inbound_suppressed());
-        assert_eq!(mgr.lan_guard_reason(), Some(LanGuardReason::CategoryUnavailable));
+        assert!(!mgr.is_lan_inbound_desired_suppressed());
+        assert!(!mgr.is_lan_guard_effectively_active());
+        assert_eq!(mgr.effective_lan_guard_reason(), None);
+        assert!(mgr
+            .apply_lan_inbound_suppressed(true, Some(LanGuardReason::PublicNetwork), false)
+            .await
+            .unwrap());
+        mgr.apply_lan_inbound_suppressed(true, Some(LanGuardReason::CategoryUnavailable), false)
+            .await
+            .unwrap();
+        assert!(mgr.is_lan_inbound_desired_suppressed());
+        assert!(mgr.is_lan_guard_effectively_active());
+        assert_eq!(
+            mgr.effective_lan_guard_reason(),
+            Some(LanGuardReason::CategoryUnavailable)
+        );
 
         let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
         let deleted_cl = Arc::clone(&deleted);
@@ -76991,10 +77197,126 @@ proxies:
         assert!(status.lan_guard_active);
         assert_eq!(status.lan_guard_reason, Some(LanGuardReason::CategoryUnavailable));
 
-        assert!(mgr.set_lan_inbound_suppressed(false, None));
-        assert!(!mgr.is_lan_inbound_suppressed());
-        assert_eq!(mgr.lan_guard_reason(), None);
+        assert!(mgr
+            .apply_lan_inbound_suppressed(false, None, false)
+            .await
+            .unwrap());
+        assert!(!mgr.is_lan_inbound_desired_suppressed());
+        assert!(!mgr.is_lan_guard_effectively_active());
+        assert_eq!(mgr.effective_lan_guard_reason(), None);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_guard_reload_failure_stays_unapplied_and_retries_same_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-lan-guard-retry-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let pid = Arc::new(AtomicU32::new(0));
+        let mgr = MihomoManager::new(&cfg_path, pid);
+        let fake_exe = dir.join("mihomo.exe");
+        std::fs::write(&fake_exe, b"fake").unwrap();
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.mixed_port_enabled = true;
+        cfg.mixed_port = 7897;
+        cfg.mixed_allow_lan = true;
+        cfg.custom_binary_path = Some(fake_exe.to_string_lossy().into_owned());
+        mgr.set_config_for_test(cfg);
+        mgr.set_lan_inbound_suppressed_before_start(false, None);
+
+        // Spawn a real dummy child process so `is_sidecar_running_locked` returns true.
+        let child = tokio::process::Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mock = MockControllerServerGuard::spawn(|mut stream| {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("PUT /configs") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                        .await;
+                }
+            });
+        });
+        mgr.skip_binary_validation_for_test
+            .store(true, Ordering::Release);
+        let pid = child.id().unwrap_or(0);
+        *mgr.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            pid,
+            _job: create_kill_on_close_job().unwrap(),
+            binary_path: fake_exe,
+            internal_socks_port: 19091,
+            internal_socks_pass: "p".into(),
+            controller_port: mock.port,
+            controller_secret: "secret".into(),
+            mixed_port: Some(7897),
+            internal_dns_port: None,
+            target_ports: HashMap::new(),
+            quic_rules_port: None,
+            ks_rules_port: None,
+            ks_quic_rules_port: None,
+            ks_target_ports: HashMap::new(),
+            system_updater_port: None,
+        });
+
+        // 1. Injected reload failure: desired=true, applied stays false, pending=true, error set.
+        mgr.inject_next_reload_failure("mock reload boom");
+        let err = mgr
+            .apply_lan_inbound_suppressed(true, Some(LanGuardReason::PublicNetwork), false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("mock reload boom"));
+        assert!(mgr.is_lan_inbound_desired_suppressed());
+        assert!(!mgr.is_lan_guard_effectively_active());
+        assert!(mgr.is_lan_guard_apply_pending());
+        assert!(mgr
+            .lan_guard_apply_error()
+            .is_some_and(|e| e.contains("mock reload boom")));
+        let st_failed = mgr.status().await;
+        assert!(!st_failed.lan_guard_active);
+        assert_eq!(st_failed.lan_guard_reason, None);
+        assert!(st_failed.lan_guard_apply_error.is_some());
+
+        // 2. Retrying the SAME (true, Some(PublicNetwork)) must reload and succeed!
+        let changed = mgr
+            .apply_lan_inbound_suppressed(true, Some(LanGuardReason::PublicNetwork), false)
+            .await
+            .unwrap();
+        assert!(changed);
+        assert!(mgr.is_lan_guard_effectively_active());
+        assert!(!mgr.is_lan_guard_apply_pending());
+        assert_eq!(mgr.lan_guard_apply_error(), None);
+        assert_eq!(
+            mgr.effective_lan_guard_reason(),
+            Some(LanGuardReason::PublicNetwork)
+        );
+        assert_eq!(
+            mgr.published_mixed_listen_addr.read().unwrap().as_deref(),
+            Some("127.0.0.1:7897")
+        );
+        let st_ok = mgr.status().await;
+        assert!(st_ok.lan_guard_active);
+        assert_eq!(st_ok.lan_guard_reason, Some(LanGuardReason::PublicNetwork));
+        assert_eq!(st_ok.lan_guard_apply_error, None);
+
+        mgr.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
