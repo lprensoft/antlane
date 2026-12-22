@@ -14,7 +14,7 @@
   <a href="https://github.com/lprensoft/antlane/releases"><img src="https://img.shields.io/github/v/release/lprensoft/antlane?style=flat-square&label=Release" alt="Release" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D4?style=flat-square&logo=windows" alt="Platform: Windows 10/11 (x64)" />
   <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri%20v2%20%2B%20WinDivert%202.2-DEA584?style=flat-square&logo=rust" alt="Stack: Rust + Tauri v2 + WinDivert 2.2" />
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red?style=flat-square" alt="License: MITNC-1.0" /></a>
 </p>
 
 <p>
@@ -298,4 +298,4 @@ antlane run -p MyProxy -- -custom-tool.exe --help
 - 本项目内置的代理内核能力由 [mihomo (Clash.Meta)](https://github.com/MetaCubeX/mihomo)（基于 **GPL-3.0** 协议开源）提供，相关二进制文件通过 `scripts\fetch-mihomo.ps1` 独立获取并在运行时作为独立外部子进程托管调用；GeoIP / GeoSite 规则数据库来自 [meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)。
 - 桌面框架基于 [Tauri v2](https://tauri.app/)，内核网络锁基于 Microsoft Windows Filtering Platform（WFP）。
 
-本项目自身源码基于 **MIT License** 开源，详见 [LICENSE](./LICENSE)。
+本项目自身源码采用 **[MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/the-shop/mitnc)**（面向除 Anthropic, PBC 外所有人的 MIT 风格宽松源码可用协议）发布，详见 [LICENSE](./LICENSE)。

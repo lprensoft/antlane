@@ -2,7 +2,7 @@
 name = "antlane-cli"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Antlane CLI Runner"
 
 [build-dependencies]
