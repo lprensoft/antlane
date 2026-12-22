@@ -83,6 +83,12 @@ struct PackageIconCacheEntry {
     expires_at: Option<Instant>,
 }
 
+struct ResolvedPackage {
+    full_name: String,
+    install_dir: Option<PathBuf>,
+    manifest: Option<ParsedAppxManifest>,
+}
+
 type IconCacheMap = HashMap<(IconTheme, String), (Option<u64>, Option<ResolvedAppIcon>)>;
 type PackageIconCacheMap = HashMap<(IconTheme, String), PackageIconCacheEntry>;
 type PackageInfoRef = *mut c_void;
@@ -401,12 +407,6 @@ pub fn get_package_icon(raw_pfn: &str, theme: IconTheme) -> Option<ResolvedAppIc
         }
     }
 
-    struct ResolvedPackage {
-        full_name: String,
-        install_dir: Option<PathBuf>,
-        manifest: Option<ParsedAppxManifest>,
-    }
-
     let mut packages = Vec::with_capacity(full_names.len());
     for full_name in full_names {
         let install_dir = get_package_install_dir(&full_name);
@@ -418,51 +418,18 @@ pub fn get_package_icon(raw_pfn: &str, theme: IconTheme) -> Option<ResolvedAppIc
         });
     }
 
-    // 1. Prefer explicit theme-matched MRT PNG assets from AppxManifest.xml for the primary
-    //    visible app so light/dark app themes receive native dual-theme icons independent of
-    //    Windows system theme without jumping to a secondary app's icon.
+    // Resolve each package entry-by-entry (theme PNG -> Shell AUMID -> entry .exe -> general PNG)
+    // so multi-entry MSIX packages preserve the primary application's identity across themes.
     let mut resolved = None;
     for pkg in &packages {
-        if let (Some(install_dir), Some(manifest)) =
-            (pkg.install_dir.as_deref(), pkg.manifest.as_ref())
-        {
-            let has_visible_app = manifest.apps.iter().any(|a| !a.hidden);
-            if let Some(icon) = extract_themed_manifest_logo_icon(install_dir, manifest, theme) {
-                resolved = Some(icon);
-                break;
-            }
-            if has_visible_app {
-                break;
-            }
-        }
-    }
-
-    // 2. Fall back to Windows Shell AppsFolder icon (tracks OS theme) + Layer 2 adaptation.
-    if resolved.is_none() {
-        'shell: for pkg in &packages {
-            let aumids = collect_prioritized_aumids(&pkg.full_name, pkg.manifest.as_ref());
-            for aumid in aumids {
-                if let Some((w, h, rgba)) = extract_icon_from_shell_aumid(&aumid) {
-                    resolved = adapt_rgba_for_theme(w, h, rgba, theme);
-                    if resolved.is_some() {
-                        break 'shell;
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Final fallback: remaining AppxManifest.xml entries (entry .exe or non-theme-specific logos).
-    if resolved.is_none() {
-        for pkg in &packages {
-            if let (Some(install_dir), Some(manifest)) =
-                (pkg.install_dir.as_deref(), pkg.manifest.as_ref())
-            {
-                if let Some(icon) = extract_icon_from_parsed_manifest(install_dir, manifest, theme) {
-                    resolved = Some(icon);
-                    break;
-                }
-            }
+        if let Some(icon) = resolve_package_icon_with(
+            pkg,
+            theme,
+            &extract_icon_from_shell_aumid,
+            get_package_application_ids,
+        ) {
+            resolved = Some(icon);
+            break;
         }
     }
 
@@ -707,6 +674,7 @@ fn get_package_application_ids(full_name: &str) -> Vec<String> {
     out
 }
 
+#[cfg(test)]
 fn collect_prioritized_aumids(
     full_name: &str,
     manifest: Option<&ParsedAppxManifest>,
@@ -1182,7 +1150,7 @@ fn score_manifest_png_candidate(
                         score += 80;
                     }
                     if has_theme_dark {
-                        score -= 40;
+                        score -= 120;
                     }
                 }
             }
@@ -1198,7 +1166,7 @@ fn score_manifest_png_candidate(
                         score += 80;
                     }
                     if has_theme_light {
-                        score -= 40;
+                        score -= 120;
                     }
                 }
             }
@@ -1315,47 +1283,24 @@ fn find_best_manifest_logo_icon(
     None
 }
 
-fn collect_visible_manifest_logos(manifest: &ParsedAppxManifest) -> Vec<&str> {
-    let mut visible_logos = Vec::new();
-    for app in manifest.apps.iter().filter(|a| !a.hidden) {
-        if let Some(logo) = app.square44_logo.as_deref() {
-            visible_logos.push(logo);
-        }
-        if let Some(logo) = app.square150_logo.as_deref() {
-            visible_logos.push(logo);
-        }
-    }
-    for logo in &manifest.properties_logos {
-        visible_logos.push(logo.as_str());
-    }
-    visible_logos
-}
-
-fn extract_themed_manifest_logo_icon(
+fn resolve_manifest_app_icon(
     install_dir: &Path,
-    manifest: &ParsedAppxManifest,
+    canon_dir: &Path,
+    canon_dir_prefix: &str,
+    pfn_case: Option<&str>,
+    app: &ManifestAppEntry,
     theme: IconTheme,
+    seen_aumids: &mut HashSet<String>,
+    resolve_shell: &dyn Fn(&str) -> Option<(u32, u32, Vec<u8>)>,
 ) -> Option<ResolvedAppIcon> {
-    let canon_dir = std::fs::canonicalize(install_dir).ok()?;
-    let canon_dir_prefix = format!("{}\\", normalize_win_path(&canon_dir).trim_end_matches('\\'));
-    let primary_logos: Vec<&str> = if let Some(primary_app) =
-        manifest.apps.iter().find(|a| !a.hidden)
-    {
-        [
-            primary_app.square44_logo.as_deref(),
-            primary_app.square150_logo.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
-    } else {
-        manifest.properties_logos.iter().map(String::as_str).collect()
-    };
-    for logo in primary_logos {
+    let app_logos = [app.square44_logo.as_deref(), app.square150_logo.as_deref()];
+
+    // A. Explicit theme-matched manifest PNG for this app entry
+    for logo in app_logos.into_iter().flatten() {
         if let Some(icon) = find_best_manifest_logo_icon(
             install_dir,
-            &canon_dir,
-            &canon_dir_prefix,
+            canon_dir,
+            canon_dir_prefix,
             logo,
             theme,
             true,
@@ -1363,84 +1308,138 @@ fn extract_themed_manifest_logo_icon(
             return Some(icon);
         }
     }
-    None
-}
 
-fn extract_icon_from_parsed_manifest(
-    install_dir: &Path,
-    manifest: &ParsedAppxManifest,
-    theme: IconTheme,
-) -> Option<ResolvedAppIcon> {
-    let canon_dir = std::fs::canonicalize(install_dir).ok()?;
-    let canon_dir_prefix = format!("{}\\", normalize_win_path(&canon_dir).trim_end_matches('\\'));
-
-    let try_app_exes = |hidden: bool| -> Option<ResolvedAppIcon> {
-        for app in manifest.apps.iter().filter(|a| a.hidden == hidden) {
-            if let Some(raw_exe) = app.executable.as_deref() {
-                if let Some(exe_path) =
-                    resolve_safe_manifest_file(install_dir, &canon_dir, &canon_dir_prefix, raw_exe)
-                {
-                    if let Some((w, h, rgba)) = extract_icon_from_exe_rgba(&exe_path) {
-                        if let Some(icon) = adapt_rgba_for_theme(w, h, rgba, theme) {
-                            return Some(icon);
-                        }
-                    }
+    // B. Windows Shell AppsFolder AUMID for this app entry
+    if let (Some(pfn), Some(app_id)) = (pfn_case, app.id.as_deref()) {
+        let aumid = format!("{pfn}!{app_id}");
+        if seen_aumids.insert(aumid.to_ascii_lowercase()) {
+            if let Some((w, h, rgba)) = resolve_shell(&aumid) {
+                if let Some(icon) = adapt_rgba_for_theme(w, h, rgba, theme) {
+                    return Some(icon);
                 }
             }
         }
-        None
-    };
+    }
 
-    let try_logos = |logos: &[&str]| -> Option<ResolvedAppIcon> {
-        for logo in logos {
-            if let Some(icon) = find_best_manifest_logo_icon(
-                install_dir,
-                &canon_dir,
-                &canon_dir_prefix,
-                logo,
-                theme,
-                false,
-            ) {
-                return Some(icon);
+    // C. Entry .exe embedded icon for this app entry
+    if let Some(raw_exe) = app.executable.as_deref() {
+        if let Some(exe_path) =
+            resolve_safe_manifest_file(install_dir, canon_dir, canon_dir_prefix, raw_exe)
+        {
+            if let Some((w, h, rgba)) = extract_icon_from_exe_rgba(&exe_path) {
+                if let Some(icon) = adapt_rgba_for_theme(w, h, rgba, theme) {
+                    return Some(icon);
+                }
             }
         }
-        None
-    };
-
-    // 1. Visible applications: entry .exe icons first
-    if let Some(icon) = try_app_exes(false) {
-        return Some(icon);
     }
 
-    // 2. Visible applications: Square44x44Logo -> Square150x150Logo -> <Properties><Logo>
-    let visible_logos = collect_visible_manifest_logos(manifest);
-    if let Some(icon) = try_logos(&visible_logos) {
-        return Some(icon);
-    }
-
-    // 3. Hidden helper applications: entry .exe icons
-    if let Some(icon) = try_app_exes(true) {
-        return Some(icon);
-    }
-
-    // 4. Hidden helper applications: Square44x44Logo -> Square150x150Logo
-    let mut hidden_logos = Vec::new();
-    for app in manifest.apps.iter().filter(|a| a.hidden) {
-        if let Some(logo) = app.square44_logo.as_deref() {
-            hidden_logos.push(logo);
-        }
-        if let Some(logo) = app.square150_logo.as_deref() {
-            hidden_logos.push(logo);
+    // D. General (non-theme-specific) manifest PNG for this app entry
+    for logo in app_logos.into_iter().flatten() {
+        if let Some(icon) = find_best_manifest_logo_icon(
+            install_dir,
+            canon_dir,
+            canon_dir_prefix,
+            logo,
+            theme,
+            false,
+        ) {
+            return Some(icon);
         }
     }
-    try_logos(&hidden_logos)
+
+    None
+}
+
+fn resolve_package_icon_with(
+    pkg: &ResolvedPackage,
+    theme: IconTheme,
+    resolve_shell: &dyn Fn(&str) -> Option<(u32, u32, Vec<u8>)>,
+    extra_aumids: impl FnOnce(&str) -> Vec<String>,
+) -> Option<ResolvedAppIcon> {
+    let mut seen_aumids = HashSet::new();
+    let pfn_case = package_family_name_preserving_case_from_full_name(&pkg.full_name);
+
+    if let (Some(install_dir), Some(manifest)) =
+        (pkg.install_dir.as_deref(), pkg.manifest.as_ref())
+    {
+        if let Ok(canon_dir) = std::fs::canonicalize(install_dir) {
+            let canon_dir_prefix =
+                format!("{}\\", normalize_win_path(&canon_dir).trim_end_matches('\\'));
+
+            // 1. Visible applications: finish the full cascade per entry before moving on.
+            for app in manifest.apps.iter().filter(|a| !a.hidden) {
+                if let Some(icon) = resolve_manifest_app_icon(
+                    install_dir,
+                    &canon_dir,
+                    &canon_dir_prefix,
+                    pfn_case.as_deref(),
+                    app,
+                    theme,
+                    &mut seen_aumids,
+                    resolve_shell,
+                ) {
+                    return Some(icon);
+                }
+            }
+
+            // 2. Package-level <Properties><Logo> (explicit theme first, then general).
+            for require_explicit in [true, false] {
+                for logo in &manifest.properties_logos {
+                    if let Some(icon) = find_best_manifest_logo_icon(
+                        install_dir,
+                        &canon_dir,
+                        &canon_dir_prefix,
+                        logo,
+                        theme,
+                        require_explicit,
+                    ) {
+                        return Some(icon);
+                    }
+                }
+            }
+
+            // 3. Hidden helper applications: full cascade per entry.
+            for app in manifest.apps.iter().filter(|a| a.hidden) {
+                if let Some(icon) = resolve_manifest_app_icon(
+                    install_dir,
+                    &canon_dir,
+                    &canon_dir_prefix,
+                    pfn_case.as_deref(),
+                    app,
+                    theme,
+                    &mut seen_aumids,
+                    resolve_shell,
+                ) {
+                    return Some(icon);
+                }
+            }
+        }
+    }
+
+    // 4. Remaining AUMIDs reported by the OS (not already attempted via manifest).
+    for aumid in extra_aumids(&pkg.full_name) {
+        if seen_aumids.insert(aumid.to_ascii_lowercase()) {
+            if let Some((w, h, rgba)) = resolve_shell(&aumid) {
+                if let Some(icon) = adapt_rgba_for_theme(w, h, rgba, theme) {
+                    return Some(icon);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
 fn extract_icon_from_install_dir(install_dir: &Path, theme: IconTheme) -> Option<ResolvedAppIcon> {
     let manifest = parse_appx_manifest(install_dir)?;
-    extract_themed_manifest_logo_icon(install_dir, &manifest, theme)
-        .or_else(|| extract_icon_from_parsed_manifest(install_dir, &manifest, theme))
+    let pkg = ResolvedPackage {
+        full_name: String::new(),
+        install_dir: Some(install_dir.to_path_buf()),
+        manifest: Some(manifest),
+    };
+    resolve_package_icon_with(&pkg, theme, &|_| None, |_| Vec::new())
 }
 
 fn extract_icon_from_exe_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
@@ -1999,6 +1998,8 @@ mod tests {
         assert!(d_theme_dark < d_unplated);
         assert!(d_contrast < d_tiny);
 
+        let (l_exact, _) =
+            score_manifest_png_candidate("app.png", "app", IconTheme::Light).unwrap();
         let (l_unplated, l_unplated_exp) = score_manifest_png_candidate(
             "app.targetsize-48_altform-unplated.png",
             "app",
@@ -2032,6 +2033,7 @@ mod tests {
 
         assert!(!l_unplated_exp && !l_theme_dark_exp && !l_conflict_exp);
         assert!(l_theme_light_exp && l_light_unplated_exp);
+        assert!(l_theme_dark < l_exact);
         assert!(l_theme_dark < l_unplated);
         assert!(l_unplated < l_theme_light);
         assert!(l_theme_light < l_light_unplated);
@@ -2572,8 +2574,75 @@ mod tests {
 
     #[test]
     fn multi_entry_manifest_preserves_primary_app_identity_across_themes() {
+        let exe_src = [
+            Path::new(r"C:\Windows\System32\cmd.exe"),
+            Path::new(r"C:\Windows\System32\notepad.exe"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file() && extract_icon_from_exe_rgba(p).is_some())
+        .expect("Windows should expose cmd.exe or notepad.exe with an embedded icon");
+
         let root = std::env::temp_dir().join(format!(
             "antlane_msix_multi_entry_identity_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let assets_dir = root.join("Assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+
+        std::fs::copy(exe_src, root.join("app_b.exe")).unwrap();
+        let app_a_png = make_rgba_png_bytes(1, 1, &[56, 183, 120, 255]);
+        let app_a_dark_png = make_rgba_png_bytes(1, 1, &[240, 240, 240, 255]);
+        let app_b_dark_png = make_rgba_png_bytes(1, 1, &[120, 180, 240, 255]);
+        std::fs::write(assets_dir.join("AppA.png"), &app_a_png).unwrap();
+        std::fs::write(
+            assets_dir.join("AppA.targetsize-48_theme-dark.png"),
+            &app_a_dark_png,
+        )
+        .unwrap();
+        std::fs::write(
+            assets_dir.join("AppB.targetsize-48_altform-unplated.png"),
+            &app_b_dark_png,
+        )
+        .unwrap();
+
+        let manifest_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package>
+  <Applications>
+    <Application Id="AppA" Executable="missing-a.exe">
+      <uap:VisualElements Square44x44Logo="Assets\AppA.png" />
+    </Application>
+    <Application Id="AppB" Executable="app_b.exe">
+      <uap:VisualElements Square44x44Logo="Assets\AppB.png" />
+    </Application>
+  </Applications>
+</Package>"#;
+        std::fs::write(root.join("AppxManifest.xml"), manifest_xml).unwrap();
+
+        let light_icon = extract_icon_from_install_dir(&root, IconTheme::Light).unwrap();
+        let dark_icon = extract_icon_from_install_dir(&root, IconTheme::Dark).unwrap();
+        let light_bytes = STANDARD
+            .decode(light_icon.data_url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let dark_bytes = STANDARD
+            .decode(dark_icon.data_url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        assert_eq!(
+            dark_bytes, app_a_dark_png,
+            "dark theme should pick primary AppA dark PNG"
+        );
+        assert_eq!(
+            light_bytes, app_a_png,
+            "light theme must fall back to primary AppA normal PNG, not secondary AppB exe icon"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_entry_package_shell_and_themed_lookup_stay_on_primary_app() {
+        let root = std::env::temp_dir().join(format!(
+            "antlane_msix_multi_entry_shell_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -2600,25 +2669,37 @@ mod tests {
     </Application>
   </Applications>
 </Package>"#;
-        std::fs::write(root.join("AppxManifest.xml"), manifest_xml).unwrap();
         let parsed = parse_appx_manifest_str(manifest_xml);
+        let pkg = ResolvedPackage {
+            full_name: "TestPkg_1.0.0.0_x64__8wekyb3d8bbwe".to_string(),
+            install_dir: Some(root.clone()),
+            manifest: Some(parsed),
+        };
 
-        assert_eq!(
-            extract_themed_manifest_logo_icon(&root, &parsed, IconTheme::Dark),
-            None,
-            "themed lookup must not jump from primary AppA to secondary AppB"
-        );
+        let app_a_shell_px = [10u8, 120, 220, 255];
+        let app_b_shell_px = [220u8, 40, 40, 255];
+        let resolve_shell = |aumid: &str| -> Option<(u32, u32, Vec<u8>)> {
+            if aumid.eq_ignore_ascii_case("TestPkg_8wekyb3d8bbwe!AppA") {
+                Some((1, 1, app_a_shell_px.to_vec()))
+            } else if aumid.eq_ignore_ascii_case("TestPkg_8wekyb3d8bbwe!AppB") {
+                Some((1, 1, app_b_shell_px.to_vec()))
+            } else {
+                None
+            }
+        };
 
-        let light_icon = extract_icon_from_install_dir(&root, IconTheme::Light).unwrap();
-        let dark_icon = extract_icon_from_install_dir(&root, IconTheme::Dark).unwrap();
-        let light_bytes = STANDARD
-            .decode(light_icon.data_url.strip_prefix("data:image/png;base64,").unwrap())
-            .unwrap();
-        let dark_bytes = STANDARD
-            .decode(dark_icon.data_url.strip_prefix("data:image/png;base64,").unwrap())
-            .unwrap();
-        assert_eq!(light_bytes, app_a_png);
-        assert_eq!(dark_bytes, app_a_png);
+        for theme in [IconTheme::Dark, IconTheme::Light] {
+            let icon = resolve_package_icon_with(&pkg, theme, &resolve_shell, |_| Vec::new())
+                .expect("primary AppA Shell icon should resolve");
+            let png_bytes = STANDARD
+                .decode(icon.data_url.strip_prefix("data:image/png;base64,").unwrap())
+                .unwrap();
+            let (_, _, rgba) = decode_png_to_rgba(&png_bytes).unwrap();
+            assert_eq!(
+                rgba, app_a_shell_px,
+                "theme {theme:?} must resolve primary AppA Shell icon instead of AppB"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
