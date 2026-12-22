@@ -1139,35 +1139,45 @@ fn score_manifest_png_candidate(
 
         match theme {
             IconTheme::Light => {
-                if has_light_unplated {
-                    score += 120;
-                    is_explicit_theme_match = !has_theme_dark;
-                } else if has_theme_light {
-                    score += 105;
-                    is_explicit_theme_match = !has_theme_dark;
-                } else {
-                    if has_dark_unplated {
+                if has_theme_dark {
+                    // Isolate explicit opposite-theme assets into a strictly lower priority tier
+                    // so altform/size bonuses can break ties internally without beating neutral icons.
+                    score -= 500;
+                    if has_light_unplated {
+                        score += 120;
+                    } else if has_theme_light {
+                        score += 105;
+                    } else if has_dark_unplated {
                         score += 80;
                     }
-                    if has_theme_dark {
-                        score -= 120;
-                    }
+                } else if has_light_unplated {
+                    score += 120;
+                    is_explicit_theme_match = true;
+                } else if has_theme_light {
+                    score += 105;
+                    is_explicit_theme_match = true;
+                } else if has_dark_unplated {
+                    score += 80;
                 }
             }
             IconTheme::Dark => {
-                if has_dark_unplated {
-                    score += 120;
-                    is_explicit_theme_match = !has_theme_light;
-                } else if has_theme_dark {
-                    score += 105;
-                    is_explicit_theme_match = !has_theme_light;
-                } else {
-                    if has_light_unplated {
+                if has_theme_light {
+                    score -= 500;
+                    if has_dark_unplated {
+                        score += 120;
+                    } else if has_theme_dark {
+                        score += 105;
+                    } else if has_light_unplated {
                         score += 80;
                     }
-                    if has_theme_light {
-                        score -= 120;
-                    }
+                } else if has_dark_unplated {
+                    score += 120;
+                    is_explicit_theme_match = true;
+                } else if has_theme_dark {
+                    score += 105;
+                    is_explicit_theme_match = true;
+                } else if has_light_unplated {
+                    score += 80;
                 }
             }
         }
@@ -1988,14 +1998,30 @@ mod tests {
             IconTheme::Dark,
         )
         .unwrap();
+        let (d_mixed_unplated, d_mixed_unplated_exp) = score_manifest_png_candidate(
+            "app.targetsize-48_altform-unplated_theme-light.png",
+            "app",
+            IconTheme::Dark,
+        )
+        .unwrap();
+        let (d_mixed_light, d_mixed_light_exp) = score_manifest_png_candidate(
+            "app.targetsize-48_altform-lightunplated_theme-light.png",
+            "app",
+            IconTheme::Dark,
+        )
+        .unwrap();
 
         assert!(!d_tiny_exp && !d_exact_exp && !d_light_exp && !d_contrast_exp);
+        assert!(!d_mixed_unplated_exp && !d_mixed_light_exp);
         assert!(d_theme_dark_exp && d_unplated_exp);
         assert!(d_tiny < d_exact);
         assert!(d_exact < d_scale200);
         assert!(d_scale200 < d_light);
         assert!(d_light < d_theme_dark);
         assert!(d_theme_dark < d_unplated);
+        assert!(d_contrast < d_mixed_light);
+        assert!(d_mixed_light < d_mixed_unplated);
+        assert!(d_mixed_unplated < d_exact);
         assert!(d_contrast < d_tiny);
 
         let (l_exact, _) =
@@ -2024,15 +2050,31 @@ mod tests {
             IconTheme::Light,
         )
         .unwrap();
-        let (_, l_conflict_exp) = score_manifest_png_candidate(
+        let (l_mixed_unplated, l_mixed_unplated_exp) = score_manifest_png_candidate(
+            "app.targetsize-48_altform-unplated_theme-dark.png",
+            "app",
+            IconTheme::Light,
+        )
+        .unwrap();
+        let (l_conflict, l_conflict_exp) = score_manifest_png_candidate(
             "app.targetsize-48_altform-lightunplated_theme-dark.png",
             "app",
             IconTheme::Light,
         )
         .unwrap();
+        let (l_contrast, _) = score_manifest_png_candidate(
+            "app.targetsize-48_contrast-high.png",
+            "app",
+            IconTheme::Light,
+        )
+        .unwrap();
 
-        assert!(!l_unplated_exp && !l_theme_dark_exp && !l_conflict_exp);
+        assert!(!l_unplated_exp && !l_theme_dark_exp && !l_mixed_unplated_exp && !l_conflict_exp);
         assert!(l_theme_light_exp && l_light_unplated_exp);
+        assert!(l_contrast < l_theme_dark);
+        assert!(l_theme_dark < l_mixed_unplated);
+        assert!(l_mixed_unplated < l_conflict);
+        assert!(l_conflict < l_exact);
         assert!(l_theme_dark < l_exact);
         assert!(l_theme_dark < l_unplated);
         assert!(l_unplated < l_theme_light);
