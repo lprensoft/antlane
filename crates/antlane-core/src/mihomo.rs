@@ -2167,40 +2167,67 @@ pub fn extract_yaml_bindable_node_entries(yaml: &str) -> Vec<ProfileBindableNode
     extract_yaml_bindable_node_entries_inner(yaml, true)
 }
 
-fn is_static_cross_profile_node_resolvable(root: &Mapping, node_name: &str) -> bool {
-    fn check_one(
-        root: &Mapping,
-        node_name: &str,
-        depth: usize,
-        visiting: &mut HashSet<String>,
-    ) -> bool {
-        if depth > MAX_CROSS_PROFILE_DIALER_DEPTH {
-            return false;
-        }
-        if cross_profile_node_mihomo_name(Uuid::nil(), node_name).is_none() {
-            return false;
-        }
-        if !visiting.insert(node_name.to_string()) {
-            return false;
-        }
-        let Some(proxy_map) = find_static_proxy_mapping(root, node_name) else {
-            visiting.remove(node_name);
-            return false;
-        };
-        let Ok(dialer_opt) = checked_yaml_dialer_proxy(proxy_map) else {
-            visiting.remove(node_name);
-            return false;
-        };
-        let ok = match dialer_opt {
-            Some(dialer_name) => check_one(root, &dialer_name, depth + 1, visiting),
-            None => true,
-        };
-        visiting.remove(node_name);
-        ok
+fn is_static_cross_profile_node_resolvable_indexed(
+    node_name: &str,
+    proxy_index: &HashMap<String, &Mapping>,
+    cache: &mut HashMap<String, Option<usize>>,
+) -> bool {
+    if let Some(cached) = cache.get(node_name) {
+        return cached.is_some();
     }
 
-    let mut visiting = HashSet::new();
-    check_one(root, node_name, 0, &mut visiting)
+    let mut path: Vec<String> = Vec::new();
+    let mut in_path: HashSet<String> = HashSet::new();
+    let mut cur = node_name.to_string();
+    let mut acc: Option<usize>;
+
+    loop {
+        if let Some(cached) = cache.get(cur.as_str()) {
+            acc = *cached;
+            break;
+        }
+        if !in_path.insert(cur.clone()) {
+            // Cycle detected; mark all nodes on the current walk as unresolvable.
+            acc = None;
+            break;
+        }
+        if cross_profile_node_mihomo_name(Uuid::nil(), &cur).is_none() {
+            cache.insert(cur, None);
+            acc = None;
+            break;
+        }
+        let Some(proxy_map) = proxy_index.get(cur.as_str()) else {
+            cache.insert(cur, None);
+            acc = None;
+            break;
+        };
+        let Ok(dialer_opt) = checked_yaml_dialer_proxy(proxy_map) else {
+            cache.insert(cur, None);
+            acc = None;
+            break;
+        };
+        match dialer_opt {
+            None => {
+                cache.insert(cur, Some(0));
+                acc = Some(0);
+                break;
+            }
+            Some(next_dialer) => {
+                path.push(cur);
+                cur = next_dialer;
+            }
+        }
+    }
+
+    while let Some(node) = path.pop() {
+        acc = acc.and_then(|d| {
+            let next = d + 1;
+            (next <= MAX_CROSS_PROFILE_DIALER_DEPTH).then_some(next)
+        });
+        cache.insert(node, acc);
+    }
+
+    cache.get(node_name).copied().flatten().is_some()
 }
 
 fn extract_yaml_bindable_node_entries_inner(
@@ -2210,13 +2237,32 @@ fn extract_yaml_bindable_node_entries_inner(
     let Ok(mut val) = serde_yaml::from_str::<Value>(yaml) else {
         return Vec::new();
     };
-    let _ = val.apply_merge();
+    if val.apply_merge().is_err() && require_static_dialer_chain {
+        return Vec::new();
+    }
     let Some(root) = val.as_mapping() else {
         return Vec::new();
     };
     let Some(Value::Sequence(proxies)) = mapping_get_ci(root, "proxies") else {
         return Vec::new();
     };
+
+    let (proxy_index, mut resolvable_depth) = if require_static_dialer_chain {
+        let mut idx: HashMap<String, &Mapping> = HashMap::with_capacity(proxies.len());
+        for item in proxies {
+            let Some(map) = item.as_mapping() else {
+                continue;
+            };
+            let Some(name) = mapping_get_ci(map, "name").and_then(yaml_mihomo_string) else {
+                continue;
+            };
+            idx.entry(name).or_insert(map);
+        }
+        (Some(idx), Some(HashMap::with_capacity(proxies.len())))
+    } else {
+        (None, None)
+    };
+
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for item in proxies {
@@ -2233,8 +2279,12 @@ fn extract_yaml_bindable_node_entries_inner(
                 .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
             && !is_cross_profile_mihomo_name(&name)
             && is_safe_rule_target(&name)
-            && (!require_static_dialer_chain
-                || is_static_cross_profile_node_resolvable(root, &name))
+            && match (proxy_index.as_ref(), resolvable_depth.as_mut()) {
+                (Some(idx), Some(cache)) => {
+                    is_static_cross_profile_node_resolvable_indexed(&name, idx, cache)
+                }
+                _ => true,
+            }
             && seen.insert(name.clone())
         {
             let proxy_type = mapping_get_ci(map, "type")
@@ -19843,16 +19893,23 @@ impl MihomoManager {
             self.effective_builtin_mihomo_source_path().as_deref(),
         )?;
         if let Some(bin) = validation_bin {
-            let candidate_path = self
-                .home_dir
-                .join(format!("runtime.xpcheck.{}.yaml", Uuid::new_v4().simple()));
             #[cfg(test)]
             let skip_bin_val = self.skip_binary_validation_for_test.load(Ordering::Acquire);
             #[cfg(not(test))]
             let skip_bin_val = false;
             if !skip_bin_val {
-                validate_yaml_with_binary(&bin, &self.home_dir, &candidate_path, &candidate_yaml)
-                    .await?;
+                let candidate_path = self
+                    .home_dir
+                    .join(format!("runtime.xpcheck.{}.yaml", Uuid::new_v4().simple()));
+                let res = validate_yaml_with_binary(
+                    &bin,
+                    &self.home_dir,
+                    &candidate_path,
+                    &candidate_yaml,
+                )
+                .await;
+                let _ = fs::remove_file(&candidate_path);
+                res?;
             }
         }
         Ok(())
@@ -76241,6 +76298,145 @@ rules:
             &HashMap::new(),
         );
         assert!(warnings.iter().any(|w| w.contains("OrphanApp")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_profile_enumeration_handles_depth_boundary_merge_error_and_scale() {
+        // 1. 10-node chain N0 -> N1 -> ... -> N8 -> N9(leaf), with N0 listed BEFORE N1
+        //    to verify exact hop-depth memoization is order-independent.
+        let mut chain_yaml = String::from("proxies:\n");
+        for i in 0..=9 {
+            chain_yaml.push_str(&format!(
+                "  - name: N{i}\n    type: socks5\n    server: 203.0.113.{}\n    port: 1080\n",
+                i + 1
+            ));
+            if i < 9 {
+                chain_yaml.push_str(&format!("    dialer-proxy: N{}\n", i + 1));
+            }
+        }
+        let chain_entries = extract_yaml_bindable_node_entries(&chain_yaml);
+        let chain_names: HashSet<&str> = chain_entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            !chain_names.contains("N0"),
+            "N0 requires 9 hops (> MAX_CROSS_PROFILE_DIALER_DEPTH=8) and must be excluded"
+        );
+        for i in 1..=9 {
+            let expected = format!("N{i}");
+            assert!(
+                chain_names.contains(expected.as_str()),
+                "{expected} requires {} hops (<= 8) and must remain selectable",
+                9 - i
+            );
+        }
+
+        // 2. Invalid YAML merge field must return empty for cross-profile enumeration,
+        //    matching runtime resolve_cross_profile_proxies_from_targets behavior.
+        let bad_merge_yaml = r#"
+proxies:
+  - <<: "not-a-map"
+    name: BadMerge
+    type: ss
+    server: 198.51.100.1
+    port: 443
+    cipher: aes-128-gcm
+    password: p
+"#;
+        assert!(extract_yaml_bindable_node_entries(bad_merge_yaml).is_empty());
+
+        // 3. Large YAML (2,000 nodes: mix of leaf relays and chained nodes) enumerates accurately.
+        let mut big_yaml = String::from("proxies:\n");
+        for i in 0..2000 {
+            let third = (i / 250) + 1;
+            let fourth = (i % 250) + 1;
+            big_yaml.push_str(&format!(
+                "  - name: Node-{i}\n    type: socks5\n    server: 198.51.{third}.{fourth}\n    port: 1080\n"
+            ));
+            if i >= 100 {
+                big_yaml.push_str(&format!("    dialer-proxy: Node-{}\n", i % 100));
+            }
+        }
+        let big_entries = extract_yaml_bindable_node_entries(&big_yaml);
+        assert_eq!(big_entries.len(), 2000);
+    }
+
+    #[tokio::test]
+    async fn cross_profile_override_validation_cleans_up_xpcheck_temp_file() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        let in_ci = std::env::var_os("CI").is_some();
+        if !bin.is_file() {
+            if in_ci {
+                panic!("Expected runtime mihomo.exe in CI at {}", bin.display());
+            }
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("antlane-xpchk-{}", Uuid::new_v4().simple()));
+        let cfg_path = dir.join("config.json");
+        let home_dir = mihomo_home_dir(&cfg_path);
+        fs::create_dir_all(&home_dir).unwrap();
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        mgr.skip_binary_validation_for_test.store(true, Ordering::Release);
+
+        let prof_a_yaml = "proxies:\n  - name: A1\n    type: ss\n    server: 192.0.2.1\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,A1\n";
+        let prof_b_yaml = "proxies:\n  - name: B1\n    type: ss\n    server: 198.51.100.1\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,B1\n";
+        let prof_a = mgr
+            .import_local_yaml("SubA".into(), prof_a_yaml.into(), true)
+            .await
+            .unwrap();
+        let prof_b = mgr
+            .import_local_yaml("SubB".into(), prof_b_yaml.into(), true)
+            .await
+            .unwrap();
+        mgr.activate_profile(prof_a.id, true).await.unwrap();
+
+        let b_target = cross_profile_node_mihomo_name(prof_b.id, "B1").unwrap();
+        mgr.set_rule_bindings(
+            vec![RuleTargetBinding {
+                rule_id: Uuid::new_v4(),
+                target: b_target,
+            }],
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mut cfg = mgr.config.read().unwrap().clone();
+        cfg.enabled = true;
+        cfg.active_profile_id = Some(prof_a.id);
+        let bin_canon = fs::canonicalize(&bin).unwrap();
+        let bin_str = bin_canon.to_string_lossy();
+        let clean_bin = bin_str.strip_prefix(r"\\?\").unwrap_or(&bin_str).to_string();
+        cfg.custom_binary_path = Some(clean_bin);
+        mgr.skip_binary_validation_for_test.store(false, Ordering::Release);
+
+        let updated_b_yaml = "proxies:\n  - name: B1\n    type: ss\n    server: 198.51.100.2\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,B1\n";
+        mgr.validate_active_runtime_with_cross_profile_override(
+            &cfg,
+            prof_b.id,
+            updated_b_yaml,
+            true,
+        )
+        .await
+        .expect("real mihomo.exe -t must accept cross-profile runtime YAML");
+
+        let leftover: Vec<_> = fs::read_dir(&home_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with("runtime.xpcheck."))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "runtime.xpcheck.* temp files must be cleaned up after validation: {leftover:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
