@@ -14,7 +14,7 @@
   <a href="https://github.com/lprensoft/antlane/releases"><img src="https://img.shields.io/github/v/release/lprensoft/antlane?style=flat-square&label=Release" alt="Release" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D4?style=flat-square&logo=windows" alt="Platform: Windows 10/11 (x64)" />
   <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri%20v2%20%2B%20WinDivert%202.2-DEA584?style=flat-square&logo=rust" alt="Stack: Rust + Tauri v2 + WinDivert 2.2" />
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red?style=flat-square" alt="License: MITNC-1.0" /></a>
 </p>
 
 <p>
@@ -297,4 +297,4 @@ antlane run -p MyProxy -- -custom-tool.exe --help
 - Встроенная маршрутизация работает на базе [mihomo (Clash.Meta)](https://github.com/MetaCubeX/mihomo) (**GPL-3.0**), запускаемого как отдельный внешний процесс через `scripts\fetch-mihomo.ps1`; базы правил GeoIP / GeoSite предоставляются проектом [meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat).
 - Десктопный интерфейс создан на [Tauri v2](https://tauri.app/), а постоянная блокировка на уровне ядра использует Microsoft Windows Filtering Platform (WFP).
 
-Исходный код самого Antlane распространяется по лицензии **MIT License** — подробности см. в файле [LICENSE](./LICENSE).
+Исходный код самого Antlane распространяется по лицензии **[MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/the-shop/mitnc)** (source-available; разрешительная лицензия в стиле MIT для всех, кроме Anthropic, PBC) — подробности см. в файле [LICENSE](./LICENSE).

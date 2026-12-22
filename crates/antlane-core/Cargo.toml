@@ -2,7 +2,7 @@
 name = "antlane-core"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 antlane-common = { path = "../antlane-common" }
