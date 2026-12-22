@@ -2157,13 +2157,56 @@ fn strict_transition_loosens_protection(
 }
 
 pub fn extract_yaml_bindable_nodes(yaml: &str) -> Vec<String> {
-    extract_yaml_bindable_node_entries(yaml)
+    extract_yaml_bindable_node_entries_inner(yaml, false)
         .into_iter()
         .map(|entry| entry.name)
         .collect()
 }
 
 pub fn extract_yaml_bindable_node_entries(yaml: &str) -> Vec<ProfileBindableNode> {
+    extract_yaml_bindable_node_entries_inner(yaml, true)
+}
+
+fn is_static_cross_profile_node_resolvable(root: &Mapping, node_name: &str) -> bool {
+    fn check_one(
+        root: &Mapping,
+        node_name: &str,
+        depth: usize,
+        visiting: &mut HashSet<String>,
+    ) -> bool {
+        if depth > MAX_CROSS_PROFILE_DIALER_DEPTH {
+            return false;
+        }
+        if cross_profile_node_mihomo_name(Uuid::nil(), node_name).is_none() {
+            return false;
+        }
+        if !visiting.insert(node_name.to_string()) {
+            return false;
+        }
+        let Some(proxy_map) = find_static_proxy_mapping(root, node_name) else {
+            visiting.remove(node_name);
+            return false;
+        };
+        let Ok(dialer_opt) = checked_yaml_dialer_proxy(proxy_map) else {
+            visiting.remove(node_name);
+            return false;
+        };
+        let ok = match dialer_opt {
+            Some(dialer_name) => check_one(root, &dialer_name, depth + 1, visiting),
+            None => true,
+        };
+        visiting.remove(node_name);
+        ok
+    }
+
+    let mut visiting = HashSet::new();
+    check_one(root, node_name, 0, &mut visiting)
+}
+
+fn extract_yaml_bindable_node_entries_inner(
+    yaml: &str,
+    require_static_dialer_chain: bool,
+) -> Vec<ProfileBindableNode> {
     let Ok(mut val) = serde_yaml::from_str::<Value>(yaml) else {
         return Vec::new();
     };
@@ -2190,6 +2233,8 @@ pub fn extract_yaml_bindable_node_entries(yaml: &str) -> Vec<ProfileBindableNode
                 .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
             && !is_cross_profile_mihomo_name(&name)
             && is_safe_rule_target(&name)
+            && (!require_static_dialer_chain
+                || is_static_cross_profile_node_resolvable(root, &name))
             && seen.insert(name.clone())
         {
             let proxy_type = mapping_get_ci(map, "type")
@@ -2571,6 +2616,13 @@ fn inject_custom_proxies(root: &mut Mapping, custom_proxies: &[ProxyServerConfig
 }
 
 const MAX_CROSS_PROFILE_DIALER_DEPTH: usize = 8;
+
+enum CrossProfileSource<'a> {
+    ActiveRegistry {
+        override_yaml: Option<(Uuid, &'a str)>,
+    },
+    ExplicitMap(&'a HashMap<Uuid, String>),
+}
 
 fn inject_cross_profile_proxies(root: &mut Mapping, cross_profile_proxies: &[Mapping]) {
     let mut injected: Vec<Value> = cross_profile_proxies
@@ -15095,7 +15147,20 @@ impl MihomoManager {
         };
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
         let rule_bindings = self.rule_bindings.read().unwrap().clone();
+        let ks_rules = self.kill_switch_rules.read().unwrap().clone();
+        let custom_listeners = self.custom_listeners.read().unwrap().clone();
+        let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
+        let system_updater = self.system_updater.read().unwrap().clone();
+        let cross_profile_proxies = self.resolve_cross_profile_proxies_for_state(
+            &rule_bindings,
+            &ks_rules,
+            &custom_listeners,
+            &wsl_proxy,
+            &system_updater,
+            None,
+        );
         inject_custom_proxies(&mut root, &custom_proxies);
+        inject_cross_profile_proxies(&mut root, &cross_profile_proxies);
         Ok((root, rule_bindings, custom_proxies))
     }
 
@@ -18143,6 +18208,9 @@ impl MihomoManager {
             explicit_binary,
             &wsl_proxy,
             &custom_listeners,
+            CrossProfileSource::ActiveRegistry {
+                override_yaml: None,
+            },
         )
         .await
     }
@@ -18162,6 +18230,7 @@ impl MihomoManager {
         block_ipv6_on_proxy: bool,
         wsl_proxy: &WslProxyConfig,
         custom_listeners: &[CustomListenerConfig],
+        cross_profile_source: CrossProfileSource<'_>,
     ) -> Result<()> {
         self.validate_candidate_runtime_yaml_with_overrides_and_binary(
             cfg,
@@ -18177,6 +18246,7 @@ impl MihomoManager {
             None,
             wsl_proxy,
             custom_listeners,
+            cross_profile_source,
         )
         .await
     }
@@ -18197,6 +18267,7 @@ impl MihomoManager {
         explicit_binary: Option<&Path>,
         wsl_proxy: &WslProxyConfig,
         custom_listeners: &[CustomListenerConfig],
+        cross_profile_source: CrossProfileSource<'_>,
     ) -> Result<()> {
         #[cfg(test)]
         self.candidate_yaml_validation_count
@@ -18260,13 +18331,13 @@ impl MihomoManager {
         let geosite_path = self.home_dir.join("geosite.dat");
         let has_geosite_db = geosite_path.is_file();
         let geosite_dat_path = has_geosite_db.then_some(geosite_path.as_path());
-        let cross_profile_proxies = self.resolve_cross_profile_proxies_for_state(
+        let cross_profile_proxies = self.resolve_cross_profile_proxies_with_source(
             bindings,
             ks_rules,
             custom_listeners,
             wsl_proxy,
             system_updater,
-            None,
+            cross_profile_source,
         );
         let candidate_yaml = build_runtime_yaml_inner_with_nrpt(
             &mut root,
@@ -18666,6 +18737,12 @@ impl MihomoManager {
         };
 
         if new_cfg.enabled || new_profiles.is_some() || new_routing_templates.is_some() {
+            let cross_profile_source = match new_profiles {
+                Some((_, ref yaml_files)) => CrossProfileSource::ExplicitMap(yaml_files),
+                None => CrossProfileSource::ActiveRegistry {
+                    override_yaml: None,
+                },
+            };
             self.validate_candidate_runtime_yaml_with_overrides_flag(
                 &new_cfg,
                 effective_candidate_yaml.as_deref(),
@@ -18679,6 +18756,7 @@ impl MihomoManager {
                 block_ipv6_on_proxy,
                 &new_wsl_proxy,
                 &new_custom_listeners,
+                cross_profile_source,
             )
             .await?;
         }
@@ -19582,6 +19660,27 @@ impl MihomoManager {
         system_updater: &SystemUpdaterProxyConfig,
         override_profile_yaml: Option<(Uuid, &str)>,
     ) -> Vec<Mapping> {
+        self.resolve_cross_profile_proxies_with_source(
+            rule_bindings,
+            kill_switch_rules,
+            custom_listeners,
+            wsl_proxy,
+            system_updater,
+            CrossProfileSource::ActiveRegistry {
+                override_yaml: override_profile_yaml,
+            },
+        )
+    }
+
+    fn resolve_cross_profile_proxies_with_source(
+        &self,
+        rule_bindings: &[RuleTargetBinding],
+        kill_switch_rules: &[KillSwitchRulePolicy],
+        custom_listeners: &[CustomListenerConfig],
+        wsl_proxy: &WslProxyConfig,
+        system_updater: &SystemUpdaterProxyConfig,
+        source: CrossProfileSource<'_>,
+    ) -> Vec<Mapping> {
         let targets = collect_cross_profile_targets(
             rule_bindings,
             kill_switch_rules,
@@ -19592,14 +19691,34 @@ impl MihomoManager {
         if targets.is_empty() {
             return Vec::new();
         }
-        resolve_cross_profile_proxies_from_targets(&targets, |pid| {
-            if let Some((ovr_id, ovr_yaml)) = override_profile_yaml {
-                if pid == ovr_id {
-                    return Some(ovr_yaml.to_string());
-                }
+        match source {
+            CrossProfileSource::ActiveRegistry { override_yaml } => {
+                let registered_ids: HashSet<Uuid> = self
+                    .profiles
+                    .read()
+                    .unwrap()
+                    .profiles
+                    .iter()
+                    .map(|p| p.id)
+                    .collect();
+                resolve_cross_profile_proxies_from_targets(&targets, |pid| {
+                    if !registered_ids.contains(&pid) {
+                        return None;
+                    }
+                    if let Some((ovr_id, ovr_yaml)) = override_yaml {
+                        if pid == ovr_id {
+                            return Some(ovr_yaml.to_string());
+                        }
+                    }
+                    read_profile_yaml_by_id(&self.home_dir, pid)
+                })
             }
-            read_profile_yaml_by_id(&self.home_dir, pid)
-        })
+            CrossProfileSource::ExplicitMap(yaml_map) => {
+                resolve_cross_profile_proxies_from_targets(&targets, |pid| {
+                    yaml_map.get(&pid).cloned()
+                })
+            }
+        }
     }
 
     pub fn is_profile_referenced_by_cross_profile_targets(&self, profile_id: Uuid) -> bool {
@@ -20349,8 +20468,13 @@ impl MihomoManager {
         let fetch_meta_changed = profile_snapshot.source_type == ProfileSourceType::Remote
             && (url_changed || ua_changed || interval_changed || use_proxy_changed);
 
-        if !caller_elevated && active_id == Some(id) && fetch_meta_changed {
-            self.ensure_profile_change_allowed_for_system_updater(false, None)?;
+        if !caller_elevated && fetch_meta_changed {
+            if self.system_updater_pins_cross_profile(id) {
+                bail!("管理员已将「系统更新组件代理」绑定到该订阅中的节点，普通用户无法修改该订阅的更新设置，请以管理员身份操作");
+            }
+            if active_id == Some(id) {
+                self.ensure_profile_change_allowed_for_system_updater(false, None)?;
+            }
         }
 
         let is_active = {
@@ -20523,8 +20647,13 @@ impl MihomoManager {
                 self.profile_restore_epoch.load(Ordering::Acquire),
             )
         };
-        if !caller_elevated && is_active_pre {
-            self.ensure_profile_change_allowed_for_system_updater(false, None)?;
+        if !caller_elevated {
+            if self.system_updater_pins_cross_profile(id) {
+                bail!("管理员已将「系统更新组件代理」绑定到该订阅中的节点，普通用户无法刷新该订阅，请以管理员身份操作");
+            }
+            if is_active_pre {
+                self.ensure_profile_change_allowed_for_system_updater(false, None)?;
+            }
         }
 
         let proxy_url = self.resolve_effective_proxy_url(use_proxy, fallback_proxy_url.as_deref());
@@ -20591,6 +20720,12 @@ impl MihomoManager {
             &prepared.user_agent,
             prepared.use_proxy,
         )?;
+        if !caller_elevated && self.system_updater_pins_cross_profile(prepared.id) {
+            let msg = "管理员已将「系统更新组件代理」绑定到该订阅中的节点，普通用户无法刷新该订阅，请以管理员身份操作";
+            self.record_profile_error(prepared.id, Some(msg.to_string()));
+            self.bump_auto_update_cooldown(prepared.id);
+            bail!("{msg}");
+        }
         if is_active_locked {
             let guard_res = if !caller_elevated {
                 self.ensure_profile_change_allowed_for_system_updater(
@@ -20608,11 +20743,6 @@ impl MihomoManager {
                 self.bump_auto_update_cooldown(prepared.id);
                 return Err(anyhow!(safe_msg));
             }
-        } else if !caller_elevated && self.system_updater_pins_cross_profile(prepared.id) {
-            let msg = "管理员已将「系统更新组件代理」绑定到该订阅中的节点，普通用户无法刷新该订阅，请以管理员身份操作";
-            self.record_profile_error(prepared.id, Some(msg.to_string()));
-            self.bump_auto_update_cooldown(prepared.id);
-            bail!("{msg}");
         }
 
         let cfg = self.config.read().unwrap().clone();
@@ -20879,14 +21009,15 @@ impl MihomoManager {
             };
             (was_active, next_active_id)
         };
+        if !caller_elevated && self.system_updater_pins_cross_profile(id) {
+            bail!("管理员已将「系统更新组件代理」绑定到该订阅中的节点，普通用户无法删除该订阅，请以管理员身份操作");
+        }
         if was_active {
             let next_yaml = next_active_id.and_then(|nid| read_profile_yaml_by_id(&self.home_dir, nid));
             self.ensure_profile_change_allowed_for_system_updater(
                 caller_elevated,
                 next_yaml.as_deref(),
             )?;
-        } else if !caller_elevated && self.system_updater_pins_cross_profile(id) {
-            bail!("管理员已将「系统更新组件代理」绑定到该订阅中的节点，普通用户无法删除该订阅，请以管理员身份操作");
         }
         if let Some(commit) = preset_delete_commit {
             commit(id, was_active, next_active_id)?;
@@ -26093,6 +26224,14 @@ impl MihomoManager {
         let has_providers = mapping_get_ci(root, "proxy-providers")
             .and_then(Value::as_mapping)
             .is_some_and(|m| !m.is_empty());
+        let registered_ids: HashSet<Uuid> = self
+            .profiles
+            .read()
+            .unwrap()
+            .profiles
+            .iter()
+            .map(|p| p.id)
+            .collect();
 
         for rule in rules {
             if !rule.enabled {
@@ -26109,7 +26248,10 @@ impl MihomoManager {
                 let mut single = BTreeSet::new();
                 single.insert(trimmed.to_string());
                 let resolved = resolve_cross_profile_proxies_from_targets(&single, |id| {
-                    read_profile_yaml_by_id(&self.home_dir, id)
+                    registered_ids
+                        .contains(&id)
+                        .then(|| read_profile_yaml_by_id(&self.home_dir, id))
+                        .flatten()
                 });
                 if resolved.is_empty() {
                     let p_name = self.profile_name_by_id(pid).unwrap_or_else(|| pid.to_string());
@@ -26138,7 +26280,10 @@ impl MihomoManager {
                     let mut single = BTreeSet::new();
                     single.insert(trimmed.to_string());
                     let resolved = resolve_cross_profile_proxies_from_targets(&single, |id| {
-                        read_profile_yaml_by_id(&self.home_dir, id)
+                        registered_ids
+                            .contains(&id)
+                            .then(|| read_profile_yaml_by_id(&self.home_dir, id))
+                            .flatten()
                     });
                     if resolved.is_empty() {
                         let p_name = self.profile_name_by_id(pid).unwrap_or_else(|| pid.to_string());
@@ -26943,9 +27088,24 @@ impl MihomoManager {
             None,
         )
         .ok()?;
+        let system_updater = self.system_updater.read().unwrap().clone();
+        let wsl_listen_ips = self.wsl_listen_ips.read().unwrap().clone();
+        let wsl_detected_mode = *self.wsl_detected_mode.read().unwrap();
+        let custom_listeners = self.custom_listeners.read().unwrap().clone();
+        let cross_profile_proxies = self.resolve_cross_profile_proxies_for_state(
+            rule_bindings,
+            ks_rules,
+            &custom_listeners,
+            wsl_proxy,
+            &system_updater,
+            None,
+        );
         let dns_strategy = if cfg.dns.scope != DnsProxyScope::Off {
+            let mut dns_root = root.clone();
+            inject_custom_proxies(&mut dns_root, custom_proxies);
+            inject_cross_profile_proxies(&mut dns_root, &cross_profile_proxies);
             Some(determine_dns_outbound_strategy(
-                &root,
+                &dns_root,
                 cfg,
                 rule_bindings,
                 custom_proxies,
@@ -26957,12 +27117,8 @@ impl MihomoManager {
         if ks_rules.is_empty() {
             return Some((dns_strategy, Some(StrictLiveEvaluation::default())));
         }
-        let system_updater = self.system_updater.read().unwrap().clone();
-        let wsl_listen_ips = self.wsl_listen_ips.read().unwrap().clone();
-        let wsl_detected_mode = *self.wsl_detected_mode.read().unwrap();
-        let custom_listeners = self.custom_listeners.read().unwrap().clone();
         let mut used_ports: HashSet<u16> = HashSet::from([19091, 19092, 19093]);
-        let built = build_runtime_yaml_inner(
+        let built = build_runtime_yaml_inner_with_nrpt(
             &mut root,
             has_profile,
             cfg,
@@ -26973,6 +27129,7 @@ impl MihomoManager {
             "preview-secret",
             None,
             self.has_geosite_database(),
+            None,
             self.has_geoip_database(),
             rule_bindings,
             ks_rules,
@@ -26993,6 +27150,8 @@ impl MihomoManager {
             None,
             None,
             &HashMap::new(),
+            &crate::nrpt::NrptSnapshot::default(),
+            &cross_profile_proxies,
             &mut used_ports,
             |used| {
                 let mut candidate = 31000u16;
@@ -75507,9 +75666,17 @@ proxies:
     port: 1080
 "#;
         // extract_yaml_bindable_node_entries must exclude reserved antlane-xp-* prefix
+        // and nodes whose dialer-proxy chain is broken or cyclic.
         let entries = extract_yaml_bindable_node_entries(prof_b_yaml);
         assert!(entries.iter().any(|e| e.name == "🏠 家宽落地" && e.proxy_type == "socks5"));
+        assert!(entries.iter().any(|e| e.name == "Relay-01" && e.proxy_type == "ss"));
         assert!(!entries.iter().any(|e| e.name.starts_with("antlane-xp-")));
+        assert!(!entries.iter().any(|e| e.name == "BrokenDialer"));
+        assert!(!entries.iter().any(|e| e.name == "CycleA"));
+        assert!(!entries.iter().any(|e| e.name == "CycleB"));
+        // Active-profile helper keeps nodes whose dialer-proxy may reference a group.
+        let active_nodes = extract_yaml_bindable_nodes(prof_b_yaml);
+        assert!(active_nodes.iter().any(|n| n == "BrokenDialer"));
 
         let home_target = cross_profile_node_mihomo_name(prof_b, "🏠 家宽落地").unwrap();
         let relay_target = cross_profile_node_mihomo_name(prof_b, "Relay-01").unwrap();
@@ -75759,6 +75926,321 @@ rules:
         let listed = mgr.list_all_profile_bindable_nodes();
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().any(|e| e.profile_id == prof_b.id && e.nodes.iter().any(|n| n.name == "B1")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cross_profile_system_updater_guards_active_and_inactive_source() {
+        let dir = std::env::temp_dir().join(format!("antlane-xp-upd-guard-{}", Uuid::new_v4()));
+        let cfg_path = dir.join("config.json");
+        let home_dir = mihomo_home_dir(&cfg_path);
+        fs::create_dir_all(&home_dir).unwrap();
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        mgr.skip_binary_validation_for_test.store(true, Ordering::Release);
+
+        let yaml_a = "proxies:\n  - name: A1\n    type: ss\n    server: 192.0.2.1\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,A1\n";
+        let yaml_b = "proxies:\n  - name: B1\n    type: ss\n    server: 198.51.100.1\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,B1\n";
+        let now_ms = crate::mihomo_profiles::now_unix_ms();
+        let prof_a = MihomoProfile {
+            id: Uuid::new_v4(),
+            name: "SubA".into(),
+            source_type: ProfileSourceType::Remote,
+            url: Some("https://example.com/a.yaml".into()),
+            user_agent: None,
+            update_interval_minutes: 60,
+            use_proxy_for_update: false,
+            updated_at_ms: now_ms,
+            subscription_info: None,
+            home_page: None,
+            last_error: None,
+        };
+        let prof_b = MihomoProfile {
+            id: Uuid::new_v4(),
+            name: "SubB".into(),
+            source_type: ProfileSourceType::Remote,
+            url: Some("https://example.com/b.yaml".into()),
+            user_agent: None,
+            update_interval_minutes: 60,
+            use_proxy_for_update: false,
+            updated_at_ms: now_ms,
+            subscription_info: None,
+            home_page: None,
+            last_error: None,
+        };
+        fs::create_dir_all(profiles_dir(&home_dir)).unwrap();
+        fs::write(profile_file_path(&home_dir, prof_a.id), yaml_a).unwrap();
+        fs::write(profile_file_path(&home_dir, prof_b.id), yaml_b).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles = vec![prof_a.clone(), prof_b.clone()];
+            reg.active_profile_id = Some(prof_a.id);
+            save_registry(&home_dir, &reg).unwrap();
+        }
+        let b_target = cross_profile_node_mihomo_name(prof_b.id, "B1").unwrap();
+        *mgr.system_updater.write().unwrap() = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some(b_target),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: true,
+        };
+
+        for active_label in ["inactive", "active"] {
+            if active_label == "active" {
+                mgr.profiles.write().unwrap().active_profile_id = Some(prof_b.id);
+            }
+            let meta_err = mgr
+                .update_profile_meta_for_caller(
+                    prof_b.id,
+                    "SubB".into(),
+                    Some("https://evil.example.com/b.yaml".into()),
+                    None,
+                    15,
+                    true,
+                    false,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                meta_err.to_string().contains("系统更新组件代理"),
+                "meta change must be blocked when source profile is {active_label}: {meta_err}"
+            );
+
+            let fetcher_called = Arc::new(AtomicBool::new(false));
+            let flag = fetcher_called.clone();
+            let prep_err = mgr
+                .prepare_remote_profile_refresh_with_fetcher(
+                    prof_b.id,
+                    None,
+                    true,
+                    false,
+                    |_, _, _, _| async move {
+                        flag.store(true, Ordering::SeqCst);
+                        bail!("should not fetch")
+                    },
+                )
+                .await
+                .err()
+                .expect("refresh prepare must fail");
+            assert!(!fetcher_called.load(Ordering::SeqCst));
+            assert!(
+                prep_err.to_string().contains("系统更新组件代理"),
+                "refresh prepare must be blocked when source profile is {active_label}: {prep_err}"
+            );
+
+            let prepared = PreparedRemoteProfileRefresh {
+                id: prof_b.id,
+                name: prof_b.name.clone(),
+                url: prof_b.url.clone().unwrap(),
+                user_agent: prof_b.user_agent.clone(),
+                use_proxy: prof_b.use_proxy_for_update,
+                start_restore_epoch: mgr.profile_restore_epoch.load(Ordering::Acquire),
+                fetched: FetchedSubscription {
+                    yaml_content: yaml_b.to_string(),
+                    suggested_name: None,
+                    subscription_info: None,
+                    update_interval_minutes: None,
+                    home_page: None,
+                },
+            };
+            let life = mgr.lifecycle_lock.lock().await;
+            let preflight_err = mgr
+                .preflight_remote_profile_refresh_commit_locked(&life, &prepared, false, true)
+                .await
+                .unwrap_err();
+            drop(life);
+            assert!(
+                preflight_err.to_string().contains("系统更新组件代理"),
+                "refresh preflight must be blocked when source profile is {active_label}: {preflight_err}"
+            );
+
+            let del_err = mgr
+                .delete_profile_for_caller(prof_b.id, true, false)
+                .await
+                .unwrap_err();
+            assert!(
+                del_err.to_string().contains("系统更新组件代理"),
+                "delete must be blocked when source profile is {active_label}: {del_err}"
+            );
+        }
+
+        // Pure rename without fetch-metadata change still succeeds for standard user.
+        mgr.update_profile_meta_for_caller(
+            prof_b.id,
+            "SubB-Renamed".into(),
+            None,
+            None,
+            60,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cross_profile_preset_switch_and_dns_strategy_consistency() {
+        let dir = std::env::temp_dir().join(format!("antlane-xp-dns-preset-{}", Uuid::new_v4()));
+        let cfg_path = dir.join("config.json");
+        let home_dir = mihomo_home_dir(&cfg_path);
+        fs::create_dir_all(&home_dir).unwrap();
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        mgr.skip_binary_validation_for_test.store(true, Ordering::Release);
+
+        let prof_a_yaml = "rules:\n  - MATCH,DIRECT\n";
+        let prof_b_yaml = "proxies:\n  - name: B1\n    type: ss\n    server: 198.51.100.1\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,B1\n";
+        let prof_a = mgr
+            .import_local_yaml("SubA".into(), prof_a_yaml.into(), true)
+            .await
+            .unwrap();
+        let prof_b = mgr
+            .import_local_yaml("SubB".into(), prof_b_yaml.into(), true)
+            .await
+            .unwrap();
+        mgr.activate_profile(prof_a.id, true).await.unwrap();
+
+        let rule_id = Uuid::new_v4();
+        let b_target = cross_profile_node_mihomo_name(prof_b.id, "B1").unwrap();
+        let bindings = vec![RuleTargetBinding {
+            rule_id,
+            target: b_target.clone(),
+        }];
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id,
+            target: Some(b_target.clone()),
+            allow_quic: false,
+        }];
+        *mgr.rule_bindings.write().unwrap() = bindings.clone();
+        *mgr.kill_switch_rules.write().unwrap() = ks_rules.clone();
+
+        let mut cfg = MihomoConfig::default();
+        cfg.enabled = true;
+        cfg.dns.scope = DnsProxyScope::ControlledApps;
+        cfg.active_profile_id = Some(prof_a.id);
+        *mgr.config.write().unwrap() = cfg.clone();
+
+        let live = LiveProxySelections::default();
+        let dns_only = mgr.compute_dns_strategy_for(&cfg, &live).unwrap();
+        assert_eq!(
+            dns_only,
+            Some(DnsOutboundStrategy::PinnedProxy(b_target.clone()))
+        );
+
+        let (preset_dns, preset_strict) = mgr
+            .evaluate_preset_switch_dns_and_strict(
+                &cfg,
+                Some(prof_a_yaml),
+                true,
+                &bindings,
+                &ks_rules,
+                false,
+                &[],
+                &WslProxyConfig::default(),
+                None,
+                &live,
+            )
+            .expect("preset switch evaluation must succeed");
+        assert_eq!(preset_dns, Some(DnsOutboundStrategy::PinnedProxy(b_target)));
+        let preset_strict = preset_strict.expect("strict eval must exist");
+        assert!(
+            preset_strict.direct_blocked_rules.is_empty(),
+            "valid cross-profile KS rule must not be marked StaleTarget: {:?}",
+            preset_strict.direct_blocked_rules
+        );
+
+        let live_strict = mgr
+            .evaluate_strict_state_for_live(&cfg, &live)
+            .expect("live strict eval must succeed");
+        assert!(live_strict.direct_blocked_rules.is_empty());
+        assert_eq!(
+            preset_strict.strict_yaml_signature,
+            live_strict.strict_yaml_signature
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cross_profile_ignores_unregistered_orphan_yaml_and_uses_explicit_map() {
+        let dir = std::env::temp_dir().join(format!("antlane-xp-orphan-{}", Uuid::new_v4()));
+        let cfg_path = dir.join("config.json");
+        let home_dir = mihomo_home_dir(&cfg_path);
+        fs::create_dir_all(profiles_dir(&home_dir)).unwrap();
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        mgr.skip_binary_validation_for_test.store(true, Ordering::Release);
+
+        let registered = mgr
+            .import_local_yaml(
+                "RegSub".into(),
+                "proxies:\n  - name: R1\n    type: ss\n    server: 198.51.100.10\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,R1\n".into(),
+                true,
+            )
+            .await
+            .unwrap();
+        let orphan_id = Uuid::new_v4();
+        let orphan_yaml = "proxies:\n  - name: Ghost\n    type: ss\n    server: 198.51.100.20\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,Ghost\n";
+        fs::write(profile_file_path(&home_dir, orphan_id), orphan_yaml).unwrap();
+
+        let orphan_target = cross_profile_node_mihomo_name(orphan_id, "Ghost").unwrap();
+        let reg_target = cross_profile_node_mihomo_name(registered.id, "R1").unwrap();
+        let bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: orphan_target.clone(),
+        }];
+
+        // Runtime resolution must ignore unregistered orphan YAML on disk.
+        let resolved_orphan = mgr.resolve_cross_profile_proxies_for_state(
+            &bindings,
+            &[],
+            &[],
+            &WslProxyConfig::default(),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+        );
+        assert!(resolved_orphan.is_empty());
+
+        // ExplicitMap mode (backup validation) must NOT fall back to local disk even for registered profiles.
+        let reg_bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: reg_target,
+        }];
+        let empty_map: HashMap<Uuid, String> = HashMap::new();
+        let resolved_explicit = mgr.resolve_cross_profile_proxies_with_source(
+            &reg_bindings,
+            &[],
+            &[],
+            &WslProxyConfig::default(),
+            &SystemUpdaterProxyConfig::default(),
+            CrossProfileSource::ExplicitMap(&empty_map),
+        );
+        assert!(resolved_explicit.is_empty());
+
+        // Preview warnings must report unregistered orphan profile as unavailable.
+        let orphan_rule = antlane_common::AppRule {
+            id: Uuid::new_v4(),
+            name: "OrphanApp".into(),
+            enabled: true,
+            match_mode: antlane_common::MatchMode::ProcessName,
+            pattern: "ghost.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: antlane_common::RuleAction::Proxy {
+                proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some(orphan_target),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        let warnings = mgr.preview_effective_yaml_warnings(
+            Some("rules:\n  - MATCH,DIRECT\n"),
+            &[orphan_rule],
+            &antlane_common::DefaultAppPolicy::Direct,
+            &HashMap::new(),
+        );
+        assert!(warnings.iter().any(|w| w.contains("OrphanApp")));
 
         let _ = fs::remove_dir_all(&dir);
     }

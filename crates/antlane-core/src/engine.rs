@@ -29032,4 +29032,109 @@ rules:
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn switch_preset_with_kill_switch_cross_profile_rule_succeeds() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_xp_preset_switch_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        let prof_a = engine
+            .import_mihomo_local_yaml(
+                "SubA".into(),
+                "proxies:\n  - name: A1\n    type: ss\n    server: 192.0.2.1\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,A1\n".into(),
+            )
+            .await
+            .unwrap();
+        let prof_b = engine
+            .import_mihomo_local_yaml(
+                "SubB".into(),
+                "proxies:\n  - name: B1\n    type: ss\n    server: 198.51.100.1\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,B1\n".into(),
+            )
+            .await
+            .unwrap();
+
+        let b_target = antlane_common::cross_profile_node_mihomo_name(prof_b.id, "B1").unwrap();
+        let xp_preset = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "CrossProfileKS".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(prof_a.id),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let plain_preset = engine
+            .save_preset(
+                ConfigPresetInput {
+                    id: None,
+                    name: "Plain".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    active_profile_id: Some(prof_a.id),
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    allow_standard_user_switch: true,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Switch into CrossProfileKS, add a Kill Switch rule bound to SubB / B1,
+        // switch out to Plain, then switch back into CrossProfileKS.
+        engine.switch_preset(xp_preset.preset.id).await.unwrap();
+        let rule_id = Uuid::new_v4();
+        let ks_rule = AppRule {
+            id: rule_id,
+            name: "KsCrossProfileApp".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "curl.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some(b_target.clone()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+        };
+        engine.save_rule_with_result(ks_rule).await.unwrap();
+
+        engine.switch_preset(plain_preset.preset.id).await.unwrap();
+        let back = engine.switch_preset(xp_preset.preset.id).await.unwrap();
+        assert_eq!(back.active_preset_id, xp_preset.preset.id);
+        assert!(back.committed);
+        assert!(
+            engine
+                .state
+                .config
+                .read()
+                .unwrap()
+                .rules
+                .iter()
+                .any(|r| r.id == rule_id
+                    && r.kill_switch
+                    && r.mihomo_target.as_deref() == Some(b_target.as_str()))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

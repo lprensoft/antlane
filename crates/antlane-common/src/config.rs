@@ -215,7 +215,7 @@ pub fn parse_cross_profile_node_mihomo_name(name: &str) -> Option<(Uuid, String)
     if rest.len() <= 33 {
         return None;
     }
-    let (hex, tail) = rest.split_at(32);
+    let (hex, tail) = rest.split_at_checked(32)?;
     if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -2167,5 +2167,12 @@ mod tests {
             "ANTLANE-XP-N-{}-YQ",
             pid.simple()
         )));
+        // Multi-byte UTF-8 straddling byte index 32 must return None without panicking
+        let cjk_mid = format!("{CROSS_PROFILE_NODE_KIND_PREFIX}{}", "中文".repeat(20));
+        assert_eq!(parse_cross_profile_node_mihomo_name(&cjk_mid), None);
+        let cjk_offset = format!("{CROSS_PROFILE_NODE_KIND_PREFIX}a{}", "中".repeat(20));
+        assert_eq!(parse_cross_profile_node_mihomo_name(&cjk_offset), None);
+        let emoji_mid = format!("{CROSS_PROFILE_NODE_KIND_PREFIX}{}", "🏠".repeat(15));
+        assert_eq!(parse_cross_profile_node_mihomo_name(&emoji_mid), None);
     }
 }

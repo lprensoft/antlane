@@ -3274,7 +3274,11 @@ export function RulesPage({
                                   <Badge
                                     tone="warn"
                                     className="rule-stale-badge"
-                                    title={t("rules.mihomoTargetStaleTip")}
+                                    title={
+                                      crossProfileTarget
+                                        ? t("rules.crossProfileTargetStaleTip")
+                                        : t("rules.mihomoTargetStaleTip")
+                                    }
                                   >
                                     {t("rules.mihomoTargetStaleBadge")}
                                   </Badge>
