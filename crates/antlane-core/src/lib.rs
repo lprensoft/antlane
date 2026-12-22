@@ -11,6 +11,7 @@ pub mod mihomo_templates;
 pub mod mihomo_updater;
 pub mod mihomo_uri;
 pub mod nat_table;
+pub mod network_watcher;
 pub mod nrpt;
 pub mod power_watcher;
 pub mod presets;

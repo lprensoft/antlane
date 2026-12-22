@@ -696,6 +696,7 @@ pub struct CliMixedInboundSummary {
     pub config_syncing: bool,
     pub firewall_rule_synced: bool,
     pub firewall_error: Option<String>,
+    pub lan_guarded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -730,6 +731,7 @@ pub struct CliCustomListenerSummary {
     pub config_syncing: bool,
     pub firewall_rule_synced: bool,
     pub last_error: Option<String>,
+    pub lan_guarded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -778,15 +780,18 @@ impl CliInboundListSnapshot {
         let mihomo_running = status.mihomo.running;
         let mihomo_mode = format_mihomo_mode(status.mihomo.mode).to_string();
 
+        let lan_guard_active = status.automation.lan_guard_active;
         let mixed_active_port = status.mihomo.mixed_port.filter(|&p| p > 0);
         let mixed_enabled = status.mihomo.mixed_port_enabled;
         let mixed_allow_lan = status.mihomo.mixed_allow_lan;
+        let effective_mixed_lan = mixed_allow_lan && !lan_guard_active;
+        let mixed_lan_guarded = mixed_allow_lan && lan_guard_active;
         let mixed_listen_scope = if mixed_allow_lan { "lan" } else { "loopback" };
         let configured_mixed_port = status.mihomo.configured_mixed_port;
         let mixed_port = mixed_active_port.unwrap_or(configured_mixed_port);
         let expected_mixed_addr = format!(
             "{}:{configured_mixed_port}",
-            if mixed_allow_lan {
+            if effective_mixed_lan {
                 "0.0.0.0"
             } else {
                 "127.0.0.1"
@@ -802,7 +807,7 @@ impl CliInboundListSnapshot {
                 .unwrap_or_else(|| {
                     format!(
                         "{}:{mixed_port}",
-                        if mixed_allow_lan {
+                        if effective_mixed_lan {
                             "0.0.0.0"
                         } else {
                             "127.0.0.1"
@@ -818,12 +823,13 @@ impl CliInboundListSnapshot {
         let mixed_config_syncing = runtime_listening && !mixed_runtime_matches;
         let mixed_listening = runtime_listening && mixed_enabled && mixed_runtime_matches;
         let mixed_fw_synced =
-            mixed_listening && mixed_allow_lan && status.mihomo.mixed_firewall_rule_synced;
-        let mixed_fw_error = if mixed_config_syncing || !mixed_allow_lan || !mixed_listening {
-            None
-        } else {
-            status.mihomo.mixed_firewall_error.clone()
-        };
+            mixed_listening && effective_mixed_lan && status.mihomo.mixed_firewall_rule_synced;
+        let mixed_fw_error =
+            if mixed_config_syncing || !effective_mixed_lan || !mixed_listening {
+                None
+            } else {
+                status.mihomo.mixed_firewall_error.clone()
+            };
         let mixed = CliMixedInboundSummary {
             enabled: mixed_enabled,
             listening: mixed_listening,
@@ -836,6 +842,7 @@ impl CliInboundListSnapshot {
             config_syncing: mixed_config_syncing,
             firewall_rule_synced: mixed_fw_synced,
             firewall_error: mixed_fw_error,
+            lan_guarded: mixed_lan_guarded,
         };
 
         let wsl_active_port = status.wsl_status.active_port.filter(|&p| p > 0);
@@ -894,6 +901,8 @@ impl CliInboundListSnapshot {
                 let listening = mihomo_running && listener.enabled && runtime_matches;
                 let blocked_by_fail_closed = listening && rt.is_some_and(|r| r.blocked_by_fail_closed);
                 let target_stale = listening && rt.is_some_and(|r| r.target_stale);
+                let lan_guarded = listener.listen_scope == InboundListenScope::Lan
+                    && rt.is_some_and(|r| r.lan_suppressed_by_guard);
                 let url = (listening && !blocked_by_fail_closed && listener.port > 0)
                     .then(|| format_proxy_url(listener.protocol, listener.port));
                 CliCustomListenerSummary {
@@ -913,12 +922,15 @@ impl CliInboundListSnapshot {
                     fail_closed: listener.fail_closed,
                     blocked_by_fail_closed,
                     config_syncing,
-                    firewall_rule_synced: listening && rt.is_some_and(|r| r.firewall_rule_synced),
-                    last_error: if config_syncing {
+                    firewall_rule_synced: !lan_guarded
+                        && listening
+                        && rt.is_some_and(|r| r.firewall_rule_synced),
+                    last_error: if config_syncing || lan_guarded {
                         None
                     } else {
                         rt.and_then(|r| r.last_error.clone())
                     },
+                    lan_guarded,
                 }
             })
             .collect();
@@ -947,6 +959,7 @@ impl CliInboundListSnapshot {
                 "config_syncing": self.mixed.config_syncing,
                 "firewall_rule_synced": self.mixed.firewall_rule_synced,
                 "firewall_error": self.mixed.firewall_error,
+                "lan_guarded": self.mixed.lan_guarded,
             },
             "wsl": {
                 "enabled": self.wsl.enabled,
@@ -978,6 +991,7 @@ impl CliInboundListSnapshot {
                     "config_syncing": l.config_syncing,
                     "firewall_rule_synced": l.firewall_rule_synced,
                     "last_error": l.last_error,
+                    "lan_guarded": l.lan_guarded,
                 })
             }).collect::<Vec<_>>(),
         })
@@ -1062,7 +1076,9 @@ pub fn format_inbound_list(snapshot: &CliInboundListSnapshot) -> String {
     if mixed_stale_lan_exposure {
         mixed_parts.push("警告: 旧 LAN 监听仍对外开放".to_string());
     }
-    if snapshot.mixed.listen_scope == "lan"
+    if snapshot.mixed.lan_guarded {
+        mixed_parts.push("LAN Guard 保护中".to_string());
+    } else if snapshot.mixed.listen_scope == "lan"
         && snapshot.mixed.listening
         && !snapshot.mixed.config_syncing
     {
@@ -1142,7 +1158,9 @@ pub fn format_inbound_list(snapshot: &CliInboundListSnapshot) -> String {
         if l.fail_closed {
             parts.push("防泄漏".to_string());
         }
-        if l.listen_scope == "lan" && !l.config_syncing {
+        if l.lan_guarded {
+            parts.push("LAN Guard 保护中".to_string());
+        } else if l.listen_scope == "lan" && !l.config_syncing {
             parts.push(if l.firewall_rule_synced {
                 "防火墙已同步".to_string()
             } else {
@@ -1656,6 +1674,7 @@ mod tests {
                 target_stale: false,
                 blocked_by_fail_closed: false,
                 firewall_rule_synced: false,
+                lan_suppressed_by_guard: false,
                 last_error: None,
             },
             CustomListenerRuntimeStatus {
@@ -1667,6 +1686,7 @@ mod tests {
                 target_stale: false,
                 blocked_by_fail_closed: false,
                 firewall_rule_synced: true,
+                lan_suppressed_by_guard: false,
                 last_error: None,
             },
             CustomListenerRuntimeStatus {
@@ -1678,6 +1698,7 @@ mod tests {
                 target_stale: true,
                 blocked_by_fail_closed: true,
                 firewall_rule_synced: false,
+                lan_suppressed_by_guard: false,
                 last_error: Some("目标节点不存在".to_string()),
             },
         ];
@@ -1900,6 +1921,7 @@ mod tests {
                 target_stale: false,
                 blocked_by_fail_closed: true,
                 firewall_rule_synced: false,
+                lan_suppressed_by_guard: false,
                 last_error: None,
             },
             // P2-2: hot-reload port mismatch
@@ -1912,6 +1934,7 @@ mod tests {
                 target_stale: false,
                 blocked_by_fail_closed: false,
                 firewall_rule_synced: false,
+                lan_suppressed_by_guard: false,
                 last_error: None,
             },
             // P2-3: alias collisions
@@ -1924,6 +1947,7 @@ mod tests {
                 target_stale: false,
                 blocked_by_fail_closed: false,
                 firewall_rule_synced: false,
+                lan_suppressed_by_guard: false,
                 last_error: None,
             },
             CustomListenerRuntimeStatus {
@@ -1935,6 +1959,7 @@ mod tests {
                 target_stale: false,
                 blocked_by_fail_closed: false,
                 firewall_rule_synced: false,
+                lan_suppressed_by_guard: false,
                 last_error: None,
             },
         ];
@@ -2074,6 +2099,7 @@ mod tests {
                 target_stale: false,
                 blocked_by_fail_closed: false,
                 firewall_rule_synced: false,
+                lan_suppressed_by_guard: false,
                 last_error: None,
             },
             // Previously fail-closed blocked entry edited (port + target + fail_closed changed)
@@ -2086,6 +2112,7 @@ mod tests {
                 target_stale: true,
                 blocked_by_fail_closed: true,
                 firewall_rule_synced: false,
+                lan_suppressed_by_guard: false,
                 last_error: None,
             },
         ];
@@ -2178,6 +2205,7 @@ mod tests {
                 target_stale: false,
                 blocked_by_fail_closed: false,
                 firewall_rule_synced: true,
+                lan_suppressed_by_guard: false,
                 last_error: Some("stale error".to_string()),
             },
             // Non-syncing stopped listener with startup failure
@@ -2190,6 +2218,7 @@ mod tests {
                 target_stale: false,
                 blocked_by_fail_closed: false,
                 firewall_rule_synced: false,
+                lan_suppressed_by_guard: false,
                 last_error: Some("startup failed".to_string()),
             },
         ];
@@ -2292,5 +2321,80 @@ mod tests {
         let text2 = format_inbound_list(&snap2);
         assert!(text2.contains("重载中"));
         assert!(text2.contains("旧 LAN 监听仍对外开放"));
+    }
+
+    #[test]
+    fn inbound_list_respects_lan_guard_without_syncing_or_firewall_error() {
+        let lan_id = Uuid::new_v4();
+        let mut status = UserEngineStatus::default();
+        status.mihomo.running = true;
+        status.mihomo.mode = MihomoMode::Rule;
+        status.mihomo.mixed_port_enabled = true;
+        status.mihomo.configured_mixed_port = 7897;
+        status.mihomo.mixed_port = Some(7897);
+        status.mihomo.mixed_allow_lan = true;
+        status.mihomo.mixed_listen_addr = Some("127.0.0.1:7897".to_string());
+        status.mihomo.mixed_firewall_rule_synced = false;
+        status.mihomo.mixed_firewall_error = Some("stale fw error".to_string());
+        status.automation.lan_guard_active = true;
+        status.automation.lan_guard_reason = Some(antlane_common::LanGuardReason::PublicNetwork);
+
+        let lan_listener = antlane_common::RedactedCustomListenerInfo {
+            id: lan_id,
+            name: "LAN Socks".to_string(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Socks5,
+            port: 17897,
+            listen_scope: InboundListenScope::Lan,
+            udp: true,
+            has_auth: false,
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        };
+        let fp = lan_listener.runtime_fingerprint();
+        status.custom_listeners = vec![lan_listener];
+        status.mihomo.custom_listeners_runtime = vec![antlane_common::CustomListenerRuntimeStatus {
+            id: lan_id,
+            listening: true,
+            listen_addr: Some("127.0.0.1:17897".to_string()),
+            protocol: Some(InboundListenerProtocol::Socks5),
+            config_fingerprint: Some(fp),
+            target_stale: false,
+            blocked_by_fail_closed: false,
+            firewall_rule_synced: false,
+            lan_suppressed_by_guard: true,
+            last_error: Some("stale listener fw error".to_string()),
+        }];
+
+        let snap = CliInboundListSnapshot::from_user_status(&status);
+        assert!(snap.mixed.listening);
+        assert!(!snap.mixed.config_syncing);
+        assert!(snap.mixed.lan_guarded);
+        assert!(!snap.mixed.firewall_rule_synced);
+        assert_eq!(snap.mixed.firewall_error, None);
+        assert_eq!(snap.mixed.listen_addr.as_deref(), Some("127.0.0.1:7897"));
+
+        let custom = &snap.custom_listeners[0];
+        assert!(custom.listening);
+        assert!(!custom.config_syncing);
+        assert!(custom.lan_guarded);
+        assert!(!custom.firewall_rule_synced);
+        assert_eq!(custom.last_error, None);
+        assert_eq!(custom.listen_addr.as_deref(), Some("127.0.0.1:17897"));
+
+        let text = format_inbound_list(&snap);
+        assert!(text.contains("LAN Guard 保护中"));
+        assert!(!text.contains("stale fw error"));
+        assert!(!text.contains("stale listener fw error"));
+        assert!(!text.contains("重载中"));
+        assert!(!text.contains("防火墙未同步"));
+
+        let json = snap.to_json_value();
+        assert_eq!(json["mixed"]["lan_guarded"], serde_json::json!(true));
+        assert_eq!(
+            json["custom_listeners"][0]["lan_guarded"],
+            serde_json::json!(true)
+        );
     }
 }

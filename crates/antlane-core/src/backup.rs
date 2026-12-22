@@ -23,7 +23,7 @@ use crate::presets::{
 use antlane_common::{
     custom_proxy_mihomo_name, normalize_and_validate_direct_bypass_config,
     is_cross_profile_mihomo_name, parse_cross_profile_node_mihomo_name,
-    parse_custom_proxy_mihomo_name, AppConfig, AppRule, AutomationConfig, AutomationFallback,
+    parse_custom_proxy_mihomo_name, AppConfig, AppRule, AutomationConfig,
     BackupEnvelopeInfo, BackupPreview, BackupUiPrefs, BackupWarning, ConfigPreset,
     CustomListenerConfig, DefaultAppPolicy, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope,
     GroupSelectionsState, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile,
@@ -485,35 +485,40 @@ fn validate_and_normalize_backup_automation_config(
     auto: &mut AutomationConfig,
     valid_preset_ids: &HashSet<Uuid>,
 ) -> Result<()> {
-    if auto.wifi_rules.len() > crate::automation::MAX_WIFI_AUTOMATION_RULES {
+    auto.migrate_legacy_wifi_rules();
+    if auto.rules.len() > crate::automation::MAX_AUTOMATION_RULES {
         bail!(
-            "Wi-Fi 自动化规则数量超过上限（{}）",
-            crate::automation::MAX_WIFI_AUTOMATION_RULES
+            "自动化规则数量超过上限（{}）",
+            crate::automation::MAX_AUTOMATION_RULES
         );
     }
-    let mut seen_rule_ids = HashSet::with_capacity(auto.wifi_rules.len());
-    for rule in &mut auto.wifi_rules {
+    let mut seen_rule_ids = HashSet::with_capacity(auto.rules.len());
+    for rule in &mut auto.rules {
         if !seen_rule_ids.insert(rule.id) {
-            bail!("Wi-Fi 自动化规则存在重复 ID：{}", rule.id);
+            bail!("自动化规则存在重复 ID：{}", rule.id);
         }
-        if rule.ssid.chars().any(|c| c.is_control()) {
-            bail!("Wi-Fi 自动化规则 SSID 包含非法控制字符");
+        if let Some(ref raw_name) = rule.name {
+            if raw_name.chars().any(|c| c.is_control()) {
+                bail!("自动化规则名称包含非法控制字符");
+            }
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                rule.name = None;
+            } else if trimmed.chars().count() > crate::automation::MAX_RULE_NAME_CHARS {
+                bail!(
+                    "自动化规则名称「{}」长度超过 {} 字符限制",
+                    trimmed,
+                    crate::automation::MAX_RULE_NAME_CHARS
+                );
+            } else {
+                rule.name = Some(trimmed.to_string());
+            }
         }
-        rule.ssid = rule.ssid.trim().to_string();
-        if rule.ssid.is_empty() {
-            bail!("Wi-Fi 自动化规则存在空 SSID（ID: {}）", rule.id);
-        }
-        if rule.ssid.chars().count() > crate::automation::MAX_SSID_CHARS {
-            bail!(
-                "Wi-Fi 自动化规则「{}」SSID 长度超过 {} 字符限制",
-                rule.ssid,
-                crate::automation::MAX_SSID_CHARS
-            );
-        }
+        rule.condition = crate::automation::normalize_trigger_condition(&rule.condition)?;
         if !valid_preset_ids.contains(&rule.target_preset_id) {
             bail!(
-                "Wi-Fi 自动化规则「{}」引用了不存在的预设（{}）",
-                rule.ssid,
+                "自动化规则「{}」引用了不存在的预设（{}）",
+                crate::automation::format_rule_label(rule),
                 rule.target_preset_id
             );
         }
@@ -648,7 +653,9 @@ pub fn build_backup_json_v3(
             AutomationConfig {
                 enabled: false,
                 fallback: auto.fallback,
+                rules: Vec::new(),
                 wifi_rules: Vec::new(),
+                lan_guard: auto.lan_guard.clone(),
             }
         }
     });
@@ -1267,15 +1274,42 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
             collect_unknown_object_keys(
                 automation,
                 "automation",
-                &["enabled", "fallback", "wifi_rules"],
+                &["enabled", "fallback", "rules", "wifi_rules", "lan_guard"],
                 &mut out,
             );
+            if let Some(rules) = automation.get("rules").and_then(Value::as_array) {
+                for (idx, item) in rules.iter().enumerate() {
+                    collect_unknown_object_keys(
+                        item,
+                        &format!("automation.rules[{idx}]"),
+                        &[
+                            "id",
+                            "enabled",
+                            "name",
+                            "condition",
+                            "target_preset_id",
+                            "trusted_for_lan",
+                        ],
+                        &mut out,
+                    );
+                }
+            }
             if let Some(rules) = automation.get("wifi_rules").and_then(Value::as_array) {
                 for (idx, item) in rules.iter().enumerate() {
                     collect_unknown_object_keys(
                         item,
                         &format!("automation.wifi_rules[{idx}]"),
                         &["id", "enabled", "ssid", "target_preset_id"],
+                        &mut out,
+                    );
+                }
+            }
+            if let Some(lan_guard) = automation.get("lan_guard") {
+                if !lan_guard.is_null() {
+                    collect_unknown_object_keys(
+                        lan_guard,
+                        "automation.lan_guard",
+                        &["enabled", "mode"],
                         &mut out,
                     );
                 }
@@ -2880,10 +2914,11 @@ pub fn prepare_backup_import(
             serde_json::from_value(raw_auto).context("解析 automation 配置失败")?;
         if !env.includes_secrets {
             auto.enabled = false;
+            auto.rules.clear();
             auto.wifi_rules.clear();
             warnings.push(BackupWarning {
                 code: "automation_sanitized_omitted".to_string(),
-                message: "脱敏备份不包含 Wi-Fi 自动化规则（SSID），已关闭自动切换状态。".to_string(),
+                message: "脱敏备份不包含网络自动化规则（SSID/网关/子网/网卡/DNS 后缀），已关闭自动切换状态。".to_string(),
             });
         } else {
             let valid_preset_ids: HashSet<Uuid> = presets.presets.iter().map(|p| p.id).collect();
@@ -2894,14 +2929,10 @@ pub fn prepare_backup_import(
         if !env.includes_secrets && had_presets_payload {
             warnings.push(BackupWarning {
                 code: "automation_sanitized_omitted".to_string(),
-                message: "脱敏备份不包含 Wi-Fi 自动化规则，已关闭自动切换状态。".to_string(),
+                message: "脱敏备份不包含网络自动化规则，已关闭自动切换状态。".to_string(),
             });
         }
-        AutomationConfig {
-            enabled: false,
-            fallback: AutomationFallback::default(),
-            wifi_rules: Vec::new(),
-        }
+        AutomationConfig::default()
     };
 
     if !unknown_fields.is_empty() {
@@ -3087,7 +3118,7 @@ pub fn into_template_registry_and_yamls(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use antlane_common::{DnsProxyScope, MatchMode, ProxyProtocol};
+    use antlane_common::{AutomationFallback, DnsProxyScope, MatchMode, ProxyProtocol};
 
     fn sample_configs() -> (AppConfig, MihomoConfig, (MihomoProfileRegistry, HashMap<Uuid, String>), BackupUiPrefs) {
         let proxy_id = Uuid::new_v4();
@@ -4568,13 +4599,24 @@ mod tests {
         };
         let automation = AutomationConfig {
             enabled: true,
-            fallback: AutomationFallback::SwitchToDefault,
-            wifi_rules: vec![antlane_common::WifiAutomationRule {
-                id: Uuid::new_v4(),
+            fallback: AutomationFallback::RestorePrevious,
+            rules: vec![
+                antlane_common::NetworkAutomationRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    name: Some("Office LAN".to_string()),
+                    condition: antlane_common::NetworkTriggerCondition::DefaultGateway {
+                        gateway: "10.0.0.1".to_string(),
+                    },
+                    target_preset_id: work_id,
+                    trusted_for_lan: true,
+                },
+            ],
+            wifi_rules: Vec::new(),
+            lan_guard: antlane_common::LanGuardConfig {
                 enabled: true,
-                ssid: "Office-5G".to_string(),
-                target_preset_id: work_id,
-            }],
+                mode: antlane_common::LanGuardMode::StrictTrustedOnly,
+            },
         };
 
         let json = build_backup_json_v3(
@@ -4607,8 +4649,20 @@ mod tests {
             );
         }
         assert!(prepared.automation.enabled);
-        assert_eq!(prepared.automation.wifi_rules.len(), 1);
-        assert_eq!(prepared.automation.wifi_rules[0].ssid, "Office-5G");
+        assert_eq!(prepared.automation.fallback, AutomationFallback::RestorePrevious);
+        assert_eq!(prepared.automation.rules.len(), 1);
+        assert!(prepared.automation.rules[0].trusted_for_lan);
+        assert_eq!(
+            prepared.automation.rules[0].condition,
+            antlane_common::NetworkTriggerCondition::DefaultGateway {
+                gateway: "10.0.0.1".to_string()
+            }
+        );
+        assert!(prepared.automation.lan_guard.enabled);
+        assert_eq!(
+            prepared.automation.lan_guard.mode,
+            antlane_common::LanGuardMode::StrictTrustedOnly
+        );
         assert_eq!(prepared.mihomo_config.active_profile_id, Some(pid_2));
     }
 
@@ -4660,12 +4714,28 @@ mod tests {
         let automation = AutomationConfig {
             enabled: true,
             fallback: AutomationFallback::SwitchToDefault,
+            rules: vec![
+                antlane_common::NetworkAutomationRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    name: Some("SecretCorp".to_string()),
+                    condition: antlane_common::NetworkTriggerCondition::DnsSuffix {
+                        suffix: "secret.internal.example".to_string(),
+                    },
+                    target_preset_id: work_id,
+                    trusted_for_lan: true,
+                },
+            ],
             wifi_rules: vec![antlane_common::WifiAutomationRule {
                 id: Uuid::new_v4(),
                 enabled: true,
                 ssid: "HomeSecretSSID".to_string(),
                 target_preset_id: work_id,
             }],
+            lan_guard: antlane_common::LanGuardConfig {
+                enabled: true,
+                mode: antlane_common::LanGuardMode::PublicNetworkOnly,
+            },
         };
 
         let json = build_backup_json_v3(
@@ -4681,6 +4751,7 @@ mod tests {
         )
         .unwrap();
         assert!(!json.contains("HomeSecretSSID"));
+        assert!(!json.contains("secret.internal.example"));
         assert!(!json.contains("SecretPendingGroup"));
 
         let mut prepared = prepare_backup_import(&json, None, 19081, &[], None).unwrap();
@@ -4691,7 +4762,13 @@ mod tests {
             .all(|p| p.pending_selection_caller_elevated.is_none()
                 && p.pending_unverified_groups.is_empty()));
         assert!(!prepared.automation.enabled);
+        assert!(prepared.automation.rules.is_empty());
         assert!(prepared.automation.wifi_rules.is_empty());
+        assert!(prepared.automation.lan_guard.enabled);
+        assert_eq!(
+            prepared.automation.lan_guard.mode,
+            antlane_common::LanGuardMode::PublicNetworkOnly
+        );
         assert!(prepared
             .preview
             .warnings
@@ -4884,12 +4961,14 @@ mod tests {
         let bad_auto = AutomationConfig {
             enabled: true,
             fallback: AutomationFallback::KeepCurrent,
+            rules: Vec::new(),
             wifi_rules: vec![antlane_common::WifiAutomationRule {
                 id: Uuid::new_v4(),
                 enabled: true,
                 ssid: "Office-5G".to_string(),
                 target_preset_id: Uuid::new_v4(),
             }],
+            lan_guard: antlane_common::LanGuardConfig::default(),
         };
         let err_auto = build_backup_json_v3(
             &app,
@@ -4951,6 +5030,7 @@ mod tests {
         let dup_auto = AutomationConfig {
             enabled: true,
             fallback: AutomationFallback::KeepCurrent,
+            rules: Vec::new(),
             wifi_rules: vec![
                 antlane_common::WifiAutomationRule {
                     id: dup_id,
@@ -4965,6 +5045,7 @@ mod tests {
                     target_preset_id: DEFAULT_PRESET_ID,
                 },
             ],
+            lan_guard: antlane_common::LanGuardConfig::default(),
         };
         let err_dup = build_backup_json_v3(
             &app,
@@ -4984,12 +5065,14 @@ mod tests {
         let blank_ssid_auto = AutomationConfig {
             enabled: true,
             fallback: AutomationFallback::KeepCurrent,
+            rules: Vec::new(),
             wifi_rules: vec![antlane_common::WifiAutomationRule {
                 id: Uuid::new_v4(),
                 enabled: true,
                 ssid: "   ".to_string(),
                 target_preset_id: DEFAULT_PRESET_ID,
             }],
+            lan_guard: antlane_common::LanGuardConfig::default(),
         };
         let err_blank = build_backup_json_v3(
             &app,
@@ -5003,18 +5086,20 @@ mod tests {
             Some("SecretPass123!"),
         )
         .expect_err("encrypted export must reject whitespace-only SSID");
-        assert!(err_blank.to_string().contains("空 SSID"), "err={err_blank}");
+        assert!(err_blank.to_string().contains("不能为空"), "err={err_blank}");
 
         // 3) Control characters in SSID must be rejected on encrypted export.
         let ctrl_ssid_auto = AutomationConfig {
             enabled: true,
             fallback: AutomationFallback::KeepCurrent,
+            rules: Vec::new(),
             wifi_rules: vec![antlane_common::WifiAutomationRule {
                 id: Uuid::new_v4(),
                 enabled: true,
                 ssid: "Office\n5G".to_string(),
                 target_preset_id: DEFAULT_PRESET_ID,
             }],
+            lan_guard: antlane_common::LanGuardConfig::default(),
         };
         let err_ctrl = build_backup_json_v3(
             &app,
@@ -5034,12 +5119,14 @@ mod tests {
         let long_ssid_auto = AutomationConfig {
             enabled: true,
             fallback: AutomationFallback::KeepCurrent,
+            rules: Vec::new(),
             wifi_rules: vec![antlane_common::WifiAutomationRule {
                 id: Uuid::new_v4(),
                 enabled: true,
                 ssid: "A".repeat(crate::automation::MAX_SSID_CHARS + 1),
                 target_preset_id: DEFAULT_PRESET_ID,
             }],
+            lan_guard: antlane_common::LanGuardConfig::default(),
         };
         let err_long = build_backup_json_v3(
             &app,
@@ -5053,13 +5140,14 @@ mod tests {
             Some("SecretPass123!"),
         )
         .expect_err("encrypted export must reject oversized SSID");
-        assert!(err_long.to_string().contains("长度超过"), "err={err_long}");
+        assert!(err_long.to_string().contains("不能超过"), "err={err_long}");
 
-        // 5) Excessive Wi-Fi rules (> MAX_WIFI_AUTOMATION_RULES) must be rejected.
+        // 5) Excessive rules (> MAX_AUTOMATION_RULES) must be rejected.
         let too_many_auto = AutomationConfig {
             enabled: true,
             fallback: AutomationFallback::KeepCurrent,
-            wifi_rules: (0..=crate::automation::MAX_WIFI_AUTOMATION_RULES)
+            rules: Vec::new(),
+            wifi_rules: (0..=crate::automation::MAX_AUTOMATION_RULES)
                 .map(|idx| antlane_common::WifiAutomationRule {
                     id: Uuid::new_v4(),
                     enabled: true,
@@ -5067,6 +5155,7 @@ mod tests {
                     target_preset_id: DEFAULT_PRESET_ID,
                 })
                 .collect(),
+            lan_guard: antlane_common::LanGuardConfig::default(),
         };
         let err_many = build_backup_json_v3(
             &app,
@@ -5079,19 +5168,21 @@ mod tests {
             true,
             Some("SecretPass123!"),
         )
-        .expect_err("encrypted export must reject > MAX_WIFI_AUTOMATION_RULES");
+        .expect_err("encrypted export must reject > MAX_AUTOMATION_RULES");
         assert!(err_many.to_string().contains("超过上限"), "err={err_many}");
 
-        // 6) Valid SSID with surrounding spaces is trimmed identically on export and roundtrips cleanly.
+        // 6) Valid legacy SSID with surrounding spaces is migrated to rules and trimmed on export/import.
         let padded_auto = AutomationConfig {
             enabled: true,
             fallback: AutomationFallback::SwitchToDefault,
+            rules: Vec::new(),
             wifi_rules: vec![antlane_common::WifiAutomationRule {
                 id: Uuid::new_v4(),
                 enabled: true,
                 ssid: "  Office-5G  ".to_string(),
                 target_preset_id: DEFAULT_PRESET_ID,
             }],
+            lan_guard: antlane_common::LanGuardConfig::default(),
         };
         let json = build_backup_json_v3(
             &app,
@@ -5107,18 +5198,26 @@ mod tests {
         .unwrap();
         let prepared =
             prepare_backup_import(&json, Some("SecretPass123!"), 19081, &[], None).unwrap();
-        assert_eq!(prepared.automation.wifi_rules[0].ssid, "Office-5G");
+        assert!(prepared.automation.wifi_rules.is_empty());
+        assert_eq!(
+            prepared.automation.rules[0].condition,
+            antlane_common::NetworkTriggerCondition::WifiSsid {
+                ssid: "Office-5G".to_string()
+            }
+        );
 
         // 7) Even when presets_snapshot is None, encrypted export validates target_preset_id against DEFAULT_PRESET_ID.
         let non_default_auto = AutomationConfig {
             enabled: true,
             fallback: AutomationFallback::KeepCurrent,
+            rules: Vec::new(),
             wifi_rules: vec![antlane_common::WifiAutomationRule {
                 id: Uuid::new_v4(),
                 enabled: true,
                 ssid: "Office-5G".to_string(),
                 target_preset_id: Uuid::new_v4(),
             }],
+            lan_guard: antlane_common::LanGuardConfig::default(),
         };
         let err_no_presets = build_backup_json_v3(
             &app,
@@ -5150,7 +5249,7 @@ mod tests {
             prepare_backup_import(&ok_no_presets_json, Some("SecretPass123!"), 19081, &[], None)
                 .unwrap();
         assert_eq!(
-            prepared_no_presets.automation.wifi_rules[0].target_preset_id,
+            prepared_no_presets.automation.rules[0].target_preset_id,
             DEFAULT_PRESET_ID
         );
     }

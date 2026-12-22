@@ -44,6 +44,7 @@ export interface CustomListenerRuntimeStatus {
   target_stale: boolean;
   blocked_by_fail_closed: boolean;
   firewall_rule_synced: boolean;
+  lan_suppressed_by_guard?: boolean;
   last_error?: string | null;
 }
 
@@ -528,6 +529,8 @@ export interface MihomoStatus {
   mixed_listen_addr?: string | null;
   mixed_firewall_rule_synced?: boolean;
   mixed_firewall_error?: string | null;
+  lan_guard_active?: boolean;
+  lan_guard_reason?: LanGuardReason | null;
   last_error?: string | null;
   stale_rule_bindings?: string[];
   direct_blocked_rules?: RuleDirectBlockInfo[];
@@ -751,7 +754,44 @@ export interface PresetConcurrencyToken {
   expectedRevision?: number | null;
 }
 
-export type AutomationFallback = "keep_current" | "switch_to_default";
+export type AdapterMatchMode = "contains" | "exact";
+
+export type NetworkProfileCategory = "public" | "private" | "domain";
+
+export type NetworkTriggerCondition =
+  | { type: "wifi_ssid"; ssid: string }
+  | { type: "default_gateway"; gateway: string }
+  | { type: "local_subnet"; cidr: string }
+  | { type: "adapter"; name: string; match_mode: AdapterMatchMode }
+  | { type: "dns_suffix"; suffix: string }
+  | { type: "network_category"; category: NetworkProfileCategory };
+
+export interface NetworkAutomationRule {
+  id: string;
+  enabled: boolean;
+  name?: string | null;
+  condition: NetworkTriggerCondition;
+  target_preset_id: string;
+  trusted_for_lan: boolean;
+}
+
+export type AutomationFallback =
+  | "keep_current"
+  | "switch_to_default"
+  | "restore_previous";
+
+export type LanGuardMode = "public_network_only" | "strict_trusted_only";
+
+export interface LanGuardConfig {
+  enabled: boolean;
+  mode: LanGuardMode;
+}
+
+export type LanGuardReason =
+  | "initializing"
+  | "public_network"
+  | "category_unavailable"
+  | "untrusted_network";
 
 export interface WifiAutomationRule {
   id: string;
@@ -763,7 +803,69 @@ export interface WifiAutomationRule {
 export interface AutomationConfig {
   enabled: boolean;
   fallback: AutomationFallback;
-  wifi_rules: WifiAutomationRule[];
+  rules: NetworkAutomationRule[];
+  wifi_rules?: WifiAutomationRule[];
+  lan_guard?: LanGuardConfig;
+}
+
+export interface ActiveNetworkAdapter {
+  friendly_name: string;
+  description: string;
+  if_type: number;
+  is_vpn_like: boolean;
+  ipv4_cidrs: string[];
+  ipv6_cidrs: string[];
+  dns_suffix?: string | null;
+}
+
+export interface ConnectedNetworkProfile {
+  name: string;
+  category: NetworkProfileCategory;
+}
+
+export type NetworkCategoryProbeState =
+  | {
+      type: "resolved";
+      categories: NetworkProfileCategory[];
+      profiles: ConnectedNetworkProfile[];
+    }
+  | { type: "no_connected_network" }
+  | { type: "unavailable"; reason: string };
+
+export interface NetworkContextSnapshot {
+  wlan_supported: boolean;
+  wlan_state: WlanProbeState;
+  gateways_v4: string[];
+  gateways_error?: string | null;
+  adapters: ActiveNetworkAdapter[];
+  adapters_error?: string | null;
+  category_state: NetworkCategoryProbeState;
+}
+
+export function getEffectiveAutomationRules(
+  config?: AutomationConfig | null,
+): NetworkAutomationRule[] {
+  if (!config) return [];
+  if (config.rules && config.rules.length > 0) {
+    return config.rules;
+  }
+  if (config.wifi_rules && config.wifi_rules.length > 0) {
+    return config.wifi_rules.map((r) => ({
+      id: r.id,
+      enabled: r.enabled,
+      name: null,
+      condition: { type: "wifi_ssid", ssid: r.ssid },
+      target_preset_id: r.target_preset_id,
+      trusted_for_lan: false,
+    }));
+  }
+  return [];
+}
+
+export function hasEnabledWifiRule(config?: AutomationConfig | null): boolean {
+  return getEffectiveAutomationRules(config).some(
+    (r) => r.enabled && r.condition.type === "wifi_ssid",
+  );
 }
 
 export type WlanProbeState =
@@ -780,6 +882,11 @@ export interface AutomationRuntimeStatus {
   last_switched_preset_id?: string | null;
   last_switch_at_ms?: number | null;
   last_error?: string | null;
+  network?: NetworkContextSnapshot | null;
+  lan_guard_active?: boolean;
+  lan_guard_reason?: LanGuardReason | null;
+  pre_automation_preset_id?: string | null;
+  has_enabled_wifi_rules?: boolean;
 }
 
 export interface AutomationRuntimeSummary {
@@ -788,6 +895,11 @@ export interface AutomationRuntimeSummary {
   current_ssids: string[];
   last_triggered_rule?: string | null;
   last_error?: string | null;
+  lan_guard_enabled?: boolean;
+  lan_guard_active?: boolean;
+  lan_guard_reason?: LanGuardReason | null;
+  has_enabled_wifi_rules?: boolean;
+  network_categories?: NetworkProfileCategory[];
 }
 
 export interface AutomationStatusSnapshot {
@@ -995,6 +1107,8 @@ export interface MinimalEngineStatus {
   mixed_port_enabled: boolean;
   mixed_port?: number | null;
   mixed_allow_lan?: boolean;
+  lan_guard_active?: boolean;
+  lan_guard_reason?: LanGuardReason | null;
   started_at_ms: number;
   active_preset_id?: string;
   active_preset_name?: string;

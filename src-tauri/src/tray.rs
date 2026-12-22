@@ -12,7 +12,7 @@ use crate::view_state::RelaunchViewState;
 use antlane_common::{
     custom_listener_config_fingerprint, custom_listener_runtime_matches_config,
     custom_proxy_mihomo_name, EngineStatus, InboundListenScope, InboundListenerProtocol,
-    IpcRequest, IpcResponse, MihomoMode, MihomoProxiesSnapshot, MihomoProxyGroup,
+    IpcRequest, IpcResponse, LanGuardReason, MihomoMode, MihomoProxiesSnapshot, MihomoProxyGroup,
     MinimalCustomListenerItem, MinimalEngineStatus, MinimalPresetItem, PresetRegistrySnapshot,
     DEFAULT_PRESET_ID,
 };
@@ -254,7 +254,17 @@ impl AppLocale {
         }
     }
 
+    #[cfg(test)]
     fn inbound_item_label(self, item: &MinimalCustomListenerItem, mihomo_running: bool) -> String {
+        self.inbound_item_label_with_guard(item, mihomo_running, false)
+    }
+
+    fn inbound_item_label_with_guard(
+        self,
+        item: &MinimalCustomListenerItem,
+        mihomo_running: bool,
+        lan_guard_active: bool,
+    ) -> String {
         let proto = match item.protocol {
             InboundListenerProtocol::Mixed => "Mixed",
             InboundListenerProtocol::Socks5 => "SOCKS5",
@@ -266,7 +276,8 @@ impl AppLocale {
         } else {
             truncate_chars(name, 20)
         };
-        let base = if item.listen_scope == InboundListenScope::Lan {
+        let show_lan_badge = item.listen_scope == InboundListenScope::Lan && !lan_guard_active;
+        let base = if show_lan_badge {
             format!("{display_name} ({proto} :{} · LAN)", item.port)
         } else {
             format!("{display_name} ({proto} :{})", item.port)
@@ -382,6 +393,8 @@ pub struct TrayRuntimeState {
     pub mixed_port_enabled: bool,
     pub mixed_port: u16,
     pub mixed_allow_lan: bool,
+    pub lan_guard_active: bool,
+    pub lan_guard_reason: Option<LanGuardReason>,
     pub active_profile_name: Option<String>,
     pub active_node_name: Option<String>,
     pub custom_proxy_names: HashMap<String, String>,
@@ -405,6 +418,8 @@ impl Default for TrayRuntimeState {
             mixed_port_enabled: false,
             mixed_port: 7897,
             mixed_allow_lan: false,
+            lan_guard_active: false,
+            lan_guard_reason: None,
             active_profile_name: None,
             active_node_name: None,
             custom_proxy_names: HashMap::new(),
@@ -496,6 +511,8 @@ impl TrayRuntimeState {
         self.mihomo_mode = next_mode;
         self.mixed_port_enabled = status.mihomo.config.mixed_port_enabled;
         self.mixed_allow_lan = status.mihomo.config.mixed_allow_lan;
+        self.lan_guard_active = status.mihomo.lan_guard_active;
+        self.lan_guard_reason = status.mihomo.lan_guard_reason;
         self.mixed_port = if effective_mixed_port > 0 {
             effective_mixed_port
         } else {
@@ -589,6 +606,8 @@ impl TrayRuntimeState {
         self.mihomo_mode = status.mihomo_mode;
         self.mixed_port_enabled = status.mixed_port_enabled;
         self.mixed_allow_lan = status.mixed_allow_lan;
+        self.lan_guard_active = status.lan_guard_active;
+        self.lan_guard_reason = status.lan_guard_reason;
         self.mixed_port = if effective_mixed_port > 0 {
             effective_mixed_port
         } else {
@@ -624,6 +643,8 @@ impl TrayRuntimeState {
         self.mihomo_mode = status.mihomo_mode;
         self.mixed_port_enabled = status.mixed_port_enabled;
         self.mixed_allow_lan = status.mixed_allow_lan;
+        self.lan_guard_active = status.lan_guard_active;
+        self.lan_guard_reason = status.lan_guard_reason;
         if effective_mixed_port > 0 {
             self.mixed_port = effective_mixed_port;
         }
@@ -700,6 +721,8 @@ impl TrayRuntimeState {
         self.presets.clear();
         self.custom_listeners.clear();
         self.mixed_allow_lan = false;
+        self.lan_guard_active = false;
+        self.lan_guard_reason = None;
     }
 }
 
@@ -1552,7 +1575,7 @@ fn build_tray_menu(
     let toggle_mixed_item = CheckMenuItem::with_id(
         app,
         "toggle_mixed",
-        locale.mixed_port_label(port, state.mixed_allow_lan),
+        locale.mixed_port_label(port, state.mixed_allow_lan && !state.lan_guard_active),
         toggle_mixed_enabled,
         state.mixed_port_enabled,
         None::<&str>,
@@ -1568,7 +1591,11 @@ fn build_tray_menu(
     let inbounds_submenu = if !state.custom_listeners.is_empty() {
         let mut inbound_items = Vec::with_capacity(state.custom_listeners.len());
         for item in &state.custom_listeners {
-            let label = locale.inbound_item_label(item, state.mihomo_running);
+            let label = locale.inbound_item_label_with_guard(
+                item,
+                state.mihomo_running,
+                state.lan_guard_active,
+            );
             let enabled = is_custom_inbound_copy_enabled(state, item);
             inbound_items.push(MenuItem::with_id(
                 app,
@@ -2728,6 +2755,8 @@ mod tests {
             mixed_port_enabled: true,
             mixed_port: 7897,
             mixed_allow_lan: false,
+            lan_guard_active: false,
+            lan_guard_reason: None,
             active_profile_name: Some("Airport".into()),
             active_node_name: Some("HK-01".into()),
             custom_proxy_names: HashMap::new(),
@@ -4285,5 +4314,86 @@ mod tests {
                 scroll_top: None,
             })
         );
+    }
+
+    #[test]
+    fn tray_respects_lan_guard_for_mixed_and_custom_listeners() {
+        let lan_id = Uuid::new_v4();
+        let mut engine_status =
+            EngineStatus::from_user_status(antlane_common::UserEngineStatus::default());
+        engine_status.started_at_ms = 1000;
+        engine_status.presets_revision = 1;
+        engine_status.mihomo.running = true;
+        engine_status.mihomo.config.enabled = true;
+        engine_status.mihomo.config.mixed_port_enabled = true;
+        engine_status.mihomo.config.mixed_port = 7897;
+        engine_status.mihomo.config.mixed_allow_lan = true;
+        engine_status.mihomo.lan_guard_active = true;
+        engine_status.mihomo.lan_guard_reason = Some(LanGuardReason::PublicNetwork);
+
+        let lan_cfg = antlane_common::CustomListenerConfig {
+            id: lan_id,
+            name: "LAN Mixed".to_string(),
+            enabled: true,
+            protocol: InboundListenerProtocol::Mixed,
+            port: 17897,
+            listen_scope: InboundListenScope::Lan,
+            udp: true,
+            username: None,
+            password: None,
+            target_override: None,
+            bypass_lan: true,
+            fail_closed: false,
+        };
+        let fp = lan_cfg.runtime_fingerprint();
+        engine_status.config.custom_listeners = vec![lan_cfg];
+        engine_status.mihomo.custom_listeners_runtime =
+            vec![antlane_common::CustomListenerRuntimeStatus {
+                id: lan_id,
+                listening: true,
+                listen_addr: Some("127.0.0.1:17897".to_string()),
+                protocol: Some(InboundListenerProtocol::Mixed),
+                config_fingerprint: Some(fp),
+                target_stale: false,
+                blocked_by_fail_closed: false,
+                firewall_rule_synced: false,
+                lan_suppressed_by_guard: true,
+                last_error: None,
+            }];
+
+        let mut state = TrayRuntimeState::default();
+        state.apply_engine_status(AppLocale::En, &engine_status);
+        assert!(state.mixed_allow_lan);
+        assert!(state.lan_guard_active);
+        assert_eq!(state.lan_guard_reason, Some(LanGuardReason::PublicNetwork));
+        assert!(
+            state.custom_listeners[0].listening,
+            "guarded LAN listener bound on 127.0.0.1 must count as listening"
+        );
+        assert_eq!(
+            AppLocale::En.mixed_port_label(7897, state.mixed_allow_lan && !state.lan_guard_active),
+            "Mixed Port (7897)"
+        );
+        let label = AppLocale::En.inbound_item_label_with_guard(
+            &state.custom_listeners[0],
+            state.mihomo_running,
+            state.lan_guard_active,
+        );
+        assert_eq!(label, "LAN Mixed (Mixed :17897)");
+
+        let minimal = MinimalEngineStatus {
+            service_running: true,
+            started_at_ms: 2000,
+            mixed_allow_lan: true,
+            lan_guard_active: true,
+            lan_guard_reason: Some(LanGuardReason::UntrustedNetwork),
+            ..Default::default()
+        };
+        state.apply_minimal_status(&minimal);
+        assert!(state.lan_guard_active);
+        assert_eq!(state.lan_guard_reason, Some(LanGuardReason::UntrustedNetwork));
+        state.mark_offline();
+        assert!(!state.lan_guard_active);
+        assert_eq!(state.lan_guard_reason, None);
     }
 }

@@ -965,6 +965,11 @@ export default function App() {
         current_ssids: status.automation.current_ssids,
         last_triggered_rule: status.automation.last_triggered_rule ?? null,
         last_error: status.automation.last_error ?? null,
+        lan_guard_enabled: status.automation.lan_guard_enabled ?? false,
+        lan_guard_active: status.automation.lan_guard_active ?? false,
+        lan_guard_reason: status.automation.lan_guard_reason ?? null,
+        has_enabled_wifi_rules: status.automation.has_enabled_wifi_rules ?? false,
+        network_categories: status.automation.network_categories ?? [],
       })
     : "";
   const prevAutomationRuntimeKeyRef = useRef<string>("");

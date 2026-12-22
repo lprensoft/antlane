@@ -1,9 +1,10 @@
 import type { TranslationKey } from "../i18n";
 import type { ProtectState } from "../protectState";
-import type {
-  AutomationRuntimeSummary,
-  AutomationStatusSnapshot,
-  MihomoProxiesSnapshot,
+import {
+  hasEnabledWifiRule,
+  type AutomationRuntimeSummary,
+  type AutomationStatusSnapshot,
+  type MihomoProxiesSnapshot,
 } from "../types";
 import { countRealMihomoNodes } from "../pages/DashboardPage";
 import {
@@ -70,18 +71,39 @@ export function resolveSidebarAutomationState(
 ): SidebarAutomationState {
   if (serviceOffline) return "off";
   if (summary) {
-    if (!summary.enabled) return "off";
+    const enabled = Boolean(summary.enabled || summary.lan_guard_enabled);
+    if (!enabled) return "off";
     const hasError = Boolean(summary.last_error && summary.last_error.trim());
-    if (hasError || summary.wlan_state?.type === "unavailable") {
+    if (hasError) return "warn";
+    const hasWifiRules = Boolean(summary.has_enabled_wifi_rules);
+    if (
+      summary.enabled &&
+      hasWifiRules &&
+      summary.wlan_state?.type === "unavailable"
+    ) {
       return "warn";
     }
     return "active";
   }
-  if (!snapshot?.config.enabled) return "off";
+  if (!snapshot) return "off";
+  const enabled = Boolean(
+    snapshot.config.enabled || snapshot.config.lan_guard?.enabled,
+  );
+  if (!enabled) return "off";
   const hasError = Boolean(
     snapshot.runtime.last_error && snapshot.runtime.last_error.trim(),
   );
-  if (hasError || snapshot.runtime.wlan_state?.type === "unavailable") {
+  if (hasError) return "warn";
+  const hasWifiRules =
+    snapshot.runtime.has_enabled_wifi_rules ??
+    hasEnabledWifiRule(snapshot.config);
+  const wlanState =
+    snapshot.runtime.network?.wlan_state ?? snapshot.runtime.wlan_state;
+  if (
+    snapshot.config.enabled &&
+    hasWifiRules &&
+    wlanState?.type === "unavailable"
+  ) {
     return "warn";
   }
   return "active";

@@ -869,6 +869,8 @@ pub struct CustomListenerRuntimeStatus {
     pub blocked_by_fail_closed: bool,
     #[serde(default)]
     pub firewall_rule_synced: bool,
+    #[serde(default)]
+    pub lan_suppressed_by_guard: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -941,6 +943,7 @@ pub fn custom_listener_runtime_matches_config(
     }
     let expected_ip = match listen_scope {
         InboundListenScope::Loopback => "127.0.0.1",
+        InboundListenScope::Lan if rt.lan_suppressed_by_guard => "127.0.0.1",
         InboundListenScope::Lan => "0.0.0.0",
     };
     let expected_addr = format!("{expected_ip}:{port}");
@@ -1121,10 +1124,90 @@ pub struct PresetRegistry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum AdapterMatchMode {
+    #[default]
+    Contains,
+    Exact,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkProfileCategory {
+    Public,
+    Private,
+    Domain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NetworkTriggerCondition {
+    WifiSsid {
+        ssid: String,
+    },
+    DefaultGateway {
+        gateway: String,
+    },
+    LocalSubnet {
+        cidr: String,
+    },
+    Adapter {
+        name: String,
+        #[serde(default)]
+        match_mode: AdapterMatchMode,
+    },
+    DnsSuffix {
+        suffix: String,
+    },
+    NetworkCategory {
+        category: NetworkProfileCategory,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkAutomationRule {
+    pub id: Uuid,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub condition: NetworkTriggerCondition,
+    pub target_preset_id: Uuid,
+    #[serde(default)]
+    pub trusted_for_lan: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum AutomationFallback {
     #[default]
     KeepCurrent,
     SwitchToDefault,
+    RestorePrevious,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LanGuardMode {
+    #[default]
+    PublicNetworkOnly,
+    StrictTrustedOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LanGuardConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: LanGuardMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanGuardReason {
+    Initializing,
+    PublicNetwork,
+    CategoryUnavailable,
+    UntrustedNetwork,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1136,6 +1219,19 @@ pub struct WifiAutomationRule {
     pub target_preset_id: Uuid,
 }
 
+fn convert_legacy_wifi_rule(rule: &WifiAutomationRule) -> NetworkAutomationRule {
+    NetworkAutomationRule {
+        id: rule.id,
+        enabled: rule.enabled,
+        name: None,
+        condition: NetworkTriggerCondition::WifiSsid {
+            ssid: rule.ssid.clone(),
+        },
+        target_preset_id: rule.target_preset_id,
+        trusted_for_lan: false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AutomationConfig {
     #[serde(default)]
@@ -1143,7 +1239,46 @@ pub struct AutomationConfig {
     #[serde(default)]
     pub fallback: AutomationFallback,
     #[serde(default)]
+    pub rules: Vec<NetworkAutomationRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wifi_rules: Vec<WifiAutomationRule>,
+    #[serde(default)]
+    pub lan_guard: LanGuardConfig,
+}
+
+impl AutomationConfig {
+    pub fn migrate_legacy_wifi_rules(&mut self) -> bool {
+        if self.rules.is_empty() && !self.wifi_rules.is_empty() {
+            self.rules = self
+                .wifi_rules
+                .iter()
+                .map(convert_legacy_wifi_rule)
+                .collect();
+            self.wifi_rules.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn effective_rules(&self) -> std::borrow::Cow<'_, [NetworkAutomationRule]> {
+        if !self.rules.is_empty() || self.wifi_rules.is_empty() {
+            std::borrow::Cow::Borrowed(&self.rules)
+        } else {
+            std::borrow::Cow::Owned(
+                self.wifi_rules
+                    .iter()
+                    .map(convert_legacy_wifi_rule)
+                    .collect(),
+            )
+        }
+    }
+
+    pub fn has_enabled_wifi_rules(&self) -> bool {
+        self.effective_rules().iter().any(|r| {
+            r.enabled && matches!(r.condition, NetworkTriggerCondition::WifiSsid { .. })
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1152,6 +1287,71 @@ pub enum WlanProbeState {
     Connected { ssids: Vec<String> },
     Disconnected,
     Unavailable { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveNetworkAdapter {
+    pub friendly_name: String,
+    pub description: String,
+    pub if_type: u32,
+    #[serde(default)]
+    pub is_vpn_like: bool,
+    #[serde(default)]
+    pub ipv4_cidrs: Vec<String>,
+    #[serde(default)]
+    pub ipv6_cidrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_suffix: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectedNetworkProfile {
+    pub name: String,
+    pub category: NetworkProfileCategory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NetworkCategoryProbeState {
+    Resolved {
+        categories: Vec<NetworkProfileCategory>,
+        #[serde(default)]
+        profiles: Vec<ConnectedNetworkProfile>,
+    },
+    NoConnectedNetwork,
+    Unavailable {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkContextSnapshot {
+    #[serde(default)]
+    pub wlan_supported: bool,
+    pub wlan_state: WlanProbeState,
+    #[serde(default)]
+    pub gateways_v4: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateways_error: Option<String>,
+    #[serde(default)]
+    pub adapters: Vec<ActiveNetworkAdapter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapters_error: Option<String>,
+    pub category_state: NetworkCategoryProbeState,
+}
+
+impl Default for NetworkContextSnapshot {
+    fn default() -> Self {
+        Self {
+            wlan_supported: false,
+            wlan_state: WlanProbeState::Disconnected,
+            gateways_v4: Vec::new(),
+            gateways_error: None,
+            adapters: Vec::new(),
+            adapters_error: None,
+            category_state: NetworkCategoryProbeState::NoConnectedNetwork,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1172,6 +1372,16 @@ pub struct AutomationRuntimeStatus {
     pub last_switch_at_ms: Option<u64>,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkContextSnapshot>,
+    #[serde(default)]
+    pub lan_guard_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_guard_reason: Option<LanGuardReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_automation_preset_id: Option<Uuid>,
+    #[serde(default)]
+    pub has_enabled_wifi_rules: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1186,6 +1396,16 @@ pub struct AutomationRuntimeSummary {
     pub last_triggered_rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub lan_guard_enabled: bool,
+    #[serde(default)]
+    pub lan_guard_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_guard_reason: Option<LanGuardReason>,
+    #[serde(default)]
+    pub has_enabled_wifi_rules: bool,
+    #[serde(default)]
+    pub network_categories: Vec<NetworkProfileCategory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1694,25 +1914,164 @@ mod tests {
         let cfg: AutomationConfig = serde_json::from_str("{}").unwrap();
         assert!(!cfg.enabled);
         assert_eq!(cfg.fallback, AutomationFallback::KeepCurrent);
+        assert!(cfg.rules.is_empty());
         assert!(cfg.wifi_rules.is_empty());
+        assert!(!cfg.lan_guard.enabled);
+        assert_eq!(cfg.lan_guard.mode, LanGuardMode::PublicNetworkOnly);
+        assert!(cfg.effective_rules().is_empty());
+        assert!(!cfg.has_enabled_wifi_rules());
 
         let rule_id = Uuid::new_v4();
-        let rule_json = format!(
+        let legacy_rule_json = format!(
             r#"{{
                 "id": "{rule_id}",
                 "ssid": "Office-5G",
                 "target_preset_id": "{DEFAULT_PRESET_ID}"
             }}"#
         );
-        let rule: WifiAutomationRule = serde_json::from_str(&rule_json).unwrap();
-        assert!(rule.enabled);
-        assert_eq!(rule.ssid, "Office-5G");
-        assert_eq!(rule.target_preset_id, DEFAULT_PRESET_ID);
+        let legacy_rule: WifiAutomationRule = serde_json::from_str(&legacy_rule_json).unwrap();
+        assert!(legacy_rule.enabled);
+        assert_eq!(legacy_rule.ssid, "Office-5G");
+        assert_eq!(legacy_rule.target_preset_id, DEFAULT_PRESET_ID);
+
+        // Legacy wifi_rules deserialization, effective_rules, and migration
+        let legacy_cfg_json = format!(
+            r#"{{
+                "enabled": true,
+                "fallback": "switch_to_default",
+                "wifi_rules": [{legacy_rule_json}]
+            }}"#
+        );
+        let mut legacy_cfg: AutomationConfig = serde_json::from_str(&legacy_cfg_json).unwrap();
+        assert!(legacy_cfg.rules.is_empty());
+        assert_eq!(legacy_cfg.wifi_rules.len(), 1);
+        assert!(legacy_cfg.has_enabled_wifi_rules());
+        let effective = legacy_cfg.effective_rules();
+        assert_eq!(effective.len(), 1);
+        assert_eq!(
+            effective[0].condition,
+            NetworkTriggerCondition::WifiSsid {
+                ssid: "Office-5G".into()
+            }
+        );
+        assert!(!effective[0].trusted_for_lan);
+        assert_eq!(effective[0].name, None);
+        drop(effective);
+
+        assert!(legacy_cfg.migrate_legacy_wifi_rules());
+        assert!(legacy_cfg.wifi_rules.is_empty());
+        assert_eq!(legacy_cfg.rules.len(), 1);
+        assert_eq!(legacy_cfg.rules[0].id, rule_id);
+        assert!(!legacy_cfg.migrate_legacy_wifi_rules());
+        let migrated_json = serde_json::to_string(&legacy_cfg).unwrap();
+        assert!(!migrated_json.contains("wifi_rules"));
+
+        // Migration does not drop existing rules when both are present
+        let other_rule = NetworkAutomationRule {
+            id: Uuid::new_v4(),
+            enabled: true,
+            name: Some("LAN".into()),
+            condition: NetworkTriggerCondition::DefaultGateway {
+                gateway: "192.168.1.1".into(),
+            },
+            target_preset_id: DEFAULT_PRESET_ID,
+            trusted_for_lan: true,
+        };
+        let mut both_cfg = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::RestorePrevious,
+            rules: vec![other_rule.clone()],
+            wifi_rules: vec![legacy_rule],
+            lan_guard: LanGuardConfig {
+                enabled: true,
+                mode: LanGuardMode::StrictTrustedOnly,
+            },
+        };
+        assert!(!both_cfg.migrate_legacy_wifi_rules());
+        assert_eq!(both_cfg.rules, vec![other_rule.clone()]);
+        assert_eq!(both_cfg.effective_rules().as_ref(), &[other_rule.clone()]);
+        assert!(!both_cfg.has_enabled_wifi_rules());
+
+        // All trigger condition variants & enums round-trip
+        let conditions = [
+            NetworkTriggerCondition::WifiSsid {
+                ssid: "Corp".into(),
+            },
+            NetworkTriggerCondition::DefaultGateway {
+                gateway: "10.0.0.1".into(),
+            },
+            NetworkTriggerCondition::LocalSubnet {
+                cidr: "192.168.10.0/24".into(),
+            },
+            NetworkTriggerCondition::Adapter {
+                name: "Ethernet".into(),
+                match_mode: AdapterMatchMode::Exact,
+            },
+            NetworkTriggerCondition::DnsSuffix {
+                suffix: "corp.local".into(),
+            },
+            NetworkTriggerCondition::NetworkCategory {
+                category: NetworkProfileCategory::Domain,
+            },
+        ];
+        for cond in conditions {
+            let c_json = serde_json::to_string(&cond).unwrap();
+            let c_dec: NetworkTriggerCondition = serde_json::from_str(&c_json).unwrap();
+            assert_eq!(c_dec, cond);
+        }
+
+        // Adapter match_mode defaults to contains
+        let adapter_minimal: NetworkTriggerCondition =
+            serde_json::from_str(r#"{"type":"adapter","name":"Tailscale"}"#).unwrap();
+        assert_eq!(
+            adapter_minimal,
+            NetworkTriggerCondition::Adapter {
+                name: "Tailscale".into(),
+                match_mode: AdapterMatchMode::Contains,
+            }
+        );
+
+        for fb in [
+            AutomationFallback::KeepCurrent,
+            AutomationFallback::SwitchToDefault,
+            AutomationFallback::RestorePrevious,
+        ] {
+            let fb_json = serde_json::to_string(&fb).unwrap();
+            let fb_dec: AutomationFallback = serde_json::from_str(&fb_json).unwrap();
+            assert_eq!(fb_dec, fb);
+        }
+
+        assert_eq!(
+            serde_json::to_string(&LanGuardMode::PublicNetworkOnly).unwrap(),
+            "\"public_network_only\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LanGuardMode::StrictTrustedOnly).unwrap(),
+            "\"strict_trusted_only\""
+        );
+        for reason in [
+            LanGuardReason::Initializing,
+            LanGuardReason::PublicNetwork,
+            LanGuardReason::CategoryUnavailable,
+            LanGuardReason::UntrustedNetwork,
+        ] {
+            let r_json = serde_json::to_string(&reason).unwrap();
+            let r_dec: LanGuardReason = serde_json::from_str(&r_json).unwrap();
+            assert_eq!(r_dec, reason);
+        }
+
+        assert!(NetworkProfileCategory::Public < NetworkProfileCategory::Private);
+        assert!(NetworkProfileCategory::Private < NetworkProfileCategory::Domain);
 
         let full_cfg = AutomationConfig {
             enabled: true,
-            fallback: AutomationFallback::SwitchToDefault,
-            wifi_rules: vec![rule],
+            fallback: AutomationFallback::RestorePrevious,
+            rules: vec![other_rule],
+            wifi_rules: Vec::new(),
+            lan_guard: LanGuardConfig {
+                enabled: true,
+                mode: LanGuardMode::StrictTrustedOnly,
+            },
         };
         let encoded = serde_json::to_string(&full_cfg).unwrap();
         let decoded: AutomationConfig = serde_json::from_str(&encoded).unwrap();
@@ -1732,12 +2091,57 @@ mod tests {
             assert_eq!(s_dec, state);
         }
 
+        let snapshot = NetworkContextSnapshot {
+            wlan_supported: true,
+            wlan_state: WlanProbeState::Connected {
+                ssids: vec!["Home".into()],
+            },
+            gateways_v4: vec!["192.168.1.1".into()],
+            gateways_error: None,
+            adapters: vec![ActiveNetworkAdapter {
+                friendly_name: "Wi-Fi".into(),
+                description: "Intel AX210".into(),
+                if_type: 71,
+                is_vpn_like: false,
+                ipv4_cidrs: vec!["192.168.1.42/24".into()],
+                ipv6_cidrs: vec![],
+                dns_suffix: Some("lan".into()),
+            }],
+            adapters_error: None,
+            category_state: NetworkCategoryProbeState::Resolved {
+                categories: vec![NetworkProfileCategory::Private],
+                profiles: vec![ConnectedNetworkProfile {
+                    name: "Home".into(),
+                    category: NetworkProfileCategory::Private,
+                }],
+            },
+        };
+        let snap_json = serde_json::to_string(&snapshot).unwrap();
+        let snap_dec: NetworkContextSnapshot = serde_json::from_str(&snap_json).unwrap();
+        assert_eq!(snap_dec, snapshot);
+        assert_eq!(
+            NetworkContextSnapshot::default().category_state,
+            NetworkCategoryProbeState::NoConnectedNetwork
+        );
+
+        let rt: AutomationRuntimeStatus = serde_json::from_str("{}").unwrap();
+        assert_eq!(rt.network, None);
+        assert!(!rt.lan_guard_active);
+        assert_eq!(rt.lan_guard_reason, None);
+        assert_eq!(rt.pre_automation_preset_id, None);
+        assert!(!rt.has_enabled_wifi_rules);
+
         let summary: AutomationRuntimeSummary = serde_json::from_str("{}").unwrap();
         assert!(!summary.enabled);
         assert_eq!(summary.wlan_state, None);
         assert!(summary.current_ssids.is_empty());
         assert_eq!(summary.last_triggered_rule, None);
         assert_eq!(summary.last_error, None);
+        assert!(!summary.lan_guard_enabled);
+        assert!(!summary.lan_guard_active);
+        assert_eq!(summary.lan_guard_reason, None);
+        assert!(!summary.has_enabled_wifi_rules);
+        assert!(summary.network_categories.is_empty());
     }
 
     #[test]
@@ -2075,6 +2479,30 @@ mod tests {
             0,
             None,
             &make_rt(true, Some("127.0.0.1:0"), None, None)
+        ));
+
+        // LAN Guard clamping: LAN-scoped listener expects 127.0.0.1 when lan_suppressed_by_guard is true
+        let clamped_rt = CustomListenerRuntimeStatus {
+            lan_suppressed_by_guard: true,
+            ..make_rt(true, Some("127.0.0.1:18080"), None, None)
+        };
+        assert!(custom_listener_runtime_matches_config(
+            InboundListenerProtocol::Mixed,
+            InboundListenScope::Lan,
+            18080,
+            None,
+            &clamped_rt
+        ));
+        let clamped_wrong_addr = CustomListenerRuntimeStatus {
+            lan_suppressed_by_guard: true,
+            ..make_rt(true, Some("0.0.0.0:18080"), None, None)
+        };
+        assert!(!custom_listener_runtime_matches_config(
+            InboundListenerProtocol::Mixed,
+            InboundListenScope::Lan,
+            18080,
+            None,
+            &clamped_wrong_addr
         ));
     }
 
