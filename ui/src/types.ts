@@ -1022,6 +1022,12 @@ export interface BackendStartupStatus {
 
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
+export type IconBackplate = "none" | "light" | "dark";
+
+export interface ResolvedAppIcon {
+  dataUrl: string;
+  backplate: IconBackplate;
+}
 export type Locale = "zh-CN" | "zh-TW" | "en" | "ru";
 
 export interface ConnectionEvent {

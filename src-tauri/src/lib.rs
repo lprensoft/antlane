@@ -2010,15 +2010,23 @@ async fn import_config_backup(
 }
 
 #[tauri::command]
-async fn get_exe_icon(path: String) -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(move || exe_icon::get_exe_icon_data_url(&path))
+async fn get_exe_icon(
+    path: String,
+    theme: Option<String>,
+) -> Result<Option<exe_icon::ResolvedAppIcon>, String> {
+    let icon_theme = exe_icon::IconTheme::from_opt_str(theme.as_deref());
+    tokio::task::spawn_blocking(move || exe_icon::get_exe_icon(&path, icon_theme))
         .await
         .map_err(map_err)
 }
 
 #[tauri::command]
-async fn get_package_icon(package_family: String) -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(move || exe_icon::get_package_icon_data_url(&package_family))
+async fn get_package_icon(
+    package_family: String,
+    theme: Option<String>,
+) -> Result<Option<exe_icon::ResolvedAppIcon>, String> {
+    let icon_theme = exe_icon::IconTheme::from_opt_str(theme.as_deref());
+    tokio::task::spawn_blocking(move || exe_icon::get_package_icon(&package_family, icon_theme))
         .await
         .map_err(map_err)
 }

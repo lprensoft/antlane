@@ -7147,6 +7147,26 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   height: 22px;
 }
 
+.rule-app-icon.icon-backplate-dark,
+.conn-app-icon.icon-backplate-dark,
+.lane-node-icon .rule-app-icon.icon-backplate-dark {
+  background: #2b322e;
+  border: 1px solid rgba(15, 23, 19, 0.18);
+}
+
+.rule-app-icon.icon-backplate-light,
+.conn-app-icon.icon-backplate-light,
+.lane-node-icon .rule-app-icon.icon-backplate-light {
+  background: #e7ece9;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.lane-node-icon .rule-app-icon.icon-backplate-dark .rule-app-icon-img,
+.lane-node-icon .rule-app-icon.icon-backplate-light .rule-app-icon-img {
+  width: 18px;
+  height: 18px;
+}
+
 .lane-node-icon .row-icon svg {
   width: 14px;
   height: 14px;
