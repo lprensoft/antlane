@@ -9,8 +9,10 @@ import {
   TRAFFIC_APP_RULES_SUMMARY_KEY,
   TRAFFIC_DEFAULT_POLICY_KEY,
   TRAFFIC_MIXED_PORT_KEY,
+  TRAFFIC_OTHER_DOMAINS_KEY,
   TRAFFIC_RUN_SESSION_KEY,
   TRAFFIC_SYSTEM_UPDATER_KEY,
+  TRAFFIC_UNRESOLVED_DOMAIN_KEY,
   TRAFFIC_WSL_PROXY_KEY,
   parseTrafficCustomListenerKey,
   type EngineStatus,
@@ -18,6 +20,7 @@ import {
   type TrafficAppStat,
   type TrafficBucketPoint,
   type TrafficBucketWindow,
+  type TrafficDomainStat,
   type TrafficProxyStat,
   type TrafficRange,
   type TrafficRuleStat,
@@ -42,17 +45,30 @@ import {
   HelpTooltip,
   Modal,
   PageHeader,
+  SearchInput,
   SegmentedControl,
   type SelectOption,
 } from "../components/ui";
 
 import type { TrafficBreakdownTab } from "../relaunchViewState";
+import {
+  filterAndSortTrafficApps,
+  filterAndSortTrafficDomains,
+  filterAndSortTrafficProxies,
+  filterAndSortTrafficRules,
+  getNextTrafficSort,
+  isTrafficDomainSentinel,
+  normalizeTrafficTabForPrivilege,
+  type TrafficRuleChildMode,
+  type TrafficSortColumn,
+  type TrafficSortDir,
+} from "../trafficStatsHelpers";
 
 export type { TrafficBreakdownTab };
 
 type BreakdownTab = TrafficBreakdownTab;
-type SortColumn = "upload" | "download" | "connections";
-type SortDir = "desc" | "asc";
+type SortColumn = TrafficSortColumn;
+type SortDir = TrafficSortDir;
 
 interface BucketSpec extends TrafficBucketWindow {
   startMs: number;
@@ -240,31 +256,6 @@ function formatTooltipTitle(spec: BucketSpec, locale: Locale): string {
   return `${m}月${d}日`;
 }
 
-function compareMetrics(
-  a: { upload_bytes: number; download_bytes: number; connections: number },
-  b: { upload_bytes: number; download_bytes: number; connections: number },
-  col: SortColumn,
-  dir: SortDir,
-  aName: string,
-  bName: string,
-): number {
-  const getVal = (item: typeof a) =>
-    col === "upload"
-      ? item.upload_bytes
-      : col === "download"
-        ? item.download_bytes
-        : item.connections;
-  const diff = getVal(a) - getVal(b);
-  if (diff !== 0) {
-    return dir === "desc" ? -diff : diff;
-  }
-  const tieDown = b.download_bytes - a.download_bytes;
-  if (tieDown !== 0) return tieDown;
-  const tieUp = b.upload_bytes - a.upload_bytes;
-  if (tieUp !== 0) return tieUp;
-  return aName.localeCompare(bName);
-}
-
 export function TrafficStatsPage({
   status,
   serviceOffline,
@@ -288,8 +279,12 @@ export function TrafficStatsPage({
   const adminTip = getAdminRequiredTooltip(t, adminLocked);
   const [sortCol, setSortCol] = useState<SortColumn>("download");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
+  const [searchQuery, setSearchQuery] = useState("");
   const [snapshot, setSnapshot] = useState<TrafficStatsSnapshot | null>(null);
   const [expandedRules, setExpandedRules] = useState<Set<string>>(() => new Set());
+  const [ruleChildModes, setRuleChildModes] = useState<
+    Record<string, TrafficRuleChildMode>
+  >({});
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [showClearModal, setShowClearModal] = useState(false);
   const [clearing, setClearing] = useState(false);
@@ -329,8 +324,9 @@ export function TrafficStatsPage({
   }, []);
 
   useEffect(() => {
-    if (isElevated === false && activeTab === "apps") {
-      onTabChange("rules");
+    const next = normalizeTrafficTabForPrivilege(activeTab, isElevated);
+    if (next !== activeTab) {
+      onTabChange(next);
     }
   }, [activeTab, isElevated, onTabChange]);
 
@@ -514,13 +510,23 @@ export function TrafficStatsPage({
     [customListenerNameById, t],
   );
 
+  const resolveDomainLabel = useCallback(
+    (domain: string): string => {
+      if (domain === TRAFFIC_OTHER_DOMAINS_KEY) {
+        return t("traffic.otherDomainsLabel");
+      }
+      if (domain === TRAFFIC_UNRESOLVED_DOMAIN_KEY) {
+        return t("traffic.unresolvedDomainLabel");
+      }
+      return domain;
+    },
+    [t],
+  );
+
   const handleSort = (col: SortColumn) => {
-    if (sortCol === col) {
-      setSortDir((prev) => (prev === "desc" ? "asc" : "desc"));
-    } else {
-      setSortCol(col);
-      setSortDir("desc");
-    }
+    const next = getNextTrafficSort(sortCol, sortDir, col);
+    setSortCol(next.col);
+    setSortDir(next.dir);
   };
 
   const toggleRuleExpand = (ruleKey: string) => {
@@ -577,34 +583,71 @@ export function TrafficStatsPage({
     }));
   }, [activeSnapshot, bucketSpecs]);
 
-  const sortedRules = useMemo(() => {
-    const list = [...(activeSnapshot?.rules ?? [])];
-    list.sort((a, b) =>
-      compareMetrics(a, b, sortCol, sortDir, resolveRuleLabel(a), resolveRuleLabel(b)),
-    );
-    return list.map((rule) => ({
-      ...rule,
-      apps: [...rule.apps].sort((a, b) =>
-        compareMetrics(a, b, sortCol, sortDir, resolveAppLabel(a), resolveAppLabel(b)),
-      ),
-    }));
-  }, [activeSnapshot, sortCol, sortDir, resolveRuleLabel, resolveAppLabel]);
+  const sortedRules = useMemo(
+    () =>
+      filterAndSortTrafficRules({
+        rules: activeSnapshot?.rules ?? [],
+        sortCol,
+        sortDir,
+        locale,
+        searchQuery,
+        isElevated,
+        resolveRuleLabel,
+        resolveAppLabel,
+        resolveDomainLabel,
+      }),
+    [
+      activeSnapshot,
+      sortCol,
+      sortDir,
+      locale,
+      searchQuery,
+      isElevated,
+      resolveRuleLabel,
+      resolveAppLabel,
+      resolveDomainLabel,
+    ],
+  );
 
-  const sortedProxies = useMemo(() => {
-    const list: TrafficProxyStat[] = [...(activeSnapshot?.proxies ?? [])];
-    list.sort((a, b) =>
-      compareMetrics(a, b, sortCol, sortDir, a.proxy_name, b.proxy_name),
-    );
-    return list;
-  }, [activeSnapshot, sortCol, sortDir]);
+  const sortedDomains: TrafficDomainStat[] = useMemo(
+    () =>
+      isElevated === false
+        ? []
+        : filterAndSortTrafficDomains({
+            domains: activeSnapshot?.domains ?? [],
+            sortCol,
+            sortDir,
+            locale,
+            searchQuery,
+            resolveDomainLabel,
+          }),
+    [activeSnapshot, isElevated, sortCol, sortDir, locale, searchQuery, resolveDomainLabel],
+  );
 
-  const sortedApps = useMemo(() => {
-    const list = [...(activeSnapshot?.apps ?? [])];
-    list.sort((a, b) =>
-      compareMetrics(a, b, sortCol, sortDir, resolveAppLabel(a), resolveAppLabel(b)),
-    );
-    return list;
-  }, [activeSnapshot, sortCol, sortDir, resolveAppLabel]);
+  const sortedProxies = useMemo(
+    () =>
+      filterAndSortTrafficProxies({
+        proxies: activeSnapshot?.proxies ?? [],
+        sortCol,
+        sortDir,
+        locale,
+        searchQuery,
+      }),
+    [activeSnapshot, sortCol, sortDir, locale, searchQuery],
+  );
+
+  const sortedApps = useMemo(
+    () =>
+      filterAndSortTrafficApps({
+        apps: activeSnapshot?.apps ?? [],
+        sortCol,
+        sortDir,
+        locale,
+        searchQuery,
+        resolveAppLabel,
+      }),
+    [activeSnapshot, sortCol, sortDir, locale, searchQuery, resolveAppLabel],
+  );
 
   // SVG chart geometry
   const svgW = chartWidth;
@@ -671,12 +714,16 @@ export function TrafficStatsPage({
   const totalUp = activeSnapshot?.total_upload_bytes ?? 0;
   const totalDown = activeSnapshot?.total_download_bytes ?? 0;
 
+  const hasSearchQuery = searchQuery.trim().length > 0;
+
   const activeRowCount =
     activeTab === "rules"
       ? sortedRules.length
-      : activeTab === "proxies"
-        ? sortedProxies.length
-        : sortedApps.length;
+      : activeTab === "domains"
+        ? sortedDomains.length
+        : activeTab === "proxies"
+          ? sortedProxies.length
+          : sortedApps.length;
 
   return (
     <>
@@ -985,7 +1032,7 @@ export function TrafficStatsPage({
 
       {/* Bottom Breakdown Table Card */}
       <section className="traffic-table-card">
-        <div className="traffic-table-header">
+        <div className="traffic-table-toolbar">
           <div className="traffic-table-tabs">
             <SegmentedControl<BreakdownTab>
               size="sm"
@@ -994,6 +1041,12 @@ export function TrafficStatsPage({
               ariaLabel={t("traffic.tabsAria")}
               options={[
                 { value: "rules", label: t("traffic.tabRules") },
+                {
+                  value: "domains",
+                  label: t("traffic.tabDomains"),
+                  disabled: isElevated === false,
+                  title: adminTip,
+                },
                 { value: "proxies", label: t("traffic.tabProxies") },
                 {
                   value: "apps",
@@ -1004,6 +1057,35 @@ export function TrafficStatsPage({
               ]}
             />
           </div>
+
+          <div className="traffic-table-search">
+            <SearchInput
+              size="sm"
+              value={searchQuery}
+              onChange={setSearchQuery}
+              placeholder={t("traffic.searchPlaceholder")}
+              ariaLabel={t("traffic.searchAria")}
+            />
+          </div>
+        </div>
+
+        <div className="traffic-table-header">
+          <button
+            type="button"
+            className={`traffic-sort-btn is-name ${sortCol === "name" ? "is-active" : ""}`}
+            onClick={() => handleSort("name")}
+          >
+            <span>{t("traffic.colName")}</span>
+            {sortCol === "name" && (
+              <span className="traffic-sort-arrow">
+                {sortDir === "desc" ? (
+                  <ArrowDownIcon width={11} height={11} />
+                ) : (
+                  <ArrowUpIcon width={11} height={11} />
+                )}
+              </span>
+            )}
+          </button>
 
           <button
             type="button"
@@ -1059,9 +1141,17 @@ export function TrafficStatsPage({
 
         {activeRowCount === 0 ? (
           <EmptyState
-            title={t("traffic.emptyTitle")}
+            title={
+              hasSearchQuery && !serviceOffline
+                ? t("traffic.searchEmptyTitle")
+                : t("traffic.emptyTitle")
+            }
             description={
-              serviceOffline ? t("traffic.offlineDesc") : t("traffic.emptyDesc")
+              serviceOffline
+                ? t("traffic.offlineDesc")
+                : hasSearchQuery
+                  ? t("traffic.searchEmptyDesc", { query: searchQuery.trim() })
+                  : t("traffic.emptyDesc")
             }
           />
         ) : (
@@ -1069,13 +1159,29 @@ export function TrafficStatsPage({
             {activeTab === "rules" &&
               sortedRules.map((rule) => {
                 const isExpanded = expandedRules.has(rule.rule_key);
-                const hasChildren =
+                const hasRealApps =
                   rule.apps.length > 0 &&
                   !(
                     rule.rule_key === TRAFFIC_MIXED_PORT_KEY &&
                     rule.apps.length === 1 &&
                     rule.apps[0].app_key === TRAFFIC_MIXED_PORT_KEY
                   );
+                const hasDomains = isElevated !== false && rule.domains.length > 0;
+                const hasChildren = hasRealApps || hasDomains;
+                const defaultChildMode: TrafficRuleChildMode =
+                  rule.autoPreferDomains || (!hasRealApps && hasDomains)
+                    ? "domains"
+                    : "apps";
+                const explicitChildMode = ruleChildModes[rule.rule_key];
+                let childMode: TrafficRuleChildMode =
+                  isElevated === false
+                    ? "apps"
+                    : (explicitChildMode ?? defaultChildMode);
+                if (childMode === "apps" && !hasRealApps && hasDomains) {
+                  childMode = "domains";
+                } else if (childMode === "domains" && !hasDomains && hasRealApps) {
+                  childMode = "apps";
+                }
                 const meta = ruleMetaById.get(rule.rule_key);
                 const iconExePath =
                   meta?.exePath ?? rule.apps[0]?.exe_path ?? undefined;
@@ -1155,50 +1261,150 @@ export function TrafficStatsPage({
                       </div>
                     </div>
 
-                    {isExpanded &&
-                      rule.apps.map((app) => {
-                        const childMixed = app.app_key === TRAFFIC_MIXED_PORT_KEY;
-                        const childWsl = app.app_key === TRAFFIC_WSL_PROXY_KEY;
-                        const childInbound = Boolean(
-                          parseTrafficCustomListenerKey(app.app_key),
-                        );
-                        return (
-                          <div
-                            key={`${rule.rule_key}:${app.app_key}`}
-                            className="traffic-table-row is-child"
-                            role="listitem"
-                          >
-                            <div className="traffic-row-name is-child-indent">
-                              {childMixed || childWsl ? (
-                                <span className="conn-app-icon is-fallback">
-                                  <GlobeIcon width={12} height={12} />
-                                </span>
-                              ) : childInbound ? (
-                                <span className="conn-app-icon is-fallback is-inbound">
-                                  <ServerIcon width={12} height={12} />
-                                </span>
-                              ) : (
-                                <CompactProcessIcon exePath={app.exe_path} />
-                              )}
-                              <span
-                                className="traffic-row-label"
-                                title={app.exe_path || resolveAppLabel(app)}
-                              >
-                                {resolveAppLabel(app)}
-                              </span>
-                            </div>
-                            <div className="traffic-row-num mono">
-                              {formatBytes(app.upload_bytes)}
-                            </div>
-                            <div className="traffic-row-num mono">
-                              {formatBytes(app.download_bytes)}
-                            </div>
-                            <div className="traffic-row-num mono">
-                              {app.connections.toLocaleString(locale)}
-                            </div>
+                    {isExpanded && hasChildren && (
+                      <>
+                        {isElevated !== false && (
+                          <div className="traffic-child-toolbar">
+                            <SegmentedControl<TrafficRuleChildMode>
+                              size="sm"
+                              value={childMode}
+                              onChange={(nextMode) =>
+                                setRuleChildModes((prev) => ({
+                                  ...prev,
+                                  [rule.rule_key]: nextMode,
+                                }))
+                              }
+                              ariaLabel={t("traffic.childViewAria")}
+                              options={[
+                                {
+                                  value: "apps",
+                                  label: t("traffic.childViewApps"),
+                                  disabled: !hasRealApps,
+                                },
+                                {
+                                  value: "domains",
+                                  label: t("traffic.childViewDomains"),
+                                  disabled: !hasDomains,
+                                },
+                              ]}
+                            />
                           </div>
-                        );
-                      })}
+                        )}
+
+                        {childMode === "apps" &&
+                          rule.apps.map((app) => {
+                            const childMixed = app.app_key === TRAFFIC_MIXED_PORT_KEY;
+                            const childWsl = app.app_key === TRAFFIC_WSL_PROXY_KEY;
+                            const childInbound = Boolean(
+                              parseTrafficCustomListenerKey(app.app_key),
+                            );
+                            return (
+                              <div
+                                key={`${rule.rule_key}:app:${app.app_key}`}
+                                className="traffic-table-row is-child"
+                                role="listitem"
+                              >
+                                <div className="traffic-row-name is-child-indent">
+                                  {childMixed || childWsl ? (
+                                    <span className="conn-app-icon is-fallback">
+                                      <GlobeIcon width={12} height={12} />
+                                    </span>
+                                  ) : childInbound ? (
+                                    <span className="conn-app-icon is-fallback is-inbound">
+                                      <ServerIcon width={12} height={12} />
+                                    </span>
+                                  ) : (
+                                    <CompactProcessIcon exePath={app.exe_path} />
+                                  )}
+                                  <span
+                                    className="traffic-row-label"
+                                    title={app.exe_path || resolveAppLabel(app)}
+                                  >
+                                    {resolveAppLabel(app)}
+                                  </span>
+                                </div>
+                                <div className="traffic-row-num mono">
+                                  {formatBytes(app.upload_bytes)}
+                                </div>
+                                <div className="traffic-row-num mono">
+                                  {formatBytes(app.download_bytes)}
+                                </div>
+                                <div className="traffic-row-num mono">
+                                  {app.connections.toLocaleString(locale)}
+                                </div>
+                              </div>
+                            );
+                          })}
+
+                        {childMode === "domains" &&
+                          rule.domains.map((dom) => {
+                            const isSentinel = isTrafficDomainSentinel(dom.domain);
+                            const domLabel = resolveDomainLabel(dom.domain);
+                            return (
+                              <div
+                                key={`${rule.rule_key}:domain:${dom.domain}`}
+                                className="traffic-table-row is-child"
+                                role="listitem"
+                              >
+                                <div className="traffic-row-name is-child-indent">
+                                  <span className="conn-app-icon is-fallback">
+                                    <GlobeIcon width={12} height={12} />
+                                  </span>
+                                  <span
+                                    className={`traffic-row-label ${isSentinel ? "is-sentinel" : "mono"}`}
+                                    title={domLabel}
+                                  >
+                                    {domLabel}
+                                  </span>
+                                </div>
+                                <div className="traffic-row-num mono">
+                                  {formatBytes(dom.upload_bytes)}
+                                </div>
+                                <div className="traffic-row-num mono">
+                                  {formatBytes(dom.download_bytes)}
+                                </div>
+                                <div className="traffic-row-num mono">
+                                  {dom.connections.toLocaleString(locale)}
+                                </div>
+                              </div>
+                            );
+                          })}
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+
+            {activeTab === "domains" &&
+              sortedDomains.map((dom) => {
+                const isSentinel = isTrafficDomainSentinel(dom.domain);
+                const domLabel = resolveDomainLabel(dom.domain);
+                return (
+                  <div
+                    key={dom.domain}
+                    className="traffic-table-row"
+                    role="listitem"
+                  >
+                    <div className="traffic-row-name">
+                      <span className="conn-app-icon is-fallback">
+                        <GlobeIcon width={12} height={12} />
+                      </span>
+                      <span
+                        className={`traffic-row-label ${isSentinel ? "is-sentinel" : "mono"}`}
+                        title={domLabel}
+                      >
+                        {domLabel}
+                      </span>
+                    </div>
+                    <div className="traffic-row-num mono">
+                      {formatBytes(dom.upload_bytes)}
+                    </div>
+                    <div className="traffic-row-num mono">
+                      {formatBytes(dom.download_bytes)}
+                    </div>
+                    <div className="traffic-row-num mono">
+                      {dom.connections.toLocaleString(locale)}
+                    </div>
                   </div>
                 );
               })}

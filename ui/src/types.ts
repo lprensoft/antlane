@@ -1274,6 +1274,8 @@ export const TRAFFIC_CUSTOM_LISTENER_PREFIX = "__inbound__:";
 export const TRAFFIC_APP_RULES_SUMMARY_KEY = "__app_rules_summary__";
 export const TRAFFIC_RUN_SESSION_KEY = "__cli_run__";
 export const TRAFFIC_DEFAULT_POLICY_KEY = "__default_policy__";
+export const TRAFFIC_OTHER_DOMAINS_KEY = "__other_domains__";
+export const TRAFFIC_UNRESOLVED_DOMAIN_KEY = "__unresolved_domain__";
 
 export function parseTrafficCustomListenerKey(key?: string | null): string | null {
   if (!key) return null;
@@ -1315,6 +1317,13 @@ export interface TrafficAppStat {
   connections: number;
 }
 
+export interface TrafficDomainStat {
+  domain: string;
+  upload_bytes: number;
+  download_bytes: number;
+  connections: number;
+}
+
 export interface TrafficRuleStat {
   rule_key: string;
   rule_name: string;
@@ -1322,6 +1331,7 @@ export interface TrafficRuleStat {
   download_bytes: number;
   connections: number;
   apps: TrafficAppStat[];
+  domains?: TrafficDomainStat[];
 }
 
 export interface TrafficProxyStat {
@@ -1339,6 +1349,7 @@ export interface TrafficStatsSnapshot {
   rules: TrafficRuleStat[];
   proxies: TrafficProxyStat[];
   apps: TrafficAppStat[];
+  domains?: TrafficDomainStat[];
 }
 
 export interface CliEntrypointStatus {

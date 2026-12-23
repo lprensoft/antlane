@@ -42,6 +42,8 @@ pub const TRAFFIC_WSL_PROXY_KEY: &str = "__wsl_proxy__";
 pub const TRAFFIC_APP_RULES_SUMMARY_KEY: &str = "__app_rules_summary__";
 pub const TRAFFIC_RUN_SESSION_KEY: &str = "__cli_run__";
 pub const TRAFFIC_DEFAULT_POLICY_KEY: &str = "__default_policy__";
+pub const TRAFFIC_OTHER_DOMAINS_KEY: &str = "__other_domains__";
+pub const TRAFFIC_UNRESOLVED_DOMAIN_KEY: &str = "__unresolved_domain__";
 
 pub const KS_RULES_LISTENER_NAME: &str = "antlane-ks-rules";
 pub const KS_SUBRULE_NAME: &str = "antlane-ks-subrules";

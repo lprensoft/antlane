@@ -1418,6 +1418,14 @@ pub struct TrafficAppStat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TrafficDomainStat {
+    pub domain: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub connections: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TrafficRuleStat {
     pub rule_key: String,
     pub rule_name: String,
@@ -1426,6 +1434,8 @@ pub struct TrafficRuleStat {
     pub connections: u64,
     #[serde(default)]
     pub apps: Vec<TrafficAppStat>,
+    #[serde(default)]
+    pub domains: Vec<TrafficDomainStat>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1449,6 +1459,8 @@ pub struct TrafficStatsSnapshot {
     pub proxies: Vec<TrafficProxyStat>,
     #[serde(default)]
     pub apps: Vec<TrafficAppStat>,
+    #[serde(default)]
+    pub domains: Vec<TrafficDomainStat>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,7 +5,7 @@ import type { RulesSubTab } from "./pages/RulesPage";
 import type { SystemLogsTab } from "./pages/SystemLogsPage";
 import type { TrafficRange } from "./types";
 
-export type TrafficBreakdownTab = "rules" | "proxies" | "apps";
+export type TrafficBreakdownTab = "rules" | "domains" | "proxies" | "apps";
 
 export const MAX_RESTORE_SCROLL_TOP = 100_000;
 
@@ -64,6 +64,7 @@ const ALLOWED_LOGS_SUB_TABS = new Set<SystemLogsTab>(["antlane", "mihomo"]);
 
 const ALLOWED_TRAFFIC_TABS = new Set<TrafficBreakdownTab>([
   "rules",
+  "domains",
   "proxies",
   "apps",
 ]);
