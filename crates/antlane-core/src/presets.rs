@@ -4,8 +4,8 @@ use crate::mihomo_profiles::now_unix_ms;
 use antlane_common::{
     format_preset_changed_conflict, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
     AutomationConfig, ConfigPreset, DefaultAppPolicy, GroupSelectionsState, MihomoConfig,
-    PresetRegistry, RuleAction, BUILTIN_MIHOMO_PROXY_ID, DEFAULT_PRESET_ID, MAX_PRESETS,
-    MAX_PRESET_NAME_CHARS,
+    PresetRegistry, RuleAction, SplitLaneTarget, BUILTIN_MIHOMO_PROXY_ID, DEFAULT_PRESET_ID,
+    MAX_PRESETS, MAX_PRESET_NAME_CHARS,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -414,6 +414,23 @@ pub fn collect_preset_custom_proxy_refs(
                 blocks_admin_delete: true,
             });
         }
+        for lane in &rule.split_lanes {
+            if !lane.enabled && !include_disabled_rules {
+                continue;
+            }
+            if let SplitLaneTarget::Proxy { mihomo_target } = &lane.target {
+                if let Some(pid) = parse_custom_proxy_mihomo_name(mihomo_target) {
+                    out.push(CustomProxyRefLocation {
+                        proxy_id: pid,
+                        preset_id: Some(preset.id),
+                        preset_name: Some(preset.name.clone()),
+                        source_label: format!("应用规则「{}」副通道「{}」", rule.name, lane.name),
+                        rule_enabled: rule.enabled && lane.enabled,
+                        blocks_admin_delete: true,
+                    });
+                }
+            }
+        }
     }
     if let DefaultAppPolicy::Proxy {
         mihomo_target: Some(ref target),
@@ -777,6 +794,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         }
     }
 
@@ -1101,5 +1119,79 @@ mod tests {
         // Idempotent second call
         assert!(!disable_automation_enabled_on_disk(&cfg_path).unwrap());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_custom_proxy_references_tracks_split_lanes_across_inactive_presets() {
+        use antlane_common::{
+            custom_proxy_mihomo_name, AppSplitLaneRule, MatchMode, SplitLaneMatchCriteria,
+        };
+
+        let p_inactive = Uuid::new_v4();
+        let inactive_preset = ConfigPreset {
+            id: Uuid::new_v4(),
+            name: "InactiveWork".into(),
+            default_app_policy: DefaultAppPolicy::Direct,
+            rules: vec![AppRule {
+                id: Uuid::new_v4(),
+                name: "Cursor".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "cursor.exe".into(),
+                include_children: true,
+                kill_switch: false,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+                split_lanes: vec![AppSplitLaneRule {
+                    id: Uuid::new_v4(),
+                    name: "BulkLane".into(),
+                    enabled: true,
+                    criteria: SplitLaneMatchCriteria {
+                        child_processes: vec!["cargo.exe".into()],
+                        ..Default::default()
+                    },
+                    target: SplitLaneTarget::Proxy {
+                        mihomo_target: custom_proxy_mihomo_name(p_inactive),
+                    },
+                }],
+            }],
+            active_profile_id: None,
+            active_routing_template_id: None,
+            mihomo_mode: antlane_common::MihomoMode::Rule,
+            group_selections: HashMap::new(),
+            group_selections_state: GroupSelectionsState::FreshBlank,
+            allow_standard_user_switch: false,
+            pending_selection_caller_elevated: None,
+            pending_unverified_groups: Vec::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let active_preset = ConfigPreset {
+            id: DEFAULT_PRESET_ID,
+            name: "Default".into(),
+            rules: Vec::new(),
+            ..inactive_preset.clone()
+        };
+        let reg = PresetRegistry {
+            active_preset_id: DEFAULT_PRESET_ID,
+            revision: 1,
+            presets: vec![active_preset, inactive_preset],
+        };
+        let refs = collect_custom_proxy_references(
+            &AppConfig::default(),
+            &MihomoConfig::default(),
+            Some(&reg),
+        );
+        assert!(refs.all_ids.contains(&p_inactive));
+        let blocker = refs
+            .first_admin_delete_blocker(p_inactive)
+            .expect("inactive preset split-lane custom proxy must block deletion");
+        assert_eq!(blocker.preset_name.as_deref(), Some("InactiveWork"));
+        assert!(blocker.source_label.contains("BulkLane"));
     }
 }

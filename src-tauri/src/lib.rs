@@ -2892,6 +2892,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let persisted_same = req_ks_on.clone();
         let wfp_msg = "规则已保存，但 WFP 内核网络锁应用失败: mock".to_string();
@@ -2932,6 +2933,7 @@ mod tests {
             allow_quic: true,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let persisted_custom = AppRule {
             name: "tool.exe".into(),
@@ -2963,6 +2965,7 @@ mod tests {
             allow_quic: true,
             bypass_tailscale: true,
             bypass_lan_direct: true,
+            split_lanes: Vec::new(),
         };
         let persisted_direct = AppRule {
             mihomo_target: None,
@@ -3014,6 +3017,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let wfp_msg = "规则已删除，但 WFP 内核同步失败: mock".to_string();
 

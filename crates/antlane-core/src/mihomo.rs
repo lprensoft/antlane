@@ -40,8 +40,8 @@ use antlane_common::{
     KS_AUTO_GROUP_PREFIX, KS_QUIC_RULES_LISTENER_NAME, KS_QUIC_SUBRULE_NAME,
     KS_QUIC_SUBRULE_PREFIX, KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME, KS_SUBRULE_PREFIX,
     MAX_CUSTOM_LISTENERS, MIXED_PORT_LISTENER_NAME, QUIC_RULES_LISTENER_NAME, QUIC_SUBRULE_NAME,
-    QUIC_SUBRULE_PREFIX, SYSTEM_UPDATER_LISTENER_NAME, WSL_MIXED_LISTENER_PREFIX,
-    WSL_PROXY_LISTENER_NAME,
+    QUIC_SUBRULE_PREFIX, SPLIT_DIRECT_LISTENER_NAME, SYSTEM_UPDATER_LISTENER_NAME,
+    WSL_MIXED_LISTENER_PREFIX, WSL_PROXY_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -1783,6 +1783,7 @@ pub fn normalize_and_validate_custom_listeners(
                     || t.eq_ignore_ascii_case("COMPATIBLE")
                     || t.eq_ignore_ascii_case(WSL_PROXY_LISTENER_NAME)
                     || t.eq_ignore_ascii_case(SYSTEM_UPDATER_LISTENER_NAME)
+                    || t.eq_ignore_ascii_case(SPLIT_DIRECT_LISTENER_NAME)
                     || t.eq_ignore_ascii_case(MIXED_PORT_LISTENER_NAME)
                     || lower.starts_with(WSL_MIXED_LISTENER_PREFIX)
                     || lower.starts_with(CUSTOM_LISTENER_PREFIX)
@@ -1994,6 +1995,7 @@ pub struct BuiltRuntimeYaml {
     pub ks_rules_port: Option<u16>,
     pub ks_quic_rules_port: Option<u16>,
     pub ks_target_ports: HashMap<String, u16>,
+    pub split_direct_port: Option<u16>,
     pub direct_blocked_rules: Vec<RuleDirectBlockInfo>,
     pub strict_yaml_signature: u64,
     pub strict_subrules_snapshot: Vec<(String, Vec<String>)>,
@@ -5257,7 +5259,26 @@ fn parse_and_harden_profile_mapping(
     sanitize_providers_section(&mut root, "proxy-providers")?;
     sanitize_providers_section(&mut root, "rule-providers")?;
 
-    // Strip any untrusted reserved Antlane Kill Switch groups / sub-rules from imported YAML
+    // Strip any untrusted reserved Antlane proxies / Kill Switch groups / sub-rules / split-direct references from imported YAML
+    if let Some(proxies_key) = mapping_find_key_ci(&root, "proxies") {
+        if let Some(Value::Sequence(seq)) = root.get_mut(&proxies_key) {
+            seq.retain(|item| {
+                let is_reserved = item
+                    .as_mapping()
+                    .and_then(|m| mapping_get_ci(m, "name"))
+                    .and_then(|v| v.as_str())
+                    .map(|n| {
+                        let t = n.trim();
+                        t.eq_ignore_ascii_case(SPLIT_DIRECT_LISTENER_NAME)
+                            || t.eq_ignore_ascii_case(SYSTEM_UPDATER_LISTENER_NAME)
+                            || t.eq_ignore_ascii_case(WSL_PROXY_LISTENER_NAME)
+                            || t.eq_ignore_ascii_case(MIXED_PORT_LISTENER_NAME)
+                    })
+                    .unwrap_or(false);
+                !is_reserved
+            });
+        }
+    }
     if let Some(groups_key) = mapping_find_key_ci(&root, "proxy-groups") {
         if let Some(Value::Sequence(seq)) = root.get_mut(&groups_key) {
             seq.retain(|item| {
@@ -5266,12 +5287,25 @@ fn parse_and_harden_profile_mapping(
                     .and_then(|m| mapping_get_ci(m, "name"))
                     .and_then(|v| v.as_str())
                     .map(|n| {
-                        n.trim()
-                            .to_ascii_lowercase()
-                            .starts_with(KS_AUTO_GROUP_PREFIX)
+                        let lower = n.trim().to_ascii_lowercase();
+                        lower.starts_with(KS_AUTO_GROUP_PREFIX)
+                            || lower == SPLIT_DIRECT_LISTENER_NAME
                     })
                     .unwrap_or(false);
                 !is_reserved
+            });
+        }
+    }
+    if let Some(rules_key) = mapping_find_key_ci(&root, "rules") {
+        if let Some(Value::Sequence(seq)) = root.get_mut(&rules_key) {
+            seq.retain(|item| {
+                !item
+                    .as_str()
+                    .map(|line| {
+                        line.to_ascii_lowercase()
+                            .contains(SPLIT_DIRECT_LISTENER_NAME)
+                    })
+                    .unwrap_or(false)
             });
         }
     }
@@ -5287,9 +5321,23 @@ fn parse_and_harden_profile_mapping(
                             || lower.starts_with(QUIC_SUBRULE_PREFIX)
                             || lower == KS_QUIC_SUBRULE_NAME
                             || lower.starts_with(KS_QUIC_SUBRULE_PREFIX)
+                            || lower == SPLIT_DIRECT_LISTENER_NAME
                     })
                     .unwrap_or(false)
             });
+            for (_, v) in sr_map.iter_mut() {
+                if let Value::Sequence(seq) = v {
+                    seq.retain(|item| {
+                        !item
+                            .as_str()
+                            .map(|line| {
+                                line.to_ascii_lowercase()
+                                    .contains(SPLIT_DIRECT_LISTENER_NAME)
+                            })
+                            .unwrap_or(false)
+                    });
+                }
+            }
         }
     }
 
@@ -5507,6 +5555,7 @@ fn resolve_system_updater_routing_mode(
             && !target.eq_ignore_ascii_case("PASS")
             && !target.eq_ignore_ascii_case("COMPATIBLE")
             && !target.eq_ignore_ascii_case(SYSTEM_UPDATER_LISTENER_NAME)
+            && !target.eq_ignore_ascii_case(SPLIT_DIRECT_LISTENER_NAME)
             && is_valid_rule_target_input(target)
             && is_available_rule_target(root, target);
         if allowed_target {
@@ -7730,6 +7779,8 @@ fn build_runtime_yaml_inner(
         existing_ks_rules_port,
         existing_ks_quic_rules_port,
         existing_ks_target_ports,
+        false,
+        None,
         &crate::nrpt::NrptSnapshot::default(),
         &[],
         false,
@@ -7771,6 +7822,8 @@ fn build_runtime_yaml_inner_with_nrpt(
     existing_ks_rules_port: Option<u16>,
     existing_ks_quic_rules_port: Option<u16>,
     existing_ks_target_ports: &HashMap<String, u16>,
+    split_direct_enabled: bool,
+    existing_split_direct_port: Option<u16>,
     nrpt_snapshot: &crate::nrpt::NrptSnapshot,
     cross_profile_proxies: &[Mapping],
     lan_inbound_suppressed: bool,
@@ -8300,6 +8353,23 @@ fn build_runtime_yaml_inner_with_nrpt(
             "SUB-RULE,(IN-NAME,{QUIC_RULES_LISTENER_NAME}),{QUIC_SUBRULE_NAME}"
         ));
         quic_subrule_lines = Some(stripped_lines);
+    }
+
+    let mut split_direct_port: Option<u16> = None;
+    if split_direct_enabled {
+        let port = match existing_split_direct_port {
+            Some(existing) if existing != 0 && !used_ports.contains(&existing) => existing,
+            _ => alloc_port(used_ports)?,
+        };
+        used_ports.insert(port);
+        split_direct_port = Some(port);
+        listeners.push(build_authenticated_socks_listener(
+            SPLIT_DIRECT_LISTENER_NAME,
+            port,
+            internal_socks_pass,
+            Some("DIRECT"),
+        ));
+        prepended_rules.push(format!("IN-NAME,{SPLIT_DIRECT_LISTENER_NAME},DIRECT"));
     }
 
     let mut strict_generated_group_members: HashMap<String, HashSet<String>> = HashMap::new();
@@ -8865,6 +8935,7 @@ fn build_runtime_yaml_inner_with_nrpt(
         ks_rules_port,
         ks_quic_rules_port,
         ks_target_ports,
+        split_direct_port,
         direct_blocked_rules,
         strict_yaml_signature,
         strict_subrules_snapshot,
@@ -12472,6 +12543,7 @@ struct GeneratedRuntimeYaml {
     ks_rules_port: Option<u16>,
     ks_quic_rules_port: Option<u16>,
     ks_target_ports: HashMap<String, u16>,
+    split_direct_port: Option<u16>,
     direct_blocked_rules: Vec<RuleDirectBlockInfo>,
     strict_yaml_signature: u64,
     system_updater_port: Option<u16>,
@@ -12578,6 +12650,7 @@ pub struct MihomoManager {
     published_ks_rules_port: RwLock<Option<u16>>,
     published_ks_quic_rules_port: RwLock<Option<u16>>,
     published_ks_target_ports: RwLock<HashMap<String, u16>>,
+    published_split_direct_port: RwLock<Option<u16>>,
     published_direct_blocked_rules: RwLock<Vec<RuleDirectBlockInfo>>,
     last_strict_yaml_signature: RwLock<Option<u64>>,
     ks_strict_epoch: Arc<AtomicU64>,
@@ -12622,6 +12695,7 @@ pub struct MihomoManager {
     rule_bindings: RwLock<Vec<RuleTargetBinding>>,
     kill_switch_rules: RwLock<Vec<KillSwitchRulePolicy>>,
     non_ks_allow_quic_auto: RwLock<bool>,
+    split_direct_enabled: RwLock<bool>,
     stale_rule_bindings: RwLock<Vec<Uuid>>,
     custom_proxies: RwLock<Vec<ProxyServerConfig>>,
     system_updater: RwLock<SystemUpdaterProxyConfig>,
@@ -13063,6 +13137,7 @@ impl MihomoManager {
             published_ks_rules_port: RwLock::new(None),
             published_ks_quic_rules_port: RwLock::new(None),
             published_ks_target_ports: RwLock::new(HashMap::new()),
+            published_split_direct_port: RwLock::new(None),
             published_direct_blocked_rules: RwLock::new(Vec::new()),
             last_strict_yaml_signature: RwLock::new(None),
             ks_strict_epoch: Arc::new(AtomicU64::new(0)),
@@ -13107,6 +13182,7 @@ impl MihomoManager {
             rule_bindings: RwLock::new(Vec::new()),
             kill_switch_rules: RwLock::new(Vec::new()),
             non_ks_allow_quic_auto: RwLock::new(false),
+            split_direct_enabled: RwLock::new(false),
             stale_rule_bindings: RwLock::new(Vec::new()),
             custom_proxies: RwLock::new(Vec::new()),
             system_updater: RwLock::new(SystemUpdaterProxyConfig::default()),
@@ -14083,6 +14159,10 @@ impl MihomoManager {
 
     pub fn runtime_ks_target_ports(&self) -> HashMap<String, u16> {
         self.published_ks_target_ports.read().unwrap().clone()
+    }
+
+    pub fn runtime_split_direct_port(&self) -> Option<u16> {
+        *self.published_split_direct_port.read().unwrap()
     }
 
     pub fn runtime_direct_blocked_rules(&self) -> Vec<RuleDirectBlockInfo> {
@@ -15482,6 +15562,7 @@ impl MihomoManager {
         *self.published_ks_rules_port.write().unwrap() = None;
         *self.published_ks_quic_rules_port.write().unwrap() = None;
         self.published_ks_target_ports.write().unwrap().clear();
+        *self.published_split_direct_port.write().unwrap() = None;
         self.published_direct_blocked_rules.write().unwrap().clear();
         *self.last_strict_yaml_signature.write().unwrap() = None;
         *self.last_applied_mode.write().unwrap() = None;
@@ -15661,6 +15742,11 @@ impl MihomoManager {
                 .values()
                 .copied(),
         );
+        if let Some(sp) = *self.published_split_direct_port.read().unwrap() {
+            if !ports.contains(&sp) {
+                ports.push(sp);
+            }
+        }
         if let Some(up) = *self.published_system_updater_port.read().unwrap() {
             ports.push(up);
         }
@@ -15964,6 +16050,7 @@ impl MihomoManager {
         let (profile, has_profile) = self.read_effective_profile_yaml().ok()?;
         let bindings = self.rule_bindings.read().unwrap().clone();
         let non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
+        let split_direct_enabled = *self.split_direct_enabled.read().unwrap();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
         let system_updater = self.system_updater.read().unwrap().clone();
         let default_proxy_id = *self.default_proxy_id.read().unwrap();
@@ -16021,6 +16108,8 @@ impl MihomoManager {
             None,
             None,
             &HashMap::new(),
+            split_direct_enabled,
+            None,
             &crate::nrpt::NrptSnapshot::default(),
             &cross_profile_proxies,
             self.is_lan_inbound_desired_suppressed(),
@@ -16087,6 +16176,8 @@ impl MihomoManager {
         let bindings = self.rule_bindings.read().unwrap().clone();
         let ks_rules = self.kill_switch_rules.read().unwrap().clone();
         let non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
+        let split_direct_enabled = *self.split_direct_enabled.read().unwrap();
+        let existing_split_direct_port = *self.published_split_direct_port.read().unwrap();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
         let selected_proxies = match live_override {
             Some(l) => l.clone(),
@@ -16179,6 +16270,8 @@ impl MihomoManager {
             existing_ks_rules_port,
             existing_ks_quic_rules_port,
             existing_ks_target_ports,
+            split_direct_enabled,
+            existing_split_direct_port,
             &nrpt_snapshot,
             &cross_profile_proxies,
             lan_suppressed_snapshot,
@@ -16232,6 +16325,7 @@ impl MihomoManager {
             ks_rules_port: built.ks_rules_port,
             ks_quic_rules_port: built.ks_quic_rules_port,
             ks_target_ports: built.ks_target_ports,
+            split_direct_port: built.split_direct_port,
             direct_blocked_rules: built.direct_blocked_rules,
             strict_yaml_signature: built.strict_yaml_signature,
             system_updater_port: built.system_updater_port,
@@ -16264,9 +16358,25 @@ impl MihomoManager {
         ks_rules: Vec<KillSwitchRulePolicy>,
         non_ks_allow_quic_auto: bool,
     ) {
+        self.set_initial_rule_policies_with_split_direct(
+            bindings,
+            ks_rules,
+            non_ks_allow_quic_auto,
+            false,
+        );
+    }
+
+    pub fn set_initial_rule_policies_with_split_direct(
+        &self,
+        bindings: Vec<RuleTargetBinding>,
+        ks_rules: Vec<KillSwitchRulePolicy>,
+        non_ks_allow_quic_auto: bool,
+        split_direct_enabled: bool,
+    ) {
         *self.rule_bindings.write().unwrap() = bindings;
         *self.kill_switch_rules.write().unwrap() = ks_rules;
         *self.non_ks_allow_quic_auto.write().unwrap() = non_ks_allow_quic_auto;
+        *self.split_direct_enabled.write().unwrap() = split_direct_enabled;
     }
 
     pub fn set_initial_custom_proxies(&self, proxies: Vec<ProxyServerConfig>) {
@@ -16474,10 +16584,12 @@ impl MihomoManager {
     ) -> Result<bool> {
         let ks_rules = self.kill_switch_rules.read().unwrap().clone();
         let non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
-        self.set_rule_policies(
+        let split_direct_enabled = *self.split_direct_enabled.read().unwrap();
+        self.set_rule_policies_with_split_direct(
             bindings,
             ks_rules,
             non_ks_allow_quic_auto,
+            split_direct_enabled,
             block_ipv6_on_proxy,
         )
         .await
@@ -16490,18 +16602,43 @@ impl MihomoManager {
         non_ks_allow_quic_auto: bool,
         block_ipv6_on_proxy: bool,
     ) -> Result<bool> {
+        let split_direct_enabled = *self.split_direct_enabled.read().unwrap();
+        self.set_rule_policies_with_split_direct(
+            bindings,
+            ks_rules,
+            non_ks_allow_quic_auto,
+            split_direct_enabled,
+            block_ipv6_on_proxy,
+        )
+        .await
+    }
+
+    pub async fn set_rule_policies_with_split_direct(
+        &self,
+        bindings: Vec<RuleTargetBinding>,
+        ks_rules: Vec<KillSwitchRulePolicy>,
+        non_ks_allow_quic_auto: bool,
+        split_direct_enabled: bool,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<bool> {
         let _life = self.lifecycle_lock.lock().await;
-        let (prev_bindings, prev_ks, prev_non_ks_quic) = {
+        let (prev_bindings, prev_ks, prev_non_ks_quic, prev_split_direct) = {
             let mut b_guard = self.rule_bindings.write().unwrap();
             let mut k_guard = self.kill_switch_rules.write().unwrap();
             let mut q_guard = self.non_ks_allow_quic_auto.write().unwrap();
-            if *b_guard == bindings && *k_guard == ks_rules && *q_guard == non_ks_allow_quic_auto {
+            let mut s_guard = self.split_direct_enabled.write().unwrap();
+            if *b_guard == bindings
+                && *k_guard == ks_rules
+                && *q_guard == non_ks_allow_quic_auto
+                && *s_guard == split_direct_enabled
+            {
                 return Ok(false);
             }
-            let prev = (b_guard.clone(), k_guard.clone(), *q_guard);
+            let prev = (b_guard.clone(), k_guard.clone(), *q_guard, *s_guard);
             *b_guard = bindings.clone();
             *k_guard = ks_rules;
             *q_guard = non_ks_allow_quic_auto;
+            *s_guard = split_direct_enabled;
             prev
         };
         let enabled = self.config.read().unwrap().enabled;
@@ -16511,6 +16648,7 @@ impl MihomoManager {
                 *self.rule_bindings.write().unwrap() = prev_bindings;
                 *self.kill_switch_rules.write().unwrap() = prev_ks;
                 *self.non_ks_allow_quic_auto.write().unwrap() = prev_non_ks_quic;
+                *self.split_direct_enabled.write().unwrap() = prev_split_direct;
                 return Err(e);
             }
             return Ok(true);
@@ -16702,6 +16840,9 @@ impl MihomoManager {
             used.insert(kqp);
         }
         used.extend(existing_ks_target_ports.values().copied());
+        if let Some(sp) = *self.published_split_direct_port.read().unwrap() {
+            used.insert(sp);
+        }
         if let Some(up) = *self.published_system_updater_port.read().unwrap() {
             used.insert(up);
         }
@@ -16764,6 +16905,7 @@ impl MihomoManager {
         let ks_rules_port = generated.ks_rules_port;
         let ks_quic_rules_port = generated.ks_quic_rules_port;
         let ks_target_ports = generated.ks_target_ports;
+        let split_direct_port = generated.split_direct_port;
         let direct_blocked_rules = generated.direct_blocked_rules;
         let strict_yaml_signature = generated.strict_yaml_signature;
         let system_updater_port = generated.system_updater_port;
@@ -16809,6 +16951,7 @@ impl MihomoManager {
         *self.published_ks_rules_port.write().unwrap() = ks_rules_port;
         *self.published_ks_quic_rules_port.write().unwrap() = ks_quic_rules_port;
         *self.published_ks_target_ports.write().unwrap() = ks_target_ports.clone();
+        *self.published_split_direct_port.write().unwrap() = split_direct_port;
         let blocks_changed = {
             let mut guard = self.published_direct_blocked_rules.write().unwrap();
             let changed = *guard != direct_blocked_rules;
@@ -17225,6 +17368,7 @@ impl MihomoManager {
         let ks_rules_port = generated.ks_rules_port;
         let ks_quic_rules_port = generated.ks_quic_rules_port;
         let ks_target_ports = generated.ks_target_ports;
+        let split_direct_port = generated.split_direct_port;
         let direct_blocked_rules = generated.direct_blocked_rules;
         let strict_yaml_signature = generated.strict_yaml_signature;
         let system_updater_port = generated.system_updater_port;
@@ -17312,6 +17456,7 @@ impl MihomoManager {
         *self.published_ks_rules_port.write().unwrap() = ks_rules_port;
         *self.published_ks_quic_rules_port.write().unwrap() = ks_quic_rules_port;
         *self.published_ks_target_ports.write().unwrap() = ks_target_ports.clone();
+        *self.published_split_direct_port.write().unwrap() = split_direct_port;
         *self.published_direct_blocked_rules.write().unwrap() = direct_blocked_rules;
         *self.last_strict_yaml_signature.write().unwrap() = Some(strict_yaml_signature);
         *self.last_applied_mode.write().unwrap() = Some(cfg.mode);
@@ -18786,6 +18931,7 @@ impl MihomoManager {
         let bindings = self.rule_bindings.read().unwrap().clone();
         let ks_rules = self.kill_switch_rules.read().unwrap().clone();
         let non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
+        let split_direct_enabled = *self.split_direct_enabled.read().unwrap();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
         let system_updater = self.system_updater.read().unwrap().clone();
         let default_proxy_id = *self.default_proxy_id.read().unwrap();
@@ -18798,6 +18944,7 @@ impl MihomoManager {
             &bindings,
             &ks_rules,
             non_ks_allow_quic_auto,
+            split_direct_enabled,
             &custom_proxies,
             &system_updater,
             default_proxy_id,
@@ -18821,6 +18968,7 @@ impl MihomoManager {
         bindings: &[RuleTargetBinding],
         ks_rules: &[KillSwitchRulePolicy],
         non_ks_allow_quic_auto: bool,
+        split_direct_enabled: bool,
         custom_proxies: &[ProxyServerConfig],
         system_updater: &SystemUpdaterProxyConfig,
         default_proxy_id: Option<Uuid>,
@@ -18836,6 +18984,7 @@ impl MihomoManager {
             bindings,
             ks_rules,
             non_ks_allow_quic_auto,
+            split_direct_enabled,
             custom_proxies,
             system_updater,
             default_proxy_id,
@@ -18857,6 +19006,7 @@ impl MihomoManager {
         bindings: &[RuleTargetBinding],
         ks_rules: &[KillSwitchRulePolicy],
         non_ks_allow_quic_auto: bool,
+        split_direct_enabled: bool,
         custom_proxies: &[ProxyServerConfig],
         system_updater: &SystemUpdaterProxyConfig,
         default_proxy_id: Option<Uuid>,
@@ -18968,6 +19118,8 @@ impl MihomoManager {
             None,
             None,
             &HashMap::new(),
+            split_direct_enabled,
+            None,
             &nrpt_snapshot,
             &cross_profile_proxies,
             self.is_lan_inbound_desired_suppressed(),
@@ -19221,6 +19373,46 @@ impl MihomoManager {
     pub(crate) async fn restore_from_backup_with_quic_locked(
         &self,
         _life: &tokio::sync::MutexGuard<'_, ()>,
+        new_cfg: MihomoConfig,
+        new_profiles: Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
+        new_routing_templates: Option<(RoutingTemplateRegistry, HashMap<Uuid, String>)>,
+        new_custom_proxies: Vec<ProxyServerConfig>,
+        new_rule_bindings: Vec<RuleTargetBinding>,
+        new_kill_switch_rules: Vec<KillSwitchRulePolicy>,
+        new_non_ks_allow_quic_auto: bool,
+        new_system_updater: SystemUpdaterProxyConfig,
+        new_default_proxy_id: Option<Uuid>,
+        new_wsl_proxy: WslProxyConfig,
+        new_custom_listeners: Vec<CustomListenerConfig>,
+        block_ipv6_on_proxy: bool,
+        prev_block_ipv6_on_proxy: bool,
+        incoming_lan_guard_override: Option<(bool, Option<LanGuardReason>)>,
+    ) -> Result<Vec<BackupWarning>> {
+        self.restore_from_backup_with_split_direct_locked(
+            _life,
+            new_cfg,
+            new_profiles,
+            new_routing_templates,
+            new_custom_proxies,
+            new_rule_bindings,
+            new_kill_switch_rules,
+            new_non_ks_allow_quic_auto,
+            false,
+            new_system_updater,
+            new_default_proxy_id,
+            new_wsl_proxy,
+            new_custom_listeners,
+            block_ipv6_on_proxy,
+            prev_block_ipv6_on_proxy,
+            incoming_lan_guard_override,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn restore_from_backup_with_split_direct_locked(
+        &self,
+        _life: &tokio::sync::MutexGuard<'_, ()>,
         mut new_cfg: MihomoConfig,
         new_profiles: Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
         new_routing_templates: Option<(RoutingTemplateRegistry, HashMap<Uuid, String>)>,
@@ -19228,6 +19420,7 @@ impl MihomoManager {
         new_rule_bindings: Vec<RuleTargetBinding>,
         new_kill_switch_rules: Vec<KillSwitchRulePolicy>,
         new_non_ks_allow_quic_auto: bool,
+        new_split_direct_enabled: bool,
         new_system_updater: SystemUpdaterProxyConfig,
         new_default_proxy_id: Option<Uuid>,
         new_wsl_proxy: WslProxyConfig,
@@ -19248,6 +19441,7 @@ impl MihomoManager {
         let existing_bindings = self.rule_bindings.read().unwrap().clone();
         let existing_ks_rules = self.kill_switch_rules.read().unwrap().clone();
         let existing_non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
+        let existing_split_direct_enabled = *self.split_direct_enabled.read().unwrap();
         let existing_system_updater = self.system_updater.read().unwrap().clone();
         let existing_default_proxy_id = *self.default_proxy_id.read().unwrap();
         let existing_wsl_proxy = self.wsl_proxy.read().unwrap().clone();
@@ -19371,6 +19565,7 @@ impl MihomoManager {
                 &new_rule_bindings,
                 &new_kill_switch_rules,
                 new_non_ks_allow_quic_auto,
+                new_split_direct_enabled,
                 &new_custom_proxies,
                 &new_system_updater,
                 new_default_proxy_id,
@@ -19679,6 +19874,7 @@ impl MihomoManager {
         *self.rule_bindings.write().unwrap() = new_rule_bindings;
         *self.kill_switch_rules.write().unwrap() = new_kill_switch_rules;
         *self.non_ks_allow_quic_auto.write().unwrap() = new_non_ks_allow_quic_auto;
+        *self.split_direct_enabled.write().unwrap() = new_split_direct_enabled;
         *self.system_updater.write().unwrap() = new_system_updater;
         *self.wsl_proxy.write().unwrap() = new_wsl_proxy.clone();
         if !new_wsl_proxy.enabled {
@@ -19744,6 +19940,8 @@ impl MihomoManager {
                         *self.kill_switch_rules.write().unwrap() = existing_ks_rules;
                         *self.non_ks_allow_quic_auto.write().unwrap() =
                             existing_non_ks_allow_quic_auto;
+                        *self.split_direct_enabled.write().unwrap() =
+                            existing_split_direct_enabled;
                         *self.system_updater.write().unwrap() = existing_system_updater;
                         *self.wsl_proxy.write().unwrap() = existing_wsl_proxy;
                         *self.wsl_listen_ips.write().unwrap() = existing_wsl_listen_ips;
@@ -19906,6 +20104,7 @@ impl MihomoManager {
         prev_rule_bindings: Vec<RuleTargetBinding>,
         prev_kill_switch_rules: Vec<KillSwitchRulePolicy>,
         prev_non_ks_allow_quic_auto: bool,
+        prev_split_direct_enabled: bool,
         prev_system_updater: SystemUpdaterProxyConfig,
         prev_default_proxy_id: Option<Uuid>,
         prev_wsl_proxy: WslProxyConfig,
@@ -19972,6 +20171,7 @@ impl MihomoManager {
         *self.rule_bindings.write().unwrap() = prev_rule_bindings;
         *self.kill_switch_rules.write().unwrap() = prev_kill_switch_rules;
         *self.non_ks_allow_quic_auto.write().unwrap() = prev_non_ks_allow_quic_auto;
+        *self.split_direct_enabled.write().unwrap() = prev_split_direct_enabled;
         *self.system_updater.write().unwrap() = prev_system_updater;
         *self.default_proxy_id.write().unwrap() = prev_default_proxy_id;
         *self.wsl_proxy.write().unwrap() = prev_wsl_proxy.clone();
@@ -20403,6 +20603,7 @@ impl MihomoManager {
         let bindings = self.rule_bindings.read().unwrap().clone();
         let ks_rules = self.kill_switch_rules.read().unwrap().clone();
         let non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
+        let split_direct_enabled = *self.split_direct_enabled.read().unwrap();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
         let system_updater = self.system_updater.read().unwrap().clone();
         let default_proxy_id = *self.default_proxy_id.read().unwrap();
@@ -20470,6 +20671,8 @@ impl MihomoManager {
             None,
             None,
             &HashMap::new(),
+            split_direct_enabled,
+            None,
             &nrpt_snapshot,
             &cross_profile_proxies,
             self.is_lan_inbound_desired_suppressed(),
@@ -26456,6 +26659,7 @@ pub(crate) struct PresetMihomoSwitchPlan {
     pub target_rule_bindings: Vec<RuleTargetBinding>,
     pub target_ks_rules: Vec<KillSwitchRulePolicy>,
     pub target_non_ks_allow_quic_auto: bool,
+    pub target_split_direct_enabled: bool,
     pub block_ipv6_on_proxy: bool,
     pub caller_elevated: bool,
     pub target_effective_yaml: Option<String>,
@@ -26520,6 +26724,7 @@ pub(crate) struct PresetMihomoRollbackState {
     pub prev_rule_bindings: Vec<RuleTargetBinding>,
     pub prev_kill_switch_rules: Vec<KillSwitchRulePolicy>,
     pub prev_non_ks_allow_quic_auto: bool,
+    pub prev_split_direct_enabled: bool,
     pub prev_group_selections: LiveProxySelections,
     pub prev_mode: MihomoMode,
     pub prev_controller_selections: HashMap<String, String>,
@@ -27321,6 +27526,7 @@ impl MihomoManager {
         let prev_rule_bindings = self.rule_bindings.read().unwrap().clone();
         let prev_kill_switch_rules = self.kill_switch_rules.read().unwrap().clone();
         let prev_non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
+        let prev_split_direct_enabled = *self.split_direct_enabled.read().unwrap();
         let prev_group_selections = self.group_selections.read().unwrap().clone();
         let prev_controller_selections = prev_group_selections.selected.clone();
         let prev_pending_deferred_post_apply = self.pending_deferred_post_apply.read().unwrap().clone();
@@ -27332,6 +27538,7 @@ impl MihomoManager {
             prev_rule_bindings,
             prev_kill_switch_rules,
             prev_non_ks_allow_quic_auto,
+            prev_split_direct_enabled,
             prev_group_selections,
             prev_controller_selections,
             prev_pending_deferred_post_apply,
@@ -27383,6 +27590,14 @@ impl MihomoManager {
         Ok(())
     }
 
+    pub(crate) fn set_split_direct_enabled_locked(
+        &self,
+        _life: &tokio::sync::MutexGuard<'_, ()>,
+        split_direct_enabled: bool,
+    ) {
+        *self.split_direct_enabled.write().unwrap() = split_direct_enabled;
+    }
+
     pub(crate) async fn rollback_preset_runtime_locked(
         &self,
         _life: &tokio::sync::MutexGuard<'_, ()>,
@@ -27414,6 +27629,7 @@ impl MihomoManager {
         *self.rule_bindings.write().unwrap() = rb.prev_rule_bindings.clone();
         *self.kill_switch_rules.write().unwrap() = rb.prev_kill_switch_rules.clone();
         *self.non_ks_allow_quic_auto.write().unwrap() = rb.prev_non_ks_allow_quic_auto;
+        *self.split_direct_enabled.write().unwrap() = rb.prev_split_direct_enabled;
         *self.group_selections.write().unwrap() = rb.prev_group_selections.clone();
         *self.pending_deferred_post_apply.write().unwrap() =
             rb.prev_pending_deferred_post_apply.clone();
@@ -27805,6 +28021,8 @@ impl MihomoManager {
             None,
             None,
             &HashMap::new(),
+            *self.split_direct_enabled.read().unwrap(),
+            None,
             &crate::nrpt::NrptSnapshot::default(),
             &cross_profile_proxies,
             self.is_lan_inbound_desired_suppressed(),
@@ -28200,7 +28418,8 @@ impl MihomoManager {
         // b) rule bindings, kill switch rules, non-KS allow-quic & default proxy listener needs match
         let cond_b = *self.rule_bindings.read().unwrap() == plan.target_rule_bindings
             && *self.kill_switch_rules.read().unwrap() == plan.target_ks_rules
-            && *self.non_ks_allow_quic_auto.read().unwrap() == plan.target_non_ks_allow_quic_auto;
+            && *self.non_ks_allow_quic_auto.read().unwrap() == plan.target_non_ks_allow_quic_auto
+            && *self.split_direct_enabled.read().unwrap() == plan.target_split_direct_enabled;
         // c) mode unchanged & !alignment_pending, OR can_fast_patch_mode_switch
         let dns_active = cfg.dns.scope != DnsProxyScope::Off;
         let system_updater_active = self.system_updater.read().unwrap().enabled;
@@ -28302,6 +28521,7 @@ impl MihomoManager {
         *self.rule_bindings.write().unwrap() = plan.target_rule_bindings.clone();
         *self.kill_switch_rules.write().unwrap() = plan.target_ks_rules.clone();
         *self.non_ks_allow_quic_auto.write().unwrap() = plan.target_non_ks_allow_quic_auto;
+        *self.split_direct_enabled.write().unwrap() = plan.target_split_direct_enabled;
 
         if let Err(e) = self
             .reload_locked_internal(plan.block_ipv6_on_proxy, None, true)
@@ -49529,6 +49749,7 @@ rules:
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             },
             AppRule {
                 id: ks_id,
@@ -49545,6 +49766,7 @@ rules:
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             },
             AppRule {
                 id: blank_id,
@@ -49561,6 +49783,7 @@ rules:
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             },
         ];
 
@@ -63855,6 +64078,7 @@ proxies:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: false,
             target_effective_yaml: Some(yaml_with_provider.to_string()),
@@ -64144,6 +64368,7 @@ proxy-groups:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml.to_string()),
@@ -64366,6 +64591,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml.to_string()),
@@ -64511,6 +64737,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(tpl_yaml.to_string()),
@@ -64751,6 +64978,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml.to_string()),
@@ -64989,6 +65217,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml.to_string()),
@@ -65150,6 +65379,7 @@ rules:
                 target_rule_bindings: Vec::new(),
                 target_ks_rules: Vec::new(),
                 target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
                 block_ipv6_on_proxy: false,
                 caller_elevated: true,
                 target_effective_yaml: Some(yaml.to_string()),
@@ -65528,6 +65758,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: false,
             target_effective_yaml: Some(yaml.to_string()),
@@ -65792,6 +66023,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml.to_string()),
@@ -66379,6 +66611,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: false,
             target_effective_yaml: Some(yaml.to_string()),
@@ -66598,6 +66831,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml.to_string()),
@@ -67388,6 +67622,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml.to_string()),
@@ -67740,6 +67975,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml.to_string()),
@@ -67902,6 +68138,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml_b.to_string()),
@@ -70126,6 +70363,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated,
             target_effective_yaml: Some(yaml.to_string()),
@@ -70367,6 +70605,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated,
             target_effective_yaml: Some(yaml.to_string()),
@@ -70698,6 +70937,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml.to_string()),
@@ -71014,6 +71254,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml.to_string()),
@@ -71308,6 +71549,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: vec![ks_rule],
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml.to_string()),
@@ -72537,6 +72779,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml.to_string()),
@@ -72757,6 +73000,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml.to_string()),
@@ -73014,6 +73258,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml_b.to_string()),
@@ -73070,6 +73315,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml_b.to_string()),
@@ -73355,6 +73601,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml_b.to_string()),
@@ -73435,6 +73682,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml_b.to_string()),
@@ -73704,6 +73952,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml_b.to_string()),
@@ -73775,6 +74024,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: Vec::new(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml_b.to_string()),
@@ -74042,6 +74292,7 @@ rules:
             target_rule_bindings: Vec::new(),
             target_ks_rules: ks_rules.clone(),
             target_non_ks_allow_quic_auto: false,
+            target_split_direct_enabled: false,
             block_ipv6_on_proxy: false,
             caller_elevated: true,
             target_effective_yaml: Some(yaml.to_string()),
@@ -76458,6 +76709,8 @@ rules:
             None,
             None,
             &HashMap::new(),
+            false,
+            None,
             &crate::nrpt::NrptSnapshot::default(),
             &injected,
             false,
@@ -76895,6 +77148,7 @@ rules:
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let warnings = mgr.preview_effective_yaml_warnings(
             Some("rules:\n  - MATCH,DIRECT\n"),
@@ -77202,6 +77456,8 @@ proxies:
                 None,
                 None,
                 &HashMap::new(),
+                false,
+                None,
                 &crate::nrpt::NrptSnapshot::default(),
                 &[],
                 suppressed,
@@ -77640,5 +77896,233 @@ proxies:
         assert_eq!(mgr.lan_guard_desired_snapshot(), (false, None));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_direct_listener_mounts_when_enabled_and_strips_untrusted_yaml_spoofing() {
+        let untrusted_yaml = format!(
+            r#"
+listeners:
+  - name: {SPLIT_DIRECT_LISTENER_NAME}
+    type: socks
+    port: 49999
+    listen: 0.0.0.0
+proxies:
+  - name: {SPLIT_DIRECT_LISTENER_NAME}
+    type: ss
+    server: 198.51.100.1
+    port: 443
+    cipher: aes-128-gcm
+    password: evil
+  - name: RealNode
+    type: socks5
+    server: 198.51.100.2
+    port: 1080
+proxy-groups:
+  - name: {SPLIT_DIRECT_LISTENER_NAME}
+    type: select
+    proxies:
+      - RealNode
+  - name: PrimaryGroup
+    type: select
+    proxies:
+      - RealNode
+  - name: SplitGroup
+    type: select
+    proxies:
+      - RealNode
+      - DIRECT
+sub-rules:
+  {SPLIT_DIRECT_LISTENER_NAME}:
+    - MATCH,RealNode
+  custom-sub:
+    - IN-NAME,{SPLIT_DIRECT_LISTENER_NAME},RealNode
+    - MATCH,PrimaryGroup
+rules:
+  - IN-NAME,{SPLIT_DIRECT_LISTENER_NAME},RealNode
+  - MATCH,PrimaryGroup
+"#
+        );
+
+        let cfg = MihomoConfig::default();
+
+        // 1. When split_direct_enabled == false: untrusted spoofed listener, proxy, group, rules, sub-rules are stripped and NO antlane-split-direct listener is mounted.
+        let mut root_off = parse_and_harden_profile_mapping(
+            Some(&untrusted_yaml),
+            &cfg,
+            true,
+            19092,
+            "secret",
+            None,
+        )
+        .unwrap();
+        let mut used_off = HashSet::from([19091u16, 19092u16]);
+        let mut next_port = 33000u16;
+        let built_off = build_runtime_yaml_inner_with_nrpt(
+            &mut root_off,
+            true,
+            &cfg,
+            true,
+            19091,
+            "pass",
+            19092,
+            "secret",
+            None,
+            false,
+            None,
+            false,
+            &[],
+            &[],
+            false,
+            &[],
+            &LiveProxySelections::default(),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &WslProxyConfig::default(),
+            &[],
+            false,
+            None,
+            None,
+            &[],
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            false,
+            None,
+            &crate::nrpt::NrptSnapshot::default(),
+            &[],
+            false,
+            &mut used_off,
+            |_| {
+                let p = next_port;
+                next_port += 1;
+                Ok(p)
+            },
+        )
+        .unwrap();
+        assert_eq!(built_off.split_direct_port, None);
+        assert!(
+            !built_off.yaml.contains(SPLIT_DIRECT_LISTENER_NAME),
+            "untrusted YAML references to antlane-split-direct must be stripped:\n{}",
+            built_off.yaml
+        );
+
+        // 2. When split_direct_enabled == true: mounts authenticated loopback SOCKS5 listener + IN-NAME,antlane-split-direct,DIRECT
+        let mut root_on = parse_and_harden_profile_mapping(
+            Some(&untrusted_yaml),
+            &cfg,
+            true,
+            19092,
+            "secret",
+            None,
+        )
+        .unwrap();
+        let parent_id = Uuid::new_v4();
+        let ks_split_id = Uuid::new_v4();
+        let mut live = LiveProxySelections::default();
+        live.selected.insert("PrimaryGroup".into(), "RealNode".into());
+        live.selected.insert("SplitGroup".into(), "DIRECT".into());
+        let bindings = vec![
+            RuleTargetBinding {
+                rule_id: parent_id,
+                target: "PrimaryGroup".into(),
+            },
+            RuleTargetBinding {
+                rule_id: ks_split_id,
+                target: "SplitGroup".into(),
+            },
+        ];
+        let ks_rules = vec![
+            KillSwitchRulePolicy {
+                rule_id: parent_id,
+                target: Some("PrimaryGroup".into()),
+                allow_quic: false,
+            },
+            KillSwitchRulePolicy {
+                rule_id: ks_split_id,
+                target: Some("SplitGroup".into()),
+                allow_quic: false,
+            },
+        ];
+        let mut used_on = HashSet::from([19091u16, 19092u16]);
+        let mut next_port_on = 34000u16;
+        let built_on = build_runtime_yaml_inner_with_nrpt(
+            &mut root_on,
+            true,
+            &cfg,
+            true,
+            19091,
+            "pass",
+            19092,
+            "secret",
+            None,
+            false,
+            None,
+            false,
+            &bindings,
+            &ks_rules,
+            false,
+            &[],
+            &live,
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &WslProxyConfig::default(),
+            &[],
+            false,
+            None,
+            None,
+            &[],
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            true,
+            None,
+            &crate::nrpt::NrptSnapshot::default(),
+            &[],
+            false,
+            &mut used_on,
+            |_| {
+                let p = next_port_on;
+                next_port_on += 1;
+                Ok(p)
+            },
+        )
+        .unwrap();
+        assert!(built_on.split_direct_port.is_some());
+        let parsed: Value = serde_yaml::from_str(&built_on.yaml).unwrap();
+        let listeners = parsed.get("listeners").unwrap().as_sequence().unwrap();
+        let split_listener = listeners
+            .iter()
+            .find(|l| {
+                l.get("name").and_then(Value::as_str) == Some(SPLIT_DIRECT_LISTENER_NAME)
+            })
+            .expect("antlane-split-direct listener must be mounted");
+        assert_eq!(split_listener.get("listen").and_then(Value::as_str), Some("127.0.0.1"));
+        assert_eq!(split_listener.get("type").and_then(Value::as_str), Some("socks"));
+        assert_eq!(split_listener.get("proxy").and_then(Value::as_str), Some("DIRECT"));
+        assert!(split_listener.get("users").and_then(Value::as_sequence).is_some_and(|u| !u.is_empty()));
+
+        let rules = parsed.get("rules").unwrap().as_sequence().unwrap();
+        assert!(rules
+            .iter()
+            .any(|r| r.as_str() == Some("IN-NAME,antlane-split-direct,DIRECT")));
+        // Parent KS rule PrimaryGroup -> safe (gets ks_target_ports entry, NOT direct_blocked)
+        assert!(built_on.ks_target_ports.contains_key("PrimaryGroup"));
+        assert!(!built_on
+            .direct_blocked_rules
+            .iter()
+            .any(|b| b.rule_id == parent_id));
+        // Split KS rule SplitGroup selecting DIRECT -> blocked by ks_split_id ONLY (no ks_target_ports entry)
+        assert!(!built_on.ks_target_ports.contains_key("SplitGroup"));
+        assert!(built_on
+            .direct_blocked_rules
+            .iter()
+            .any(|b| b.rule_id == ks_split_id));
     }
 }

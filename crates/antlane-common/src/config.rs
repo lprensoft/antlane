@@ -56,6 +56,10 @@ pub const KS_QUIC_SUBRULE_NAME: &str = "antlane-ks-quic-subrules";
 pub const KS_QUIC_SUBRULE_PREFIX: &str = "antlane-ks-quic-sub-";
 pub const MAX_LAN_DIRECT_TARGETS: usize = 32;
 
+pub const SPLIT_DIRECT_LISTENER_NAME: &str = "antlane-split-direct";
+pub const MAX_SPLIT_LANES_PER_RULE: usize = 16;
+pub const MAX_SPLIT_LANE_PATTERNS: usize = 64;
+
 pub const CUSTOM_PROXY_MIHOMO_PREFIX: &str = "antlane-custom-";
 pub const CROSS_PROFILE_NODE_PREFIX: &str = "antlane-xp-";
 pub const CROSS_PROFILE_NODE_KIND_PREFIX: &str = "antlane-xp-n-";
@@ -1033,6 +1037,519 @@ impl Default for DirectBypassConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitLaneCombineMode {
+    #[default]
+    Any,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SplitLaneTarget {
+    #[default]
+    BuiltinAuto,
+    Proxy {
+        mihomo_target: String,
+    },
+    Direct,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SplitLaneMatchCriteria {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_processes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domain_presets: Vec<String>,
+    #[serde(default)]
+    pub combine_mode: SplitLaneCombineMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSplitLaneRule {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub criteria: SplitLaneMatchCriteria,
+    #[serde(default)]
+    pub target: SplitLaneTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitLaneDomainPresetDef {
+    pub id: &'static str,
+    pub patterns: &'static [&'static str],
+}
+
+pub const SPLIT_LANE_DOMAIN_PRESETS: &[SplitLaneDomainPresetDef] = &[
+    SplitLaneDomainPresetDef {
+        id: "dev_packages",
+        patterns: &[
+            "+.crates.io",
+            "+.static.crates.io",
+            "+.index.crates.io",
+            "+.pypi.org",
+            "+.files.pythonhosted.org",
+            "+.npmjs.org",
+            "+.registry.npmjs.org",
+            "+.yarnpkg.com",
+            "+.proxy.golang.org",
+            "+.sum.golang.org",
+            "+.pkg.go.dev",
+            "+.rubygems.org",
+            "+.repo.maven.apache.org",
+            "+.nuget.org",
+            "+.api.nuget.org",
+            "+.packagist.org",
+            "+.docker.io",
+            "+.registry-1.docker.io",
+            "+.production.cloudflare.docker.com",
+            "+.gcr.io",
+            "+.ghcr.io",
+        ],
+    },
+    SplitLaneDomainPresetDef {
+        id: "github_assets",
+        patterns: &[
+            "+.objects.githubusercontent.com",
+            "+.release-assets.githubusercontent.com",
+            "+.codeload.github.com",
+            "+.raw.githubusercontent.com",
+            "+.github-releases.githubusercontent.com",
+            "+.pkg.github.com",
+            "+.ghcr.io",
+            "+.lfs.github.com",
+        ],
+    },
+    SplitLaneDomainPresetDef {
+        id: "ai_model_hubs",
+        patterns: &[
+            "+.huggingface.co",
+            "+.hf.co",
+            "+.cdn-lfs.huggingface.co",
+            "+.cdn-lfs-us-1.huggingface.co",
+            "+.cdn-lfs-eu-1.huggingface.co",
+            "+.cas-bridge.xethub.hf.co",
+            "+.ollama.com",
+            "+.registry.ollama.ai",
+            "+.modelscope.cn",
+            "+.civitai.com",
+        ],
+    },
+    SplitLaneDomainPresetDef {
+        id: "ide_extensions",
+        patterns: &[
+            "+.marketplace.visualstudio.com",
+            "+.gallerycdn.vsassets.io",
+            "+.vsassets.io",
+            "+.open-vsx.org",
+            "+.plugins.jetbrains.com",
+            "+.download.jetbrains.com",
+            "+.download-cdn.jetbrains.com",
+            "+.update.code.visualstudio.com",
+            "+.az764295.vo.msecnd.net",
+            "+.vscode.download.prss.microsoft.com",
+        ],
+    },
+];
+
+pub fn find_split_lane_domain_preset(id: &str) -> Option<&'static SplitLaneDomainPresetDef> {
+    let trimmed = id.trim();
+    SPLIT_LANE_DOMAIN_PRESETS
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(trimmed))
+}
+
+pub fn is_valid_split_lane_domain_preset(id: &str) -> bool {
+    find_split_lane_domain_preset(id).is_some()
+}
+
+pub fn normalize_split_lane_child_process(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err("子进程名不能为空".to_string());
+    }
+    if normalized.chars().count() > 128 {
+        return Err(format!("子进程名「{normalized}」长度不能超过 128 个字符"));
+    }
+    if normalized.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("子进程名「{normalized}」不能包含空白或控制字符"));
+    }
+    if normalized.contains('\\')
+        || normalized.contains('/')
+        || normalized.contains("..")
+        || normalized.contains('*')
+        || normalized.contains('?')
+        || normalized.contains(',')
+    {
+        return Err(format!(
+            "子进程名「{normalized}」只能填写可执行文件名（如 git.exe），不能包含路径分隔符或通配符"
+        ));
+    }
+    Ok(normalized)
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    if label.is_empty() || label.len() > 63 {
+        return false;
+    }
+    let bytes = label.as_bytes();
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_valid_domain_host(host: &str, allow_wildcard_labels: bool) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    if allow_wildcard_labels && labels.contains(&"*") && labels.len() < 3 {
+        return false;
+    }
+    // TLD cannot be wildcard or all digits (catches malformed IPv4 literals as well)
+    let tld = labels[labels.len() - 1];
+    if tld == "*" || !is_valid_dns_label(tld) || tld.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut non_wildcard_count = 1usize; // TLD
+    for &label in &labels[..labels.len() - 1] {
+        if allow_wildcard_labels && label == "*" {
+            continue;
+        }
+        if !is_valid_dns_label(label) {
+            return false;
+        }
+        non_wildcard_count += 1;
+    }
+    if allow_wildcard_labels && labels.contains(&"*") && non_wildcard_count < 2 {
+        return false;
+    }
+    true
+}
+
+/// Normalizes and validates a split-lane domain pattern.
+/// Supported forms:
+/// - exact domain: `example.com`
+/// - suffix domain (apex + any subdomain): `+.example.com`
+/// - wildcard domain (`*` matches one label): `*.example.com`
+pub fn normalize_split_lane_domain_pattern(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err("域名匹配规则不能为空".to_string());
+    }
+    if trimmed.chars().count() > 255 {
+        return Err(format!("域名规则「{trimmed}」长度超出限制"));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("域名规则「{trimmed}」不能包含空白或控制字符"));
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.contains(',')
+    {
+        return Err(format!(
+            "域名规则「{trimmed}」包含无效字符（请仅填写域名，不含协议或端口）"
+        ));
+    }
+    let cleaned = trimmed.trim_end_matches('.');
+    if cleaned.is_empty() {
+        return Err(format!("域名规则「{trimmed}」无效"));
+    }
+    if let Some(suffix) = cleaned.strip_prefix("+.") {
+        if !is_valid_domain_host(suffix, false) {
+            return Err(format!("域名后缀规则「{trimmed}」格式无效"));
+        }
+        return Ok(format!("+.{suffix}"));
+    }
+    if cleaned.contains('+') {
+        return Err(format!("域名规则「{trimmed}」中的 '+' 仅允许作为 '+.' 前缀"));
+    }
+    if cleaned.contains('*') {
+        if !is_valid_domain_host(cleaned, true) {
+            return Err(format!("通配符域名规则「{trimmed}」格式无效"));
+        }
+        return Ok(cleaned.to_string());
+    }
+    if !is_valid_domain_host(cleaned, false) {
+        return Err(format!(
+            "域名规则「{trimmed}」格式无效（不支持 IP 字面量或非法主机名）"
+        ));
+    }
+    Ok(cleaned.to_string())
+}
+
+/// Matches a normalized or raw split-lane domain pattern against a candidate domain string.
+pub fn match_split_lane_domain_pattern(pattern: &str, domain: &str) -> bool {
+    let dom = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if dom.is_empty() || dom.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    let pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = pat.strip_prefix("+.") {
+        if suffix.is_empty() {
+            return false;
+        }
+        return dom == suffix
+            || (dom.len() > suffix.len()
+                && dom.ends_with(suffix)
+                && dom.as_bytes()[dom.len() - suffix.len() - 1] == b'.');
+    }
+    if pat.contains('*') {
+        let pat_labels: Vec<&str> = pat.split('.').collect();
+        let dom_labels: Vec<&str> = dom.split('.').collect();
+        if pat_labels.len() != dom_labels.len() {
+            return false;
+        }
+        return pat_labels
+            .iter()
+            .zip(dom_labels.iter())
+            .all(|(&p, &d)| p == "*" || p == d);
+    }
+    dom == pat
+}
+
+impl SplitLaneMatchCriteria {
+    pub fn has_process_criteria(&self) -> bool {
+        !self.child_processes.is_empty()
+    }
+
+    pub fn has_domain_criteria(&self) -> bool {
+        !self.domains.is_empty() || !self.domain_presets.is_empty()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_process_criteria() && !self.has_domain_criteria()
+    }
+
+    pub fn matches_domain(&self, domain: &str) -> bool {
+        if self
+            .domains
+            .iter()
+            .any(|p| match_split_lane_domain_pattern(p, domain))
+        {
+            return true;
+        }
+        for preset_id in &self.domain_presets {
+            if let Some(preset) = find_split_lane_domain_preset(preset_id) {
+                if preset
+                    .patterns
+                    .iter()
+                    .any(|p| match_split_lane_domain_pattern(p, domain))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Evaluates whether a flow matches this split lane's criteria.
+    /// - `is_child_process`: must be `true` ONLY when `flow.root_process_name.is_some()`
+    ///   (derivative child process), never for the root process itself.
+    /// - If only one category (processes vs domains/presets) is configured, matches that category.
+    /// - If both categories are configured, applies `combine_mode` (`Any` or `All`).
+    pub fn matches(
+        &self,
+        process_name: &str,
+        is_child_process: bool,
+        domain: Option<&str>,
+    ) -> bool {
+        let has_proc = self.has_process_criteria();
+        let has_dom = self.has_domain_criteria();
+        if !has_proc && !has_dom {
+            return false;
+        }
+        let proc_matched = if has_proc {
+            if !is_child_process {
+                false
+            } else {
+                let proc_lower = process_name.trim().to_ascii_lowercase();
+                !proc_lower.is_empty()
+                    && self
+                        .child_processes
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(&proc_lower))
+            }
+        } else {
+            false
+        };
+        let dom_matched = if has_dom {
+            domain.is_some_and(|d| self.matches_domain(d))
+        } else {
+            false
+        };
+        match (has_proc, has_dom) {
+            (true, false) => proc_matched,
+            (false, true) => dom_matched,
+            (true, true) => match self.combine_mode {
+                SplitLaneCombineMode::Any => proc_matched || dom_matched,
+                SplitLaneCombineMode::All => proc_matched && dom_matched,
+            },
+            (false, false) => false,
+        }
+    }
+}
+
+pub fn is_reserved_split_lane_target_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    trimmed.eq_ignore_ascii_case("PASS")
+        || trimmed.eq_ignore_ascii_case("COMPATIBLE")
+        || trimmed.eq_ignore_ascii_case(SPLIT_DIRECT_LISTENER_NAME)
+        || trimmed.eq_ignore_ascii_case(SYSTEM_UPDATER_LISTENER_NAME)
+        || trimmed.eq_ignore_ascii_case(WSL_PROXY_LISTENER_NAME)
+        || trimmed.eq_ignore_ascii_case(MIXED_PORT_LISTENER_NAME)
+        || trimmed.eq_ignore_ascii_case(KS_RULES_LISTENER_NAME)
+        || trimmed.eq_ignore_ascii_case(QUIC_RULES_LISTENER_NAME)
+        || trimmed.eq_ignore_ascii_case(KS_QUIC_RULES_LISTENER_NAME)
+        || lower.starts_with(WSL_MIXED_LISTENER_PREFIX)
+        || lower.starts_with(CUSTOM_LISTENER_PREFIX)
+        || lower.starts_with("antlane-t-")
+        || lower.starts_with("antlane-ks-")
+        || lower.starts_with("antlane-quic-")
+}
+
+/// Normalizes and validates an application rule's `split_lanes` list.
+/// Enforces maximum counts, unique non-nil IDs, valid criteria patterns/presets,
+/// non-empty criteria, and safe target names.
+pub fn normalize_and_validate_split_lanes(
+    lanes: &[AppSplitLaneRule],
+) -> Result<Vec<AppSplitLaneRule>, String> {
+    if lanes.len() > MAX_SPLIT_LANES_PER_RULE {
+        return Err(format!(
+            "单条规则最多配置 {MAX_SPLIT_LANES_PER_RULE} 条副通道分流例外"
+        ));
+    }
+    let mut seen_ids = std::collections::HashSet::with_capacity(lanes.len());
+    let mut normalized = Vec::with_capacity(lanes.len());
+    for lane in lanes {
+        if lane.id.is_nil() {
+            return Err("副通道分流规则 ID 不能为空 (nil UUID)".to_string());
+        }
+        if !seen_ids.insert(lane.id) {
+            return Err(format!("副通道分流规则包含重复 ID: {}", lane.id));
+        }
+        let name = lane.name.trim().to_string();
+        if name.is_empty() {
+            return Err("副通道分流规则名称不能为空".to_string());
+        }
+        if name.chars().count() > 64 {
+            return Err(format!("副通道分流规则「{name}」名称不能超过 64 个字符"));
+        }
+        if name.chars().any(|c| c.is_control()) {
+            return Err(format!("副通道分流规则「{name}」名称不能包含控制字符"));
+        }
+
+        let mut child_processes = Vec::new();
+        let mut seen_procs = std::collections::HashSet::new();
+        for raw_proc in &lane.criteria.child_processes {
+            let norm = normalize_split_lane_child_process(raw_proc)
+                .map_err(|e| format!("副通道「{name}」: {e}"))?;
+            if seen_procs.insert(norm.clone()) {
+                child_processes.push(norm);
+            }
+        }
+
+        let mut domains = Vec::new();
+        let mut seen_domains = std::collections::HashSet::new();
+        for raw_dom in &lane.criteria.domains {
+            let norm = normalize_split_lane_domain_pattern(raw_dom)
+                .map_err(|e| format!("副通道「{name}」: {e}"))?;
+            if seen_domains.insert(norm.clone()) {
+                domains.push(norm);
+            }
+        }
+
+        if child_processes.len() + domains.len() > MAX_SPLIT_LANE_PATTERNS {
+            return Err(format!(
+                "副通道「{name}」的子进程与自定义域名总数不能超过 {MAX_SPLIT_LANE_PATTERNS} 条"
+            ));
+        }
+
+        let mut domain_presets = Vec::new();
+        let mut seen_presets = std::collections::HashSet::new();
+        for raw_preset in &lane.criteria.domain_presets {
+            let Some(def) = find_split_lane_domain_preset(raw_preset) else {
+                return Err(format!(
+                    "副通道「{name}」引用了未知的域名预设「{}」",
+                    raw_preset.trim()
+                ));
+            };
+            if seen_presets.insert(def.id) {
+                domain_presets.push(def.id.to_string());
+            }
+        }
+
+        let criteria = SplitLaneMatchCriteria {
+            child_processes,
+            domains,
+            domain_presets,
+            combine_mode: lane.criteria.combine_mode,
+        };
+        if criteria.is_empty() {
+            return Err(format!(
+                "副通道「{name}」至少需要配置一项子进程名、内置域名预设或自定义域名"
+            ));
+        }
+
+        let target = match &lane.target {
+            SplitLaneTarget::BuiltinAuto => SplitLaneTarget::BuiltinAuto,
+            SplitLaneTarget::Direct => SplitLaneTarget::Direct,
+            SplitLaneTarget::Proxy { mihomo_target } => {
+                let trimmed = mihomo_target.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("副通道「{name}」必须指定代理策略组或节点目标"));
+                }
+                if trimmed.chars().count() > 512
+                    || trimmed.contains(',')
+                    || trimmed.chars().any(|c| c.is_control())
+                {
+                    return Err(format!("副通道「{name}」指定的目标名称包含非法字符或超长"));
+                }
+                if is_reserved_split_lane_target_name(trimmed) {
+                    return Err(format!(
+                        "副通道「{name}」不能将系统保留名称「{trimmed}」设为代理出口"
+                    ));
+                }
+                SplitLaneTarget::Proxy {
+                    mihomo_target: trimmed.to_string(),
+                }
+            }
+        };
+
+        normalized.push(AppSplitLaneRule {
+            id: lane.id,
+            name,
+            enabled: lane.enabled,
+            criteria,
+            target,
+        });
+    }
+    Ok(normalized)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppRule {
     pub id: Uuid,
@@ -1054,6 +1571,8 @@ pub struct AppRule {
     pub bypass_tailscale: bool,
     #[serde(default)]
     pub bypass_lan_direct: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_lanes: Vec<AppSplitLaneRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2629,5 +3148,180 @@ mod tests {
         assert_eq!(parse_cross_profile_node_mihomo_name(&cjk_offset), None);
         let emoji_mid = format!("{CROSS_PROFILE_NODE_KIND_PREFIX}{}", "🏠".repeat(15));
         assert_eq!(parse_cross_profile_node_mihomo_name(&emoji_mid), None);
+    }
+
+    #[test]
+    fn split_lane_serde_backward_compat_and_round_trip() {
+        let rule_id = Uuid::new_v4();
+        let legacy_json = format!(
+            r#"{{
+                "id": "{rule_id}",
+                "name": "Cursor",
+                "match_mode": "executable_path",
+                "pattern": "c:\\cursor\\cursor.exe",
+                "action": {{ "type": "proxy", "proxy_id": "{BUILTIN_MIHOMO_PROXY_ID}" }}
+            }}"#
+        );
+        let parsed: AppRule = serde_json::from_str(&legacy_json).unwrap();
+        assert!(parsed.split_lanes.is_empty());
+        // Empty split_lanes must be skipped on serialization
+        assert!(!serde_json::to_string(&parsed).unwrap().contains("split_lanes"));
+
+        let lane_id = Uuid::new_v4();
+        let mut with_lanes = parsed;
+        with_lanes.split_lanes.push(AppSplitLaneRule {
+            id: lane_id,
+            name: "Heavy Packages".into(),
+            enabled: true,
+            criteria: SplitLaneMatchCriteria {
+                child_processes: vec!["cargo.exe".into(), "uv.exe".into()],
+                domains: vec!["+.crates.io".into(), "*.example.com".into()],
+                domain_presets: vec!["dev_packages".into()],
+                combine_mode: SplitLaneCombineMode::Any,
+            },
+            target: SplitLaneTarget::Proxy {
+                mihomo_target: "Download".into(),
+            },
+        });
+        let encoded = serde_json::to_string(&with_lanes).unwrap();
+        let decoded: AppRule = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, with_lanes);
+
+        // Minimal split lane defaults
+        let minimal_lane: AppSplitLaneRule = serde_json::from_str(&format!(
+            r#"{{"id":"{lane_id}","name":"Minimal"}}"#
+        ))
+        .unwrap();
+        assert!(minimal_lane.enabled);
+        assert_eq!(minimal_lane.criteria.combine_mode, SplitLaneCombineMode::Any);
+        assert_eq!(minimal_lane.target, SplitLaneTarget::BuiltinAuto);
+    }
+
+    #[test]
+    fn split_lane_domain_and_process_validation_and_matching() {
+        // Child process normalization
+        assert_eq!(normalize_split_lane_child_process("  GIT.EXE ").unwrap(), "git.exe");
+        assert!(normalize_split_lane_child_process("").is_err());
+        assert!(normalize_split_lane_child_process("c:\\git.exe").is_err());
+        assert!(normalize_split_lane_child_process("dir/git.exe").is_err());
+        assert!(normalize_split_lane_child_process("git*.exe").is_err());
+        assert!(normalize_split_lane_child_process("git\n.exe").is_err());
+
+        // Domain pattern normalization
+        assert_eq!(normalize_split_lane_domain_pattern("  Crates.IO. ").unwrap(), "crates.io");
+        assert_eq!(normalize_split_lane_domain_pattern("+.GitHub.COM").unwrap(), "+.github.com");
+        assert_eq!(normalize_split_lane_domain_pattern("*.UserContent.COM").unwrap(), "*.usercontent.com");
+        for bad in [
+            "",
+            "   ",
+            "1.2.3.4",
+            "192.168.1.1",
+            "[::1]",
+            "2001:db8::1",
+            "https://github.com",
+            "github.com:443",
+            "github.com/foo",
+            "bad\ndomain.com",
+            "localhost",
+            "+.1.2.3.4",
+            "*.com",
+            "foo.*.123",
+            "+.*example.com",
+            "-bad.com",
+            "bad-.com",
+            "a..b.com",
+        ] {
+            assert!(
+                normalize_split_lane_domain_pattern(bad).is_err(),
+                "expected invalid domain pattern: {bad}"
+            );
+        }
+
+        // Pattern matching
+        assert!(match_split_lane_domain_pattern("crates.io", "CRATES.IO."));
+        assert!(!match_split_lane_domain_pattern("crates.io", "static.crates.io"));
+        assert!(match_split_lane_domain_pattern("+.crates.io", "crates.io"));
+        assert!(match_split_lane_domain_pattern("+.crates.io", "static.crates.io"));
+        assert!(match_split_lane_domain_pattern("+.crates.io", "a.b.crates.io"));
+        assert!(!match_split_lane_domain_pattern("+.crates.io", "notcrates.io"));
+        assert!(match_split_lane_domain_pattern("*.example.com", "cdn.example.com"));
+        assert!(!match_split_lane_domain_pattern("*.example.com", "example.com"));
+        assert!(!match_split_lane_domain_pattern("*.example.com", "a.b.example.com"));
+        assert!(!match_split_lane_domain_pattern("+.example.com", "1.2.3.4"));
+
+        // Criteria matching: child_processes ONLY matches derivative child processes
+        let proc_only = SplitLaneMatchCriteria {
+            child_processes: vec!["git.exe".into()],
+            domains: vec![],
+            domain_presets: vec![],
+            combine_mode: SplitLaneCombineMode::All, // single non-empty category ignores All
+        };
+        assert!(proc_only.matches("git.exe", true, None));
+        assert!(proc_only.matches("GIT.EXE", true, None));
+        assert!(!proc_only.matches("git.exe", false, None)); // root process MUST NOT match
+        assert!(!proc_only.matches("node.exe", true, None));
+
+        // Preset + domain matching
+        let preset_only = SplitLaneMatchCriteria {
+            child_processes: vec![],
+            domains: vec![],
+            domain_presets: vec!["github_assets".into()],
+            combine_mode: SplitLaneCombineMode::All,
+        };
+        assert!(preset_only.matches("cursor.exe", false, Some("release-assets.githubusercontent.com")));
+        assert!(!preset_only.matches("cursor.exe", false, Some("api.github.com")));
+        assert!(!preset_only.matches("cursor.exe", false, None));
+
+        // Any vs All when both categories are non-empty
+        let both_any = SplitLaneMatchCriteria {
+            child_processes: vec!["cargo.exe".into()],
+            domains: vec!["+.crates.io".into()],
+            domain_presets: vec![],
+            combine_mode: SplitLaneCombineMode::Any,
+        };
+        assert!(both_any.matches("cargo.exe", true, Some("example.com")));
+        assert!(both_any.matches("cursor.exe", false, Some("static.crates.io")));
+        assert!(!both_any.matches("cursor.exe", false, Some("example.com")));
+
+        let both_all = SplitLaneMatchCriteria {
+            combine_mode: SplitLaneCombineMode::All,
+            ..both_any
+        };
+        assert!(both_all.matches("cargo.exe", true, Some("static.crates.io")));
+        assert!(!both_all.matches("cargo.exe", true, Some("example.com")));
+        assert!(!both_all.matches("cargo.exe", false, Some("static.crates.io")));
+        assert!(!both_all.matches("cursor.exe", true, Some("static.crates.io")));
+
+        // Full lane normalization & limits
+        assert!(normalize_and_validate_split_lanes(&[AppSplitLaneRule {
+            id: Uuid::new_v4(),
+            name: "Empty".into(),
+            enabled: true,
+            criteria: SplitLaneMatchCriteria::default(),
+            target: SplitLaneTarget::Direct,
+        }])
+        .is_err());
+
+        assert!(normalize_and_validate_split_lanes(&[AppSplitLaneRule {
+            id: Uuid::new_v4(),
+            name: "Reserved".into(),
+            enabled: true,
+            criteria: SplitLaneMatchCriteria {
+                child_processes: vec!["git.exe".into()],
+                ..Default::default()
+            },
+            target: SplitLaneTarget::Proxy {
+                mihomo_target: SPLIT_DIRECT_LISTENER_NAME.into(),
+            },
+        }])
+        .is_err());
+
+        // Built-in presets all contain valid normalized patterns
+        for preset in SPLIT_LANE_DOMAIN_PRESETS {
+            assert!(!preset.patterns.is_empty());
+            for pat in preset.patterns {
+                assert_eq!(normalize_split_lane_domain_pattern(pat).unwrap(), *pat);
+            }
+        }
     }
 }

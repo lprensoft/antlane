@@ -2282,6 +2282,7 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             }],
             ..Default::default()
         };
@@ -3056,6 +3057,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
 
         {
@@ -3235,6 +3237,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         let proxies_snap = MihomoProxiesSnapshot {
             mode: MihomoMode::Rule,

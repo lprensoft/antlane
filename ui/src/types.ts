@@ -15,6 +15,9 @@ export const CROSS_PROFILE_NODE_PREFIX = "antlane-xp-";
 export const CROSS_PROFILE_NODE_KIND_PREFIX = "antlane-xp-n-";
 export const CUSTOM_LISTENER_PREFIX = "antlane-in-";
 export const MAX_CUSTOM_LISTENERS = 16;
+export const SPLIT_DIRECT_LISTENER_NAME = "antlane-split-direct";
+export const MAX_SPLIT_LANES_PER_RULE = 16;
+export const MAX_SPLIT_LANE_PATTERNS = 64;
 export const PASSWORD_MASK = "********";
 
 export type InboundListenerProtocol = "mixed" | "socks5" | "http";
@@ -626,6 +629,28 @@ export type RuleAction =
   | { type: "direct" }
   | { type: "block" };
 
+export type SplitLaneCombineMode = "any" | "all";
+
+export type SplitLaneTarget =
+  | { type: "builtin_auto" }
+  | { type: "proxy"; mihomo_target: string }
+  | { type: "direct" };
+
+export interface SplitLaneMatchCriteria {
+  child_processes?: string[];
+  domains?: string[];
+  domain_presets?: string[];
+  combine_mode?: SplitLaneCombineMode;
+}
+
+export interface AppSplitLaneRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  criteria: SplitLaneMatchCriteria;
+  target: SplitLaneTarget;
+}
+
 export interface AppRule {
   id: string;
   name: string;
@@ -639,6 +664,7 @@ export interface AppRule {
   allow_quic?: boolean;
   bypass_tailscale?: boolean;
   bypass_lan_direct?: boolean;
+  split_lanes?: AppSplitLaneRule[];
 }
 
 export interface RuleSaveResult {

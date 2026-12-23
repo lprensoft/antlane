@@ -42,7 +42,8 @@ use antlane_common::{
     compile_valid_lan_targets, custom_proxy_mihomo_name, format_pending_recovery_required,
     is_cross_profile_mihomo_name, is_run_session_id, is_valid_package_family_name,
     new_run_session_id, normalize_and_validate_direct_bypass_config,
-    parse_cross_profile_node_mihomo_name, parse_custom_proxy_mihomo_name,
+    normalize_and_validate_split_lanes, parse_cross_profile_node_mihomo_name,
+    parse_custom_proxy_mihomo_name,
     AiServiceProbeResult, AppConfig, AppRule, AutomationConfig, AutomationRuntimeSummary,
     BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning,
     ConfigPreset, ConfigPresetInput, ConnectionEvent, CustomListenerConfig, DefaultAppPolicy,
@@ -57,7 +58,8 @@ use antlane_common::{
     ProfileBindableNodesEntry, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
     RedactedCustomListenerInfo,
     RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleDirectBlockInfo,
-    RuleSaveResult, RunSessionPolicy, RunningProcessInfo, SubscriptionRoutingSummary,
+    RuleSaveResult, RunSessionPolicy, RunningProcessInfo, SplitLaneTarget,
+    SubscriptionRoutingSummary,
     SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot, UserEngineStatus,
     UserMihomoConfigPatch, UserMihomoStatus, UserProxyInfo, WfpFilterRecord, WslProxyConfig,
     BUILTIN_MIHOMO_PROXY_ID, CUSTOM_LISTENER_PREFIX, CUSTOM_PROXY_MIHOMO_PREFIX,
@@ -546,23 +548,33 @@ fn proxy_bridge_config_eq(a: &ProxyServerConfig, b: &ProxyServerConfig) -> bool 
 }
 
 pub fn extract_mihomo_rule_bindings(rules: &[AppRule]) -> Vec<RuleTargetBinding> {
-    rules
-        .iter()
-        .filter(|r| r.enabled)
-        .filter(|r| {
-            matches!(
-                r.action,
-                RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
-            )
-        })
-        .filter_map(|r| {
-            let target = r.mihomo_target.as_deref().filter(|s| !s.trim().is_empty())?;
-            Some(RuleTargetBinding {
+    let mut bindings = Vec::new();
+    for r in rules.iter().filter(|r| r.enabled) {
+        if !matches!(
+            r.action,
+            RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+        ) {
+            continue;
+        }
+        if let Some(target) = r.mihomo_target.as_deref().filter(|s| !s.trim().is_empty()) {
+            bindings.push(RuleTargetBinding {
                 rule_id: r.id,
                 target: target.to_string(),
-            })
-        })
-        .collect()
+            });
+        }
+        for lane in r.split_lanes.iter().filter(|l| l.enabled) {
+            if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
+                let trimmed = mihomo_target.trim();
+                if !trimmed.is_empty() {
+                    bindings.push(RuleTargetBinding {
+                        rule_id: lane.id,
+                        target: trimmed.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    bindings
 }
 
 pub fn extract_mihomo_rule_bindings_with_default(
@@ -608,16 +620,18 @@ pub fn has_non_ks_allow_quic_auto_with_default(
 }
 
 pub fn extract_mihomo_kill_switch_rules(rules: &[AppRule]) -> Vec<KillSwitchRulePolicy> {
-    rules
+    let mut ks_rules = Vec::new();
+    for r in rules
         .iter()
         .filter(|r| r.enabled && r.kill_switch && r.id != SYSTEM_UPDATER_RULE_ID)
-        .filter(|r| {
-            matches!(
-                r.action,
-                RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
-            )
-        })
-        .map(|r| KillSwitchRulePolicy {
+    {
+        if !matches!(
+            r.action,
+            RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+        ) {
+            continue;
+        }
+        ks_rules.push(KillSwitchRulePolicy {
             rule_id: r.id,
             target: r
                 .mihomo_target
@@ -625,25 +639,54 @@ pub fn extract_mihomo_kill_switch_rules(rules: &[AppRule]) -> Vec<KillSwitchRule
                 .filter(|s| !s.trim().is_empty())
                 .map(ToString::to_string),
             allow_quic: r.allow_quic,
-        })
-        .collect()
+        });
+        for lane in r.split_lanes.iter().filter(|l| l.enabled) {
+            if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
+                let trimmed = mihomo_target.trim();
+                if !trimmed.is_empty() {
+                    ks_rules.push(KillSwitchRulePolicy {
+                        rule_id: lane.id,
+                        target: Some(trimmed.to_string()),
+                        allow_quic: r.allow_quic,
+                    });
+                }
+            }
+        }
+    }
+    ks_rules
+}
+
+pub fn has_split_direct_rules(rules: &[AppRule]) -> bool {
+    rules.iter().any(|r| {
+        r.enabled
+            && matches!(
+                r.action,
+                RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+            )
+            && r.split_lanes
+                .iter()
+                .any(|lane| lane.enabled && matches!(lane.target, SplitLaneTarget::Direct))
+    })
 }
 
 pub fn has_non_ks_allow_quic_auto_rules(rules: &[AppRule]) -> bool {
     rules.iter().any(|r| {
         r.enabled
-            && !r.kill_switch
             && r.allow_quic
             && r.id != SYSTEM_UPDATER_RULE_ID
             && matches!(
                 r.action,
                 RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
             )
-            && r.mihomo_target
-                .as_deref()
-                .map(str::trim)
-                .map(str::is_empty)
-                .unwrap_or(true)
+            && ((!r.kill_switch
+                && r.mihomo_target
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::is_empty)
+                    .unwrap_or(true))
+                || r.split_lanes
+                    .iter()
+                    .any(|l| l.enabled && matches!(l.target, SplitLaneTarget::BuiltinAuto)))
     })
 }
 
@@ -1136,10 +1179,11 @@ fn startup_reconcile_config_and_presets(
 
 fn initialize_mihomo_startup_policies(mihomo: &MihomoManager, config: &AppConfig) {
     mihomo.set_initial_custom_proxies(config.proxies.clone());
-    mihomo.set_initial_rule_policies(
+    mihomo.set_initial_rule_policies_with_split_direct(
         extract_mihomo_rule_bindings_with_default(&config.rules, &config.default_app_policy),
         extract_mihomo_kill_switch_rules(&config.rules),
         has_non_ks_allow_quic_auto_with_default(&config.rules, &config.default_app_policy),
+        has_split_direct_rules(&config.rules),
     );
     mihomo.set_initial_system_updater(config.system_updater.clone(), config.default_proxy_id);
 }
@@ -1315,6 +1359,7 @@ impl AntlaneEngine {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -1524,6 +1569,7 @@ impl AntlaneEngine {
                 mihomo.runtime_ks_rules_port(),
                 mihomo.runtime_ks_quic_rules_port(),
                 mihomo.runtime_ks_target_ports(),
+                mihomo.runtime_split_direct_port(),
                 mihomo.runtime_direct_blocked_rules(),
                 mihomo.runtime_ks_strict_epoch(),
                 mihomo.runtime_system_updater_port(),
@@ -1761,6 +1807,7 @@ impl AntlaneEngine {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -2258,6 +2305,7 @@ impl AntlaneEngine {
             self.mihomo.runtime_ks_rules_port(),
             self.mihomo.runtime_ks_quic_rules_port(),
             self.mihomo.runtime_ks_target_ports(),
+            self.mihomo.runtime_split_direct_port(),
             next_blocked,
             self.mihomo.runtime_ks_strict_epoch(),
             self.mihomo.runtime_system_updater_port(),
@@ -4820,6 +4868,14 @@ impl AntlaneEngine {
             if let Some(rule) = cfg.rules.iter().find(|r| {
                 r.mihomo_target.as_deref() == Some(target_name.as_str())
                     || matches!(r.action, RuleAction::Proxy { proxy_id: pid } if pid == proxy_id)
+                    || r.split_lanes.iter().any(|lane| {
+                        matches!(
+                            &lane.target,
+                            SplitLaneTarget::Proxy { mihomo_target }
+                                if mihomo_target.eq_ignore_ascii_case(&target_name)
+                                    || parse_custom_proxy_mihomo_name(mihomo_target) == Some(proxy_id)
+                        )
+                    })
             }) {
                 return Err(anyhow!(
                     "无法删除该代理：规则「{}」正在引用它，请先修改或删除对应规则",
@@ -5025,6 +5081,7 @@ impl AntlaneEngine {
             self.mihomo.runtime_ks_rules_port(),
             self.mihomo.runtime_ks_quic_rules_port(),
             self.mihomo.runtime_ks_target_ports(),
+            self.mihomo.runtime_split_direct_port(),
             self.mihomo.runtime_direct_blocked_rules(),
             self.mihomo.runtime_ks_strict_epoch(),
             self.mihomo.runtime_system_updater_port(),
@@ -5590,6 +5647,7 @@ impl AntlaneEngine {
             allow_quic: policy.allow_quic,
             bypass_tailscale: policy.bypass_tailscale,
             bypass_lan_direct: policy.bypass_lan_direct,
+            split_lanes: Vec::new(),
         };
         let activates_policy =
             rule.mihomo_target.is_some() || rule.kill_switch || rule.allow_quic;
@@ -5843,12 +5901,80 @@ impl AntlaneEngine {
                             }
                         }
                     }
+                    if !rule.split_lanes.is_empty() {
+                        let normalized_lanes = normalize_and_validate_split_lanes(&rule.split_lanes)
+                            .map_err(|e| anyhow!(e))?;
+                        let profiles_list = self.mihomo.list_profiles().0;
+                        for lane in &normalized_lanes {
+                            if lane.id == rule.id || is_reserved_rule_id(lane.id) {
+                                return Err(anyhow!(
+                                    "副通道「{}」的 ID 与规则或系统保留标识冲突",
+                                    lane.name
+                                ));
+                            }
+                            if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
+                                if !is_valid_rule_target_input(mihomo_target) {
+                                    return Err(anyhow!(
+                                        "副通道「{}」所选 mihomo 策略组或节点名称包含非法字符",
+                                        lane.name
+                                    ));
+                                }
+                                if mihomo_target
+                                    .to_ascii_lowercase()
+                                    .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                                {
+                                    let Some(custom_id) =
+                                        parse_custom_proxy_mihomo_name(mihomo_target)
+                                    else {
+                                        return Err(anyhow!(
+                                            "副通道「{}」所选独立代理服务器不存在，请先添加并保存",
+                                            lane.name
+                                        ));
+                                    };
+                                    if !cfg.proxies.iter().any(|p| p.id == custom_id) {
+                                        return Err(anyhow!(
+                                            "副通道「{}」所选独立代理服务器不存在，请先添加并保存",
+                                            lane.name
+                                        ));
+                                    }
+                                } else if is_cross_profile_mihomo_name(mihomo_target) {
+                                    let Some((profile_id, _)) =
+                                        parse_cross_profile_node_mihomo_name(mihomo_target)
+                                    else {
+                                        return Err(anyhow!(
+                                            "副通道「{}」所选跨订阅节点标识格式无效",
+                                            lane.name
+                                        ));
+                                    };
+                                    if !profiles_list.iter().any(|p| p.id == profile_id) {
+                                        return Err(anyhow!(
+                                            "副通道「{}」所选跨订阅节点对应的订阅不存在",
+                                            lane.name
+                                        ));
+                                    }
+                                }
+                                if rule.kill_switch && is_direct_like_outbound(mihomo_target) {
+                                    return Err(anyhow!(
+                                        "已开启防泄露（Kill Switch）的代理规则不允许副通道「{}」的代理目标直接绑定 DIRECT / PASS / COMPATIBLE，如需直连请改用「直连出站」",
+                                        lane.name
+                                    ));
+                                }
+                            }
+                        }
+                        rule.split_lanes = normalized_lanes;
+                    }
                 }
                 RuleAction::Direct | RuleAction::Block => {
+                    if !rule.split_lanes.is_empty() {
+                        return Err(anyhow!(
+                            "仅「走代理」规则支持配置副通道分流例外（Split-Lane）"
+                        ));
+                    }
                     rule.mihomo_target = None;
                     rule.allow_quic = false;
                     rule.bypass_tailscale = false;
                     rule.bypass_lan_direct = false;
+                    rule.split_lanes.clear();
                 }
             }
             let prev = cfg.rules.clone();
@@ -5884,9 +6010,18 @@ impl AntlaneEngine {
                 "已开启防泄露（Kill Switch）的代理规则不允许直接绑定 DIRECT / PASS / COMPATIBLE，请先关闭防泄露或改为有效代理组/节点"
             ));
         }
+        let prev_split_lanes_snapshot = prev_rules
+            .iter()
+            .find(|r| r.id == rule.id)
+            .map(|r| r.split_lanes.clone())
+            .unwrap_or_default();
+        let split_lanes_changed = prev_split_lanes_snapshot != rule.split_lanes;
         let activates_policy = rule.enabled
             && uses_builtin_mihomo
-            && (rule.mihomo_target.is_some() || rule.kill_switch || rule.allow_quic);
+            && (rule.mihomo_target.is_some()
+                || rule.kill_switch
+                || rule.allow_quic
+                || rule.split_lanes.iter().any(|l| l.enabled));
         let next_bindings =
             extract_mihomo_rule_bindings_with_default(&next_combined, &default_policy);
         let prev_ks_rules = extract_mihomo_kill_switch_rules(&prev_combined);
@@ -5895,6 +6030,8 @@ impl AntlaneEngine {
             has_non_ks_allow_quic_auto_with_default(&prev_combined, &default_policy);
         let next_non_ks_quic =
             has_non_ks_allow_quic_auto_with_default(&next_combined, &default_policy);
+        let prev_split_direct = has_split_direct_rules(&prev_combined);
+        let next_split_direct = has_split_direct_rules(&next_combined);
 
         // Validate preset concurrency BEFORE mutating Mihomo or disk.
         self.check_preset_expected(expected_preset_id, expected_revision)?;
@@ -5904,10 +6041,11 @@ impl AntlaneEngine {
         if activates_policy {
             pre_reloaded = self
                 .mihomo
-                .set_rule_policies(
+                .set_rule_policies_with_split_direct(
                     next_bindings.clone(),
                     next_ks_rules.clone(),
                     next_non_ks_quic,
+                    next_split_direct,
                     block_ipv6,
                 )
                 .await?;
@@ -5919,6 +6057,7 @@ impl AntlaneEngine {
                 self.mihomo.runtime_ks_rules_port(),
                 self.mihomo.runtime_ks_quic_rules_port(),
                 self.mihomo.runtime_ks_target_ports(),
+                self.mihomo.runtime_split_direct_port(),
                 self.mihomo.runtime_direct_blocked_rules(),
                 self.mihomo.runtime_ks_strict_epoch(),
                 self.mihomo.runtime_system_updater_port(),
@@ -5957,10 +6096,11 @@ impl AntlaneEngine {
                 if activates_policy {
                     let rb_reloaded = self
                         .mihomo
-                        .set_rule_policies(
+                        .set_rule_policies_with_split_direct(
                             prev_bindings,
                             prev_ks_rules,
                             prev_non_ks_quic,
+                            prev_split_direct,
                             block_ipv6,
                         )
                         .await
@@ -5990,7 +6130,13 @@ impl AntlaneEngine {
         } else if !activates_policy {
             match self
                 .mihomo
-                .set_rule_policies(next_bindings, next_ks_rules, next_non_ks_quic, block_ipv6)
+                .set_rule_policies_with_split_direct(
+                    next_bindings,
+                    next_ks_rules,
+                    next_non_ks_quic,
+                    next_split_direct,
+                    block_ipv6,
+                )
                 .await
             {
                 Ok(true) => {
@@ -6014,6 +6160,7 @@ impl AntlaneEngine {
                         self.mihomo.runtime_ks_rules_port(),
                         self.mihomo.runtime_ks_quic_rules_port(),
                         self.mihomo.runtime_ks_target_ports(),
+                        self.mihomo.runtime_split_direct_port(),
                         next_blocked,
                         self.mihomo.runtime_ks_strict_epoch(),
                         self.mihomo.runtime_system_updater_port(),
@@ -6033,6 +6180,10 @@ impl AntlaneEngine {
                     apply_errors.push(format!("Mihomo 策略同步失败: {e}"));
                 }
             }
+        }
+        if split_lanes_changed {
+            self.close_stale_mihomo_connections_best_effort("rule split-lane update")
+                .await;
         }
         let apply_error = if apply_errors.is_empty() {
             None
@@ -6099,10 +6250,11 @@ impl AntlaneEngine {
         let effective_rules = self.effective_mihomo_rules(&rules_snapshot);
         match self
             .mihomo
-            .set_rule_policies(
+            .set_rule_policies_with_split_direct(
                 extract_mihomo_rule_bindings_with_default(&effective_rules, &default_policy),
                 extract_mihomo_kill_switch_rules(&effective_rules),
                 has_non_ks_allow_quic_auto_with_default(&effective_rules, &default_policy),
+                has_split_direct_rules(&effective_rules),
                 block_ipv6,
             )
             .await
@@ -6128,6 +6280,7 @@ impl AntlaneEngine {
                     self.mihomo.runtime_ks_rules_port(),
                     self.mihomo.runtime_ks_quic_rules_port(),
                     self.mihomo.runtime_ks_target_ports(),
+                    self.mihomo.runtime_split_direct_port(),
                     next_blocked,
                     self.mihomo.runtime_ks_strict_epoch(),
                     self.mihomo.runtime_system_updater_port(),
@@ -6326,7 +6479,7 @@ impl AntlaneEngine {
         let effective_rules = self.effective_mihomo_rules(&unlocked_rules_snapshot);
         if let Err(e) = self
             .mihomo
-            .set_rule_policies(
+            .set_rule_policies_with_split_direct(
                 extract_mihomo_rule_bindings_with_default(
                     &effective_rules,
                     &unlocked_default_policy,
@@ -6336,6 +6489,7 @@ impl AntlaneEngine {
                     &effective_rules,
                     &unlocked_default_policy,
                 ),
+                has_split_direct_rules(&effective_rules),
                 block_ipv6,
             )
             .await
@@ -8783,6 +8937,14 @@ impl AntlaneEngine {
                     .as_deref()
                     .and_then(parse_cross_profile_node_mihomo_name)
                     .is_some_and(|(pid, _)| pid == deleted_profile_id)
+                    || r.split_lanes.iter().any(|lane| {
+                        matches!(
+                            &lane.target,
+                            SplitLaneTarget::Proxy { mihomo_target }
+                                if parse_cross_profile_node_mihomo_name(mihomo_target)
+                                    .is_some_and(|(pid, _)| pid == deleted_profile_id)
+                        )
+                    })
             }) {
                 return Err(anyhow!(
                     "无法删除该订阅：预设「{}」中的应用规则「{}」正在引用该订阅中的节点，请先修改或删除对应规则",
@@ -9376,10 +9538,11 @@ impl AntlaneEngine {
         let effective_rules = self.effective_mihomo_rules(&rules_snapshot);
         match self
             .mihomo
-            .set_rule_policies(
+            .set_rule_policies_with_split_direct(
                 extract_mihomo_rule_bindings_with_default(&effective_rules, &policy),
                 extract_mihomo_kill_switch_rules(&effective_rules),
                 has_non_ks_allow_quic_auto_with_default(&effective_rules, &policy),
+                has_split_direct_rules(&effective_rules),
                 block_ipv6,
             )
             .await
@@ -9448,6 +9611,7 @@ impl AntlaneEngine {
         let ks_rules = extract_mihomo_kill_switch_rules(&eff_rules);
         let non_ks_quic =
             has_non_ks_allow_quic_auto_with_default(&eff_rules, &next_app_cfg.default_app_policy);
+        let split_direct = has_split_direct_rules(&eff_rules);
         let (effective_yaml, has_profile) = self
             .mihomo
             .resolve_effective_yaml_for_ids(
@@ -9469,6 +9633,7 @@ impl AntlaneEngine {
             target_rule_bindings: bindings.clone(),
             target_ks_rules: ks_rules.clone(),
             target_non_ks_allow_quic_auto: non_ks_quic,
+            target_split_direct_enabled: split_direct,
             block_ipv6_on_proxy: block_ipv6,
             caller_elevated: true,
             target_effective_yaml: effective_yaml,
@@ -9526,6 +9691,8 @@ impl AntlaneEngine {
                     ) {
                         apply_errs.push(format!("写入 Mihomo 投影失败: {e}"));
                     }
+                    self.mihomo
+                        .set_split_direct_enabled_locked(&mihomo_life, split_direct);
                     if self.mihomo.config().enabled {
                         if let Err(e) = self.mihomo.close_all_controller_connections().await {
                             apply_errs.push(format!("关闭存量 Mihomo 连接失败: {e}"));
@@ -9739,6 +9906,7 @@ impl AntlaneEngine {
             &target_effective_rules,
             &to_preset.default_app_policy,
         );
+        let target_split_direct = has_split_direct_rules(&target_effective_rules);
 
         let plan = PresetMihomoSwitchPlan {
             target_profile_id: to_preset.active_profile_id,
@@ -9751,6 +9919,7 @@ impl AntlaneEngine {
             target_rule_bindings: target_bindings.clone(),
             target_ks_rules: target_ks_rules.clone(),
             target_non_ks_allow_quic_auto: target_non_ks_quic,
+            target_split_direct_enabled: target_split_direct,
             block_ipv6_on_proxy: prev_app_cfg.block_ipv6_on_proxy,
             caller_elevated,
             target_effective_yaml,
@@ -9858,6 +10027,8 @@ impl AntlaneEngine {
             projections_ok = false;
             post_commit_errors.push(format!("写入 mihomo 投影失败: {e}"));
         }
+        self.mihomo
+            .set_split_direct_enabled_locked(&mihomo_life, target_split_direct);
 
         if projections_ok {
             journal.stage = PresetSwitchStage::ProjectionsApplied;
@@ -9876,6 +10047,7 @@ impl AntlaneEngine {
             self.mihomo.runtime_ks_rules_port(),
             self.mihomo.runtime_ks_quic_rules_port(),
             self.mihomo.runtime_ks_target_ports(),
+            self.mihomo.runtime_split_direct_port(),
             next_blocked,
             self.mihomo.runtime_ks_strict_epoch(),
             self.mihomo.runtime_system_updater_port(),
@@ -10616,6 +10788,7 @@ impl AntlaneEngine {
             &effective_rules,
             &prepared.app_config.default_app_policy,
         );
+        let new_split_direct_enabled = has_split_direct_rules(&effective_rules);
         let profiles_preserved_existing = prepared.profiles.is_none();
         let profiles_imported = prepared
             .profiles
@@ -10635,7 +10808,7 @@ impl AntlaneEngine {
             .then_some((true, Some(LanGuardReason::Initializing)));
         let mihomo_restore_warnings = match self
             .mihomo
-            .restore_from_backup_with_quic_locked(
+            .restore_from_backup_with_split_direct_locked(
                 &mihomo_life_guard,
                 prepared.mihomo_config,
                 profiles_arg,
@@ -10644,6 +10817,7 @@ impl AntlaneEngine {
                 new_bindings,
                 new_ks_rules,
                 new_non_ks_allow_quic_auto,
+                new_split_direct_enabled,
                 prepared.app_config.system_updater.clone(),
                 prepared.app_config.default_proxy_id,
                 prepared.app_config.wsl_proxy.clone(),
@@ -10803,6 +10977,7 @@ impl AntlaneEngine {
                 &prev_effective_rules,
                 &prev_app_config.default_app_policy,
             );
+            let prev_split_direct_enabled = has_split_direct_rules(&prev_effective_rules);
             let mihomo_rollback_res = match active_journal.mihomo_snapshot_sha256.as_deref() {
                 Some(expected_sha) => {
                     match read_and_verify_pending_mihomo_snapshot(
@@ -10826,6 +11001,7 @@ impl AntlaneEngine {
                                     prev_bindings,
                                     prev_ks_rules,
                                     prev_non_ks_allow_quic_auto,
+                                    prev_split_direct_enabled,
                                     prev_app_config.system_updater.clone(),
                                     prev_app_config.default_proxy_id,
                                     prev_app_config.wsl_proxy.clone(),
@@ -10943,6 +11119,7 @@ impl AntlaneEngine {
             self.mihomo.runtime_ks_rules_port(),
             self.mihomo.runtime_ks_quic_rules_port(),
             self.mihomo.runtime_ks_target_ports(),
+            self.mihomo.runtime_split_direct_port(),
             self.mihomo.runtime_direct_blocked_rules(),
             self.mihomo.runtime_ks_strict_epoch(),
             self.mihomo.runtime_system_updater_port(),
@@ -11360,6 +11537,14 @@ fn proxy_referenced_by_privileged_policy(
                 .as_deref()
                 .is_some_and(|t| t.eq_ignore_ascii_case(&target_name))
             || matches!(r.action, RuleAction::Proxy { proxy_id: pid } if pid == proxy_id)
+            || r.split_lanes.iter().any(|lane| {
+                matches!(
+                    &lane.target,
+                    SplitLaneTarget::Proxy { mihomo_target }
+                        if parse_custom_proxy_mihomo_name(mihomo_target) == Some(proxy_id)
+                            || mihomo_target.eq_ignore_ascii_case(&target_name)
+                )
+            })
     }) {
         warn!(
             "Standard user attempted to {} proxy {} referenced by admin app rule '{}' (rule_id={})",
@@ -11804,6 +11989,7 @@ fn apply_mihomo_runtime_snapshot_to_state(
     next_ks_rules_port: Option<u16>,
     next_ks_quic_rules_port: Option<u16>,
     next_ks_target_ports: HashMap<String, u16>,
+    next_split_direct_port: Option<u16>,
     next_direct_blocked_rules: Vec<RuleDirectBlockInfo>,
     next_ks_strict_epoch: u64,
     next_updater_port: Option<u16>,
@@ -11845,6 +12031,12 @@ fn apply_mihomo_runtime_snapshot_to_state(
         let mut guard = state.mihomo_ks_target_ports.write().unwrap();
         let changed = *guard != next_ks_target_ports;
         *guard = next_ks_target_ports;
+        changed
+    };
+    let split_direct_port_changed = {
+        let mut guard = state.mihomo_split_direct_port.write().unwrap();
+        let changed = *guard != next_split_direct_port;
+        *guard = next_split_direct_port;
         changed
     };
     let next_direct_blocked_map: HashMap<Uuid, String> = next_direct_blocked_rules
@@ -11890,6 +12082,7 @@ fn apply_mihomo_runtime_snapshot_to_state(
         || ks_rules_port_changed
         || ks_quic_rules_port_changed
         || ks_target_ports_changed
+        || split_direct_port_changed
         || direct_blocked_changed
         || ks_epoch_changed
         || updater_port_changed
@@ -13894,6 +14087,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14058,6 +14252,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         assert!(!config_needs_wfp(&cfg, None));
 
@@ -14080,6 +14275,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         assert!(config_needs_wfp(&cfg, None));
         assert!(!config_needs_wfp(&cfg, Some(&exe)));
@@ -14127,6 +14323,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -14141,6 +14338,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -14155,6 +14353,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
 
         save_config(&cfg_path, &cfg).unwrap();
@@ -14227,6 +14426,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         assert!(config_references_builtin_mihomo(&cfg));
         let json = serde_json::to_string(&cfg).unwrap();
@@ -14254,6 +14454,7 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             },
             AppRule {
                 id: Uuid::new_v4(),
@@ -14270,6 +14471,7 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             },
         ];
         let bindings = extract_mihomo_rule_bindings(&rules);
@@ -14509,6 +14711,7 @@ mod tests {
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -14525,6 +14728,7 @@ mod tests {
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -14541,6 +14745,7 @@ mod tests {
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -14555,6 +14760,7 @@ mod tests {
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -14569,6 +14775,7 @@ mod tests {
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
             ],
             ..AppConfig::default()
@@ -14887,6 +15094,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14929,6 +15137,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let test_proc = crate::process_tree::ProcessRecord {
             pid: 999901,
@@ -15253,6 +15462,7 @@ mod tests {
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 AppRule {
                     id: normal_id,
@@ -15267,6 +15477,7 @@ mod tests {
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
             ],
             ..AppConfig::default()
@@ -15310,6 +15521,7 @@ mod tests {
             None,
             None,
             HashMap::new(),
+            None,
             Vec::new(),
             0,
             Some(31020),
@@ -15329,6 +15541,7 @@ mod tests {
             None,
             None,
             HashMap::new(),
+            None,
             Vec::new(),
             0,
             Some(31020),
@@ -15347,6 +15560,7 @@ mod tests {
             None,
             None,
             HashMap::new(),
+            None,
             Vec::new(),
             0,
             Some(31020),
@@ -15366,6 +15580,7 @@ mod tests {
             None,
             None,
             HashMap::new(),
+            None,
             Vec::new(),
             0,
             Some(31020),
@@ -15385,6 +15600,7 @@ mod tests {
             None,
             None,
             HashMap::new(),
+            None,
             Vec::new(),
             0,
             Some(31020),
@@ -15402,6 +15618,7 @@ mod tests {
             None,
             None,
             HashMap::new(),
+            None,
             Vec::new(),
             0,
             Some(31020),
@@ -15421,6 +15638,7 @@ mod tests {
             None,
             None,
             HashMap::new(),
+            None,
             Vec::new(),
             0,
             Some(31020),
@@ -15440,6 +15658,7 @@ mod tests {
             None,
             Some(31032),
             HashMap::new(),
+            None,
             Vec::new(),
             0,
             Some(31020),
@@ -15490,6 +15709,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15563,6 +15783,7 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             };
             let err = engine
                 .save_rule(ks_rule)
@@ -15588,6 +15809,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         match engine.save_rule(non_ks_rule).await {
             Ok(()) => {}
@@ -15628,6 +15850,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         assert!(engine.save_rule_with_result(invalid_rule).await.is_err());
         assert!(engine.state.config.read().unwrap().rules.is_empty());
@@ -15650,6 +15873,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let save_ok = engine
             .save_rule_with_result(valid_rule.clone())
@@ -15789,6 +16013,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15996,6 +16221,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         cfg.system_updater = SystemUpdaterProxyConfig {
             enabled: true,
@@ -16035,6 +16261,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16167,6 +16394,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16322,6 +16550,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16520,6 +16749,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         save_config(&cfg_path, &cfg).unwrap();
 
@@ -16573,6 +16803,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16744,6 +16975,7 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             });
         }
         assert_eq!(engine.get_status().await.builtin_proxy_kill_switch_rules_count, Some(0));
@@ -16767,6 +16999,7 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             });
         }
         assert_eq!(engine.get_status().await.builtin_proxy_kill_switch_rules_count, Some(1));
@@ -16792,6 +17025,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let rules = vec![
             make(true, true, MatchMode::ProcessName, RuleAction::Block),
@@ -16928,6 +17162,7 @@ rules:
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -17038,6 +17273,7 @@ rules:
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
         let mihomo_pid = Arc::new(AtomicU32::new(0));
@@ -17067,6 +17303,7 @@ rules:
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -17285,6 +17522,7 @@ rules:
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         save_config(&cfg_path, &cfg).unwrap();
 
@@ -17318,6 +17556,7 @@ rules:
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -18127,6 +18366,7 @@ rules:
                     allow_quic: true,
                     bypass_tailscale: true,
                     bypass_lan_direct: true,
+                    split_lanes: Vec::new(),
                 })
                 .await,
         );
@@ -18146,6 +18386,7 @@ rules:
                     allow_quic: true,
                     bypass_tailscale: true,
                     bypass_lan_direct: true,
+                    split_lanes: Vec::new(),
                 })
                 .await,
         );
@@ -18169,6 +18410,7 @@ rules:
                     allow_quic: true,
                     bypass_tailscale: true,
                     bypass_lan_direct: true,
+                    split_lanes: Vec::new(),
                 })
                 .await,
         );
@@ -18190,6 +18432,7 @@ rules:
                     allow_quic: true,
                     bypass_tailscale: true,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 })
                 .await,
         );
@@ -18538,6 +18781,7 @@ rules:
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: true,
+            split_lanes: Vec::new(),
         });
         save_config(&cfg_path, &cfg).unwrap();
 
@@ -20759,6 +21003,7 @@ rules:
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             })
             .await
             .is_err());
@@ -20777,6 +21022,7 @@ rules:
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             }],
             ..AppConfig::default()
         };
@@ -20822,6 +21068,7 @@ rules:
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 owner_client_pid: 1,
                 owner_client_creation_time: 1,
@@ -20894,6 +21141,7 @@ rules:
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 owner_client_pid: self_pid,
                 owner_client_creation_time: self_rec.creation_time,
@@ -20956,6 +21204,7 @@ rules:
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let strict_policy = RunSessionPolicy {
             fail_closed: true,
@@ -21106,6 +21355,7 @@ rules:
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 owner_client_pid: std::process::id(),
                 owner_client_creation_time: 1,
@@ -21346,6 +21596,7 @@ rules:
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 owner_client_pid: std::process::id(),
                 owner_client_creation_time: 1,
@@ -21717,6 +21968,7 @@ rules:
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 Some(DEFAULT_PRESET_ID),
                 Some(rev1),
@@ -21987,6 +22239,7 @@ rules:
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 });
             }
             save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
@@ -22051,6 +22304,7 @@ rules:
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         let backup_bytes = serde_json::to_vec(&locked_backup_app).unwrap();
         let b_journal = PendingBackupImportJournal {
@@ -23141,6 +23395,7 @@ rules:
             allow_quic: true,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         engine
             .save_rule_with_result_expected(r.clone(), None, None)
@@ -23582,6 +23837,7 @@ rules:
                     allow_quic: true,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 None,
                 None,
@@ -23628,6 +23884,7 @@ rules:
             allow_quic: true,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         assert_eq!(sanitize_reserved_rule_ids(&mut dirty_cfg), 1);
         assert_ne!(dirty_cfg.rules[0].id, DEFAULT_POLICY_RULE_ID);
@@ -24267,6 +24524,7 @@ rules:
             allow_quic: true,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let rule_b = AppRule {
             id: Uuid::new_v4(),
@@ -24281,6 +24539,7 @@ rules:
             allow_quic: true,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
 
         engine
@@ -24732,6 +24991,7 @@ rules:
             allow_quic: true,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let rule_b = AppRule {
             id: Uuid::new_v4(),
@@ -24746,6 +25006,7 @@ rules:
             allow_quic: true,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
 
         engine
@@ -29425,6 +29686,7 @@ rules:
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         assert!(engine.save_rule_with_result(bad_rule).await.is_err());
 
@@ -29446,6 +29708,7 @@ rules:
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         assert!(engine.save_rule_with_result(missing_rule).await.is_err());
 
@@ -29467,6 +29730,7 @@ rules:
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         engine.save_rule_with_result(valid_rule).await.unwrap();
 
@@ -29565,6 +29829,7 @@ rules:
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         engine.save_rule_with_result(ks_rule).await.unwrap();
 
@@ -30517,6 +30782,197 @@ rules:
         assert_eq!(delete_count.load(Ordering::SeqCst), 1);
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn split_lane_rule_validation_and_proxy_profile_deletion_protection() {
+        use antlane_common::{
+            cross_profile_node_mihomo_name, AppSplitLaneRule, SplitLaneCombineMode,
+            SplitLaneMatchCriteria,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-split-lane-engine-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        // Add a custom proxy and two subscription profiles
+        let custom_proxy_id = Uuid::new_v4();
+        engine
+            .save_proxy(ProxyServerConfig {
+                id: custom_proxy_id,
+                name: "BulkSocks".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "198.51.100.10".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+                tls: false,
+                tls_server_name: None,
+            })
+            .await
+            .unwrap();
+        let prof_b = engine
+            .mihomo
+            .import_local_yaml(
+                "SubB".into(),
+                "proxies:\n  - name: NodeB\n    type: socks5\n    server: 198.51.100.20\n    port: 1080\nrules:\n  - MATCH,DIRECT\n"
+                    .into(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let xp_target = cross_profile_node_mihomo_name(prof_b.id, "NodeB").unwrap();
+        let custom_target = custom_proxy_mihomo_name(custom_proxy_id);
+
+        // 1. Reject split_lanes on Direct/Block rules
+        let direct_with_split = AppRule {
+            id: Uuid::new_v4(),
+            name: "DirectBad".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "directapp.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: vec![AppSplitLaneRule {
+                id: Uuid::new_v4(),
+                name: "Bad".into(),
+                enabled: true,
+                criteria: SplitLaneMatchCriteria {
+                    child_processes: vec!["git.exe".into()],
+                    ..Default::default()
+                },
+                target: SplitLaneTarget::Direct,
+            }],
+        };
+        assert!(engine.save_rule(direct_with_split).await.is_err());
+
+        // 2. Reject KS rule with SplitLaneTarget::Proxy { mihomo_target: "DIRECT" }
+        let ks_direct_proxy_split = AppRule {
+            id: Uuid::new_v4(),
+            name: "KsDirectBad".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "cursor.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("Primary".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: vec![AppSplitLaneRule {
+                id: Uuid::new_v4(),
+                name: "BadDirect".into(),
+                enabled: true,
+                criteria: SplitLaneMatchCriteria {
+                    child_processes: vec!["git.exe".into()],
+                    ..Default::default()
+                },
+                target: SplitLaneTarget::Proxy {
+                    mihomo_target: "DIRECT".into(),
+                },
+            }],
+        };
+        assert!(engine.save_rule(ks_direct_proxy_split).await.is_err());
+
+        // 3. Save valid Proxy rule with Direct + Custom Proxy + Cross-Profile split lanes
+        let lane_direct_id = Uuid::new_v4();
+        let lane_custom_id = Uuid::new_v4();
+        let lane_xp_id = Uuid::new_v4();
+        let valid_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "Cursor".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "cursor.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("Primary".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: vec![
+                AppSplitLaneRule {
+                    id: lane_direct_id,
+                    name: "Git".into(),
+                    enabled: true,
+                    criteria: SplitLaneMatchCriteria {
+                        child_processes: vec!["GIT.EXE".into()],
+                        combine_mode: SplitLaneCombineMode::Any,
+                        ..Default::default()
+                    },
+                    target: SplitLaneTarget::Direct,
+                },
+                AppSplitLaneRule {
+                    id: lane_custom_id,
+                    name: "CustomBulk".into(),
+                    enabled: true,
+                    criteria: SplitLaneMatchCriteria {
+                        domain_presets: vec!["dev_packages".into()],
+                        ..Default::default()
+                    },
+                    target: SplitLaneTarget::Proxy {
+                        mihomo_target: custom_target.clone(),
+                    },
+                },
+                AppSplitLaneRule {
+                    id: lane_xp_id,
+                    name: "XpHub".into(),
+                    enabled: true,
+                    criteria: SplitLaneMatchCriteria {
+                        domain_presets: vec!["ai_model_hubs".into()],
+                        ..Default::default()
+                    },
+                    target: SplitLaneTarget::Proxy {
+                        mihomo_target: xp_target.clone(),
+                    },
+                },
+            ],
+        };
+        engine.save_rule(valid_rule.clone()).await.unwrap();
+
+        // Extractors must include split-lane targets and split_direct
+        let saved_rules = engine.state.config.read().unwrap().rules.clone();
+        assert!(has_split_direct_rules(&saved_rules));
+        let bindings = extract_mihomo_rule_bindings(&saved_rules);
+        assert!(bindings
+            .iter()
+            .any(|b| b.rule_id == lane_custom_id && b.target == custom_target));
+        assert!(bindings
+            .iter()
+            .any(|b| b.rule_id == lane_xp_id && b.target == xp_target));
+        let ks_policies = extract_mihomo_kill_switch_rules(&saved_rules);
+        assert!(ks_policies
+            .iter()
+            .any(|k| k.rule_id == lane_custom_id && k.target.as_deref() == Some(&custom_target)));
+        assert!(ks_policies
+            .iter()
+            .any(|k| k.rule_id == lane_xp_id && k.target.as_deref() == Some(&xp_target)));
+
+        // 4. Custom proxy deletion must be blocked while referenced by a split lane
+        assert!(engine.delete_proxy(custom_proxy_id).await.is_err());
+
+        // 5. Subscription profile deletion must be blocked while referenced by a split lane
+        assert!(engine.delete_mihomo_profile(prof_b.id).await.is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

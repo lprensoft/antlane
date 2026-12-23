@@ -21,16 +21,17 @@ use crate::presets::{
     strip_pending_selection_auth_in_registry,
 };
 use antlane_common::{
-    custom_proxy_mihomo_name, normalize_and_validate_direct_bypass_config,
-    is_cross_profile_mihomo_name, parse_cross_profile_node_mihomo_name,
-    parse_custom_proxy_mihomo_name, AppConfig, AppRule, AutomationConfig,
-    BackupEnvelopeInfo, BackupPreview, BackupUiPrefs, BackupWarning, ConfigPreset,
-    CustomListenerConfig, DefaultAppPolicy, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope,
-    GroupSelectionsState, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile,
+    custom_proxy_mihomo_name, is_cross_profile_mihomo_name,
+    normalize_and_validate_direct_bypass_config, normalize_and_validate_split_lanes,
+    parse_cross_profile_node_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
+    AutomationConfig, BackupEnvelopeInfo, BackupPreview, BackupUiPrefs, BackupWarning,
+    ConfigPreset, CustomListenerConfig, DefaultAppPolicy, DirectBypassConfig, DnsEnhancedMode,
+    DnsProxyScope, GroupSelectionsState, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile,
     MixedDefaultPolicy, PresetRegistry, ProfileSourceType, ProxyServerConfig, RoutingTemplate,
-    RoutingTemplateKind, RuleAction, SystemUpdaterProxyConfig, BUILTIN_MIHOMO_PROXY_ID,
-    CUSTOM_LISTENER_PREFIX, CUSTOM_PROXY_MIHOMO_PREFIX, DEFAULT_PRESET_ID, MAX_CUSTOM_LISTENERS,
-    MAX_PRESETS, MAX_PRESET_NAME_CHARS, MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_LISTENER_NAME,
+    RoutingTemplateKind, RuleAction, SplitLaneTarget, SystemUpdaterProxyConfig,
+    BUILTIN_MIHOMO_PROXY_ID, CUSTOM_LISTENER_PREFIX, CUSTOM_PROXY_MIHOMO_PREFIX,
+    DEFAULT_PRESET_ID, MAX_CUSTOM_LISTENERS, MAX_PRESETS, MAX_PRESET_NAME_CHARS,
+    MIXED_PORT_LISTENER_NAME, SPLIT_DIRECT_LISTENER_NAME, SYSTEM_UPDATER_LISTENER_NAME,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -1782,12 +1783,93 @@ fn validate_and_normalize_rules(
                         bail!("规则「{}」引用的跨订阅节点标识格式无效", rule.name);
                     }
                 }
+                if !rule.split_lanes.is_empty() {
+                    let normalized_lanes = normalize_and_validate_split_lanes(&rule.split_lanes)
+                        .map_err(|e| anyhow!("规则「{}」副通道配置无效: {e}", rule.name))?;
+                    let mut valid_lanes = Vec::with_capacity(normalized_lanes.len());
+                    let mut skip_rule_for_missing_proxy = false;
+                    for lane in normalized_lanes {
+                        if lane.id == rule.id || crate::engine::is_reserved_rule_id(lane.id) {
+                            bail!(
+                                "规则「{}」副通道「{}」的 ID 与规则或系统保留 ID 冲突",
+                                rule.name,
+                                lane.name
+                            );
+                        }
+                        if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
+                            if !is_valid_rule_target_input(mihomo_target) {
+                                bail!(
+                                    "规则「{}」副通道「{}」的策略组或节点名称包含非法字符",
+                                    rule.name,
+                                    lane.name
+                                );
+                            }
+                            if mihomo_target
+                                .to_ascii_lowercase()
+                                .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                            {
+                                let Some(custom_id) =
+                                    parse_custom_proxy_mihomo_name(mihomo_target)
+                                else {
+                                    bail!(
+                                        "规则「{}」副通道「{}」引用的独立代理标识格式无效",
+                                        rule.name,
+                                        lane.name
+                                    );
+                                };
+                                if !valid_proxy_ids.contains(&custom_id) {
+                                    if skipped_proxy_ids.contains(&custom_id) {
+                                        let entry = match preset_name {
+                                            Some(pn) => format!(
+                                                "预设「{}」应用规则「{}」副通道「{}」(所引用的独立代理因版本不兼容被跳过)",
+                                                pn, rule.name, lane.name
+                                            ),
+                                            None => format!(
+                                                "应用规则「{}」副通道「{}」(所引用的独立代理因版本不兼容被跳过)",
+                                                rule.name, lane.name
+                                            ),
+                                        };
+                                        skipped_items.push(entry);
+                                        skip_rule_for_missing_proxy = true;
+                                        break;
+                                    }
+                                    bail!(
+                                        "规则「{}」副通道「{}」引用的独立代理服务器（{}）不存在于备份中",
+                                        rule.name,
+                                        lane.name,
+                                        custom_id
+                                    );
+                                }
+                            } else if is_cross_profile_mihomo_name(mihomo_target)
+                                && parse_cross_profile_node_mihomo_name(mihomo_target).is_none()
+                            {
+                                bail!(
+                                    "规则「{}」副通道「{}」引用的跨订阅节点标识格式无效",
+                                    rule.name,
+                                    lane.name
+                                );
+                            }
+                        }
+                        valid_lanes.push(lane);
+                    }
+                    if skip_rule_for_missing_proxy {
+                        continue;
+                    }
+                    rule.split_lanes = valid_lanes;
+                }
             }
             RuleAction::Direct | RuleAction::Block => {
+                if !rule.split_lanes.is_empty() {
+                    bail!(
+                        "规则「{}」为非代理规则，不允许配置副通道分流例外（split_lanes）",
+                        rule.name
+                    );
+                }
                 rule.mihomo_target = None;
                 rule.allow_quic = false;
                 rule.bypass_tailscale = false;
                 rule.bypass_lan_direct = false;
+                rule.split_lanes.clear();
             }
         }
 
@@ -1844,6 +1926,15 @@ pub fn reconcile_imported_presets_with_local_registries(
             {
                 if !valid_profile_ids.contains(&pid) {
                     missing_cross_profile_refs_count += 1;
+                }
+            }
+            for lane in &rule.split_lanes {
+                if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
+                    if let Some((pid, _)) = parse_cross_profile_node_mihomo_name(mihomo_target) {
+                        if !valid_profile_ids.contains(&pid) {
+                            missing_cross_profile_refs_count += 1;
+                        }
+                    }
                 }
             }
         }
@@ -2498,6 +2589,7 @@ pub fn prepare_backup_import(
                 || target.eq_ignore_ascii_case(antlane_common::WSL_PROXY_LISTENER_NAME)
                 || target.eq_ignore_ascii_case(SYSTEM_UPDATER_LISTENER_NAME)
                 || target.eq_ignore_ascii_case(MIXED_PORT_LISTENER_NAME)
+                || target.eq_ignore_ascii_case(SPLIT_DIRECT_LISTENER_NAME)
                 || lower.starts_with(antlane_common::WSL_MIXED_LISTENER_PREFIX)
                 || lower.starts_with(CUSTOM_LISTENER_PREFIX)
             {
@@ -2885,6 +2977,16 @@ pub fn prepare_backup_import(
                         missing_xp_count += 1;
                     }
                 }
+                for lane in &rule.split_lanes {
+                    if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
+                        if let Some((pid, _)) = parse_cross_profile_node_mihomo_name(mihomo_target)
+                        {
+                            if !valid_prof_ids.contains(&pid) {
+                                missing_xp_count += 1;
+                            }
+                        }
+                    }
+                }
             }
             if let DefaultAppPolicy::Proxy {
                 mihomo_target: Some(ref t),
@@ -3155,6 +3257,7 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             }],
             block_ipv6_on_proxy: true,
             scan_app_dir_for_kill_switch: true,
@@ -4153,6 +4256,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
 
         let exported =
@@ -4211,6 +4315,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         let exported = build_backup_json(
             &app,
@@ -4513,6 +4618,7 @@ mod tests {
             allow_quic: true,
             bypass_tailscale: true,
             bypass_lan_direct: true,
+            split_lanes: Vec::new(),
         });
 
         let exported =
@@ -5271,6 +5377,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let legacy_cmd_rule = AppRule {
             id: Uuid::new_v4(),
@@ -5882,6 +5989,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let app_cfg = AppConfig {
             rules: vec![rule],
@@ -5938,6 +6046,171 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
+            }],
+            ..AppConfig::default()
+        };
+        let bad_json = build_backup_json(
+            &bad_cfg,
+            &mihomo_cfg,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(prepare_backup_import(&bad_json, None, 19080, &[], None).is_err());
+    }
+
+    #[test]
+    fn backup_v3_round_trips_split_lanes_and_validates_references() {
+        use antlane_common::{
+            cross_profile_node_mihomo_name, AppSplitLaneRule, SplitLaneCombineMode,
+            SplitLaneMatchCriteria,
+        };
+
+        let proxy_id = Uuid::new_v4();
+        let prof_id = Uuid::new_v4();
+        let xp_target = cross_profile_node_mihomo_name(prof_id, "JP-Bulk").unwrap();
+        let custom_target = custom_proxy_mihomo_name(proxy_id);
+
+        let app_cfg = AppConfig {
+            proxies: vec![ProxyServerConfig {
+                id: proxy_id,
+                name: "BulkProxy".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "198.51.100.5".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+                tls: false,
+                tls_server_name: None,
+            }],
+            rules: vec![AppRule {
+                id: Uuid::new_v4(),
+                name: "Cursor".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "cursor.exe".into(),
+                include_children: true,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some("MainGroup".into()),
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+                split_lanes: vec![
+                    AppSplitLaneRule {
+                        id: Uuid::new_v4(),
+                        name: "Git Direct".into(),
+                        enabled: true,
+                        criteria: SplitLaneMatchCriteria {
+                            child_processes: vec!["git.exe".into()],
+                            domains: vec!["+.crates.io".into()],
+                            domain_presets: vec!["dev_packages".into()],
+                            combine_mode: SplitLaneCombineMode::All,
+                        },
+                        target: SplitLaneTarget::Direct,
+                    },
+                    AppSplitLaneRule {
+                        id: Uuid::new_v4(),
+                        name: "Custom Bulk".into(),
+                        enabled: true,
+                        criteria: SplitLaneMatchCriteria {
+                            domain_presets: vec!["github_assets".into()],
+                            ..Default::default()
+                        },
+                        target: SplitLaneTarget::Proxy {
+                            mihomo_target: custom_target.clone(),
+                        },
+                    },
+                    AppSplitLaneRule {
+                        id: Uuid::new_v4(),
+                        name: "XP Hub".into(),
+                        enabled: true,
+                        criteria: SplitLaneMatchCriteria {
+                            domain_presets: vec!["ai_model_hubs".into()],
+                            ..Default::default()
+                        },
+                        target: SplitLaneTarget::Proxy {
+                            mihomo_target: xp_target.clone(),
+                        },
+                    },
+                ],
+            }],
+            ..AppConfig::default()
+        };
+        let mihomo_cfg = MihomoConfig::default();
+
+        // Sanitized backup export + import preserves split lanes and warns on missing local cross-profile
+        let json = build_backup_json(
+            &app_cfg,
+            &mihomo_cfg,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let mut prepared = prepare_backup_import(&json, None, 19080, &[], None).unwrap();
+        assert_eq!(prepared.app_config.rules[0].split_lanes.len(), 3);
+        assert_eq!(
+            prepared.app_config.rules[0].split_lanes[0].criteria.combine_mode,
+            SplitLaneCombineMode::All
+        );
+        assert_eq!(
+            prepared.app_config.rules[0].split_lanes[1].target,
+            SplitLaneTarget::Proxy {
+                mihomo_target: custom_target,
+            }
+        );
+
+        let mut warnings = Vec::new();
+        reconcile_imported_presets_with_local_registries(
+            &mut prepared.presets,
+            &MihomoProfileRegistry::default(),
+            &RoutingTemplateRegistry::default(),
+            &mut warnings,
+        );
+        assert!(warnings
+            .iter()
+            .any(|w| w.code == "cross_profile_missing_local_profiles"));
+
+        // Reject split_lanes referencing missing custom proxy
+        let bad_cfg = AppConfig {
+            rules: vec![AppRule {
+                id: Uuid::new_v4(),
+                name: "BadSplit".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "cursor.exe".into(),
+                include_children: true,
+                kill_switch: false,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+                split_lanes: vec![AppSplitLaneRule {
+                    id: Uuid::new_v4(),
+                    name: "MissingCustom".into(),
+                    enabled: true,
+                    criteria: SplitLaneMatchCriteria {
+                        child_processes: vec!["git.exe".into()],
+                        ..Default::default()
+                    },
+                    target: SplitLaneTarget::Proxy {
+                        mihomo_target: custom_proxy_mihomo_name(Uuid::new_v4()),
+                    },
+                }],
             }],
             ..AppConfig::default()
         };

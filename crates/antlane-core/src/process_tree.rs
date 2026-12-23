@@ -3911,6 +3911,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -3961,6 +3962,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         tracker.update_rules(&[rule]);
 
@@ -4038,6 +4040,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         tracker.update_rules(std::slice::from_ref(&initial_rule));
 
@@ -4079,6 +4082,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         tracker.update_rules(&[initial_rule, curl_rule]);
 
@@ -4123,6 +4127,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             action: RuleAction::Proxy { proxy_id },
+            split_lanes: Vec::new(),
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -4171,6 +4176,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         tracker.update_rules(&[rule]);
 
@@ -4293,6 +4299,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         tracker.update_rules(&[rule]);
 
@@ -4448,6 +4455,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -4495,6 +4503,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -4544,6 +4553,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         tracker.update_rules(&[rule.clone(), unrelated_rule.clone()]);
         assert!(
@@ -4634,6 +4644,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
 
         let reset_job_so_pid_is_unassigned = |tracker: &ProcessTreeTracker| {
@@ -4694,6 +4705,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -4745,6 +4757,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         tracker.update_rules(std::slice::from_ref(&initial_rule));
         let gen1 = tracker.jobs.get(&rule_id).expect("initial job group").generation;
@@ -4795,6 +4808,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -4849,6 +4863,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -4894,6 +4909,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         tracker.update_rules(&[rule]);
         let current_epoch = tracker.rules.lock().unwrap().epoch;
@@ -5016,6 +5032,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -5102,6 +5119,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -5198,6 +5216,7 @@ mod tests {
             action: RuleAction::Proxy {
                 proxy_id: Uuid::new_v4(),
             },
+            split_lanes: Vec::new(),
         };
         let rule_dir = AppRule {
             id: Uuid::new_v4(),
@@ -5214,6 +5233,7 @@ mod tests {
             action: RuleAction::Proxy {
                 proxy_id: Uuid::new_v4(),
             },
+            split_lanes: Vec::new(),
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -5266,6 +5286,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             action: RuleAction::Block,
+            split_lanes: Vec::new(),
         };
         let direct_dir_rule = AppRule {
             id: Uuid::new_v4(),
@@ -5280,6 +5301,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             action: RuleAction::Direct,
+            split_lanes: Vec::new(),
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -5319,6 +5341,7 @@ mod tests {
             action: RuleAction::Proxy {
                 proxy_id: Uuid::new_v4(),
             },
+            split_lanes: Vec::new(),
         };
         let low_direct_rule = AppRule {
             id: Uuid::new_v4(),
@@ -5333,6 +5356,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             action: RuleAction::Direct,
+            split_lanes: Vec::new(),
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -5368,6 +5392,7 @@ mod tests {
             action: RuleAction::Proxy {
                 proxy_id: Uuid::new_v4(),
             },
+            split_lanes: Vec::new(),
         };
         let low_direct_rule = AppRule {
             id: Uuid::new_v4(),
@@ -5382,6 +5407,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             action: RuleAction::Direct,
+            split_lanes: Vec::new(),
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -5424,6 +5450,7 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             },
             owner_client_pid,
             owner_client_creation_time,
@@ -5500,6 +5527,7 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             }]);
             // update_rules must preserve active run sessions.
             assert_eq!(tracker.active_run_session_rules().len(), 1);
@@ -5946,6 +5974,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         tracker.update_rules(&[direct_git_rule.clone()]);
 
@@ -6059,6 +6088,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         tracker.update_rules(&[direct_git_rule, cmd_proxy_ks]);
         let strict_root_rec = ProcessRecord {
@@ -6126,6 +6156,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         tracker.update_rules(&[direct_parent_rule]);
 
@@ -6754,6 +6785,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         }]);
         let child_resolved = tracker
             .resolve_record(ProcessRecord {
