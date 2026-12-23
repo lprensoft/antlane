@@ -1901,9 +1901,7 @@ impl AntlaneEngine {
                     .tcp_bypass
                     .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(300));
                 eng1.state.prune_idle_udp_flows(Duration::from_secs(300));
-                eng1.state
-                    .udp_relays
-                    .retain(|_, ch| ch.is_recent(now, Duration::from_secs(65)));
+                eng1.state.prune_idle_udp_relays(now, Duration::from_secs(65));
                 eng1.state
                     .ipv6_log_last
                     .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));

@@ -195,7 +195,7 @@ describe("per-app split-lane helpers", () => {
     assert.equal(appended.lanes.length, 2);
     assert.equal(appended.lanes[1].name, "Bulk");
 
-    // Valid edit draft updates existing lane in-place
+    // Valid edit draft updates existing lane in-place and preserves authoritative list enabled state
     const edited = helpers.resolveSplitLanesForRuleSave(
       existing,
       {
@@ -215,7 +215,40 @@ describe("per-app split-lane helpers", () => {
     assert.equal(edited.committedDraft, true);
     assert.equal(edited.lanes.length, 1);
     assert.equal(edited.lanes[0].name, "Renamed Git");
-    assert.equal(edited.lanes[0].enabled, false);
+    assert.equal(edited.lanes[0].enabled, true);
+
+    // Repro: edit enabled Direct lane -> modify name/criteria -> toggle lane OFF in list -> click main Save & Apply
+    // Stale draft.enabled=true MUST NOT re-enable the lane!
+    const toggledOffList = existing.map((l) => ({ ...l, enabled: false }));
+    const savedAfterToggleOff = helpers.resolveSplitLanesForRuleSave(
+      toggledOffList,
+      {
+        id: existing[0].id,
+        name: "Direct Updated",
+        enabled: true, // stale snapshot from before the row toggle
+        childProcessesText: "git.exe, curl.exe",
+        domainsText: "+.example.com",
+        domainPresets: [],
+        combineMode: "any",
+        targetType: "direct",
+        proxyTarget: "",
+      },
+      { parentKillSwitch: false },
+    );
+    assert.equal(savedAfterToggleOff.ok, true);
+    assert.equal(savedAfterToggleOff.committedDraft, true);
+    assert.equal(savedAfterToggleOff.lanes.length, 1);
+    assert.equal(savedAfterToggleOff.lanes[0].name, "Direct Updated");
+    assert.deepEqual(savedAfterToggleOff.lanes[0].criteria.child_processes, [
+      "git.exe",
+      "curl.exe",
+    ]);
+    assert.deepEqual(savedAfterToggleOff.lanes[0].criteria.domains, ["+.example.com"]);
+    assert.equal(
+      savedAfterToggleOff.lanes[0].enabled,
+      false,
+      "main rule save must not re-enable a split lane toggled OFF in the list",
+    );
 
     // Invalid open draft blocks save with validation error
     const invalidDraft = helpers.resolveSplitLanesForRuleSave(

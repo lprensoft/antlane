@@ -1941,13 +1941,16 @@ export function RulesPage({
       actionType === "proxy" ? bypassLanDirect : false;
     let finalSplitLanes: AppSplitLaneRule[] = [];
     if (actionType === "proxy") {
+      const liveExistingLane = editingSplitLaneId
+        ? splitLanes.find((l) => l.id === editingSplitLaneId)
+        : undefined;
       const splitRes = resolveSplitLanesForRuleSave(
         splitLanes,
         editingSplitLaneId
           ? {
               id: editingSplitLaneId,
               name: splitLaneName,
-              enabled: splitLaneEnabled,
+              enabled: liveExistingLane ? liveExistingLane.enabled : splitLaneEnabled,
               childProcessesText: splitLaneChildProcsText,
               domainsText: splitLaneDomainsText,
               domainPresets: splitLanePresets,
@@ -1956,7 +1959,7 @@ export function RulesPage({
               proxyTarget: splitLaneProxyTarget,
             }
           : null,
-        { parentKillSwitch: finalKillSwitch },
+        { parentKillSwitch: finalKillSwitch, preserveExistingEnabled: true },
       );
       if (!splitRes.ok) {
         const errMsg = formatSplitLaneError(splitRes.error);
@@ -3113,12 +3116,17 @@ export function RulesPage({
                     };
                     const commitSplitLaneEditor = () => {
                       if (!editingSplitLaneId) return;
+                      const liveExistingLane = splitLanes.find(
+                        (l) => l.id === editingSplitLaneId,
+                      );
                       const res = resolveSplitLanesForRuleSave(
                         splitLanes,
                         {
                           id: editingSplitLaneId,
                           name: splitLaneName,
-                          enabled: splitLaneEnabled,
+                          enabled: liveExistingLane
+                            ? liveExistingLane.enabled
+                            : splitLaneEnabled,
                           childProcessesText: splitLaneChildProcsText,
                           domainsText: splitLaneDomainsText,
                           domainPresets: splitLanePresets,
@@ -3126,7 +3134,7 @@ export function RulesPage({
                           targetType: splitLaneTargetType,
                           proxyTarget: splitLaneProxyTarget,
                         },
-                        { parentKillSwitch: killSwitch },
+                        { parentKillSwitch: killSwitch, preserveExistingEnabled: true },
                       );
                       if (!res.ok) {
                         setSplitLaneFormError(formatSplitLaneError(res.error));
@@ -3404,15 +3412,18 @@ export function RulesPage({
                                           disabled={formDisabled}
                                           title={adminTip}
                                           ariaLabel={lane.name}
-                                          onChange={(checked) =>
+                                          onChange={(checked) => {
                                             setSplitLanes((prev) =>
                                               prev.map((item) =>
                                                 item.id === lane.id
                                                   ? { ...item, enabled: checked }
                                                   : item,
                                               ),
-                                            )
-                                          }
+                                            );
+                                            if (editingSplitLaneId === lane.id) {
+                                              setSplitLaneEnabled(checked);
+                                            }
+                                          }}
                                         />
                                         <Button
                                           size="sm"

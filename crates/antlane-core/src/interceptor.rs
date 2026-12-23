@@ -198,12 +198,22 @@ pub struct UdpPolicyKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct UdpSessionKey {
+pub struct UdpSocketKey {
     pub client_ip: Ipv4Addr,
     pub client_port: u16,
     pub pid: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UdpOutboundLaneKey {
     pub proxy_id: Uuid,
     pub proxy_port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UdpSessionKey {
+    pub socket: UdpSocketKey,
+    pub lane: UdpOutboundLaneKey,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -900,7 +910,8 @@ pub struct SharedInterceptorState {
     pub flow_layer_active: AtomicBool,
     pub tcp_bypass: DashMap<(IpAddr, u16, IpAddr, u16), Instant>,
     pub udp_policies: DashMap<UdpPolicyKey, UdpBindPolicy>,
-    pub udp_relays: DashMap<UdpSessionKey, UdpRelayChannel>,
+    pub udp_relays:
+        DashMap<UdpSocketKey, std::collections::HashMap<UdpOutboundLaneKey, UdpRelayChannel>>,
     pub policy_tx: tokio::sync::watch::Sender<u64>,
     pub counters: InterceptorCounters,
     pub event_sink: Arc<dyn EventSink>,
@@ -2173,10 +2184,22 @@ impl SharedInterceptorState {
                 && p.pid == pid
                 && local_v4_filter.map_or(true, |ip| k.local_ip == ip))
         });
-        self.udp_relays.retain(|k, _| {
-            !(k.client_port == local_port
-                && k.pid == pid
-                && local_v4_filter.map_or(true, |ip| k.client_ip == ip))
+        if let Some(client_ip) = local_v4_filter {
+            self.udp_relays.remove(&UdpSocketKey {
+                client_ip,
+                client_port: local_port,
+                pid,
+            });
+        } else {
+            self.udp_relays
+                .retain(|k, _| !(k.client_port == local_port && k.pid == pid));
+        }
+    }
+
+    pub fn prune_idle_udp_relays(&self, now: Instant, max_idle: Duration) {
+        self.udp_relays.retain(|_, lanes| {
+            lanes.retain(|_, ch| ch.is_recent(now, max_idle));
+            !lanes.is_empty()
         });
     }
 
@@ -6406,17 +6429,31 @@ fn insert_udp_policy_bounded(
     state.udp_policies.insert(key, policy);
 }
 
+fn insert_udp_relay(
+    state: &SharedInterceptorState,
+    key: UdpSessionKey,
+    channel: UdpRelayChannel,
+) {
+    state
+        .udp_relays
+        .entry(key.socket)
+        .or_default()
+        .insert(key.lane, channel);
+}
+
 fn try_reuse_udp_relay(
     state: &SharedInterceptorState,
     key: &UdpSessionKey,
     expected_route: &UdpRelayRouteKey,
     pkt: (Ipv4Addr, u16, Vec<u8>),
 ) -> std::result::Result<(), (Ipv4Addr, u16, Vec<u8>)> {
-    if let Some(mut existing) = state.udp_relays.get_mut(key) {
-        if existing.route == *expected_route {
-            existing.last_active = Instant::now();
-            let _ = existing.tx.try_send(pkt);
-            return Ok(());
+    if let Some(mut lanes) = state.udp_relays.get_mut(&key.socket) {
+        if let Some(existing) = lanes.get_mut(&key.lane) {
+            if existing.route == *expected_route {
+                existing.last_active = Instant::now();
+                let _ = existing.tx.try_send(pkt);
+                return Ok(());
+            }
         }
     }
     Err(pkt)
@@ -6427,34 +6464,44 @@ fn remove_udp_relay_if_matching(
     key: &UdpSessionKey,
     relay_id: u64,
 ) {
-    state.udp_relays.remove_if(key, |_, ch| ch.relay_id == relay_id);
+    if let Entry::Occupied(mut entry) = state.udp_relays.entry(key.socket) {
+        let lanes = entry.get_mut();
+        if lanes
+            .get(&key.lane)
+            .is_some_and(|ch| ch.relay_id == relay_id)
+        {
+            lanes.remove(&key.lane);
+            if lanes.is_empty() {
+                entry.remove();
+            }
+        }
+    }
 }
 
 fn remove_udp_relays_for_socket(
     state: &SharedInterceptorState,
-    client_ip: Ipv4Addr,
-    client_port: u16,
-    pid: u32,
+    socket_key: &UdpSocketKey,
 ) {
-    state.udp_relays.retain(|k, _| {
-        !(k.client_ip == client_ip && k.client_port == client_port && k.pid == pid)
-    });
+    state.udp_relays.remove(socket_key);
 }
 
 fn prune_udp_relay_for_direct_packet(
     state: &SharedInterceptorState,
-    client_ip: Ipv4Addr,
-    client_port: u16,
-    pid: u32,
+    socket_key: &UdpSocketKey,
     rule_id: Uuid,
     roots_epoch: u64,
 ) {
-    state.udp_relays.retain(|k, ch| {
-        if k.client_ip != client_ip || k.client_port != client_port || k.pid != pid {
-            return true;
+    if let Entry::Occupied(mut entry) = state.udp_relays.entry(*socket_key) {
+        let lanes = entry.get_mut();
+        lanes.retain(|_, ch| {
+            ch.route.is_fake_ip
+                && ch.route.rule_id == rule_id
+                && ch.route.roots_epoch == roots_epoch
+        });
+        if lanes.is_empty() {
+            entry.remove();
         }
-        ch.route.is_fake_ip && ch.route.rule_id == rule_id && ch.route.roots_epoch == roots_epoch
-    });
+    }
 }
 
 fn handle_inbound_wsl_udp(
@@ -6779,11 +6826,14 @@ fn handle_outbound_ipv4_udp(
                                 }
                             } else {
                                 state.udp_policies.remove(&policy_key);
+                                let socket_key = UdpSocketKey {
+                                    client_ip: src_ip,
+                                    client_port: src_port,
+                                    pid,
+                                };
                                 prune_udp_relay_for_direct_packet(
                                     state,
-                                    src_ip,
-                                    src_port,
-                                    pid,
+                                    &socket_key,
                                     Uuid::nil(),
                                     roots_epoch,
                                 );
@@ -6854,20 +6904,24 @@ fn handle_outbound_ipv4_udp(
         policy.mihomo_target = None;
     }
 
+    let socket_key = UdpSocketKey {
+        client_ip: src_ip,
+        client_port: src_port,
+        pid: policy.pid,
+    };
+
     match &policy.action {
         RuleAction::Direct => {
             prune_udp_relay_for_direct_packet(
                 state,
-                src_ip,
-                src_port,
-                policy.pid,
+                &socket_key,
                 policy.rule_id,
                 policy.roots_epoch,
             );
             false
         }
         RuleAction::Block => {
-            remove_udp_relays_for_socket(state, src_ip, src_port, policy.pid);
+            remove_udp_relays_for_socket(state, &socket_key);
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
             if !policy.event_logged {
                 if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
@@ -7040,7 +7094,7 @@ fn handle_outbound_ipv4_udp(
                     policy.allow_quic,
                 ) {
                     DefaultProxyResolution::FailOpenDirect { reason } => {
-                        remove_udp_relays_for_socket(state, src_ip, src_port, policy.pid);
+                        remove_udp_relays_for_socket(state, &socket_key);
                         state.emit_default_policy_event_rate_limited(
                             policy.pid,
                             policy.process_name,
@@ -7224,11 +7278,11 @@ fn handle_outbound_ipv4_udp(
                 proxy_password: proxy.password.clone(),
             };
             let key = UdpSessionKey {
-                client_ip: src_ip,
-                client_port: src_port,
-                pid: policy.pid,
-                proxy_id: proxy.id,
-                proxy_port: proxy.port,
+                socket: socket_key,
+                lane: UdpOutboundLaneKey {
+                    proxy_id: proxy.id,
+                    proxy_port: proxy.port,
+                },
             };
 
             let payload = match try_reuse_udp_relay(
@@ -7244,7 +7298,8 @@ fn handle_outbound_ipv4_udp(
             let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
             let _ = tx.try_send((dst_ip, dst_port, payload));
             let relay_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
-            state.udp_relays.insert(
+            insert_udp_relay(
+                state,
                 key,
                 UdpRelayChannel {
                     relay_id,
@@ -7374,8 +7429,8 @@ fn handle_outbound_ipv4_udp(
                                         let mut raw = build_ipv4_udp_packet(
                                             remote_ip,
                                             remote_port,
-                                            key.client_ip,
-                                            key.client_port,
+                                            key.socket.client_ip,
+                                            key.socket.client_port,
                                             &recv_buf[..n],
                                         );
                                         let mut inject_addr = base_addr;
@@ -11871,11 +11926,15 @@ mod tests {
         };
 
         let key = UdpSessionKey {
-            client_ip: Ipv4Addr::new(192, 168, 1, 10),
-            client_port: 55555,
-            pid: 4242,
-            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-            proxy_port: 31001,
+            socket: UdpSocketKey {
+                client_ip: Ipv4Addr::new(192, 168, 1, 10),
+                client_port: 55555,
+                pid: 4242,
+            },
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 31001,
+            },
         };
         let route_a = UdpRelayRouteKey {
             pid: 4242,
@@ -11890,7 +11949,8 @@ mod tests {
             proxy_password: Some("p".into()),
         };
         let (tx_a, mut rx_a) = mpsc::channel(8);
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             key,
             UdpRelayChannel {
                 relay_id: 10,
@@ -11927,9 +11987,11 @@ mod tests {
         );
         assert!(rx_a.try_recv().is_err());
 
-        // Replacing with relay B (id 11) and letting old relay A exit must keep relay B intact.
+        // Replacing with relay B (id 11) and letting old relay A exit must keep relay B intact,
+        // and removing relay B cleans up the outer socket bucket with zero empty-bucket leak.
         let (tx_b, _rx_b) = mpsc::channel(8);
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             key,
             UdpRelayChannel {
                 relay_id: 11,
@@ -11939,9 +12001,12 @@ mod tests {
             },
         );
         remove_udp_relay_if_matching(&state, &key, 10);
-        assert!(state.udp_relays.get(&key).is_some());
+        assert!(state
+            .udp_relays
+            .get(&key.socket)
+            .is_some_and(|m| m.contains_key(&key.lane)));
         remove_udp_relay_if_matching(&state, &key, 11);
-        assert!(state.udp_relays.get(&key).is_none());
+        assert!(!state.udp_relays.contains_key(&key.socket));
     }
 
     #[test]
@@ -11997,12 +12062,17 @@ mod tests {
         };
 
         let client_ip = Ipv4Addr::new(192, 168, 1, 10);
-        let key = UdpSessionKey {
+        let socket_key = UdpSocketKey {
             client_ip,
             client_port: 55666,
             pid: 4343,
-            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-            proxy_port: 19080,
+        };
+        let key = UdpSessionKey {
+            socket: socket_key,
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 19080,
+            },
         };
         let direct_rule_id = Uuid::new_v4();
         let fake_ip_route = UdpRelayRouteKey {
@@ -12018,7 +12088,8 @@ mod tests {
             proxy_password: None,
         };
         let (tx, _rx) = mpsc::channel(4);
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             key,
             UdpRelayChannel {
                 relay_id: 1,
@@ -12030,17 +12101,21 @@ mod tests {
 
         // Regular LAN/direct packet matching the exact same Direct rule at the same roots_epoch
         // must preserve the Fake-IP SOCKS5 relay on that socket.
-        prune_udp_relay_for_direct_packet(&state, client_ip, 55666, 4343, direct_rule_id, 5);
-        assert!(state.udp_relays.get(&key).is_some());
+        prune_udp_relay_for_direct_packet(&state, &socket_key, direct_rule_id, 5);
+        assert!(state
+            .udp_relays
+            .get(&socket_key)
+            .is_some_and(|m| m.contains_key(&key.lane)));
 
-        // Rule change or package-volume epoch change DOES prune the old relay.
-        prune_udp_relay_for_direct_packet(&state, client_ip, 55666, 4343, direct_rule_id, 6);
-        assert!(state.udp_relays.get(&key).is_none());
+        // Rule change or package-volume epoch change DOES prune the old relay and removes the empty bucket.
+        prune_udp_relay_for_direct_packet(&state, &socket_key, direct_rule_id, 6);
+        assert!(!state.udp_relays.contains_key(&socket_key));
 
-        // Normal non-Fake-IP proxy relay transition to Direct also prunes the relay.
+        // Normal non-Fake-IP proxy relay transition to Direct also prunes the relay and removes the empty bucket.
         let mut normal_proxy_route = fake_ip_route;
         normal_proxy_route.is_fake_ip = false;
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             key,
             UdpRelayChannel {
                 relay_id: 2,
@@ -12049,8 +12124,8 @@ mod tests {
                 last_active: Instant::now(),
             },
         );
-        prune_udp_relay_for_direct_packet(&state, client_ip, 55666, 4343, direct_rule_id, 5);
-        assert!(state.udp_relays.get(&key).is_none());
+        prune_udp_relay_for_direct_packet(&state, &socket_key, direct_rule_id, 5);
+        assert!(!state.udp_relays.contains_key(&socket_key));
     }
 
     #[test]
@@ -12869,18 +12944,26 @@ mod tests {
         let (tx_6161, _rx_6161) = mpsc::channel(4);
         let (tx_9999, _rx_9999) = mpsc::channel(4);
         let key_6161 = UdpSessionKey {
-            client_ip: loop_ip,
-            client_port: 61003,
-            pid: 6161,
-            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-            proxy_port: 19080,
+            socket: UdpSocketKey {
+                client_ip: loop_ip,
+                client_port: 61003,
+                pid: 6161,
+            },
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 19080,
+            },
         };
         let key_9999 = UdpSessionKey {
-            client_ip: loop_ip,
-            client_port: 61003,
-            pid: 9999,
-            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-            proxy_port: 19080,
+            socket: UdpSocketKey {
+                client_ip: loop_ip,
+                client_port: 61003,
+                pid: 9999,
+            },
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 19080,
+            },
         };
         let dummy_route = |pid: u32| UdpRelayRouteKey {
             pid,
@@ -12894,7 +12977,8 @@ mod tests {
             proxy_username: None,
             proxy_password: None,
         };
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             key_6161,
             UdpRelayChannel {
                 relay_id: 1,
@@ -12903,7 +12987,8 @@ mod tests {
                 last_active: Instant::now(),
             },
         );
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             key_9999,
             UdpRelayChannel {
                 relay_id: 2,
@@ -12917,9 +13002,12 @@ mod tests {
             state.lookup_ipv4_udp_flow_pid(loop_ip, 61003, probe_dst, 443),
             Some(6161)
         );
-        assert!(state.udp_relays.get(&key_9999).is_none());
+        assert!(!state.udp_relays.contains_key(&key_9999.socket));
         assert!(
-            state.udp_relays.get(&key_6161).is_some(),
+            state
+                .udp_relays
+                .get(&key_6161.socket)
+                .is_some_and(|m| m.contains_key(&key_6161.lane)),
             "closing PID 9999 socket must not evict PID 6161 relay on same local port"
         );
         state.remove_ipv4_udp_flow(loop_ip, 61003, probe_dst, 443, 6161);
@@ -18358,26 +18446,36 @@ mod tests {
         let pid = 7777u32;
         let rule_id = Uuid::new_v4();
 
-        let primary_key = UdpSessionKey {
+        let socket_7777 = UdpSocketKey {
             client_ip,
             client_port,
             pid,
-            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-            proxy_port: 31001,
         };
-        let split_key = UdpSessionKey {
-            client_ip,
-            client_port,
-            pid,
-            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-            proxy_port: 31050,
-        };
-        let other_pid_key = UdpSessionKey {
+        let socket_8888 = UdpSocketKey {
             client_ip,
             client_port,
             pid: 8888,
-            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-            proxy_port: 31001,
+        };
+        let primary_key = UdpSessionKey {
+            socket: socket_7777,
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 31001,
+            },
+        };
+        let split_key = UdpSessionKey {
+            socket: socket_7777,
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 31050,
+            },
+        };
+        let other_pid_key = UdpSessionKey {
+            socket: socket_8888,
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 31001,
+            },
         };
 
         let make_route = |p_pid: u32, port: u16| UdpRelayRouteKey {
@@ -18397,7 +18495,8 @@ mod tests {
         let (tx_split, mut rx_split) = mpsc::channel(4);
         let (tx_other, _rx_other) = mpsc::channel(4);
 
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             primary_key,
             UdpRelayChannel {
                 relay_id: 1,
@@ -18406,7 +18505,8 @@ mod tests {
                 last_active: Instant::now(),
             },
         );
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             split_key,
             UdpRelayChannel {
                 relay_id: 2,
@@ -18415,7 +18515,8 @@ mod tests {
                 last_active: Instant::now(),
             },
         );
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             other_pid_key,
             UdpRelayChannel {
                 relay_id: 3,
@@ -18424,6 +18525,10 @@ mod tests {
                 last_active: Instant::now(),
             },
         );
+
+        // Two-level index stores both lanes under ONE outer socket bucket for PID 7777.
+        assert_eq!(state.udp_relays.len(), 2);
+        assert_eq!(state.udp_relays.get(&socket_7777).unwrap().len(), 2);
 
         // Both primary and split-lane relays reuse independently on the same socket.
         assert!(try_reuse_udp_relay(
@@ -18442,13 +18547,55 @@ mod tests {
         .is_ok());
         assert_eq!(rx_primary.try_recv().unwrap().2, b"primary");
         assert_eq!(rx_split.try_recv().unwrap().2, b"split");
-        assert!(state.udp_relays.get(&primary_key).is_some());
-        assert!(state.udp_relays.get(&split_key).is_some());
 
-        // Socket-level block revocation clears both primary & split lanes for PID 7777, keeping PID 8888.
-        remove_udp_relays_for_socket(&state, client_ip, client_port, pid);
-        assert!(state.udp_relays.get(&primary_key).is_none());
-        assert!(state.udp_relays.get(&split_key).is_none());
-        assert!(state.udp_relays.get(&other_pid_key).is_some());
+        // Removing a single lane preserves the sibling lane; removing the last lane drops the outer bucket.
+        remove_udp_relay_if_matching(&state, &split_key, 2);
+        assert_eq!(state.udp_relays.get(&socket_7777).unwrap().len(), 1);
+        assert!(state
+            .udp_relays
+            .get(&socket_7777)
+            .unwrap()
+            .contains_key(&primary_key.lane));
+        remove_udp_relay_if_matching(&state, &primary_key, 1);
+        assert!(
+            !state.udp_relays.contains_key(&socket_7777),
+            "emptied outer socket bucket must be removed immediately"
+        );
+        assert!(state.udp_relays.contains_key(&socket_8888));
+
+        // Re-insert both lanes on socket_7777 and verify O(1) socket-level removal leaves other sockets intact.
+        let (tx_p2, _rx_p2) = mpsc::channel(4);
+        let (tx_s2, _rx_s2) = mpsc::channel(4);
+        insert_udp_relay(
+            &state,
+            primary_key,
+            UdpRelayChannel {
+                relay_id: 4,
+                route: make_route(pid, 31001),
+                tx: tx_p2,
+                last_active: Instant::now(),
+            },
+        );
+        insert_udp_relay(
+            &state,
+            split_key,
+            UdpRelayChannel {
+                relay_id: 5,
+                route: make_route(pid, 31050),
+                tx: tx_s2,
+                last_active: Instant::now(),
+            },
+        );
+        remove_udp_relays_for_socket(&state, &socket_7777);
+        assert!(!state.udp_relays.contains_key(&socket_7777));
+        assert!(state.udp_relays.contains_key(&socket_8888));
+
+        // Background idle pruning removes expired lanes and drops emptied buckets cleanly.
+        let stale_ts = Instant::now() - Duration::from_secs(120);
+        if let Some(mut bucket) = state.udp_relays.get_mut(&socket_8888) {
+            bucket.get_mut(&other_pid_key.lane).unwrap().last_active = stale_ts;
+        }
+        state.prune_idle_udp_relays(Instant::now(), Duration::from_secs(65));
+        assert!(state.udp_relays.is_empty());
     }
 }

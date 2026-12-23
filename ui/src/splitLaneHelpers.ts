@@ -350,10 +350,11 @@ export function canAddSplitLane(currentCount: number): boolean {
 export function resolveSplitLanesForRuleSave(
   existingLanes: readonly AppSplitLaneRule[],
   openDraft: SplitLaneDraftInput | null,
-  options: { parentKillSwitch: boolean },
+  options: { parentKillSwitch: boolean; preserveExistingEnabled?: boolean },
 ):
   | { ok: true; lanes: AppSplitLaneRule[]; committedDraft: boolean }
   | { ok: false; error: SplitLaneValidationError } {
+  const preserveExistingEnabled = options.preserveExistingEnabled ?? true;
   let merged: AppSplitLaneRule[];
   let committedDraft = false;
 
@@ -362,9 +363,12 @@ export function resolveSplitLanesForRuleSave(
     if (!res.ok) {
       return res;
     }
-    const exists = existingLanes.some((l) => l.id === res.lane.id);
-    if (exists) {
-      merged = existingLanes.map((l) => (l.id === res.lane.id ? res.lane : l));
+    const existing = existingLanes.find((l) => l.id === res.lane.id);
+    if (existing) {
+      const mergedLane: AppSplitLaneRule = preserveExistingEnabled
+        ? { ...res.lane, enabled: existing.enabled }
+        : res.lane;
+      merged = existingLanes.map((l) => (l.id === res.lane.id ? mergedLane : l));
     } else if (!canAddSplitLane(existingLanes.length)) {
       return {
         ok: false,
