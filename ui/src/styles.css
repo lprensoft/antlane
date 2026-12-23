@@ -2755,6 +2755,19 @@ select option {
   text-overflow: ellipsis;
 }
 
+.conn-outbound-text {
+  max-width: 120px;
+  font-size: 11px;
+  color: var(--muted);
+  opacity: 0.85;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .conn-action-cell {
   display: inline-flex;
   align-items: center;

@@ -2,9 +2,38 @@ const MAX_TLS_RECORD_PAYLOAD_LEN: usize = 16384;
 const MAX_TLS_HANDSHAKE_RECORDS: usize = 16;
 pub const MAX_TLS_CLIENT_HELLO_SNIFF_LEN: usize = 5 + MAX_TLS_RECORD_PAYLOAD_LEN;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SniffedHost {
+    pub domain: String,
+    /// True when the packet is a TLS ClientHello carrying extension 0xfe0d
+    /// (`encrypted_client_hello`) with outer type byte 0x00.
+    /// IMPORTANT: Chrome GREASE ECH also sends outer 0xfe0d alongside the real site SNI,
+    /// so callers MUST NOT discard `domain` solely because this flag is true.
+    pub has_tls_ech_outer: bool,
+}
+
 /// Zero-MITM first-packet sniffer for TLS ClientHello SNI and HTTP Host header.
 pub fn sniff_domain(buf: &[u8]) -> Option<String> {
-    extract_tls_sni(buf).or_else(|| extract_http_host(buf))
+    sniff_domain_info(buf).map(|h| h.domain)
+}
+
+/// Zero-MITM first-packet sniffer returning both the sniffed domain and TLS ECH metadata.
+pub fn sniff_domain_info(buf: &[u8]) -> Option<SniffedHost> {
+    extract_tls_sni_info(buf).or_else(|| {
+        extract_http_host(buf).map(|domain| SniffedHost {
+            domain,
+            has_tls_ech_outer: false,
+        })
+    })
+}
+
+/// Returns true for widely known TLS ECH outer `public_name` placeholders.
+pub fn is_known_ech_public_name(domain: &str) -> bool {
+    let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    normalized == "cloudflare-ech.com"
+        || normalized.ends_with(".cloudflare-ech.com")
+        || normalized == "public.tls-ech.dev"
+        || normalized == "ech.cloudflare.com"
 }
 
 fn is_valid_tls_record_minor_version(minor: u8) -> bool {
@@ -109,6 +138,10 @@ pub fn tls_client_hello_expected_len(buf: &[u8]) -> Option<usize> {
 }
 
 pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
+    extract_tls_sni_info(buf).map(|h| h.domain)
+}
+
+pub fn extract_tls_sni_info(buf: &[u8]) -> Option<SniffedHost> {
     // TLS record header: ContentType (1B = 0x16 Handshake), Version (2B = 0x03 0x00..0x04), Length (2B)
     if buf.len() < 5 || buf[0] != 0x16 || buf[1] != 0x03 || !is_valid_tls_record_minor_version(buf[2]) {
         return None;
@@ -129,7 +162,7 @@ pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
             | (buf[8] as usize);
         let needed_hs = 4usize.saturating_add(hs_len);
         if first_record_len >= needed_hs || 5 + first_record_len >= limit {
-            return extract_sni_from_client_hello_handshake(&buf[5..first_end]);
+            return extract_tls_sni_info_from_handshake(&buf[5..first_end]);
         }
     }
 
@@ -172,10 +205,10 @@ pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
         }
         offset = payload_end;
     }
-    extract_sni_from_client_hello_handshake(&reassembled)
+    extract_tls_sni_info_from_handshake(&reassembled)
 }
 
-fn extract_sni_from_client_hello_handshake(hs: &[u8]) -> Option<String> {
+fn extract_tls_sni_info_from_handshake(hs: &[u8]) -> Option<SniffedHost> {
     let mut pos = 0usize;
     // Handshake header: MsgType (1B = 0x01 ClientHello), Length (3B)
     if pos + 4 > hs.len() || hs[pos] != 0x01 {
@@ -222,6 +255,9 @@ fn extract_sni_from_client_hello_handshake(hs: &[u8]) -> Option<String> {
     pos += 2;
     let ext_end = (pos + ext_total_len).min(hs_end);
 
+    let mut sni: Option<String> = None;
+    let mut has_tls_ech_outer = false;
+
     while pos + 4 <= ext_end {
         let ext_type = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
         let ext_len = u16::from_be_bytes([hs[pos + 2], hs[pos + 3]]) as usize;
@@ -229,37 +265,42 @@ fn extract_sni_from_client_hello_handshake(hs: &[u8]) -> Option<String> {
         if pos + ext_len > ext_end {
             break;
         }
-        if ext_type == 0x0000 {
+        if ext_type == 0x0000 && sni.is_none() {
             // ServerName extension: ServerNameList length (2B)
             let mut sni_pos = pos;
             let sni_end = pos + ext_len;
-            if sni_pos + 2 > sni_end {
-                return None;
-            }
-            let list_len = u16::from_be_bytes([hs[sni_pos], hs[sni_pos + 1]]) as usize;
-            sni_pos += 2;
-            let list_end = (sni_pos + list_len).min(sni_end);
-            while sni_pos + 3 <= list_end {
-                let name_type = hs[sni_pos];
-                let name_len = u16::from_be_bytes([hs[sni_pos + 1], hs[sni_pos + 2]]) as usize;
-                sni_pos += 3;
-                if sni_pos + name_len > list_end {
-                    break;
-                }
-                if name_type == 0x00 && name_len > 0 {
-                    if let Ok(s) = std::str::from_utf8(&hs[sni_pos..sni_pos + name_len]) {
-                        if let Some(host) = normalize_and_validate_domain(s, false) {
-                            return Some(host);
+            if sni_pos + 2 <= sni_end {
+                let list_len = u16::from_be_bytes([hs[sni_pos], hs[sni_pos + 1]]) as usize;
+                sni_pos += 2;
+                let list_end = (sni_pos + list_len).min(sni_end);
+                while sni_pos + 3 <= list_end {
+                    let name_type = hs[sni_pos];
+                    let name_len = u16::from_be_bytes([hs[sni_pos + 1], hs[sni_pos + 2]]) as usize;
+                    sni_pos += 3;
+                    if sni_pos + name_len > list_end {
+                        break;
+                    }
+                    if name_type == 0x00 && name_len > 0 {
+                        if let Ok(s) = std::str::from_utf8(&hs[sni_pos..sni_pos + name_len]) {
+                            if let Some(host) = normalize_and_validate_domain(s, false) {
+                                sni = Some(host);
+                                break;
+                            }
                         }
                     }
+                    sni_pos += name_len;
                 }
-                sni_pos += name_len;
             }
+        } else if ext_type == 0xfe0d && ext_len >= 1 && hs[pos] == 0x00 {
+            has_tls_ech_outer = true;
         }
         pos += ext_len;
     }
 
-    None
+    sni.map(|domain| SniffedHost {
+        domain,
+        has_tls_ech_outer,
+    })
 }
 
 pub fn extract_http_host(buf: &[u8]) -> Option<String> {
@@ -308,7 +349,7 @@ fn parse_host_authority(host_raw: &str) -> Option<String> {
     normalize_and_validate_domain(host, true)
 }
 
-fn normalize_and_validate_domain(raw: &str, allow_trim: bool) -> Option<String> {
+pub(crate) fn normalize_and_validate_domain(raw: &str, allow_trim: bool) -> Option<String> {
     let s = if allow_trim {
         raw.trim()
     } else {
@@ -515,5 +556,122 @@ mod tests {
         }
         assert_eq!(tls_client_hello_expected_len(&drip), None);
         assert_eq!(sniff_domain(&drip), None);
+    }
+
+    fn build_tls_client_hello_with_ech(
+        sni: &str,
+        ech_before_sni: bool,
+        ech_type_byte: Option<u8>,
+    ) -> Vec<u8> {
+        let name_bytes = sni.as_bytes();
+        let mut sni_ext_data = Vec::new();
+        let list_len = (1 + 2 + name_bytes.len()) as u16;
+        sni_ext_data.extend_from_slice(&list_len.to_be_bytes());
+        sni_ext_data.push(0x00);
+        sni_ext_data.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+        sni_ext_data.extend_from_slice(name_bytes);
+
+        let push_sni = |exts: &mut Vec<u8>| {
+            exts.extend_from_slice(&0x0000u16.to_be_bytes());
+            exts.extend_from_slice(&(sni_ext_data.len() as u16).to_be_bytes());
+            exts.extend_from_slice(&sni_ext_data);
+        };
+        let push_ech = |exts: &mut Vec<u8>, t: u8| {
+            let payload = [t, 0x00, 0x01, 0x00, 0x01];
+            exts.extend_from_slice(&0xfe0du16.to_be_bytes());
+            exts.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            exts.extend_from_slice(&payload);
+        };
+
+        let mut extensions = Vec::new();
+        if ech_before_sni {
+            if let Some(t) = ech_type_byte {
+                push_ech(&mut extensions, t);
+            }
+            push_sni(&mut extensions);
+        } else {
+            push_sni(&mut extensions);
+            if let Some(t) = ech_type_byte {
+                push_ech(&mut extensions, t);
+            }
+        }
+
+        let mut hello_body = Vec::new();
+        hello_body.extend_from_slice(&[0x03, 0x03]);
+        hello_body.extend_from_slice(&[0xBB; 32]);
+        hello_body.push(0x00);
+        hello_body.extend_from_slice(&2u16.to_be_bytes());
+        hello_body.extend_from_slice(&[0x13, 0x01]);
+        hello_body.push(0x01);
+        hello_body.push(0x00);
+        hello_body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        hello_body.extend_from_slice(&extensions);
+
+        let mut hs = Vec::new();
+        hs.push(0x01);
+        let hs_len = hello_body.len() as u32;
+        hs.push(((hs_len >> 16) & 0xFF) as u8);
+        hs.push(((hs_len >> 8) & 0xFF) as u8);
+        hs.push((hs_len & 0xFF) as u8);
+        hs.extend_from_slice(&hello_body);
+
+        let mut record = Vec::new();
+        record.push(0x16);
+        record.extend_from_slice(&[0x03, 0x01]);
+        record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hs);
+        record
+    }
+
+    #[test]
+    fn detects_tls_ech_outer_regardless_of_extension_order() {
+        let cf_ech = build_tls_client_hello_with_ech("cloudflare-ech.com", false, Some(0x00));
+        assert_eq!(
+            sniff_domain_info(&cf_ech),
+            Some(SniffedHost {
+                domain: "cloudflare-ech.com".to_string(),
+                has_tls_ech_outer: true,
+            })
+        );
+        assert_eq!(sniff_domain(&cf_ech), Some("cloudflare-ech.com".to_string()));
+
+        let grease = build_tls_client_hello_with_ech("github.com", true, Some(0x00));
+        assert_eq!(
+            sniff_domain_info(&grease),
+            Some(SniffedHost {
+                domain: "github.com".to_string(),
+                has_tls_ech_outer: true,
+            })
+        );
+
+        let inner = build_tls_client_hello_with_ech("example.com", false, Some(0x01));
+        assert_eq!(
+            sniff_domain_info(&inner),
+            Some(SniffedHost {
+                domain: "example.com".to_string(),
+                has_tls_ech_outer: false,
+            })
+        );
+
+        let plain = build_tls_client_hello_with_ech("example.com", false, None);
+        assert_eq!(
+            sniff_domain_info(&plain),
+            Some(SniffedHost {
+                domain: "example.com".to_string(),
+                has_tls_ech_outer: false,
+            })
+        );
+    }
+
+    #[test]
+    fn identifies_known_ech_public_names() {
+        assert!(is_known_ech_public_name("cloudflare-ech.com"));
+        assert!(is_known_ech_public_name("CLOUDFLARE-ECH.COM."));
+        assert!(is_known_ech_public_name("sub.cloudflare-ech.com"));
+        assert!(is_known_ech_public_name("public.tls-ech.dev"));
+        assert!(is_known_ech_public_name("ech.cloudflare.com"));
+        assert!(!is_known_ech_public_name("cdk.hybgzs.com"));
+        assert!(!is_known_ech_public_name("github.com"));
+        assert!(!is_known_ech_public_name("mycloudflare-ech.com"));
     }
 }

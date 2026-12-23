@@ -9308,6 +9308,8 @@ pub struct MihomoConnectionItem {
     pub upload: u64,
     pub download: u64,
     pub chains: Vec<String>,
+    pub rule: String,
+    pub rule_payload: String,
     pub metadata: MihomoConnectionMetadata,
 }
 
@@ -9383,6 +9385,14 @@ struct RawConnectionItem {
     download: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     chains: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    rule: String,
+    #[serde(
+        default,
+        rename = "rulePayload",
+        deserialize_with = "deserialize_null_default"
+    )]
+    rule_payload: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     metadata: RawConnectionMetadata,
 }
@@ -9801,6 +9811,8 @@ fn parse_connections_response(status: u16, body: &[u8]) -> Result<MihomoConnecti
             upload: item.upload,
             download: item.download,
             chains,
+            rule: item.rule.trim().to_string(),
+            rule_payload: item.rule_payload.trim().to_string(),
             metadata: MihomoConnectionMetadata {
                 network: item.metadata.network.trim().to_ascii_lowercase(),
                 source_port: item.metadata.source_port,
@@ -51313,6 +51325,8 @@ rules:
                     "upload": 1234,
                     "download": 5678,
                     "chains": ["HK-01", "Proxy"],
+                    "rule": "DomainKeyword",
+                    "rulePayload": "hybgzs",
                     "metadata": {
                         "network": "TCP",
                         "sourcePort": "54321",
@@ -51346,6 +51360,8 @@ rules:
         assert_eq!(parsed.connections[0].upload, 1234);
         assert_eq!(parsed.connections[0].download, 5678);
         assert_eq!(parsed.connections[0].chains, vec!["HK-01", "Proxy"]);
+        assert_eq!(parsed.connections[0].rule, "DomainKeyword");
+        assert_eq!(parsed.connections[0].rule_payload, "hybgzs");
         assert_eq!(parsed.connections[0].metadata.network, "tcp");
         assert_eq!(parsed.connections[0].metadata.source_port, Some(54321));
         assert_eq!(parsed.connections[0].metadata.inbound_name, "antlane-t-1");

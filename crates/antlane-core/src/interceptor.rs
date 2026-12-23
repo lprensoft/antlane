@@ -12,7 +12,10 @@ use crate::proxy_client::{
     configure_tcp_keepalive, connect_via_proxy, Socks5UdpRelay, TargetAddr,
 };
 use crate::service_resolver::{ServicePidResolver, TcpEndpointHint};
-use crate::sniffer::{sniff_domain, tls_client_hello_expected_len, MAX_TLS_CLIENT_HELLO_SNIFF_LEN};
+use crate::sniffer::{
+    is_known_ech_public_name, normalize_and_validate_domain, sniff_domain_info,
+    tls_client_hello_expected_len, SniffedHost, MAX_TLS_CLIENT_HELLO_SNIFF_LEN,
+};
 use crate::traffic_stats::{FlowByteCounters, FlowProto, TrafficStatsCollector};
 use crate::windivert_ffi::{
     host_u32x4_to_ip, recalc_ipv4_checksums_in_place, recalc_ipv6_tcp_checksum_in_place,
@@ -284,6 +287,7 @@ impl WslState {
 
 pub trait EventSink: Send + Sync + 'static {
     fn emit(&self, event: ConnectionEvent);
+    fn register_mihomo_flow_event(&self, _network: &str, _local_port: u16, _event_id: u64) {}
 }
 
 pub struct InterceptorCounters {
@@ -915,6 +919,360 @@ pub struct SharedInterceptorState {
     pub dns_forward_tx: RwLock<Option<mpsc::Sender<PendingDnsUdpQuery>>>,
     pub traffic_stats: Arc<TrafficStatsCollector>,
     pub wsl: WslState,
+    pub dns_ech_cache: DnsEchCache,
+}
+
+const DNS_ECH_IP_CACHE_MAX_ENTRIES: usize = 2048;
+const DNS_ECH_IP_CACHE_TTL: Duration = Duration::from_secs(120);
+const DNS_ECH_PUBLIC_NAME_MAX_ENTRIES: usize = 256;
+const DNS_ECH_PUBLIC_NAME_TTL: Duration = Duration::from_secs(3600);
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DnsResponseInfo {
+    pub qname: Option<String>,
+    pub ipv4_addrs: Vec<Ipv4Addr>,
+    pub ech_public_names: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct DnsEchCache {
+    ip_to_domain: DashMap<Ipv4Addr, (String, Instant)>,
+    ech_public_names: DashMap<String, Instant>,
+}
+
+impl DnsEchCache {
+    pub fn record_dns_response(&self, dns_payload: &[u8]) {
+        let info = parse_dns_response_info(dns_payload);
+        let now = Instant::now();
+
+        if let Some(qname) = info.qname {
+            for ip in info.ipv4_addrs {
+                if ip.is_unspecified() || ip.is_loopback() {
+                    continue;
+                }
+                if self.ip_to_domain.len() >= DNS_ECH_IP_CACHE_MAX_ENTRIES
+                    && !self.ip_to_domain.contains_key(&ip)
+                {
+                    self.ip_to_domain
+                        .retain(|_, (_, ts)| now.duration_since(*ts) < DNS_ECH_IP_CACHE_TTL);
+                    if self.ip_to_domain.len() >= DNS_ECH_IP_CACHE_MAX_ENTRIES {
+                        if let Some(evict_key) =
+                            self.ip_to_domain.iter().next().map(|entry| *entry.key())
+                        {
+                            self.ip_to_domain.remove(&evict_key);
+                        }
+                    }
+                }
+                self.ip_to_domain.insert(ip, (qname.clone(), now));
+            }
+        }
+
+        for ech_name in info.ech_public_names {
+            if self.ech_public_names.len() >= DNS_ECH_PUBLIC_NAME_MAX_ENTRIES
+                && !self.ech_public_names.contains_key(&ech_name)
+            {
+                self.ech_public_names
+                    .retain(|_, ts| now.duration_since(*ts) < DNS_ECH_PUBLIC_NAME_TTL);
+                if self.ech_public_names.len() >= DNS_ECH_PUBLIC_NAME_MAX_ENTRIES {
+                    if let Some(evict_key) = self
+                        .ech_public_names
+                        .iter()
+                        .next()
+                        .map(|entry| entry.key().clone())
+                    {
+                        self.ech_public_names.remove(&evict_key);
+                    }
+                }
+            }
+            self.ech_public_names.insert(ech_name, now);
+        }
+    }
+
+    pub fn lookup_domain_for_ip(&self, ip: Ipv4Addr) -> Option<String> {
+        let entry = self.ip_to_domain.get(&ip)?;
+        if entry.value().1.elapsed() >= DNS_ECH_IP_CACHE_TTL {
+            drop(entry);
+            self.ip_to_domain.remove(&ip);
+            return None;
+        }
+        Some(entry.value().0.clone())
+    }
+
+    pub fn is_ech_public_name(&self, domain: &str) -> bool {
+        if is_known_ech_public_name(domain) {
+            return true;
+        }
+        let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let Some(entry) = self.ech_public_names.get(&key) else {
+            return false;
+        };
+        if entry.value().elapsed() >= DNS_ECH_PUBLIC_NAME_TTL {
+            drop(entry);
+            self.ech_public_names.remove(&key);
+            return false;
+        }
+        true
+    }
+
+    pub fn clear(&self) {
+        self.ip_to_domain.clear();
+        self.ech_public_names.clear();
+    }
+}
+
+fn skip_dns_wire_name(msg: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    let mut end_pos: Option<usize> = None;
+    let mut jumps = 0usize;
+    loop {
+        if pos >= msg.len() {
+            return None;
+        }
+        let b = msg[pos];
+        if b == 0 {
+            return Some(end_pos.unwrap_or(pos + 1));
+        }
+        if (b & 0xC0) == 0xC0 {
+            if pos + 1 >= msg.len() || jumps >= 16 {
+                return None;
+            }
+            if end_pos.is_none() {
+                end_pos = Some(pos + 2);
+            }
+            let ptr = (((b & 0x3F) as usize) << 8) | (msg[pos + 1] as usize);
+            if ptr >= msg.len() {
+                return None;
+            }
+            pos = ptr;
+            jumps += 1;
+        } else if (b & 0xC0) == 0 {
+            let label_len = b as usize;
+            let next = pos.checked_add(1)?.checked_add(label_len)?;
+            if next > msg.len() {
+                return None;
+            }
+            pos = next;
+        } else {
+            return None;
+        }
+    }
+}
+
+fn parse_https_svc_params_and_ech(
+    rdata: &[u8],
+    ipv4_addrs: &mut Vec<Ipv4Addr>,
+    ech_public_names: &mut Vec<String>,
+) {
+    // RFC 9460 HTTPS RR: SvcPriority (2B) + TargetName (uncompressed DNS wire name) + SvcParams
+    if rdata.len() < 3 {
+        return;
+    }
+    let mut pos = 2usize;
+    loop {
+        let Some(&len) = rdata.get(pos) else {
+            return;
+        };
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        if (len & 0xC0) != 0 {
+            return;
+        }
+        pos = match pos.checked_add(1).and_then(|p| p.checked_add(len as usize)) {
+            Some(next) if next <= rdata.len() => next,
+            _ => return,
+        };
+    }
+
+    while pos + 4 <= rdata.len() {
+        let key = u16::from_be_bytes([rdata[pos], rdata[pos + 1]]);
+        let val_len = u16::from_be_bytes([rdata[pos + 2], rdata[pos + 3]]) as usize;
+        pos += 4;
+        let Some(val_end) = pos.checked_add(val_len) else {
+            return;
+        };
+        if val_end > rdata.len() {
+            return;
+        }
+        let val = &rdata[pos..val_end];
+        if key == 4 && val_len > 0 && val_len % 4 == 0 {
+            // ipv4hint
+            for chunk in val.chunks_exact(4) {
+                ipv4_addrs.push(Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]));
+            }
+        } else if key == 5 && val_len >= 2 {
+            // ech: ECHConfigList (2B total length + ECHConfig entries)
+            let list_len = u16::from_be_bytes([val[0], val[1]]) as usize;
+            let list_end = (2usize.saturating_add(list_len)).min(val.len());
+            let mut ep = 2usize;
+            while ep + 4 <= list_end {
+                let version = u16::from_be_bytes([val[ep], val[ep + 1]]);
+                let cfg_len = u16::from_be_bytes([val[ep + 2], val[ep + 3]]) as usize;
+                ep += 4;
+                let Some(cfg_end) = ep.checked_add(cfg_len) else {
+                    break;
+                };
+                if cfg_end > list_end {
+                    break;
+                }
+                if version == 0xfe0d {
+                    // RFC draft-ietf-tls-esni ECHConfigContents:
+                    // config_id(1) + kem_id(2) + public_key(2+N) + cipher_suites(2+M)
+                    // + maximum_name_length(1) + public_name(1+K) + extensions(2+E)
+                    let mut cp = ep;
+                    if cp + 3 <= cfg_end {
+                        cp += 3; // config_id + kem_id
+                        if cp + 2 <= cfg_end {
+                            let pk_len = u16::from_be_bytes([val[cp], val[cp + 1]]) as usize;
+                            cp = cp.saturating_add(2 + pk_len);
+                            if cp + 2 <= cfg_end {
+                                let cs_len = u16::from_be_bytes([val[cp], val[cp + 1]]) as usize;
+                                cp = cp.saturating_add(2 + cs_len);
+                                if cp + 2 <= cfg_end {
+                                    cp += 1; // maximum_name_length
+                                    let name_len = val[cp] as usize;
+                                    cp += 1;
+                                    if name_len > 0 && cp + name_len <= cfg_end {
+                                        if let Ok(raw_name) =
+                                            std::str::from_utf8(&val[cp..cp + name_len])
+                                        {
+                                            if let Some(valid) =
+                                                normalize_and_validate_domain(raw_name, false)
+                                            {
+                                                if !ech_public_names.contains(&valid) {
+                                                    ech_public_names.push(valid);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ep = cfg_end;
+            }
+        }
+        pos = val_end;
+    }
+}
+
+/// Parses a raw UDP DNS response payload (starting at DNS header) for A records,
+/// HTTPS (Type 65) `ipv4hint`, and ECH `public_name` values without panicking.
+pub(crate) fn parse_dns_response_info(dns_payload: &[u8]) -> DnsResponseInfo {
+    let mut info = DnsResponseInfo::default();
+    if dns_payload.len() < 12 {
+        return info;
+    }
+    let is_response = (dns_payload[2] & 0x80) != 0;
+    let rcode = dns_payload[3] & 0x0F;
+    if !is_response || rcode != 0 {
+        return info;
+    }
+    let qdcount = u16::from_be_bytes([dns_payload[4], dns_payload[5]]) as usize;
+    let ancount = u16::from_be_bytes([dns_payload[6], dns_payload[7]]) as usize;
+    if qdcount == 0 || ancount == 0 {
+        return info;
+    }
+
+    info.qname = parse_dns_query_name(dns_payload)
+        .and_then(|raw| normalize_and_validate_domain(&raw, false));
+
+    let mut pos = 12usize;
+    for _ in 0..qdcount.min(16) {
+        let Some(after_name) = skip_dns_wire_name(dns_payload, pos) else {
+            return info;
+        };
+        let Some(after_q) = after_name.checked_add(4) else {
+            return info;
+        };
+        if after_q > dns_payload.len() {
+            return info;
+        }
+        pos = after_q;
+    }
+
+    for _ in 0..ancount.min(64) {
+        let Some(after_name) = skip_dns_wire_name(dns_payload, pos) else {
+            break;
+        };
+        let Some(rdata_start) = after_name.checked_add(10) else {
+            break;
+        };
+        if rdata_start > dns_payload.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([dns_payload[after_name], dns_payload[after_name + 1]]);
+        let rclass = u16::from_be_bytes([dns_payload[after_name + 2], dns_payload[after_name + 3]]);
+        let rdlen =
+            u16::from_be_bytes([dns_payload[after_name + 8], dns_payload[after_name + 9]]) as usize;
+        let Some(rdata_end) = rdata_start.checked_add(rdlen) else {
+            break;
+        };
+        if rdata_end > dns_payload.len() {
+            break;
+        }
+        if rclass == 1 {
+            let rdata = &dns_payload[rdata_start..rdata_end];
+            if rtype == 1 && rdlen == 4 {
+                info.ipv4_addrs
+                    .push(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]));
+            } else if rtype == 65 {
+                parse_https_svc_params_and_ech(
+                    rdata,
+                    &mut info.ipv4_addrs,
+                    &mut info.ech_public_names,
+                );
+            }
+        }
+        pos = rdata_end;
+    }
+
+    info
+}
+
+pub(crate) fn resolve_relayed_tcp_target(
+    orig_dst_ip: Ipv4Addr,
+    orig_dst_port: u16,
+    proxy_id: Uuid,
+    sniffed: Option<&SniffedHost>,
+    is_ech_public_name: bool,
+    dns_cached_domain: Option<&str>,
+) -> (TargetAddr, Option<String>) {
+    // 1. Fake-IP + built-in Mihomo: always hand the Fake-IP directly to Mihomo so it resolves
+    // the original domain from its Fake-IP mapping instead of being clobbered by an ECH outer SNI.
+    if is_fake_ip_v4(orig_dst_ip) && proxy_id == BUILTIN_MIHOMO_PROXY_ID {
+        let display_domain = dns_cached_domain
+            .map(str::to_string)
+            .or_else(|| sniffed.map(|s| s.domain.clone()));
+        return (TargetAddr::Ip(IpAddr::V4(orig_dst_ip), orig_dst_port), display_domain);
+    }
+
+    // 2. Non-Fake-IP + confirmed ECH outer placeholder SNI (e.g., cloudflare-ech.com):
+    // recover real domain from recent DNS A/HTTPS response if cached; otherwise connect by exact IP.
+    if let Some(s) = sniffed {
+        if s.has_tls_ech_outer && is_ech_public_name {
+            if let Some(real_domain) = dns_cached_domain {
+                return (
+                    TargetAddr::Domain(real_domain.to_string(), orig_dst_port),
+                    Some(real_domain.to_string()),
+                );
+            }
+            return (
+                TargetAddr::Ip(IpAddr::V4(orig_dst_ip), orig_dst_port),
+                Some(s.domain.clone()),
+            );
+        }
+        // 3. Normal sniffed host (including Chrome GREASE ECH on normal domains).
+        return (
+            TargetAddr::Domain(s.domain.clone(), orig_dst_port),
+            Some(s.domain.clone()),
+        );
+    }
+
+    // 4. No sniffed host.
+    (TargetAddr::Ip(IpAddr::V4(orig_dst_ip), orig_dst_port), None)
 }
 
 pub fn is_fake_ip_v4(ip: Ipv4Addr) -> bool {
@@ -2265,6 +2623,7 @@ impl SharedInterceptorState {
         self.udp_relays.clear();
         self.dns_inflight.clear();
         self.dns_log_last.clear();
+        self.dns_ech_cache.clear();
         self.direct_bypass_log_last.clear();
         self.ipv6_log_last.clear();
         self.policy_tx.send_modify(|v| *v = v.wrapping_add(1));
@@ -2426,7 +2785,7 @@ impl SharedInterceptorState {
         decision: &str,
         rule_name: Option<String>,
         error: Option<String>,
-    ) {
+    ) -> u64 {
         let id = self.next_event_id.fetch_add(1, Ordering::Relaxed) + 1;
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2446,7 +2805,11 @@ impl SharedInterceptorState {
             decision: decision.to_string(),
             rule_name,
             error,
+            mihomo_outbound: None,
+            mihomo_rule: None,
+            mihomo_chains: None,
         });
+        id
     }
 }
 
@@ -2849,6 +3212,7 @@ async fn run_dns_udp_task(
                             is_valid_dns_udp_reply(&recv_buf[..n], peer, e.expected_dns_port)
                         }) {
                             let mut resp_payload = recv_buf[..n].to_vec();
+                            state.dns_ech_cache.record_dns_response(&resp_payload);
                             resp_payload[0..2].copy_from_slice(&entry.orig_tx_id.to_be_bytes());
                             let mut raw = build_ipv4_udp_packet(
                                 entry.orig_dns_ip,
@@ -6673,7 +7037,7 @@ fn handle_outbound_ipv4_udp(
             let udp_mihomo_target = policy.mihomo_target.clone();
             let udp_kill_switch = policy.kill_switch;
 
-            state.emit_event(
+            let udp_event_id = state.emit_event(
                 policy.pid,
                 policy.process_name.clone(),
                 policy.process_path.clone(),
@@ -6702,6 +7066,13 @@ fn handle_outbound_ipv4_udp(
                         return;
                     }
                 };
+                if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
+                    if let Some(udp_port) = relay.local_udp_port().filter(|&p| p > 0) {
+                        state_ref
+                            .event_sink
+                            .register_mihomo_flow_event("udp", udp_port, udp_event_id);
+                    }
+                }
                 let (rule_key, rule_name) = traffic_rule_identity(udp_rule_id, &udp_rule_name);
                 let app_key = traffic_app_key(&udp_process_name, &udp_process_path);
                 let traffic_target =
@@ -8507,7 +8878,7 @@ async fn handle_relayed_wsl_tcp(
 
     let mut first_buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
     let mut first_len = 0usize;
-    let mut sniffed_domain = None;
+    let mut sniffed_info: Option<SniffedHost> = None;
     let read_res = tokio::time::timeout(Duration::from_millis(120), async {
         loop {
             if first_len >= first_buf.len() {
@@ -8517,8 +8888,8 @@ async fn handle_relayed_wsl_tcp(
                 Ok(0) => break,
                 Ok(n) => {
                     first_len += n;
-                    sniffed_domain = sniff_domain(&first_buf[..first_len]);
-                    if sniffed_domain.is_some() {
+                    sniffed_info = sniff_domain_info(&first_buf[..first_len]);
+                    if sniffed_info.is_some() {
                         break;
                     }
                     if let Some(expected) = tls_client_hello_expected_len(&first_buf[..first_len]) {
@@ -8538,23 +8909,35 @@ async fn handle_relayed_wsl_tcp(
         Ok(Err(e)) => return Err(e),
         Ok(Ok(())) if first_len == 0 => return Ok(()),
         Ok(Ok(())) | Err(_) => {
-            if first_len > 0 && sniffed_domain.is_none() {
-                sniffed_domain = sniff_domain(&first_buf[..first_len]);
+            if first_len > 0 && sniffed_info.is_none() {
+                sniffed_info = sniff_domain_info(&first_buf[..first_len]);
             }
         }
     }
 
-    let target = match &sniffed_domain {
-        Some(domain) => TargetAddr::Domain(domain.clone(), flow.orig_dst_port),
-        None => TargetAddr::Ip(IpAddr::V4(orig_dst_ip), flow.orig_dst_port),
+    let is_ech_pub = sniffed_info.as_ref().is_some_and(|s| {
+        s.has_tls_ech_outer && state.dns_ech_cache.is_ech_public_name(&s.domain)
+    });
+    let dns_cached = if is_fake_ip_v4(orig_dst_ip) || is_ech_pub {
+        state.dns_ech_cache.lookup_domain_for_ip(orig_dst_ip)
+    } else {
+        None
     };
+    let (target, display_domain) = resolve_relayed_tcp_target(
+        orig_dst_ip,
+        flow.orig_dst_port,
+        proxy.id,
+        sniffed_info.as_ref(),
+        is_ech_pub,
+        dns_cached.as_deref(),
+    );
     let mut policy_rx = state.policy_tx.subscribe();
     match connect_via_proxy(&proxy, &target, Duration::from_secs(10)).await {
         Ok(mut upstream) => {
             if !is_wsl_flow_still_authorized(&state, &flow, expected_port, expected_route) {
                 return Ok(());
             }
-            state.emit_event(
+            let event_id = state.emit_event(
                 0,
                 "WSL 2".to_string(),
                 String::new(),
@@ -8562,12 +8945,19 @@ async fn handle_relayed_wsl_tcp(
                 "TCP",
                 orig_dst_ip.to_string(),
                 flow.orig_dst_port,
-                sniffed_domain,
+                display_domain,
                 "PROXY",
                 Some("WSL 代理".to_string()),
                 None,
             );
             let local_port = upstream.local_addr().ok().map(|a| a.port());
+            if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
+                if let Some(port) = local_port.filter(|&p| p > 0) {
+                    state
+                        .event_sink
+                        .register_mihomo_flow_event("tcp", port, event_id);
+                }
+            }
             let cfg = state.config.read().unwrap().clone();
             let traffic_guard = state.traffic_stats.register_flow(
                 FlowProto::Tcp,
@@ -8617,7 +9007,7 @@ async fn handle_relayed_wsl_tcp(
                 "TCP",
                 orig_dst_ip.to_string(),
                 flow.orig_dst_port,
-                sniffed_domain,
+                display_domain,
                 "PROXY_ERROR",
                 Some("WSL 代理".to_string()),
                 Some(e.to_string()),
@@ -8819,7 +9209,7 @@ async fn handle_relayed_tcp(
     // Read initial bytes (looping if TLS ClientHello is split across TCP segments or records, e.g., MLKEM768)
     let mut first_buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
     let mut first_len = 0usize;
-    let mut sniffed_domain = None;
+    let mut sniffed_info: Option<SniffedHost> = None;
 
     let read_res = tokio::time::timeout(Duration::from_millis(120), async {
         loop {
@@ -8830,8 +9220,8 @@ async fn handle_relayed_tcp(
                 Ok(0) => break,
                 Ok(n) => {
                     first_len += n;
-                    sniffed_domain = sniff_domain(&first_buf[..first_len]);
-                    if sniffed_domain.is_some() {
+                    sniffed_info = sniff_domain_info(&first_buf[..first_len]);
+                    if sniffed_info.is_some() {
                         break;
                     }
                     if let Some(expected) = tls_client_hello_expected_len(&first_buf[..first_len]) {
@@ -8856,16 +9246,28 @@ async fn handle_relayed_tcp(
             return Ok(());
         }
         Ok(Ok(())) | Err(_) => {
-            if first_len > 0 && sniffed_domain.is_none() {
-                sniffed_domain = sniff_domain(&first_buf[..first_len]);
+            if first_len > 0 && sniffed_info.is_none() {
+                sniffed_info = sniff_domain_info(&first_buf[..first_len]);
             }
         }
     }
 
-    let target = match &sniffed_domain {
-        Some(domain) => TargetAddr::Domain(domain.clone(), flow.orig_dst_port),
-        None => TargetAddr::Ip(IpAddr::V4(orig_dst_ip), flow.orig_dst_port),
+    let is_ech_pub = sniffed_info.as_ref().is_some_and(|s| {
+        s.has_tls_ech_outer && state.dns_ech_cache.is_ech_public_name(&s.domain)
+    });
+    let dns_cached = if is_fake_ip_v4(orig_dst_ip) || is_ech_pub {
+        state.dns_ech_cache.lookup_domain_for_ip(orig_dst_ip)
+    } else {
+        None
     };
+    let (target, display_domain) = resolve_relayed_tcp_target(
+        orig_dst_ip,
+        flow.orig_dst_port,
+        proxy.id,
+        sniffed_info.as_ref(),
+        is_ech_pub,
+        dns_cached.as_deref(),
+    );
 
     let mut policy_rx = state.policy_tx.subscribe();
 
@@ -8874,7 +9276,7 @@ async fn handle_relayed_tcp(
             if !is_tcp_flow_still_authorized(&state, &flow, orig_dst_ip) {
                 return Ok(());
             }
-            state.emit_event(
+            let event_id = state.emit_event(
                 flow.pid,
                 flow.process_name.clone(),
                 flow.process_path.clone(),
@@ -8882,12 +9284,19 @@ async fn handle_relayed_tcp(
                 "TCP",
                 orig_dst_ip.to_string(),
                 flow.orig_dst_port,
-                sniffed_domain,
+                display_domain,
                 "PROXY",
                 Some(flow.rule_name.clone()),
                 None,
             );
             let local_port = upstream.local_addr().ok().map(|a| a.port());
+            if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
+                if let Some(port) = local_port.filter(|&p| p > 0) {
+                    state
+                        .event_sink
+                        .register_mihomo_flow_event("tcp", port, event_id);
+                }
+            }
             let (rule_key, rule_name) = traffic_rule_identity(flow.rule_id, &flow.rule_name);
             let app_key = traffic_app_key(&flow.process_name, &flow.process_path);
             let traffic_target =
@@ -8941,7 +9350,7 @@ async fn handle_relayed_tcp(
                 "TCP",
                 orig_dst_ip.to_string(),
                 flow.orig_dst_port,
-                sniffed_domain,
+                display_domain,
                 "PROXY_ERROR",
                 Some(flow.rule_name.clone()),
                 Some(e.to_string()),
@@ -9241,6 +9650,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         })
     }
@@ -10015,6 +10425,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
         assert!(state.resolve_proxy(http_id, &cfg).is_none());
@@ -10162,6 +10573,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -10327,6 +10739,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -10492,6 +10905,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -10747,6 +11161,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -10845,6 +11260,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -10967,6 +11383,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -11087,6 +11504,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -11272,6 +11690,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
         let flow = NatFlowEntry {
@@ -11362,6 +11781,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -12194,6 +12614,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -12394,6 +12815,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -12684,6 +13106,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
         // Populate clean single-PID SOCKET cache entry
@@ -12827,6 +13250,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -12938,6 +13362,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -13005,6 +13430,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -13975,6 +14401,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
@@ -14865,6 +15292,7 @@ mod tests {
             dns_forward_tx: RwLock::new(None),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
         })
     }
 
@@ -16152,5 +16580,210 @@ mod tests {
             "expected idle timeout ~10s after last byte at t=12s, got {elapsed:?}"
         );
         server_task.abort();
+    }
+
+    fn encode_dns_name(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in name.split('.') {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    fn build_dns_a_response(domain: &str, ip: Ipv4Addr) -> Vec<u8> {
+        let mut pkt = vec![
+            0x12, 0x34, // ID
+            0x81, 0x80, // QR=1, RCODE=0
+            0x00, 0x01, // QDCOUNT=1
+            0x00, 0x01, // ANCOUNT=1
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        pkt.extend_from_slice(&encode_dns_name(domain));
+        pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+        pkt.extend_from_slice(&[0xC0, 0x0C]); // Name ptr to offset 12
+        pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // TYPE=A, CLASS=IN
+        pkt.extend_from_slice(&60u32.to_be_bytes());
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&ip.octets());
+        pkt
+    }
+
+    fn build_dns_https_ech_response(domain: &str, hint_ip: Ipv4Addr, ech_public_name: &str) -> Vec<u8> {
+        let mut pkt = vec![
+            0xAB, 0xCD, // ID
+            0x81, 0x80, // QR=1, RCODE=0
+            0x00, 0x01, // QDCOUNT=1
+            0x00, 0x01, // ANCOUNT=1
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        pkt.extend_from_slice(&encode_dns_name(domain));
+        pkt.extend_from_slice(&[0x00, 65, 0x00, 0x01]); // QTYPE=HTTPS, QCLASS=IN
+
+        // Build ECHConfigContents for version 0xfe0d
+        let mut ech_contents = Vec::new();
+        ech_contents.push(0x01); // config_id
+        ech_contents.extend_from_slice(&0x0020u16.to_be_bytes()); // kem_id
+        ech_contents.extend_from_slice(&4u16.to_be_bytes()); // public_key len
+        ech_contents.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]); // public_key
+        ech_contents.extend_from_slice(&4u16.to_be_bytes()); // cipher_suites len
+        ech_contents.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // 1 suite
+        ech_contents.push(64); // maximum_name_length
+        ech_contents.push(ech_public_name.len() as u8);
+        ech_contents.extend_from_slice(ech_public_name.as_bytes());
+        ech_contents.extend_from_slice(&0u16.to_be_bytes()); // extensions len
+
+        let mut ech_cfg = Vec::new();
+        ech_cfg.extend_from_slice(&0xfe0du16.to_be_bytes());
+        ech_cfg.extend_from_slice(&(ech_contents.len() as u16).to_be_bytes());
+        ech_cfg.extend_from_slice(&ech_contents);
+
+        let mut ech_list = Vec::new();
+        ech_list.extend_from_slice(&(ech_cfg.len() as u16).to_be_bytes());
+        ech_list.extend_from_slice(&ech_cfg);
+
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&1u16.to_be_bytes()); // SvcPriority=1
+        rdata.push(0x00); // TargetName="."
+        // ipv4hint (key=4)
+        rdata.extend_from_slice(&4u16.to_be_bytes());
+        rdata.extend_from_slice(&4u16.to_be_bytes());
+        rdata.extend_from_slice(&hint_ip.octets());
+        // ech (key=5)
+        rdata.extend_from_slice(&5u16.to_be_bytes());
+        rdata.extend_from_slice(&(ech_list.len() as u16).to_be_bytes());
+        rdata.extend_from_slice(&ech_list);
+
+        pkt.extend_from_slice(&[0xC0, 0x0C]); // Name ptr
+        pkt.extend_from_slice(&[0x00, 65, 0x00, 0x01]); // TYPE=HTTPS, CLASS=IN
+        pkt.extend_from_slice(&300u32.to_be_bytes());
+        pkt.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(&rdata);
+        pkt
+    }
+
+    #[test]
+    fn parse_dns_response_info_handles_a_https_ech_and_malformed_packets() {
+        let a_pkt = build_dns_a_response("cdk.hybgzs.com", Ipv4Addr::new(104, 26, 3, 109));
+        let a_info = parse_dns_response_info(&a_pkt);
+        assert_eq!(a_info.qname.as_deref(), Some("cdk.hybgzs.com"));
+        assert_eq!(a_info.ipv4_addrs, vec![Ipv4Addr::new(104, 26, 3, 109)]);
+        assert!(a_info.ech_public_names.is_empty());
+
+        let https_pkt = build_dns_https_ech_response(
+            "cdk.hybgzs.com",
+            Ipv4Addr::new(172, 67, 68, 210),
+            "custom-ech.example.net",
+        );
+        let https_info = parse_dns_response_info(&https_pkt);
+        assert_eq!(https_info.qname.as_deref(), Some("cdk.hybgzs.com"));
+        assert_eq!(https_info.ipv4_addrs, vec![Ipv4Addr::new(172, 67, 68, 210)]);
+        assert_eq!(https_info.ech_public_names, vec!["custom-ech.example.net"]);
+
+        let cache = DnsEchCache::default();
+        cache.record_dns_response(&https_pkt);
+        assert_eq!(
+            cache.lookup_domain_for_ip(Ipv4Addr::new(172, 67, 68, 210)).as_deref(),
+            Some("cdk.hybgzs.com")
+        );
+        assert!(cache.is_ech_public_name("custom-ech.example.net"));
+        assert!(cache.is_ech_public_name("cloudflare-ech.com"));
+        assert!(!cache.is_ech_public_name("github.com"));
+
+        // Truncated/malformed payloads never panic
+        for len in 0..https_pkt.len() {
+            let _ = parse_dns_response_info(&https_pkt[..len]);
+        }
+    }
+
+    #[test]
+    fn resolve_relayed_tcp_target_preserves_fake_ip_and_recovers_ech_domains() {
+        let cf_ech = SniffedHost {
+            domain: "cloudflare-ech.com".to_string(),
+            has_tls_ech_outer: true,
+        };
+        let normal = SniffedHost {
+            domain: "cdk.hybgzs.com".to_string(),
+            has_tls_ech_outer: false,
+        };
+        let grease = SniffedHost {
+            domain: "github.com".to_string(),
+            has_tls_ech_outer: true,
+        };
+        let fake_ip = Ipv4Addr::new(198, 18, 0, 42);
+        let real_ip = Ipv4Addr::new(104, 26, 3, 109);
+
+        // Fake-IP + built-in Mihomo + ECH outer SNI -> ALWAYS pass Fake-IP to Mihomo
+        let (target, display) = resolve_relayed_tcp_target(
+            fake_ip,
+            443,
+            BUILTIN_MIHOMO_PROXY_ID,
+            Some(&cf_ech),
+            true,
+            Some("cdk.hybgzs.com"),
+        );
+        assert_eq!(target, TargetAddr::Ip(IpAddr::V4(fake_ip), 443));
+        assert_eq!(display.as_deref(), Some("cdk.hybgzs.com"));
+
+        // Fake-IP + built-in Mihomo + normal SNI -> still pass Fake-IP to Mihomo
+        let (target, display) = resolve_relayed_tcp_target(
+            fake_ip,
+            443,
+            BUILTIN_MIHOMO_PROXY_ID,
+            Some(&normal),
+            false,
+            None,
+        );
+        assert_eq!(target, TargetAddr::Ip(IpAddr::V4(fake_ip), 443));
+        assert_eq!(display.as_deref(), Some("cdk.hybgzs.com"));
+
+        // RedirHost + ECH outer SNI + DNS cache hit -> recover real domain
+        let (target, display) = resolve_relayed_tcp_target(
+            real_ip,
+            443,
+            BUILTIN_MIHOMO_PROXY_ID,
+            Some(&cf_ech),
+            true,
+            Some("cdk.hybgzs.com"),
+        );
+        assert_eq!(target, TargetAddr::Domain("cdk.hybgzs.com".to_string(), 443));
+        assert_eq!(display.as_deref(), Some("cdk.hybgzs.com"));
+
+        // RedirHost + ECH outer SNI + DNS cache miss -> exact IP, keep ECH name for diagnostics
+        let (target, display) = resolve_relayed_tcp_target(
+            real_ip,
+            443,
+            BUILTIN_MIHOMO_PROXY_ID,
+            Some(&cf_ech),
+            true,
+            None,
+        );
+        assert_eq!(target, TargetAddr::Ip(IpAddr::V4(real_ip), 443));
+        assert_eq!(display.as_deref(), Some("cloudflare-ech.com"));
+
+        // Chrome GREASE ECH on real domain -> keep real domain
+        let (target, display) = resolve_relayed_tcp_target(
+            Ipv4Addr::new(140, 82, 112, 4),
+            443,
+            BUILTIN_MIHOMO_PROXY_ID,
+            Some(&grease),
+            false,
+            None,
+        );
+        assert_eq!(target, TargetAddr::Domain("github.com".to_string(), 443));
+        assert_eq!(display.as_deref(), Some("github.com"));
+
+        // No sniffed host -> IP fallback
+        let (target, display) = resolve_relayed_tcp_target(
+            real_ip,
+            443,
+            BUILTIN_MIHOMO_PROXY_ID,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(target, TargetAddr::Ip(IpAddr::V4(real_ip), 443));
+        assert_eq!(display, None);
     }
 }

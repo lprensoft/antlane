@@ -1,6 +1,6 @@
 use crate::interceptor::{
-    extract_bootstrap_ips, EventSink, InterceptorCounters, RuntimeDnsState, SharedInterceptorState,
-    WinDivertInterceptor, WslState, DEFAULT_RELAY_PORT,
+    extract_bootstrap_ips, DnsEchCache, EventSink, InterceptorCounters, RuntimeDnsState,
+    SharedInterceptorState, WinDivertInterceptor, WslState, DEFAULT_RELAY_PORT,
 };
 use crate::mihomo::{
     capture_mihomo_pre_import_disk_snapshot, close_all_controller_connections,
@@ -61,9 +61,9 @@ use antlane_common::{
     SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot, UserEngineStatus,
     UserMihomoConfigPatch, UserMihomoStatus, UserProxyInfo, WfpFilterRecord, WslProxyConfig,
     BUILTIN_MIHOMO_PROXY_ID, CUSTOM_LISTENER_PREFIX, CUSTOM_PROXY_MIHOMO_PREFIX,
-    DEFAULT_POLICY_RULE_ID, DEFAULT_PRESET_ID, MAX_PRESETS, MAX_PRESET_NAME_CHARS,
-    MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID, TRAFFIC_MIXED_PORT_KEY,
-    parse_custom_listener_mihomo_name, traffic_custom_listener_key,
+    DEFAULT_POLICY_RULE_ID, DEFAULT_PRESET_ID, KS_AUTO_GROUP_PREFIX, MAX_PRESETS,
+    MAX_PRESET_NAME_CHARS, MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID,
+    TRAFFIC_MIXED_PORT_KEY, parse_custom_listener_mihomo_name, traffic_custom_listener_key,
 };
 use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -237,8 +237,102 @@ struct ResolvedRunPolicy {
     warning: Option<String>,
 }
 
+const PENDING_MIHOMO_FLOW_MAX_ENTRIES: usize = 2048;
+const PENDING_MIHOMO_FLOW_TTL: Duration = Duration::from_secs(120);
+
+fn format_mihomo_rule(rule: &str, payload: &str) -> Option<String> {
+    let r = rule.trim();
+    let p = payload.trim();
+    if r.is_empty() {
+        return None;
+    }
+    if p.is_empty() {
+        Some(r.to_string())
+    } else {
+        Some(format!("{r}, {p}"))
+    }
+}
+
+fn sanitize_mihomo_chains(
+    chains: &[String],
+    custom_proxies: &[ProxyServerConfig],
+    profile_names: &HashMap<Uuid, String>,
+) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(chains.len());
+    for raw in chains {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed
+            .to_ascii_lowercase()
+            .starts_with(KS_AUTO_GROUP_PREFIX)
+        {
+            continue;
+        }
+        let display = if let Some(pid) = parse_custom_proxy_mihomo_name(trimmed) {
+            custom_proxies
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| trimmed.to_string())
+        } else if let Some((prof_id, node_name)) = parse_cross_profile_node_mihomo_name(trimmed) {
+            if let Some(prof_name) = profile_names
+                .get(&prof_id)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                format!("{prof_name} / {node_name}")
+            } else {
+                node_name
+            }
+        } else {
+            trimmed.to_string()
+        };
+        out.push(display);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn resolve_mihomo_outbound_label(
+    chains: &[String],
+    proxies_snap: Option<&MihomoProxiesSnapshot>,
+    custom_proxies: &[ProxyServerConfig],
+    profile_names: &HashMap<Uuid, String>,
+) -> Option<String> {
+    if chains.is_empty() {
+        return None;
+    }
+    let has_reject = chains.iter().any(|hop| {
+        let t = hop.trim();
+        if t.eq_ignore_ascii_case("REJECT") || t.eq_ignore_ascii_case("REJECT-DROP") {
+            return true;
+        }
+        proxies_snap
+            .and_then(|snap| snap.nodes.get(t))
+            .is_some_and(|node| {
+                let pt = node.proxy_type.trim();
+                pt.eq_ignore_ascii_case("reject") || pt.eq_ignore_ascii_case("rejectdrop")
+            })
+    });
+    if has_reject {
+        return Some("REJECT".to_string());
+    }
+    if let Some(proxy_name) =
+        classify_mihomo_chains_with_profiles(chains, proxies_snap, custom_proxies, profile_names)
+    {
+        return Some(proxy_name);
+    }
+    Some("DIRECT".to_string())
+}
+
 struct RingEventSink {
     events: Mutex<VecDeque<ConnectionEvent>>,
+    pending_mihomo_flows: Mutex<HashMap<(String, u16), (u64, std::time::Instant)>>,
     capacity: usize,
 }
 
@@ -246,6 +340,7 @@ impl RingEventSink {
     fn new(capacity: usize) -> Self {
         Self {
             events: Mutex::new(VecDeque::with_capacity(capacity)),
+            pending_mihomo_flows: Mutex::new(HashMap::new()),
             capacity,
         }
     }
@@ -266,6 +361,68 @@ impl RingEventSink {
 
     fn clear(&self) {
         self.events.lock().unwrap().clear();
+        self.pending_mihomo_flows.lock().unwrap().clear();
+    }
+
+    fn reconcile_mihomo_connections(
+        &self,
+        snap: &MihomoConnectionsSnapshot,
+        proxies_snap: Option<&MihomoProxiesSnapshot>,
+        custom_proxies: &[ProxyServerConfig],
+        profile_names: &HashMap<Uuid, String>,
+    ) {
+        let now = std::time::Instant::now();
+        let mut matched: Vec<(u64, usize)> = Vec::new();
+        {
+            let mut pending = self.pending_mihomo_flows.lock().unwrap();
+            if pending.is_empty() {
+                return;
+            }
+            pending.retain(|_, (_, ts)| now.duration_since(*ts) < PENDING_MIHOMO_FLOW_TTL);
+            if pending.is_empty() {
+                return;
+            }
+            for (idx, conn) in snap.connections.iter().enumerate() {
+                let Some(src_port) = conn.metadata.source_port.filter(|&p| p > 0) else {
+                    continue;
+                };
+                if conn.metadata.network.is_empty() {
+                    continue;
+                }
+                let key = (conn.metadata.network.to_ascii_lowercase(), src_port);
+                if let Some((event_id, _)) = pending.remove(&key) {
+                    matched.push((event_id, idx));
+                }
+            }
+        }
+        if matched.is_empty() {
+            return;
+        }
+        let mut guard = self.events.lock().unwrap();
+        for (event_id, conn_idx) in matched {
+            let conn = &snap.connections[conn_idx];
+            let Some(ev) = guard.iter_mut().find(|e| e.id == event_id) else {
+                continue;
+            };
+            ev.mihomo_outbound = resolve_mihomo_outbound_label(
+                &conn.chains,
+                proxies_snap,
+                custom_proxies,
+                profile_names,
+            );
+            ev.mihomo_rule = format_mihomo_rule(&conn.rule, &conn.rule_payload);
+            ev.mihomo_chains =
+                sanitize_mihomo_chains(&conn.chains, custom_proxies, profile_names);
+            if !conn.metadata.host.is_empty()
+                && (ev.domain_sni.is_none()
+                    || ev
+                        .domain_sni
+                        .as_deref()
+                        .is_some_and(crate::sniffer::is_known_ech_public_name))
+            {
+                ev.domain_sni = Some(conn.metadata.host.clone());
+            }
+        }
     }
 }
 
@@ -276,6 +433,24 @@ impl EventSink for RingEventSink {
             guard.pop_front();
         }
         guard.push_back(event);
+    }
+
+    fn register_mihomo_flow_event(&self, network: &str, local_port: u16, event_id: u64) {
+        if local_port == 0 {
+            return;
+        }
+        let key = (network.to_ascii_lowercase(), local_port);
+        let now = std::time::Instant::now();
+        let mut pending = self.pending_mihomo_flows.lock().unwrap();
+        if pending.len() >= PENDING_MIHOMO_FLOW_MAX_ENTRIES && !pending.contains_key(&key) {
+            pending.retain(|_, (_, ts)| now.duration_since(*ts) < PENDING_MIHOMO_FLOW_TTL);
+            if pending.len() >= PENDING_MIHOMO_FLOW_MAX_ENTRIES {
+                if let Some(evict_key) = pending.keys().next().cloned() {
+                    pending.remove(&evict_key);
+                }
+            }
+        }
+        pending.insert(key, (event_id, now));
     }
 }
 
@@ -1114,6 +1289,7 @@ impl AntlaneEngine {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: Arc::clone(&traffic_stats),
         });
 
@@ -1559,6 +1735,7 @@ impl AntlaneEngine {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
 
@@ -1874,7 +2051,8 @@ impl AntlaneEngine {
 
                 let cached_proxies_snap = eng5.mihomo.cached_proxies_snapshot();
                 let cached_proxies_snap_for_events = cached_proxies_snap.clone();
-                eng5.traffic_stats.update_profile_names(eng5.mihomo.profile_names_map());
+                let profile_names_for_events = eng5.mihomo.profile_names_map();
+                eng5.traffic_stats.update_profile_names(profile_names_for_events.clone());
                 eng5.traffic_stats.update_routing_context(
                     mihomo_mode,
                     cached_proxies_snap,
@@ -1902,6 +2080,12 @@ impl AntlaneEngine {
                                 last_conn_err_log_tick = None;
                                 eng5.traffic_stats
                                     .reconcile_mihomo_connections(&snap, &cached_custom_proxies);
+                                eng5.events.reconcile_mihomo_connections(
+                                    &snap,
+                                    cached_proxies_snap_for_events.as_deref(),
+                                    &cached_custom_proxies,
+                                    &profile_names_for_events,
+                                );
                                 eng5.ingest_mixed_port_connections(
                                     &snap,
                                     cached_proxies_snap_for_events.as_deref(),
@@ -3462,6 +3646,15 @@ impl AntlaneEngine {
             let dst_ip = conn.metadata.destination_ip.clone();
             let dst_port = conn.metadata.destination_port.unwrap_or(0);
 
+            let mihomo_outbound = resolve_mihomo_outbound_label(
+                &conn.chains,
+                proxies_snap,
+                custom_proxies,
+                &profile_names,
+            );
+            let mihomo_rule = format_mihomo_rule(&conn.rule, &conn.rule_payload);
+            let mihomo_chains =
+                sanitize_mihomo_chains(&conn.chains, custom_proxies, &profile_names);
             let admin_id = self.state.next_event_id.fetch_add(1, Ordering::Relaxed) + 1;
             self.events.emit(ConnectionEvent {
                 id: admin_id,
@@ -3477,6 +3670,9 @@ impl AntlaneEngine {
                 decision: decision.to_string(),
                 rule_name: rule_name.clone(),
                 error: None,
+                mihomo_outbound: mihomo_outbound.clone(),
+                mihomo_rule: mihomo_rule.clone(),
+                mihomo_chains: mihomo_chains.clone(),
             });
 
             let mixed_id = self.next_mixed_event_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3494,6 +3690,9 @@ impl AntlaneEngine {
                 decision: decision.to_string(),
                 rule_name,
                 error: None,
+                mihomo_outbound,
+                mihomo_rule,
+                mihomo_chains,
             });
         }
     }
@@ -6791,6 +6990,10 @@ impl AntlaneEngine {
         self.sync_mihomo_runtime_to_state().await;
         if prev_cfg.mode != next_cfg.mode || prev_cfg.custom_rules != next_cfg.custom_rules {
             self.invalidate_pending_selection_auth_on_active_preset()?;
+            if next_cfg.enabled {
+                self.close_stale_mihomo_connections_best_effort("mihomo config routing update")
+                    .await;
+            }
         }
         let next_dns_port = self.mihomo.runtime_dns_port();
         let next_applied_dns = self.mihomo.applied_dns_state();
@@ -6888,6 +7091,10 @@ impl AntlaneEngine {
         self.sync_mihomo_runtime_to_state().await;
         if prev_cfg.mode != next_cfg.mode || prev_cfg.custom_rules != next_cfg.custom_rules {
             self.invalidate_pending_selection_auth_on_active_preset()?;
+            if next_cfg.enabled {
+                self.close_stale_mihomo_connections_best_effort("mihomo config routing update")
+                    .await;
+            }
         }
         if prev_cfg.mode != next_cfg.mode {
             self.state.clear_caches();
@@ -7354,8 +7561,23 @@ impl AntlaneEngine {
         self.mihomo.preview_extract_routing_template(yaml_content)
     }
 
+    async fn close_stale_mihomo_connections_best_effort(&self, reason: &str) {
+        if self.mihomo.runtime_controller().is_none() {
+            return;
+        }
+        if let Err(e) = self.mihomo.close_all_controller_connections().await {
+            tracing::debug!(
+                "Failed closing stale mihomo connections after {}: {}",
+                reason,
+                e
+            );
+        }
+    }
+
     async fn finalize_routing_template_reload(&self) {
         self.sync_mihomo_runtime_to_state().await;
+        self.close_stale_mihomo_connections_best_effort("routing template reload")
+            .await;
         self.state.clear_caches();
         let cfg = self.mihomo.config();
         if cfg.enabled && cfg.dns.scope != DnsProxyScope::Off {
@@ -7592,6 +7814,10 @@ impl AntlaneEngine {
             )
             .await;
         self.sync_mihomo_runtime_to_state().await;
+        if res.is_ok() && prev_cfg.mode != mode {
+            self.close_stale_mihomo_connections_best_effort("mihomo mode switch")
+                .await;
+        }
         if res.is_ok()
             && prev_cfg.mode != mode
             && (dns_active || system_updater_active || wsl_proxy_active)
@@ -13642,6 +13868,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
         let engine = AntlaneEngine {
@@ -14634,6 +14861,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         })
     }
@@ -15236,6 +15464,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
         let engine = AntlaneEngine {
@@ -15534,6 +15763,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
         let engine = AntlaneEngine {
@@ -15779,6 +16009,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
         let engine = AntlaneEngine {
@@ -15910,6 +16141,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
         let engine = AntlaneEngine {
@@ -16064,6 +16296,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
         let engine = AntlaneEngine {
@@ -16314,6 +16547,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
         let engine = AntlaneEngine {
@@ -16668,6 +16902,7 @@ rules:
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
         let engine = AntlaneEngine {
@@ -16806,6 +17041,7 @@ rules:
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
         let engine = AntlaneEngine {
@@ -16864,6 +17100,9 @@ rules:
             decision: "proxy".into(),
             rule_name: Some("HiddenRuleApp".into()),
             error: None,
+            mihomo_outbound: None,
+            mihomo_rule: None,
+            mihomo_chains: None,
         });
         engine
             .state
@@ -16884,6 +17123,8 @@ rules:
                     upload: 120,
                     download: 600,
                     chains: vec!["HK-01".into(), "Proxy".into()],
+                    rule: String::new(),
+                    rule_payload: String::new(),
                     metadata: crate::mihomo::MihomoConnectionMetadata {
                         network: "tcp".into(),
                         inbound_name: MIXED_PORT_LISTENER_NAME.into(),
@@ -16898,6 +17139,8 @@ rules:
                     upload: 50,
                     download: 90,
                     chains: vec!["HK-01".into()],
+                    rule: String::new(),
+                    rule_payload: String::new(),
                     metadata: crate::mihomo::MihomoConnectionMetadata {
                         network: "tcp".into(),
                         inbound_name: "antlane-ks-rules".into(),
@@ -16912,6 +17155,8 @@ rules:
                     upload: 0,
                     download: 0,
                     chains: vec!["REJECT".into()],
+                    rule: String::new(),
+                    rule_payload: String::new(),
                     metadata: crate::mihomo::MihomoConnectionMetadata {
                         network: "udp".into(),
                         inbound_name: MIXED_PORT_LISTENER_NAME.into(),
@@ -17047,6 +17292,7 @@ rules:
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
         let engine = AntlaneEngine {
@@ -19536,6 +19782,8 @@ rules:
                     upload: 100,
                     download: 200,
                     chains: vec!["HK-01".into()],
+                    rule: String::new(),
+                    rule_payload: String::new(),
                     metadata: crate::mihomo::MihomoConnectionMetadata {
                         network: "tcp".into(),
                         inbound_name: antlane_common::custom_listener_mihomo_name(known_id),
@@ -19550,6 +19798,8 @@ rules:
                     upload: 10,
                     download: 20,
                     chains: vec!["DIRECT".into()],
+                    rule: String::new(),
+                    rule_payload: String::new(),
                     metadata: crate::mihomo::MihomoConnectionMetadata {
                         network: "tcp".into(),
                         inbound_name: antlane_common::custom_listener_mihomo_name(unknown_id),
@@ -29870,6 +30120,172 @@ rules:
             .await
             .unwrap();
         assert_eq!(req_count.load(Ordering::SeqCst), after_p2);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ring_event_sink_reconciles_mihomo_enrichment_and_upgrades_ech_sni() {
+        use crate::mihomo::{MihomoConnectionItem, MihomoConnectionMetadata};
+
+        let sink = RingEventSink::new(16);
+        let mk_ev = |id: u64, domain: Option<&str>| ConnectionEvent {
+            id,
+            timestamp_ms: 1000 + id,
+            pid: 1234,
+            process_name: "chrome.exe".into(),
+            process_path: r"C:\chrome.exe".into(),
+            root_process_name: None,
+            protocol: "TCP".into(),
+            dst_ip: "104.26.3.109".into(),
+            dst_port: 443,
+            domain_sni: domain.map(str::to_string),
+            decision: "PROXY".into(),
+            rule_name: Some("浏览器".into()),
+            error: None,
+            mihomo_outbound: None,
+            mihomo_rule: None,
+            mihomo_chains: None,
+        };
+
+        sink.emit(mk_ev(1, Some("cloudflare-ech.com")));
+        sink.emit(mk_ev(2, Some("example.com")));
+        sink.emit(mk_ev(3, Some("ads.example.com")));
+        sink.register_mihomo_flow_event("tcp", 51001, 1);
+        sink.register_mihomo_flow_event("tcp", 51002, 2);
+        sink.register_mihomo_flow_event("tcp", 51003, 3);
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                MihomoConnectionItem {
+                    id: "c1".into(),
+                    upload: 0,
+                    download: 0,
+                    chains: vec!["DIRECT".into()],
+                    rule: "DomainKeyword".into(),
+                    rule_payload: "hybgzs".into(),
+                    metadata: MihomoConnectionMetadata {
+                        network: "tcp".into(),
+                        source_port: Some(51001),
+                        inbound_name: "antlane-internal-socks".into(),
+                        inbound_port: Some(19080),
+                        host: "cdk.hybgzs.com".into(),
+                        destination_ip: "104.26.3.109".into(),
+                        destination_port: Some(443),
+                    },
+                },
+                MihomoConnectionItem {
+                    id: "c2".into(),
+                    upload: 0,
+                    download: 0,
+                    chains: vec!["HK-01".into(), "🟣 Default".into()],
+                    rule: "Match".into(),
+                    rule_payload: String::new(),
+                    metadata: MihomoConnectionMetadata {
+                        network: "tcp".into(),
+                        source_port: Some(51002),
+                        inbound_name: "antlane-internal-socks".into(),
+                        inbound_port: Some(19080),
+                        host: "example.com".into(),
+                        destination_ip: "93.184.216.34".into(),
+                        destination_port: Some(443),
+                    },
+                },
+                MihomoConnectionItem {
+                    id: "c3".into(),
+                    upload: 0,
+                    download: 0,
+                    chains: vec!["REJECT".into()],
+                    rule: "RuleSet".into(),
+                    rule_payload: "Anti-AD".into(),
+                    metadata: MihomoConnectionMetadata {
+                        network: "tcp".into(),
+                        source_port: Some(51003),
+                        inbound_name: "antlane-internal-socks".into(),
+                        inbound_port: Some(19080),
+                        host: "ads.example.com".into(),
+                        destination_ip: "1.2.3.4".into(),
+                        destination_port: Some(443),
+                    },
+                },
+            ],
+        };
+
+        let profile_names = HashMap::new();
+        sink.reconcile_mihomo_connections(&snap, None, &[], &profile_names);
+        let events = sink.recent(0, 10);
+        assert_eq!(events.len(), 3);
+
+        // Event 1: DIRECT + ECH outer SNI upgraded to real host
+        assert_eq!(events[0].mihomo_outbound.as_deref(), Some("DIRECT"));
+        assert_eq!(events[0].mihomo_rule.as_deref(), Some("DomainKeyword, hybgzs"));
+        assert_eq!(events[0].mihomo_chains.as_deref(), Some(&["DIRECT".to_string()][..]));
+        assert_eq!(events[0].domain_sni.as_deref(), Some("cdk.hybgzs.com"));
+
+        // Event 2: Proxy node + Match (empty payload)
+        assert_eq!(events[1].mihomo_outbound.as_deref(), Some("HK-01"));
+        assert_eq!(events[1].mihomo_rule.as_deref(), Some("Match"));
+        assert_eq!(
+            events[1].mihomo_chains.as_deref(),
+            Some(&["HK-01".to_string(), "🟣 Default".to_string()][..])
+        );
+
+        // Event 3: REJECT
+        assert_eq!(events[2].mihomo_outbound.as_deref(), Some("REJECT"));
+        assert_eq!(events[2].mihomo_rule.as_deref(), Some("RuleSet, Anti-AD"));
+    }
+
+    #[tokio::test]
+    async fn close_stale_mihomo_connections_triggers_delete_on_controller() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let delete_count = Arc::new(AtomicU32::new(0));
+        let dc = Arc::clone(&delete_count);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("DELETE /connections") {
+                    dc.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-close-stale-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+        engine.close_stale_mihomo_connections_best_effort("no controller").await;
+        assert_eq!(delete_count.load(Ordering::SeqCst), 0);
+
+        let mut mcfg = engine.mihomo.config();
+        mcfg.enabled = true;
+        engine.mihomo.set_test_config(mcfg);
+        engine
+            .mihomo
+            .set_published_controller_for_test(Some((port, "secret".to_string())));
+        engine.close_stale_mihomo_connections_best_effort("custom rules updated").await;
+        assert_eq!(delete_count.load(Ordering::SeqCst), 1);
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);

@@ -1163,6 +1163,9 @@ export interface ConnectionEvent {
   decision: string;
   rule_name?: string | null;
   error?: string | null;
+  mihomo_outbound?: string | null;
+  mihomo_rule?: string | null;
+  mihomo_chains?: string[] | null;
 }
 
 export interface ReleaseNoteEntry {

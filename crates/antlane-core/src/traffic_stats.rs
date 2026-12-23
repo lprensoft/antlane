@@ -2133,6 +2133,8 @@ mod tests {
             upload,
             download,
             chains: chains.into_iter().map(ToString::to_string).collect(),
+            rule: String::new(),
+            rule_payload: String::new(),
             metadata: MihomoConnectionMetadata {
                 network: network.to_string(),
                 source_port: Some(source_port),
