@@ -694,6 +694,21 @@ export function RulesPage({
   const mainMixedCoreRunning = Boolean(
     !serviceOffline && status?.mihomo && status.mihomo.running,
   );
+  const mainMixedLanGuardActive = Boolean(
+    mainMixedCoreRunning && status?.mihomo?.lan_guard_active,
+  );
+  const mainMixedLanGuardReason = status?.mihomo?.lan_guard_reason ?? null;
+  const mainMixedLanGuardReasonText = mainMixedLanGuardReason
+    ? t(
+        mainMixedLanGuardReason === "public_network"
+          ? "automation.lanGuardReasonShortPublic"
+          : mainMixedLanGuardReason === "category_unavailable"
+            ? "automation.lanGuardReasonShortUnavailable"
+            : mainMixedLanGuardReason === "untrusted_network"
+              ? "automation.lanGuardReasonShortUntrusted"
+              : "automation.lanGuardReasonShortInitializing",
+      )
+    : t("automation.lanGuardReasonShortInitializing");
   const mainMixedRuntimeActivePort =
     mainMixedCoreRunning && (status?.mihomo?.mixed_port ?? 0) > 0
       ? (status?.mihomo?.mixed_port ?? null)
@@ -702,17 +717,20 @@ export function RulesPage({
   const mainMixedRuntimeListening = mainMixedRuntimeActivePort !== null;
   const mainMixedRuntimeAddr = mainMixedRuntimeListening
     ? status?.mihomo?.mixed_listen_addr?.trim() ||
-      `${mainMixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mainMixedRuntimeActivePort}`
+      `${mainMixedAllowLan && !mainMixedLanGuardActive ? "0.0.0.0" : "127.0.0.1"}:${mainMixedRuntimeActivePort}`
     : null;
   const mainMixedRuntimeIsLan = Boolean(
     mainMixedRuntimeAddr?.startsWith("0.0.0.0:"),
   );
   const mainMixedExpectedAddr = mainMixedEnabled
-    ? `${mainMixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mainMixedPort}`
+    ? `${mainMixedAllowLan && !mainMixedLanGuardActive ? "0.0.0.0" : "127.0.0.1"}:${mainMixedPort}`
     : null;
+  const mainMixedClampedByGuard = Boolean(
+    mainMixedAllowLan && mainMixedLanGuardActive && !mainMixedRuntimeIsLan,
+  );
   const mainMixedAddrLabel =
     mainMixedRuntimeAddr ??
-    `${mainMixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mainMixedPort}`;
+    `${mainMixedAllowLan && !mainMixedLanGuardActive ? "0.0.0.0" : "127.0.0.1"}:${mainMixedPort}`;
   const mainMixedConfigSyncing = Boolean(
     mainMixedRuntimeListening &&
       (!mainMixedEnabled || mainMixedRuntimeAddr !== mainMixedExpectedAddr),
@@ -720,7 +738,7 @@ export function RulesPage({
   const mainMixedStaleLanExposure = Boolean(
     mainMixedConfigSyncing &&
       mainMixedRuntimeIsLan &&
-      (!mainMixedEnabled || !mainMixedAllowLan),
+      (!mainMixedEnabled || !mainMixedAllowLan || mainMixedLanGuardActive),
   );
   const mainMixedNotListening = Boolean(
     mainMixedCoreRunning && mainMixedEnabled && !mainMixedRuntimeListening,
@@ -729,6 +747,7 @@ export function RulesPage({
     mainMixedCoreRunning &&
       mainMixedEnabled &&
       mainMixedAllowLan &&
+      !mainMixedLanGuardActive &&
       !mainMixedConfigSyncing &&
       !mainMixedNotListening &&
       status?.mihomo?.mixed_firewall_rule_synced === false,
@@ -3457,12 +3476,24 @@ export function RulesPage({
                         {t("rules.inboundScopeLan")}
                       </Badge>
                     )}
+                    {mainMixedClampedByGuard && (
+                      <Badge tone="warn" title={mainMixedLanGuardReasonText}>
+                        {t("automation.lanGuardActiveBadge")}
+                      </Badge>
+                    )}
                     <Badge tone={mainMixedStateTone}>{mainMixedStateLabel}</Badge>
                   </span>
                 }
                 description={
                   <>
                     <div>{t("rules.mixedDesc")}</div>
+                    {mainMixedClampedByGuard && (
+                      <div className="setting-hint-warn">
+                        {t("automation.lanGuardClampedHint", {
+                          reason: mainMixedLanGuardReasonText,
+                        })}
+                      </div>
+                    )}
                     {mainMixedConfigSyncing && mainMixedRuntimeAddr && (
                       <div className="setting-hint-warn">
                         {t(
@@ -3742,15 +3773,18 @@ export function RulesPage({
             ) : (
               customListeners.map((entry) => {
                 const rt = customListenerRuntimeMap.get(entry.id.toLowerCase());
-                const listenIp =
-                  entry.listen_scope === "lan" ? "0.0.0.0" : "127.0.0.1";
+                const isLan = entry.listen_scope === "lan";
+                const suppressedByGuard = Boolean(
+                  entry.enabled && isLan && rt?.lan_suppressed_by_guard,
+                );
+                const listenIp = isLan && !suppressedByGuard ? "0.0.0.0" : "127.0.0.1";
                 const addrLabel = rt?.listen_addr ?? `${listenIp}:${entry.port}`;
                 const hasAuth = listenerHasAuth(entry);
                 const hasIncompleteAuth = listenerHasIncompleteAuth(entry);
-                const isLan = entry.listen_scope === "lan";
                 const firewallWarn = Boolean(
                   entry.enabled &&
                     isLan &&
+                    !suppressedByGuard &&
                     !serviceOffline &&
                     status?.mihomo?.running &&
                     rt?.firewall_rule_synced === false,
@@ -3799,6 +3833,11 @@ export function RulesPage({
                               ? t("rules.inboundScopeLan")
                               : t("rules.inboundScopeLoopback")}
                           </Badge>
+                          {suppressedByGuard && (
+                            <Badge tone="warn" title={mainMixedLanGuardReasonText}>
+                              {t("automation.lanGuardActiveBadge")}
+                            </Badge>
+                          )}
                           {hasAuth && (
                             <Badge tone="accent" className="inbound-auth-badge">
                               <LockIcon width={11} height={11} />
@@ -3848,6 +3887,13 @@ export function RulesPage({
                       }
                       description={
                         <>
+                          {suppressedByGuard && (
+                            <div className="setting-hint-warn">
+                              {t("automation.lanGuardClampedHint", {
+                                reason: mainMixedLanGuardReasonText,
+                              })}
+                            </div>
+                          )}
                           {hasIncompleteAuth && (
                             <div className="setting-hint-warn">
                               {t("rules.inboundAuthIncompleteHint")}

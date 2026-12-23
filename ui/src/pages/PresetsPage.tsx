@@ -14,6 +14,7 @@ import {
   BUILTIN_TEMPLATE_CLASH_MINIMAL_ID,
   MAX_PRESET_NAME_CHARS,
   formatCrossProfileTargetDisplay,
+  getEffectiveAutomationRules,
   isCrossProfileMihomoName,
   parseCustomProxyMihomoName,
   type AutomationConfig,
@@ -475,7 +476,7 @@ export function PresetsPage({
 
   const pendingDeleteReferencedByAutomation = Boolean(
     pendingDelete &&
-      automationConfig?.wifi_rules.some(
+      getEffectiveAutomationRules(automationConfig).some(
         (rule) => rule.target_preset_id === pendingDelete.id,
       ),
   );

@@ -95,7 +95,7 @@ interface DashboardPageProps {
   onSaveMihomoPatch: (patch: Partial<MihomoConfig>) => void;
   onSetMihomoMode: (mode: MihomoMode) => void;
   onNavigate: (
-    page: "proxies" | "rules" | "profiles" | "presets" | "settings",
+    page: "proxies" | "rules" | "profiles" | "presets" | "automation" | "settings",
     opts?: {
       openNewRule?: boolean;
       openAddSub?: boolean;
@@ -723,6 +723,23 @@ export function DashboardPage({
         ? { tone: "danger" as const, label: t("dash.defaultPolicyBlockBadge") }
         : { tone: "accent" as const, label: t("dash.defaultPolicyDirectBadge") };
 
+  const mixedLanGuardActive = Boolean(
+    !serviceOffline &&
+      (mihomo?.lan_guard_active || status?.automation?.lan_guard_active),
+  );
+  const mixedLanGuardReason =
+    mihomo?.lan_guard_reason ?? status?.automation?.lan_guard_reason ?? null;
+  const mixedLanGuardReasonText = mixedLanGuardReason
+    ? t(
+        mixedLanGuardReason === "public_network"
+          ? "automation.lanGuardReasonShortPublic"
+          : mixedLanGuardReason === "category_unavailable"
+            ? "automation.lanGuardReasonShortUnavailable"
+            : mixedLanGuardReason === "untrusted_network"
+              ? "automation.lanGuardReasonShortUntrusted"
+              : "automation.lanGuardReasonShortInitializing",
+      )
+    : t("automation.lanGuardReasonShortInitializing");
   const mixedRuntimeReported = mihomo?.mixed_port !== undefined;
   const mixedRuntimeActivePort =
     !serviceOffline && mihomo?.running && (mihomo.mixed_port ?? 0) > 0
@@ -730,11 +747,11 @@ export function DashboardPage({
       : null;
   const mixedRuntimeAddr = mixedRuntimeActivePort
     ? mihomo?.mixed_listen_addr?.trim() ||
-      `${mixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mixedRuntimeActivePort}`
+      `${mixedAllowLan && !mixedLanGuardActive ? "0.0.0.0" : "127.0.0.1"}:${mixedRuntimeActivePort}`
     : null;
   const mixedRuntimeIsLan = Boolean(mixedRuntimeAddr?.startsWith("0.0.0.0:"));
   const mixedExpectedAddr = mixedEnabled
-    ? `${mixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mixedPort}`
+    ? `${mixedAllowLan && !mixedLanGuardActive ? "0.0.0.0" : "127.0.0.1"}:${mixedPort}`
     : null;
   const mixedDrift = Boolean(
     mixedRuntimeActivePort &&
@@ -765,9 +782,13 @@ export function DashboardPage({
               port: mixedPort,
             })
           : mihomo?.running
-            ? t(mixedAllowLan ? "dash.mixedOnLanHint" : "dash.mixedOnHint", {
-                port: mihomo.mixed_port ?? mixedPort,
-              })
+            ? mixedAllowLan && mixedLanGuardActive
+              ? `${t("dash.mixedOnLanClampedHint", {
+                  port: mihomo.mixed_port ?? mixedPort,
+                })} (${mixedLanGuardReasonText})`
+              : t(mixedAllowLan ? "dash.mixedOnLanHint" : "dash.mixedOnHint", {
+                  port: mihomo.mixed_port ?? mixedPort,
+                })
             : t(
                 mixedAllowLan
                   ? "dash.mixedPendingLanHint"
@@ -1562,10 +1583,49 @@ export function DashboardPage({
               </span>
             </div>
 
+            {(status?.automation?.enabled ||
+              status?.automation?.lan_guard_enabled ||
+              mixedLanGuardActive) && (
+              <div
+                className="dash-kv-row is-clickable"
+                role="button"
+                tabIndex={0}
+                onClick={() => onNavigate("automation")}
+                onKeyDown={activateOnKey(() => onNavigate("automation"))}
+              >
+                <span className="dash-kv-key">
+                  {t("dash.automationCardTitle")}
+                </span>
+                <span className="dash-kv-val">
+                  <span className="dash-kv-text">
+                    {status?.automation?.last_triggered_rule ||
+                      t("dash.automationNoMatchedRule")}
+                  </span>
+                  {mixedLanGuardActive ? (
+                    <Badge tone="warn" title={mixedLanGuardReasonText}>
+                      {t("dash.automationLanGuardBadge")}
+                    </Badge>
+                  ) : status?.automation?.lan_guard_enabled ? (
+                    <Badge tone="neutral">
+                      {t("dash.automationLanGuardStandby")}
+                    </Badge>
+                  ) : null}
+                </span>
+              </div>
+            )}
+
             <div className="dash-kv-row" title={mixedHintText}>
               <span className="dash-kv-key">
                 {t("dash.mixedPortSwitchLabel", { port: mixedPort })}
                 {mixedAllowLan || mixedRuntimeIsLan ? " · LAN" : ""}
+                {mixedAllowLan && mixedLanGuardActive ? (
+                  <>
+                    {" "}
+                    <Badge tone="warn" title={mixedHintText}>
+                      {t("automation.lanGuardBadge")}
+                    </Badge>
+                  </>
+                ) : null}
               </span>
               <span className="dash-kv-val">
                 <ToggleSwitch

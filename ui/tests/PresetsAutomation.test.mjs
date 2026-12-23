@@ -70,10 +70,17 @@ before(async () => {
           resolveProtectState,
         } from "./src/protectState.ts";
         export { PresetsPage } from "./src/pages/PresetsPage.tsx";
-        export { AutomationPage } from "./src/pages/AutomationPage.tsx";
+        export {
+          AutomationPage,
+          matchNetworkCondition,
+          formatNetworkConditionTarget,
+        } from "./src/pages/AutomationPage.tsx";
         export { RulesPage } from "./src/pages/RulesPage.tsx";
         export { TrafficStatsPage } from "./src/pages/TrafficStatsPage.tsx";
-        export { DEFAULT_PRESET_ID } from "./src/types.ts";
+        export {
+          DEFAULT_PRESET_ID,
+          getEffectiveAutomationRules,
+        } from "./src/types.ts";
       `,
       resolveDir: uiRoot,
       loader: "ts",
@@ -290,6 +297,26 @@ describe("i18n terminology and new keys across all 4 locales", () => {
     "automation.permRequiredHint",
     "automation.fallbackKeep",
     "automation.fallbackDefault",
+    "automation.fallbackRestore",
+    "automation.lanGuardGroupTitle",
+    "automation.lanGuardEnableTitle",
+    "automation.lanGuardModeTitle",
+    "automation.lanGuardModePublic",
+    "automation.lanGuardModeStrict",
+    "automation.lanGuardActiveBadge",
+    "automation.lanGuardStatusApplyError",
+    "automation.lanGuardApplyErrorTitle",
+    "automation.lanGuardApplyErrorDesc",
+    "automation.badgeMatched",
+    "automation.badgeLanTrusted",
+    "automation.condWifiSsid",
+    "automation.condDefaultGateway",
+    "automation.condLocalSubnet",
+    "automation.condAdapter",
+    "automation.condDnsSuffix",
+    "automation.condNetworkCategory",
+    "dash.mixedOnLanClampedHint",
+    "dash.automationLanGuardBadge",
     "traffic.defaultPolicyLabel",
     "dash.heroCoreDownNoKsDesc",
   ];
@@ -684,8 +711,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(normalHtml.includes("lane-map is-ok"));
     assert.ok(normalHtml.includes("Work"));
     assert.ok(normalHtml.includes("默认: 代理"));
-    assert.ok(!normalHtml.includes("Wi-Fi · Office-5G"));
-    assert.ok(!normalHtml.includes(t("dash.automationCardTitle")));
+    assert.ok(normalHtml.includes(t("dash.automationCardTitle")));
     assert.ok(normalHtml.includes("当前订阅"));
     // Dashboard live counts must reflect active_connections (6) and active_apps (2), not total_proxied (80) or active_tracked_pids (3)
     assert.ok(metricValue(normalHtml, "活动连接", 6));
@@ -1268,13 +1294,14 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(!workActivateMatch[0].includes("disabled"));
   });
 
-  it("AutomationPage renders Wi-Fi permission guidance, connected badge, and missing preset badge", () => {
+  it("AutomationPage renders Wi-Fi permission guidance, matched badge, LAN Guard, and missing preset badge", () => {
     const html = renderToStaticMarkup(
       React.createElement(mod.AutomationPage, {
         snapshot: {
           config: {
             enabled: true,
-            fallback: "switch_to_default",
+            fallback: "restore_previous",
+            rules: [],
             wifi_rules: [
               {
                 id: "wr-1",
@@ -1289,6 +1316,10 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
                 target_preset_id: "missing-preset",
               },
             ],
+            lan_guard: {
+              enabled: true,
+              mode: "public_network_only",
+            },
           },
           runtime: {
             wlan_supported: true,
@@ -1296,6 +1327,31 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
             current_ssids: ["Office-5G"],
             current_ssid: "Office-5G",
             last_error: null,
+            lan_guard_active: true,
+            lan_guard_reason: "public_network",
+            pre_automation_preset_id: mod.DEFAULT_PRESET_ID,
+            has_enabled_wifi_rules: true,
+            network: {
+              wlan_supported: true,
+              wlan_state: { type: "unavailable", reason: "wifi_permission_required" },
+              gateways_v4: ["192.168.1.1"],
+              adapters: [
+                {
+                  friendly_name: "Tailscale",
+                  description: "Tailscale Tunnel",
+                  if_type: 53,
+                  is_vpn_like: true,
+                  ipv4_cidrs: ["100.64.0.1/32"],
+                  ipv6_cidrs: [],
+                  dns_suffix: "ts.net",
+                },
+              ],
+              category_state: {
+                type: "resolved",
+                categories: ["public"],
+                profiles: [{ name: "CafeWiFi", category: "public" }],
+              },
+            },
           },
         },
         presets: [makePreset()],
@@ -1315,15 +1371,22 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
 
     assert.ok(html.includes("ERROR_ACCESS_DENIED"));
     assert.ok(html.includes("Office-5G"));
-    assert.ok(html.includes("已连接"));
+    assert.ok(html.includes("当前命中"));
     assert.ok(html.includes("方案缺失"));
     assert.ok(html.includes("切回 Default"));
-    // Enable automation row uses ZapIcon while current network status row keeps WifiIcon
+    assert.ok(html.includes("恢复之前方案"));
+    assert.ok(html.includes("192.168.1.1"));
+    assert.ok(html.includes("Tailscale"));
+    assert.ok(html.includes("VPN"));
+    assert.ok(html.includes("公用网络"));
+    assert.ok(html.includes("防护生效中"));
+    assert.ok(html.includes("Default"));
+    // Enable automation row uses ZapIcon while current network context row keeps WifiIcon
     const enableRowMatch =
-      /<div class="setting-row">[\s\S]*?启用 Wi-Fi 自动切换/.exec(html);
+      /<div class="setting-row">[\s\S]*?启用网络自动切换/.exec(html);
     assert.ok(enableRowMatch && enableRowMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
     const networkRowMatch =
-      /<div class="setting-row">[\s\S]*?当前网络状态/.exec(html);
+      /<div class="setting-row">[\s\S]*?当前网络上下文/.exec(html);
     assert.ok(networkRowMatch && networkRowMatch[0].includes("M5 12.55a11 11 0 0 1 14.08 0"));
   });
 
@@ -1355,15 +1418,75 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     const enableToggle = html.match(/<button[^>]*role="switch"[^>]*>/);
     assert.ok(enableToggle && enableToggle[0].includes("disabled"));
 
-    const fallbackButtons =
+    const segButtons =
       html.match(/<button[^>]*class="seg-btn[^"]*"[^>]*>/g) ?? [];
-    assert.equal(fallbackButtons.length, 2);
-    for (const btn of fallbackButtons) {
-      assert.ok(btn.includes("disabled"), `expected disabled fallback radio: ${btn}`);
+    assert.equal(segButtons.length, 5);
+    for (const btn of segButtons) {
+      assert.ok(btn.includes("disabled"), `expected disabled segmented control btn: ${btn}`);
     }
 
     const refreshBtn = allButtons.find((b) => b.includes("刷新"));
     assert.ok(refreshBtn && !refreshBtn.includes("disabled"), `expected enabled refresh button: ${refreshBtn}`);
+  });
+
+  it("AutomationPage hides WLAN permission banner on desktop without enabled Wi-Fi rules", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(mod.AutomationPage, {
+        snapshot: {
+          config: {
+            enabled: true,
+            fallback: "keep_current",
+            rules: [
+              {
+                id: "nr-1",
+                enabled: true,
+                name: "Office LAN",
+                condition: { type: "default_gateway", gateway: "10.0.0.1" },
+                target_preset_id: mod.DEFAULT_PRESET_ID,
+                trusted_for_lan: true,
+              },
+            ],
+            lan_guard: { enabled: true, mode: "strict_trusted_only" },
+          },
+          runtime: {
+            wlan_supported: false,
+            wlan_state: { type: "unavailable", reason: "wifi_permission_required" },
+            current_ssids: [],
+            has_enabled_wifi_rules: false,
+            lan_guard_active: false,
+            network: {
+              wlan_supported: false,
+              wlan_state: { type: "unavailable", reason: "wifi_permission_required" },
+              gateways_v4: ["10.0.0.1"],
+              adapters: [],
+              category_state: {
+                type: "resolved",
+                categories: ["private"],
+                profiles: [{ name: "Ethernet", category: "private" }],
+              },
+            },
+          },
+        },
+        presets: [makePreset()],
+        locale: "zh-CN",
+        serviceOffline: false,
+        adminUnavailable: false,
+        isElevated: true,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        t,
+        onRefreshAutomation: async () => {},
+        onSnapshotUpdated: () => {},
+        onRefreshStatus: async () => {},
+        onError: () => {},
+      }),
+    );
+
+    assert.ok(!html.includes("ERROR_ACCESS_DENIED"));
+    assert.ok(html.includes("Office LAN"));
+    assert.ok(html.includes("LAN 可信"));
+    assert.ok(html.includes("当前命中"));
+    assert.ok(html.includes("允许局域网"));
   });
 
   it("RulesPage and TrafficStatsPage keep restricted features visible read-only in standard-user mode", () => {
@@ -1936,6 +2059,335 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
   });
 });
 
+describe("network automation helpers, LAN guard UI states, and i18n parity", () => {
+  const t = (k, p) => mod.translate("zh-CN", k, p);
+
+  it("falls back to legacy wifi_rules only when rules is empty", () => {
+    const legacy = mod.getEffectiveAutomationRules({
+      enabled: true,
+      fallback: "keep_current",
+      rules: [],
+      wifi_rules: [
+        { id: "w1", enabled: true, ssid: "Cafe", target_preset_id: mod.DEFAULT_PRESET_ID },
+      ],
+    });
+    assert.equal(legacy.length, 1);
+    assert.deepEqual(legacy[0].condition, { type: "wifi_ssid", ssid: "Cafe" });
+    assert.equal(legacy[0].trusted_for_lan, false);
+
+    const unified = mod.getEffectiveAutomationRules({
+      enabled: true,
+      fallback: "keep_current",
+      rules: [
+        {
+          id: "n1",
+          enabled: true,
+          condition: { type: "default_gateway", gateway: "192.168.1.1" },
+          target_preset_id: mod.DEFAULT_PRESET_ID,
+          trusted_for_lan: true,
+        },
+      ],
+      wifi_rules: [
+        { id: "w1", enabled: true, ssid: "Cafe", target_preset_id: mod.DEFAULT_PRESET_ID },
+      ],
+    });
+    assert.equal(unified.length, 1);
+    assert.equal(unified[0].id, "n1");
+  });
+
+  it("matches all 6 network trigger condition types accurately", () => {
+    const network = {
+      wlan_supported: true,
+      wlan_state: { type: "connected", ssids: ["Office-5G"] },
+      gateways_v4: ["10.20.0.1"],
+      adapters: [
+        {
+          friendly_name: "WireGuard Office",
+          description: "WireGuard Tunnel",
+          if_type: 53,
+          is_vpn_like: true,
+          ipv4_cidrs: ["10.20.0.15/24"],
+          ipv6_cidrs: ["fd00:1234::5/64"],
+          dns_suffix: "vpn.corp.example.com",
+        },
+      ],
+      category_state: {
+        type: "resolved",
+        categories: ["private", "domain"],
+        profiles: [{ name: "Corp", category: "domain" }],
+      },
+    };
+
+    assert.equal(mod.matchNetworkCondition({ type: "wifi_ssid", ssid: "Office-5G" }, network), true);
+    assert.equal(mod.matchNetworkCondition({ type: "wifi_ssid", ssid: "Home" }, network), false);
+    assert.equal(mod.matchNetworkCondition({ type: "default_gateway", gateway: "10.20.0.1" }, network), true);
+    assert.equal(mod.matchNetworkCondition({ type: "default_gateway", gateway: "192.168.0.1" }, network), false);
+    assert.equal(mod.matchNetworkCondition({ type: "local_subnet", cidr: "10.20.0.0/24" }, network), true);
+    assert.equal(mod.matchNetworkCondition({ type: "local_subnet", cidr: "10.20.0.15/32" }, network), true);
+    assert.equal(mod.matchNetworkCondition({ type: "local_subnet", cidr: "192.168.1.0/24" }, network), false);
+    assert.equal(mod.matchNetworkCondition({ type: "local_subnet", cidr: "fd00:1234::/48" }, network), true);
+    assert.equal(mod.matchNetworkCondition({ type: "adapter", name: "wireguard", match_mode: "contains" }, network), true);
+    assert.equal(mod.matchNetworkCondition({ type: "adapter", name: "wireguard", match_mode: "exact" }, network), false);
+    assert.equal(mod.matchNetworkCondition({ type: "adapter", name: "WireGuard Office", match_mode: "exact" }, network), true);
+    assert.equal(mod.matchNetworkCondition({ type: "dns_suffix", suffix: "corp.example.com" }, network), true);
+    assert.equal(mod.matchNetworkCondition({ type: "dns_suffix", suffix: "other.example.com" }, network), false);
+    assert.equal(mod.matchNetworkCondition({ type: "network_category", category: "domain" }, network), true);
+    assert.equal(mod.matchNetworkCondition({ type: "network_category", category: "public" }, network), false);
+
+    // Symmetric CIDR overlap (narrow rule /32 matches broader adapter /24) and WSL adapter exclusion
+    const wslAndLanNetwork = {
+      wlan_supported: true,
+      wlan_state: { type: "disconnected" },
+      gateways_v4: [],
+      adapters: [
+        {
+          friendly_name: "Ethernet",
+          description: "Realtek PCIe",
+          if_type: 6,
+          is_vpn_like: false,
+          ipv4_cidrs: ["192.168.1.0/24"],
+          ipv6_cidrs: [],
+          dns_suffix: null,
+        },
+        {
+          friendly_name: "vEthernet (WSL (Hyper-V firewall))",
+          description: "Hyper-V Virtual Ethernet Adapter",
+          if_type: 6,
+          is_vpn_like: false,
+          ipv4_cidrs: ["172.29.160.1/20"],
+          ipv6_cidrs: [],
+          dns_suffix: "wsl.internal",
+        },
+        {
+          friendly_name: "v Ethernet (WSLCore)",
+          description: "Virtual Adapter",
+          if_type: 6,
+          is_vpn_like: false,
+          ipv4_cidrs: ["172.30.0.1/24"],
+          ipv6_cidrs: [],
+          dns_suffix: "wslcore.local",
+        },
+      ],
+      category_state: { type: "no_connected_network" },
+    };
+    assert.equal(
+      mod.matchNetworkCondition({ type: "local_subnet", cidr: "192.168.1.10/32" }, wslAndLanNetwork),
+      true,
+    );
+    assert.equal(
+      mod.matchNetworkCondition({ type: "local_subnet", cidr: "172.29.160.0/20" }, wslAndLanNetwork),
+      false,
+    );
+    assert.equal(
+      mod.matchNetworkCondition({ type: "dns_suffix", suffix: "wsl.internal" }, wslAndLanNetwork),
+      false,
+    );
+    assert.equal(
+      mod.matchNetworkCondition({ type: "dns_suffix", suffix: "wslcore.local" }, wslAndLanNetwork),
+      false,
+    );
+    assert.equal(
+      mod.matchNetworkCondition({ type: "adapter", name: "WSL", match_mode: "contains" }, wslAndLanNetwork),
+      true,
+    );
+  });
+
+  it("shows LAN Guard clamped badge instead of config drift / firewall warning in RulesPage & DashboardPage", () => {
+    const status = makeStatus({
+      automation: {
+        enabled: false,
+        wlan_state: null,
+        current_ssids: [],
+        last_triggered_rule: "Office LAN",
+        lan_guard_enabled: true,
+        lan_guard_active: true,
+        lan_guard_reason: "public_network",
+        has_enabled_wifi_rules: false,
+        network_categories: ["public"],
+      },
+      config: {
+        ...makeStatus().config,
+        custom_listeners: [
+          {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "LAN Socks",
+            enabled: true,
+            protocol: "socks5",
+            port: 7901,
+            listen_scope: "lan",
+            udp: true,
+            bypass_lan: true,
+            fail_closed: false,
+          },
+        ],
+      },
+      mihomo: {
+        ...makeStatus().mihomo,
+        mixed_port: 7897,
+        mixed_listen_addr: "127.0.0.1:7897",
+        mixed_firewall_rule_synced: false,
+        lan_guard_active: true,
+        lan_guard_reason: "public_network",
+        config: {
+          ...makeStatus().mihomo.config,
+          mixed_port_enabled: true,
+          mixed_port: 7897,
+          mixed_allow_lan: true,
+        },
+        custom_listeners_runtime: [
+          {
+            id: "11111111-1111-4111-8111-111111111111",
+            listening: true,
+            listen_addr: "127.0.0.1:7901",
+            target_stale: false,
+            blocked_by_fail_closed: false,
+            firewall_rule_synced: false,
+            lan_suppressed_by_guard: true,
+          },
+        ],
+      },
+    });
+
+    const dashHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status,
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        protectState: "ok",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(dashHtml.includes("Office LAN"));
+    assert.ok(dashHtml.includes("LAN 防护"));
+    assert.ok(dashHtml.includes("已由局域网暴露防护收窄至本机"));
+
+    const rulesHtml = renderToStaticMarkup(
+      React.createElement(mod.RulesPage, {
+        status,
+        rulesSubTab: "inbounds",
+        serviceOffline: false,
+        adminUnavailable: false,
+        isElevated: true,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        mihomoProxiesSnap: null,
+        openNewRuleSignal: 0,
+        onConsumeOpenNewRule: () => {},
+        t,
+        onRefreshStatus: async () => {},
+        ruleCoordinator: {
+          isPending: () => false,
+          saveFormRule: async () => ({}),
+          updateRuleRealtime: async () => {},
+          deleteRule: async () => {},
+        },
+        pendingRuleOps: {},
+        onScrollTop: () => {},
+        onError: () => {},
+      }),
+    );
+    assert.ok(rulesHtml.includes("127.0.0.1:7897"));
+    assert.ok(rulesHtml.includes("127.0.0.1:7901"));
+    assert.ok(rulesHtml.includes("LAN 防护中"));
+    assert.ok(!rulesHtml.includes(t("rules.mixedStateDriftListening")));
+    assert.ok(!rulesHtml.includes(t("rules.mixedWarnFirewall")));
+    assert.ok(!rulesHtml.includes(t("rules.inboundFirewallWarn")));
+  });
+
+  it("maintains identical i18n key sets across zh-CN, zh-TW, en, and ru", () => {
+    const src = fs.readFileSync(path.join(uiRoot, "src/i18n.ts"), "utf8");
+    const extractKeys = (header) => {
+      const start = src.indexOf(header);
+      assert.ok(start >= 0, `missing section ${header}`);
+      const end = src.indexOf("\n};", start);
+      const altEnd = src.indexOf("\n} as const;", start);
+      const closeIdx =
+        end >= 0 && (altEnd < 0 || end < altEnd) ? end : altEnd;
+      const body = src.slice(start, closeIdx);
+      const keys = [];
+      for (const m of body.matchAll(/^\s*"([^"]+)":\s*/gm)) {
+        keys.push(m[1]);
+      }
+      return keys;
+    };
+
+    const zhCNKeys = extractKeys("const zhCN = {");
+    const zhTWKeys = extractKeys("const zhTW: Record<TranslationKey, string> = {");
+    const enKeys = extractKeys("const en: Record<TranslationKey, string> = {");
+    const ruKeys = extractKeys("const ru: Record<TranslationKey, string> = {");
+
+    assert.ok(zhCNKeys.length > 500);
+    assert.deepEqual(new Set(zhTWKeys), new Set(zhCNKeys));
+    assert.deepEqual(new Set(enKeys), new Set(zhCNKeys));
+    assert.deepEqual(new Set(ruKeys), new Set(zhCNKeys));
+  });
+
+  it("AutomationPage displays LAN Guard apply error banner instead of active/allowing badge", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(mod.AutomationPage, {
+        snapshot: {
+          config: {
+            enabled: false,
+            fallback: "keep_current",
+            rules: [],
+            lan_guard: { enabled: true, mode: "public_network_only" },
+          },
+          runtime: {
+            wlan_supported: true,
+            wlan_state: { type: "disconnected" },
+            current_ssids: [],
+            lan_guard_active: false,
+            lan_guard_reason: null,
+            lan_guard_apply_error: "reload PUT /configs returned 500",
+            has_enabled_wifi_rules: false,
+          },
+        },
+        presets: [makePreset()],
+        locale: "zh-CN",
+        serviceOffline: false,
+        adminUnavailable: false,
+        isElevated: true,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        t,
+        onRefreshAutomation: async () => {},
+        onSnapshotUpdated: () => {},
+        onRefreshStatus: async () => {},
+        onError: () => {},
+      }),
+    );
+
+    assert.ok(html.includes(t("automation.lanGuardStatusApplyError")));
+    assert.ok(html.includes(t("automation.lanGuardApplyErrorTitle")));
+    assert.ok(html.includes("reload PUT /configs returned 500"));
+    assert.ok(!html.includes(t("automation.lanGuardStatusActive")));
+    assert.ok(!html.includes(t("automation.lanGuardStatusAllow")));
+
+    const appSrc = fs.readFileSync(path.join(uiRoot, "src/App.tsx"), "utf8");
+    const keyBlock = /const automationRuntimeKey =[\s\S]*?: "";/.exec(appSrc);
+    assert.ok(keyBlock, "missing automationRuntimeKey in App.tsx");
+    assert.ok(keyBlock[0].includes("network_context_revision"));
+    assert.ok(keyBlock[0].includes("lan_guard_apply_error"));
+  });
+});
+
 describe("resolveSidebarAutomationState", () => {
   it("resolves off, active, warn, offline, and snapshot fallback states", () => {
     assert.equal(mod.resolveSidebarAutomationState(null, null, false), "off");
@@ -1972,8 +2424,77 @@ describe("resolveSidebarAutomationState", () => {
           enabled: true,
           wlan_state: { type: "unavailable", reason: "wifi_permission_required" },
           current_ssids: [],
+          has_enabled_wifi_rules: true,
         },
         null,
+        false,
+      ),
+      "warn",
+    );
+    // Desktop without Wi-Fi using non-Wi-Fi rules stays active
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        {
+          enabled: true,
+          wlan_state: { type: "unavailable", reason: "no_wireless_interface" },
+          current_ssids: [],
+          has_enabled_wifi_rules: false,
+        },
+        null,
+        false,
+      ),
+      "active",
+    );
+    // LAN Guard alone activates the sidebar indicator without warning
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        {
+          enabled: false,
+          lan_guard_enabled: true,
+          lan_guard_active: true,
+          lan_guard_reason: "public_network",
+          wlan_state: { type: "unavailable", reason: "wifi_permission_required" },
+          current_ssids: [],
+          has_enabled_wifi_rules: true,
+        },
+        null,
+        false,
+      ),
+      "active",
+    );
+    // LAN Guard apply error triggers warn state in both summary and snapshot paths
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        {
+          enabled: false,
+          lan_guard_enabled: true,
+          lan_guard_active: false,
+          lan_guard_apply_error: "mihomo reload failed",
+          wlan_state: null,
+          current_ssids: [],
+        },
+        null,
+        false,
+      ),
+      "warn",
+    );
+    assert.equal(
+      mod.resolveSidebarAutomationState(
+        null,
+        {
+          config: {
+            enabled: false,
+            fallback: "keep_current",
+            rules: [],
+            lan_guard: { enabled: true, mode: "public_network_only" },
+          },
+          runtime: {
+            wlan_supported: true,
+            current_ssids: [],
+            lan_guard_active: false,
+            lan_guard_apply_error: "mihomo reload failed",
+          },
+        },
         false,
       ),
       "warn",

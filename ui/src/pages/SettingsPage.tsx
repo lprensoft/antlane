@@ -1765,6 +1765,21 @@ export function SettingsPage({
           const mixedAllowLan = Boolean(status?.mihomo?.config.mixed_allow_lan);
           const mixedPort = status?.mihomo?.config.mixed_port ?? 7897;
           const mixedCoreRunning = Boolean(!userUnavailable && status?.mihomo?.running);
+          const mixedLanGuardActive = Boolean(
+            mixedCoreRunning && status?.mihomo?.lan_guard_active,
+          );
+          const mixedLanGuardReason = status?.mihomo?.lan_guard_reason ?? null;
+          const mixedLanGuardReasonText = mixedLanGuardReason
+            ? t(
+                mixedLanGuardReason === "public_network"
+                  ? "automation.lanGuardReasonShortPublic"
+                  : mixedLanGuardReason === "category_unavailable"
+                    ? "automation.lanGuardReasonShortUnavailable"
+                    : mixedLanGuardReason === "untrusted_network"
+                      ? "automation.lanGuardReasonShortUntrusted"
+                      : "automation.lanGuardReasonShortInitializing",
+              )
+            : t("automation.lanGuardReasonShortInitializing");
           const mixedRuntimeActivePort =
             mixedCoreRunning && (status?.mihomo?.mixed_port ?? 0) > 0
               ? (status?.mihomo?.mixed_port ?? null)
@@ -1772,14 +1787,17 @@ export function SettingsPage({
           const mixedRuntimeListening = mixedRuntimeActivePort !== null;
           const mixedRuntimeAddr = mixedRuntimeListening
             ? status?.mihomo?.mixed_listen_addr?.trim() ||
-              `${mixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mixedRuntimeActivePort}`
+              `${mixedAllowLan && !mixedLanGuardActive ? "0.0.0.0" : "127.0.0.1"}:${mixedRuntimeActivePort}`
             : null;
           const mixedRuntimeIsLan = Boolean(
             mixedRuntimeAddr?.startsWith("0.0.0.0:"),
           );
           const expectedMixedAddr = mixedEnabled
-            ? `${mixedAllowLan ? "0.0.0.0" : "127.0.0.1"}:${mixedPort}`
+            ? `${mixedAllowLan && !mixedLanGuardActive ? "0.0.0.0" : "127.0.0.1"}:${mixedPort}`
             : null;
+          const mixedClampedByGuard = Boolean(
+            mixedAllowLan && mixedLanGuardActive && !mixedRuntimeIsLan,
+          );
           const mixedSyncing = Boolean(
             mixedRuntimeListening &&
               (!mixedEnabled || mixedRuntimeAddr !== expectedMixedAddr),
@@ -1787,12 +1805,13 @@ export function SettingsPage({
           const mixedStaleLanExposure = Boolean(
             mixedSyncing &&
               mixedRuntimeIsLan &&
-              (!mixedEnabled || !mixedAllowLan),
+              (!mixedEnabled || !mixedAllowLan || mixedLanGuardActive),
           );
           const mixedFwWarn = Boolean(
             mixedCoreRunning &&
               mixedEnabled &&
               mixedAllowLan &&
+              !mixedLanGuardActive &&
               !mixedSyncing &&
               mixedRuntimeListening &&
               status?.mihomo?.mixed_firewall_rule_synced === false,
@@ -1927,6 +1946,15 @@ export function SettingsPage({
                       <Badge tone="danger" mono>
                         {mixedRuntimeAddr}
                       </Badge>
+                    ) : mixedClampedByGuard ? (
+                      <>
+                        <Badge tone="neutral" mono>
+                          {mixedRuntimeAddr ?? `127.0.0.1:${mixedPort}`}
+                        </Badge>
+                        <Badge tone="warn" title={mixedLanGuardReasonText}>
+                          {t("automation.lanGuardActiveBadge")}
+                        </Badge>
+                      </>
                     ) : mixedAllowLan ? (
                       <Badge tone="neutral" mono>
                         0.0.0.0:{mixedPort}
@@ -1937,6 +1965,13 @@ export function SettingsPage({
                 description={
                   <>
                     <div>{t("settings.mihomoMixedAllowLanDesc")}</div>
+                    {mixedClampedByGuard && (
+                      <div className="setting-hint-warn">
+                        {t("automation.lanGuardClampedHint", {
+                          reason: mixedLanGuardReasonText,
+                        })}
+                      </div>
+                    )}
                     {mixedSyncing && mixedRuntimeAddr && (
                       <div className="setting-hint-warn">
                         {t(

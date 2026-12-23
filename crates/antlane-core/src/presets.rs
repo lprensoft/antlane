@@ -1063,4 +1063,43 @@ mod tests {
             DefaultAppPolicy::Direct
         );
     }
+
+    #[test]
+    fn disable_automation_enabled_on_disk_preserves_lan_guard_and_rules() {
+        let dir = std::env::temp_dir().join(format!("antlane-preset-unlock-{}", Uuid::new_v4().simple()));
+        let cfg_path = dir.join("config.json");
+        let cfg = AutomationConfig {
+            enabled: true,
+            fallback: antlane_common::AutomationFallback::RestorePrevious,
+            rules: vec![antlane_common::NetworkAutomationRule {
+                id: Uuid::new_v4(),
+                enabled: true,
+                name: Some("Home".into()),
+                condition: antlane_common::NetworkTriggerCondition::DefaultGateway {
+                    gateway: "192.168.1.1".into(),
+                },
+                target_preset_id: DEFAULT_PRESET_ID,
+                trusted_for_lan: true,
+            }],
+            wifi_rules: Vec::new(),
+            lan_guard: antlane_common::LanGuardConfig {
+                enabled: true,
+                mode: antlane_common::LanGuardMode::StrictTrustedOnly,
+            },
+        };
+        save_automation_config_file(&cfg_path, &cfg).unwrap();
+
+        assert!(disable_automation_enabled_on_disk(&cfg_path).unwrap());
+        let reloaded = load_automation_config_if_exists(&cfg_path).unwrap().unwrap();
+        assert!(!reloaded.enabled);
+        assert_eq!(reloaded.fallback, antlane_common::AutomationFallback::RestorePrevious);
+        assert_eq!(reloaded.rules.len(), 1);
+        assert!(reloaded.rules[0].trusted_for_lan);
+        assert!(reloaded.lan_guard.enabled);
+        assert_eq!(reloaded.lan_guard.mode, antlane_common::LanGuardMode::StrictTrustedOnly);
+
+        // Idempotent second call
+        assert!(!disable_automation_enabled_on_disk(&cfg_path).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

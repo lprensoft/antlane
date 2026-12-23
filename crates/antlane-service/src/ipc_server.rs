@@ -4,9 +4,9 @@ use antlane_common::{
     STATUS_PIPE_NAME, USER_PIPE_NAME,
 };
 use antlane_core::automation::{
-    normalize_and_validate_automation_config, AutomationStateMachine,
+    evaluate_lan_guard, normalize_and_validate_automation_config, AutomationStateMachine,
 };
-use antlane_core::wifi_watcher::probe_wlan_state;
+use antlane_core::network_watcher::probe_network_context;
 use antlane_core::AntlaneEngine;
 use anyhow::{anyhow, Result};
 use std::ffi::c_void;
@@ -174,7 +174,7 @@ impl RequestHandler for ServiceIpcHandler {
                             client_pid
                         );
                         return IpcResponse::Error {
-                            message: "拒绝访问：修改 Wi-Fi 自动化配置需要管理员权限，请以管理员身份重启 Antlane"
+                            message: "拒绝访问：修改自动化配置需要管理员权限，请以管理员身份重启 Antlane"
                                 .into(),
                         };
                     }
@@ -188,7 +188,7 @@ impl RequestHandler for ServiceIpcHandler {
                     }
                 }
                 IpcRequest::RefreshWifiStatus => IpcResponse::AutomationStatus {
-                    data: Box::new(self.automation.refresh_wifi_status().await),
+                    data: Box::new(self.automation.refresh_network_status().await),
                 },
                 IpcRequest::EmergencyUnlock => {
                     match self.automation.emergency_unlock().await {
@@ -315,7 +315,7 @@ impl RequestHandler for ServiceUserIpcHandler {
                     data: Box::new(self.automation.get_status().await),
                 },
                 IpcRequest::RefreshWifiStatus => IpcResponse::AutomationStatus {
-                    data: Box::new(self.automation.refresh_wifi_status().await),
+                    data: Box::new(self.automation.refresh_network_status().await),
                 },
                 other => self.engine.handle(other, client_pid, false).await,
             }
@@ -1381,15 +1381,40 @@ impl RequestHandler for AntlaneEngine {
                     }
                 }
                 IpcRequest::GetAutomationStatus => {
-                    let config = self.load_automation_config().unwrap_or_default();
+                    let (config, load_err) = match self.load_automation_config() {
+                        Ok(mut cfg) => {
+                            let _ = cfg.migrate_legacy_wifi_rules();
+                            (cfg, None)
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "读取自动化配置失败，已启用安全保护（LAN 防护已收紧）：{err}"
+                            );
+                            warn!("{}", msg);
+                            (
+                                antlane_common::AutomationConfig {
+                                    enabled: false,
+                                    lan_guard: antlane_common::LanGuardConfig {
+                                        enabled: true,
+                                        mode: antlane_common::LanGuardMode::PublicNetworkOnly,
+                                    },
+                                    ..Default::default()
+                                },
+                                Some(msg),
+                            )
+                        }
+                    };
                     let mut sm = AutomationStateMachine::new();
-                    let outcome = tokio::task::spawn_blocking(probe_wlan_state)
+                    let ctx = tokio::task::spawn_blocking(probe_network_context)
                         .await
                         .ok();
-                    if let Some(ref o) = outcome {
+                    if let Some(ref c) = ctx {
                         let active_id = self.list_presets().active_preset_id;
-                        let _ = sm.evaluate_outcome(&config, active_id, o);
+                        let _ = sm.evaluate_context(&config, active_id, c);
                     }
+                    let (active, reason, apply_error) = self.get_lan_guard_runtime_state();
+                    sm.set_config_load_error(load_err);
+                    sm.apply_lan_guard_runtime_state(&config, active, reason, apply_error);
                     let mut snapshot = sm.status_snapshot(&config);
                     let summary = self.get_automation_runtime_summary();
                     if summary.last_error.is_some() && snapshot.runtime.last_error.is_none() {
@@ -1406,7 +1431,7 @@ impl RequestHandler for AntlaneEngine {
                             client_pid
                         );
                         return IpcResponse::Error {
-                            message: "拒绝访问：修改 Wi-Fi 自动化配置需要管理员权限，请以管理员身份重启 Antlane"
+                            message: "拒绝访问：修改自动化配置需要管理员权限，请以管理员身份重启 Antlane"
                                 .into(),
                         };
                     }
@@ -1421,11 +1446,37 @@ impl RequestHandler for AntlaneEngine {
                     match self.save_automation_config(normalized).await {
                         Ok(saved) => {
                             let mut sm = AutomationStateMachine::new();
-                            if let Ok(outcome) =
-                                tokio::task::spawn_blocking(probe_wlan_state).await
+                            if let Ok(snapshot) =
+                                tokio::task::spawn_blocking(probe_network_context).await
                             {
+                                let lan_decision = evaluate_lan_guard(&saved, &snapshot);
+                                let apply_res = self
+                                    .set_lan_inbound_suppressed(
+                                        lan_decision.suppressed,
+                                        lan_decision.reason,
+                                    )
+                                    .await;
+                                let (active, reason, engine_apply_error) =
+                                    self.get_lan_guard_runtime_state();
+                                let apply_err_msg = match (apply_res, engine_apply_error) {
+                                    (Err(e), Some(err)) => {
+                                        warn!("LAN Guard apply failed: {}", e);
+                                        Some(err)
+                                    }
+                                    (Err(e), None) => {
+                                        warn!("LAN Guard apply failed: {}", e);
+                                        Some(e.to_string())
+                                    }
+                                    (Ok(()), err) => err,
+                                };
+                                sm.apply_lan_guard_runtime_state(
+                                    &saved,
+                                    active,
+                                    reason,
+                                    apply_err_msg,
+                                );
                                 let active_id = self.list_presets().active_preset_id;
-                                let decision = sm.evaluate_outcome(&saved, active_id, &outcome);
+                                let decision = sm.evaluate_context(&saved, active_id, &snapshot);
                                 match decision {
                                     antlane_core::automation::AutomationDecision::SwitchPreset {
                                         preset_id,
@@ -1433,21 +1484,39 @@ impl RequestHandler for AntlaneEngine {
                                     }
                                     | antlane_core::automation::AutomationDecision::FallbackToDefault {
                                         preset_id,
+                                    }
+                                    | antlane_core::automation::AutomationDecision::RestorePreviousPreset {
+                                        preset_id,
                                     } => {
-                                        match self.switch_preset_from_automation(preset_id).await {
+                                        let exists = self
+                                            .list_presets()
+                                            .presets
+                                            .iter()
+                                            .any(|p| p.id == preset_id);
+                                        let (target_id, effective_decision) = if exists {
+                                            (preset_id, decision)
+                                        } else {
+                                            (
+                                                antlane_common::DEFAULT_PRESET_ID,
+                                                antlane_core::automation::AutomationDecision::FallbackToDefault {
+                                                    preset_id: antlane_common::DEFAULT_PRESET_ID,
+                                                },
+                                            )
+                                        };
+                                        match self.switch_preset_from_automation(target_id).await {
                                             Ok(res) => {
                                                 let now_ms = std::time::SystemTime::now()
                                                     .duration_since(std::time::UNIX_EPOCH)
                                                     .unwrap_or_default()
                                                     .as_millis()
                                                     as u64;
-                                                sm.record_switch_success(&decision, &saved, now_ms);
+                                                sm.record_switch_success(&effective_decision, &saved, now_ms);
                                                 if let Some(err) = res.apply_error {
-                                                    sm.record_switch_failure(&decision, err);
+                                                    sm.record_switch_failure(&effective_decision, err);
                                                 }
                                             }
                                             Err(e) => {
-                                                sm.record_switch_failure(&decision, e.to_string());
+                                                sm.record_switch_failure(&effective_decision, e.to_string());
                                             }
                                         }
                                     }
@@ -1465,11 +1534,67 @@ impl RequestHandler for AntlaneEngine {
                     }
                 }
                 IpcRequest::RefreshWifiStatus => {
-                    let config = self.load_automation_config().unwrap_or_default();
+                    let (config, load_err) = match self.load_automation_config() {
+                        Ok(mut cfg) => {
+                            let _ = cfg.migrate_legacy_wifi_rules();
+                            (cfg, None)
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "读取自动化配置失败，已启用安全保护（LAN 防护已收紧）：{err}"
+                            );
+                            warn!("{}", msg);
+                            (
+                                antlane_common::AutomationConfig {
+                                    enabled: false,
+                                    lan_guard: antlane_common::LanGuardConfig {
+                                        enabled: true,
+                                        mode: antlane_common::LanGuardMode::PublicNetworkOnly,
+                                    },
+                                    ..Default::default()
+                                },
+                                Some(msg),
+                            )
+                        }
+                    };
                     let mut sm = AutomationStateMachine::new();
-                    if let Ok(outcome) = tokio::task::spawn_blocking(probe_wlan_state).await {
+                    if let Ok(snapshot) = tokio::task::spawn_blocking(probe_network_context).await {
+                        let lan_decision = if load_err.is_some() {
+                            antlane_core::automation::LanGuardDecision {
+                                suppressed: true,
+                                reason: Some(antlane_common::LanGuardReason::CategoryUnavailable),
+                            }
+                        } else {
+                            evaluate_lan_guard(&config, &snapshot)
+                        };
+                        let apply_res = self
+                            .set_lan_inbound_suppressed(
+                                lan_decision.suppressed,
+                                lan_decision.reason,
+                            )
+                            .await;
+                        let (active, reason, engine_apply_error) =
+                            self.get_lan_guard_runtime_state();
+                        let apply_err_msg = match (apply_res, engine_apply_error) {
+                            (Err(e), Some(err)) => {
+                                warn!("LAN Guard apply failed: {}", e);
+                                Some(err)
+                            }
+                            (Err(e), None) => {
+                                warn!("LAN Guard apply failed: {}", e);
+                                Some(e.to_string())
+                            }
+                            (Ok(()), err) => err,
+                        };
+                        sm.set_config_load_error(load_err);
+                        sm.apply_lan_guard_runtime_state(
+                            &config,
+                            active,
+                            reason,
+                            apply_err_msg,
+                        );
                         let active_id = self.list_presets().active_preset_id;
-                        let decision = sm.refresh_evaluate_outcome(&config, active_id, &outcome);
+                        let decision = sm.refresh_evaluate_context(&config, active_id, &snapshot);
                         match decision {
                             antlane_core::automation::AutomationDecision::SwitchPreset {
                                 preset_id,
@@ -1477,24 +1602,46 @@ impl RequestHandler for AntlaneEngine {
                             }
                             | antlane_core::automation::AutomationDecision::FallbackToDefault {
                                 preset_id,
-                            } => match self.switch_preset_from_automation(preset_id).await {
-                                Ok(res) => {
-                                    let now_ms = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_millis()
-                                        as u64;
-                                    sm.record_switch_success(&decision, &config, now_ms);
-                                    if let Some(err) = res.apply_error {
-                                        sm.record_switch_failure(&decision, err);
+                            }
+                            | antlane_core::automation::AutomationDecision::RestorePreviousPreset {
+                                preset_id,
+                            } => {
+                                let exists = self
+                                    .list_presets()
+                                    .presets
+                                    .iter()
+                                    .any(|p| p.id == preset_id);
+                                let (target_id, effective_decision) = if exists {
+                                    (preset_id, decision)
+                                } else {
+                                    (
+                                        antlane_common::DEFAULT_PRESET_ID,
+                                        antlane_core::automation::AutomationDecision::FallbackToDefault {
+                                            preset_id: antlane_common::DEFAULT_PRESET_ID,
+                                        },
+                                    )
+                                };
+                                match self.switch_preset_from_automation(target_id).await {
+                                    Ok(res) => {
+                                        let now_ms = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .unwrap_or_default()
+                                            .as_millis()
+                                            as u64;
+                                        sm.record_switch_success(&effective_decision, &config, now_ms);
+                                        if let Some(err) = res.apply_error {
+                                            sm.record_switch_failure(&effective_decision, err);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        sm.record_switch_failure(&effective_decision, e.to_string());
                                     }
                                 }
-                                Err(e) => {
-                                    sm.record_switch_failure(&decision, e.to_string());
-                                }
-                            },
+                            }
                             antlane_core::automation::AutomationDecision::Noop => {}
                         }
+                    } else {
+                        sm.set_config_load_error(load_err);
                     }
                     self.update_automation_runtime_summary(sm.runtime_summary(&config));
                     IpcResponse::AutomationStatus {
@@ -3733,9 +3880,9 @@ rules:
     async fn preset_and_automation_ipc_enforces_permissions_concurrency_and_manual_override() {
         use antlane_common::{
             AutomationConfig, AutomationFallback, ConfigPresetInput, DefaultAppPolicy,
-            WifiAutomationRule, WlanProbeState, DEFAULT_PRESET_ID, PRESET_CHANGED_CONFLICT,
+            NetworkAutomationRule, NetworkCategoryProbeState, NetworkContextSnapshot,
+            NetworkTriggerCondition, WlanProbeState, DEFAULT_PRESET_ID, PRESET_CHANGED_CONFLICT,
         };
-        use antlane_core::wifi_watcher::WlanProbeOutcome;
 
         let dir = std::env::temp_dir().join(format!(
             "antlane-ipc-presets-auto-{}",
@@ -3745,11 +3892,13 @@ rules:
         let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
         engine.set_mock_wfp_sync_error_for_test(None);
 
-        let shared_ssid = Arc::new(std::sync::Mutex::new(WlanProbeOutcome {
+        let shared_ssid = Arc::new(std::sync::Mutex::new(NetworkContextSnapshot {
             wlan_supported: true,
-            state: WlanProbeState::Connected {
+            wlan_state: WlanProbeState::Connected {
                 ssids: vec!["Office-5G".into()],
             },
+            category_state: NetworkCategoryProbeState::NoConnectedNetwork,
+            ..Default::default()
         }));
         let probe_reader = Arc::clone(&shared_ssid);
         let automation = Arc::new(AutomationCoordinator::new_with_probe(
@@ -3922,12 +4071,17 @@ rules:
         let auto_cfg = AutomationConfig {
             enabled: true,
             fallback: AutomationFallback::SwitchToDefault,
-            wifi_rules: vec![WifiAutomationRule {
+            rules: vec![NetworkAutomationRule {
                 id: rule_id,
                 enabled: true,
-                ssid: "Office-5G".into(),
+                name: None,
+                condition: NetworkTriggerCondition::WifiSsid {
+                    ssid: "Office-5G".into(),
+                },
                 target_preset_id: unauth_id,
+                trusted_for_lan: false,
             }],
+            ..Default::default()
         };
         match admin_handler
             .handle(IpcRequest::SaveAutomationConfig { config: auto_cfg }, pid, true)
@@ -3967,11 +4121,13 @@ rules:
         assert_eq!(engine.get_status().await.active_preset_id, auth_id);
 
         // 9. SSID edge (Disconnected) clears manual override and triggers FallbackToDefault.
-        *shared_ssid.lock().unwrap() = WlanProbeOutcome {
+        *shared_ssid.lock().unwrap() = NetworkContextSnapshot {
             wlan_supported: true,
-            state: WlanProbeState::Disconnected,
+            wlan_state: WlanProbeState::Disconnected,
+            category_state: NetworkCategoryProbeState::NoConnectedNetwork,
+            ..Default::default()
         };
-        let snap_after_disc = automation.evaluate_current_wlan().await;
+        let snap_after_disc = automation.evaluate_current_network().await;
         assert!(!automation.is_manual_override_active().await);
         assert_eq!(
             snap_after_disc.runtime.last_switched_preset_id,
