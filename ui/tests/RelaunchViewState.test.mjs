@@ -196,6 +196,19 @@ describe("sanitizeRelaunchViewState", () => {
     assert.deepEqual(
       sanitizeRelaunchViewState({
         page: "traffic",
+        traffic_tab: "domains",
+        traffic_range: "last_24h",
+      }),
+      {
+        page: "traffic",
+        traffic_tab: "domains",
+        traffic_range: "last_24h",
+      },
+    );
+
+    assert.deepEqual(
+      sanitizeRelaunchViewState({
+        page: "traffic",
         traffic_tab: "invalid_tab",
         traffic_range: "last_7d",
         scroll_top: 500_000,

@@ -3948,6 +3948,7 @@ fn ensure_wsl_udp_relay(
             String::new(),
             target,
             false,
+            None,
         );
         let mut policy_rx = state_ref.policy_tx.subscribe();
         let relay = match Socks5UdpRelay::establish(&proxy, Duration::from_secs(4)).await {
@@ -7219,6 +7220,7 @@ fn handle_outbound_ipv4_udp(
                     udp_process_path,
                     traffic_target,
                     udp_kill_switch,
+                    None,
                 );
                 let mut recv_buf = vec![0u8; 65535];
                 let mut recent_targets = std::collections::HashMap::<u16, Ipv4Addr>::new();
@@ -9122,7 +9124,7 @@ async fn handle_relayed_wsl_tcp(
                 "TCP",
                 orig_dst_ip.to_string(),
                 flow.orig_dst_port,
-                display_domain,
+                display_domain.clone(),
                 "PROXY",
                 Some("WSL 代理".to_string()),
                 None,
@@ -9146,6 +9148,7 @@ async fn handle_relayed_wsl_tcp(
                 String::new(),
                 cfg.wsl_proxy.target_override.clone(),
                 false,
+                display_domain,
             );
             if first_len > 0 {
                 upstream.write_all(&first_buf[..first_len]).await?;
@@ -9429,7 +9432,7 @@ async fn handle_relayed_tcp(
                 "TCP",
                 orig_dst_ip.to_string(),
                 flow.orig_dst_port,
-                display_domain,
+                display_domain.clone(),
                 "PROXY",
                 Some(flow.rule_name.clone()),
                 None,
@@ -9460,6 +9463,7 @@ async fn handle_relayed_tcp(
                 flow.process_path.clone(),
                 traffic_target,
                 flow.kill_switch,
+                display_domain,
             );
             if first_len > 0 {
                 upstream.write_all(&first_buf[..first_len]).await?;

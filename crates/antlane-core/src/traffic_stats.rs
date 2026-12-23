@@ -3,13 +3,14 @@ use crate::mihomo::MihomoConnectionsSnapshot;
 use antlane_common::{
     parse_cross_profile_node_mihomo_name, parse_custom_listener_mihomo_name,
     parse_custom_proxy_mihomo_name, parse_traffic_custom_listener_key,
-    traffic_custom_listener_key, AppConfig, LiveAppLane,
-    LiveLaneOutboundKind, MihomoMode, MihomoProxiesSnapshot, ProxyServerConfig, TrafficAppStat,
-    TrafficBucketPoint, TrafficBucketWindow, TrafficProxyStat, TrafficRuleStat,
+    traffic_custom_listener_key, AppConfig, LiveAppLane, LiveLaneOutboundKind, MihomoMode,
+    MihomoProxiesSnapshot, ProxyServerConfig, TrafficAppStat, TrafficBucketPoint,
+    TrafficBucketWindow, TrafficDomainStat, TrafficProxyStat, TrafficRuleStat,
     TrafficStatsSnapshot, CUSTOM_LISTENER_PREFIX, DEFAULT_POLICY_RULE_ID, KS_AUTO_GROUP_PREFIX,
     MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_LISTENER_NAME, TRAFFIC_APP_RULES_SUMMARY_KEY,
-    TRAFFIC_DEFAULT_POLICY_KEY, TRAFFIC_MIXED_PORT_KEY, TRAFFIC_RUN_SESSION_KEY,
-    TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_WSL_PROXY_KEY,
+    TRAFFIC_DEFAULT_POLICY_KEY, TRAFFIC_MIXED_PORT_KEY, TRAFFIC_OTHER_DOMAINS_KEY,
+    TRAFFIC_RUN_SESSION_KEY, TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_UNRESOLVED_DOMAIN_KEY,
+    TRAFFIC_WSL_PROXY_KEY,
 };
 use anyhow::{bail, Result};
 use dashmap::DashMap;
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,14 +28,18 @@ use tracing::warn;
 use uuid::Uuid;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-const TRAFFIC_STATS_SCHEMA_VERSION: u32 = 1;
+const TRAFFIC_STATS_SCHEMA_VERSION: u32 = 2;
 pub const TRAFFIC_RETENTION_HOURS: i64 = 65 * 24;
 const MAX_TRAFFIC_STATS_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const SOFT_TRAFFIC_STATS_FILE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_QUERY_BUCKETS: usize = 64;
 const MAX_QUERY_SPAN_HOURS: i64 = 90 * 24;
 const MAX_RULES_PER_HOUR: usize = 512;
 const MAX_PROXIES_PER_HOUR: usize = 512;
 const MAX_APPS_PER_RULE_HOUR: usize = 512;
+const MAX_DOMAINS_PER_HOUR: usize = 256;
+const MAX_DOMAINS_PER_RULE_HOUR: usize = 64;
+const MAX_DOMAIN_LEN: usize = 128;
 
 const VIRTUAL_OUTBOUNDS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
 const MIXED_LIVE_SNAPSHOT_STALE_AFTER: Duration = Duration::from_secs(5);
@@ -103,6 +109,8 @@ pub struct RuleBucketEntry {
     pub total: TrafficCounter,
     #[serde(default)]
     pub apps: HashMap<String, AppBucketEntry>,
+    #[serde(default)]
+    pub domains: HashMap<String, TrafficCounter>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -114,6 +122,8 @@ pub struct HourBucket {
     pub rules: HashMap<String, RuleBucketEntry>,
     #[serde(default)]
     pub proxies: HashMap<String, TrafficCounter>,
+    #[serde(default)]
+    pub domains: HashMap<String, TrafficCounter>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +269,8 @@ struct ActiveRelayFlow {
     exe_path: String,
     mihomo_target: Option<String>,
     kill_switch: bool,
+    domain: Option<String>,
+    mihomo_domain: RwLock<Option<String>>,
     counters: Arc<FlowByteCounters>,
     committed_up: AtomicU64,
     committed_down: AtomicU64,
@@ -479,6 +491,7 @@ impl TrafficStatsCollector {
         exe_path: String,
         mihomo_target: Option<String>,
         kill_switch: bool,
+        domain: Option<String>,
     ) -> FlowTrafficGuard {
         let flow_id = self.next_flow_id.fetch_add(1, Ordering::Relaxed);
         let default_rule_id_str = DEFAULT_POLICY_RULE_ID.to_string();
@@ -491,6 +504,7 @@ impl TrafficStatsCollector {
             } else {
                 (rule_key, rule_name)
             };
+        let normalized_domain = normalize_optional_domain(domain);
         let flow = Arc::new(ActiveRelayFlow {
             flow_id,
             rule_key,
@@ -500,6 +514,8 @@ impl TrafficStatsCollector {
             exe_path,
             mihomo_target,
             kill_switch,
+            domain: normalized_domain,
+            mihomo_domain: RwLock::new(None),
             counters: Arc::new(FlowByteCounters::new()),
             committed_up: AtomicU64::new(0),
             committed_down: AtomicU64::new(0),
@@ -813,8 +829,18 @@ impl TrafficStatsCollector {
         let mut wsl_live_best: Option<(u64, FlowLiveOutbound)> = None;
         let mut udp_flow_best: HashMap<u64, (Arc<ActiveRelayFlow>, u64, FlowLiveOutbound)> =
             HashMap::new();
-        let mut pending_deltas: Vec<(String, String, String, String, String, String, u64, u64, u64)> =
-            Vec::new();
+        let mut pending_deltas: Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            u64,
+            u64,
+            u64,
+        )> = Vec::new();
 
         for conn in &snapshot.connections {
             let is_wsl = conn
@@ -903,6 +929,7 @@ impl TrafficStatsCollector {
                                 TRAFFIC_MIXED_PORT_KEY.to_string(),
                             )
                         };
+                    let domain_key = normalize_traffic_domain(Some(conn.metadata.host.as_str()));
                     pending_deltas.push((
                         rule_key,
                         rule_name,
@@ -910,6 +937,7 @@ impl TrafficStatsCollector {
                         app_name,
                         String::new(),
                         proxy_name,
+                        domain_key,
                         delta_up,
                         delta_down,
                         delta_conn,
@@ -983,6 +1011,14 @@ impl TrafficStatsCollector {
                     drop(udp_guard);
 
                     if delta_up > 0 || delta_down > 0 || delta_conn > 0 {
+                        let from_conn = normalize_traffic_domain(Some(conn.metadata.host.as_str()));
+                        let domain_key = if from_conn != TRAFFIC_UNRESOLVED_DOMAIN_KEY {
+                            from_conn
+                        } else {
+                            flow.domain
+                                .clone()
+                                .unwrap_or_else(|| TRAFFIC_UNRESOLVED_DOMAIN_KEY.to_string())
+                        };
                         pending_deltas.push((
                             flow.rule_key.clone(),
                             flow.rule_name.clone(),
@@ -990,6 +1026,7 @@ impl TrafficStatsCollector {
                             flow.app_name.clone(),
                             flow.exe_path.clone(),
                             proxy_name,
+                            domain_key,
                             delta_up,
                             delta_down,
                             delta_conn,
@@ -1044,6 +1081,25 @@ impl TrafficStatsCollector {
                             0
                         };
                         if delta_up > 0 || delta_down > 0 || delta_conn > 0 {
+                            let domain_key = if let Some(ref d) = flow.domain {
+                                d.clone()
+                            } else {
+                                let from_conn =
+                                    normalize_traffic_domain(Some(conn.metadata.host.as_str()));
+                                if from_conn != TRAFFIC_UNRESOLVED_DOMAIN_KEY {
+                                    let mut learned = flow.mihomo_domain.write().unwrap();
+                                    if learned.is_none() {
+                                        *learned = Some(from_conn.clone());
+                                    }
+                                    from_conn
+                                } else {
+                                    flow.mihomo_domain
+                                        .read()
+                                        .unwrap()
+                                        .clone()
+                                        .unwrap_or_else(|| TRAFFIC_UNRESOLVED_DOMAIN_KEY.to_string())
+                                }
+                            };
                             pending_deltas.push((
                                 flow.rule_key.clone(),
                                 flow.rule_name.clone(),
@@ -1051,6 +1107,7 @@ impl TrafficStatsCollector {
                                 flow.app_name.clone(),
                                 flow.exe_path.clone(),
                                 proxy_name.into_owned(),
+                                domain_key,
                                 delta_up,
                                 delta_down,
                                 delta_conn,
@@ -1108,8 +1165,18 @@ impl TrafficStatsCollector {
             if self.clear_epoch.load(Ordering::Acquire) != start_epoch {
                 return;
             }
-            for (rule_key, rule_name, app_key, app_name, exe_path, proxy_name, up, down, conns) in
-                pending_deltas
+            for (
+                rule_key,
+                rule_name,
+                app_key,
+                app_name,
+                exe_path,
+                proxy_name,
+                domain_key,
+                up,
+                down,
+                conns,
+            ) in pending_deltas
             {
                 record_delta_locked(
                     &mut buckets,
@@ -1120,6 +1187,7 @@ impl TrafficStatsCollector {
                     &app_name,
                     &exe_path,
                     &proxy_name,
+                    &domain_key,
                     up,
                     down,
                     conns,
@@ -1205,6 +1273,11 @@ impl TrafficStatsCollector {
         if self.clear_epoch.load(Ordering::Acquire) != start_epoch {
             return;
         }
+        let domain_key = flow
+            .domain
+            .clone()
+            .or_else(|| flow.mihomo_domain.read().unwrap().clone())
+            .unwrap_or_else(|| TRAFFIC_UNRESOLVED_DOMAIN_KEY.to_string());
         record_delta_locked(
             &mut buckets,
             hour_epoch,
@@ -1214,6 +1287,7 @@ impl TrafficStatsCollector {
             &flow.app_name,
             &flow.exe_path,
             &proxy_name,
+            &domain_key,
             delta_up,
             delta_down,
             delta_conn,
@@ -1230,7 +1304,7 @@ impl TrafficStatsCollector {
     }
 
     pub fn flush_now(&self) -> Result<()> {
-        self.flush_now_with_budget(MAX_TRAFFIC_STATS_FILE_BYTES as usize)
+        self.flush_now_with_budget(SOFT_TRAFFIC_STATS_FILE_BYTES)
     }
 
     fn flush_now_with_budget(&self, max_bytes: usize) -> Result<()> {
@@ -1246,21 +1320,29 @@ impl TrafficStatsCollector {
             self.dirty.store(false, Ordering::Release);
             list
         };
-        let (json, removed_epochs, compacted_hour) =
-            serialize_stats_within_budget(&mut hours, max_bytes)?;
-        if !removed_epochs.is_empty() || compacted_hour.is_some() {
+        let outcome = serialize_stats_within_budget(&mut hours, max_bytes)?;
+        if !outcome.removed_epochs.is_empty()
+            || !outcome.domain_compactions.is_empty()
+            || outcome.compacted_hour.is_some()
+        {
             let mut buckets = self.buckets.lock().unwrap();
-            for epoch in removed_epochs {
+            for epoch in outcome.removed_epochs {
                 buckets.remove(&epoch);
             }
-            if let Some(compacted_epoch) = compacted_hour {
+            for (epoch, pass) in outcome.domain_compactions {
+                if let Some(bucket) = buckets.get_mut(&epoch) {
+                    compact_hour_domains(bucket, pass);
+                }
+            }
+            if let Some(compacted_epoch) = outcome.compacted_hour {
                 if let Some(bucket) = buckets.get_mut(&compacted_epoch) {
                     bucket.rules.clear();
                     bucket.proxies.clear();
+                    bucket.domains.clear();
                 }
             }
         }
-        let res = write_raw_json_atomic(path, &json);
+        let res = write_raw_json_atomic(path, &outcome.json);
         if res.is_err() {
             self.dirty.store(true, Ordering::Release);
         }
@@ -1383,11 +1465,13 @@ impl TrafficStatsCollector {
             rule_name: String,
             counter: TrafficCounter,
             apps: HashMap<String, AggApp>,
+            domains: HashMap<String, TrafficCounter>,
         }
 
         let mut rules_map: HashMap<String, AggRule> = HashMap::new();
         let mut proxies_map: HashMap<String, TrafficCounter> = HashMap::new();
         let mut apps_map: HashMap<String, AggApp> = HashMap::new();
+        let mut domains_map: HashMap<String, TrafficCounter> = HashMap::new();
 
         for hour_epoch in matched_hours {
             let Some(hour) = buckets_guard.get(&hour_epoch) else {
@@ -1403,6 +1487,16 @@ impl TrafficStatsCollector {
                 }
                 proxies_map
                     .entry(proxy_name.clone())
+                    .or_default()
+                    .add_delta(counter.upload_bytes, counter.download_bytes, counter.connections);
+            }
+
+            for (domain, counter) in &hour.domains {
+                if !counter.has_bytes() {
+                    continue;
+                }
+                domains_map
+                    .entry(domain.clone())
                     .or_default()
                     .add_delta(counter.upload_bytes, counter.download_bytes, counter.connections);
             }
@@ -1445,6 +1539,7 @@ impl TrafficStatsCollector {
                     rule_name: resolved_rule_name.clone(),
                     counter: TrafficCounter::default(),
                     apps: HashMap::new(),
+                    domains: HashMap::new(),
                 });
                 agg_rule.rule_name = resolved_rule_name;
                 agg_rule.counter.add_delta(
@@ -1452,6 +1547,17 @@ impl TrafficStatsCollector {
                     rule_entry.total.download_bytes,
                     rule_entry.total.connections,
                 );
+
+                for (domain, counter) in &rule_entry.domains {
+                    if !counter.has_bytes() {
+                        continue;
+                    }
+                    agg_rule
+                        .domains
+                        .entry(domain.clone())
+                        .or_default()
+                        .add_delta(counter.upload_bytes, counter.download_bytes, counter.connections);
+                }
 
                 for (app_key, app_entry) in &rule_entry.apps {
                     if !app_entry.total.has_bytes() {
@@ -1519,6 +1625,18 @@ impl TrafficStatsCollector {
                     })
                     .collect();
                 sort_apps(&mut child_apps);
+                let mut child_domains: Vec<TrafficDomainStat> = r
+                    .domains
+                    .into_iter()
+                    .filter(|(_, c)| c.has_bytes())
+                    .map(|(domain, c)| TrafficDomainStat {
+                        domain,
+                        upload_bytes: c.upload_bytes,
+                        download_bytes: c.download_bytes,
+                        connections: c.connections,
+                    })
+                    .collect();
+                sort_domains(&mut child_domains);
                 TrafficRuleStat {
                     rule_key,
                     rule_name: r.rule_name,
@@ -1526,6 +1644,7 @@ impl TrafficStatsCollector {
                     download_bytes: r.counter.download_bytes,
                     connections: r.counter.connections,
                     apps: child_apps,
+                    domains: child_domains,
                 }
             })
             .collect();
@@ -1562,6 +1681,18 @@ impl TrafficStatsCollector {
             .collect();
         sort_apps(&mut apps);
 
+        let mut domains: Vec<TrafficDomainStat> = domains_map
+            .into_iter()
+            .filter(|(_, c)| c.has_bytes())
+            .map(|(domain, c)| TrafficDomainStat {
+                domain,
+                upload_bytes: c.upload_bytes,
+                download_bytes: c.download_bytes,
+                connections: c.connections,
+            })
+            .collect();
+        sort_domains(&mut domains);
+
         Ok(TrafficStatsSnapshot {
             total_upload_bytes,
             total_download_bytes,
@@ -1570,6 +1701,7 @@ impl TrafficStatsCollector {
             rules,
             proxies,
             apps,
+            domains,
         })
     }
 
@@ -1608,6 +1740,7 @@ impl TrafficStatsCollector {
                     download_bytes: rule.download_bytes,
                     connections: rule.connections,
                     apps: Vec::new(),
+                    domains: Vec::new(),
                 });
             } else {
                 app_rules_up = app_rules_up.saturating_add(rule.upload_bytes);
@@ -1624,6 +1757,7 @@ impl TrafficStatsCollector {
                 download_bytes: app_rules_down,
                 connections: app_rules_conns,
                 apps: Vec::new(),
+                domains: Vec::new(),
             });
         }
         sort_rules(&mut scoped_rules);
@@ -1650,7 +1784,60 @@ impl TrafficStatsCollector {
             rules: scoped_rules,
             proxies: full.proxies,
             apps: scoped_apps,
+            domains: Vec::new(),
         })
+    }
+}
+
+pub fn normalize_traffic_domain(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return TRAFFIC_UNRESOLVED_DOMAIN_KEY.to_string();
+    };
+    let mut s = raw.trim();
+    if s.is_empty() || s.chars().any(|c| c.is_control()) {
+        return TRAFFIC_UNRESOLVED_DOMAIN_KEY.to_string();
+    }
+    if s.parse::<SocketAddr>().is_ok() {
+        return TRAFFIC_UNRESOLVED_DOMAIN_KEY.to_string();
+    }
+    if let Some((host_part, port_part)) = s.rsplit_once(':') {
+        if !host_part.contains(':') && port_part.parse::<u16>().is_ok() {
+            s = host_part.trim();
+        }
+    }
+    let unbracketed = s
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(s);
+    let trimmed = unbracketed.trim().trim_end_matches('.').trim();
+    if trimmed.is_empty() {
+        return TRAFFIC_UNRESOLVED_DOMAIN_KEY.to_string();
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return TRAFFIC_UNRESOLVED_DOMAIN_KEY.to_string();
+    }
+    if let Some((ip_part, _zone)) = trimmed.split_once('%') {
+        if ip_part.parse::<Ipv6Addr>().is_ok() {
+            return TRAFFIC_UNRESOLVED_DOMAIN_KEY.to_string();
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == TRAFFIC_OTHER_DOMAINS_KEY || lower == TRAFFIC_UNRESOLVED_DOMAIN_KEY {
+        return TRAFFIC_UNRESOLVED_DOMAIN_KEY.to_string();
+    }
+    if lower.chars().count() > MAX_DOMAIN_LEN {
+        lower.chars().take(MAX_DOMAIN_LEN).collect()
+    } else {
+        lower
+    }
+}
+
+fn normalize_optional_domain(raw: Option<String>) -> Option<String> {
+    let normalized = normalize_traffic_domain(raw.as_deref());
+    if normalized == TRAFFIC_UNRESOLVED_DOMAIN_KEY {
+        None
+    } else {
+        Some(normalized)
     }
 }
 
@@ -1672,16 +1859,157 @@ fn sort_apps(apps: &mut [TrafficAppStat]) {
     });
 }
 
+fn sort_domains(domains: &mut [TrafficDomainStat]) {
+    domains.sort_by(|a, b| {
+        b.download_bytes
+            .cmp(&a.download_bytes)
+            .then_with(|| b.upload_bytes.cmp(&a.upload_bytes))
+            .then_with(|| a.domain.cmp(&b.domain))
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DomainCompactionPass {
+    Trimmed,
+    Folded,
+}
+
+#[derive(Debug)]
+struct BudgetSerializationResult {
+    json: String,
+    removed_epochs: Vec<i64>,
+    compacted_hour: Option<i64>,
+    domain_compactions: Vec<(i64, DomainCompactionPass)>,
+}
+
+fn enforce_domain_cap(domains: &mut HashMap<String, TrafficCounter>, max_entries: usize) {
+    if domains.len() <= max_entries {
+        return;
+    }
+    let mut other = domains
+        .remove(TRAFFIC_OTHER_DOMAINS_KEY)
+        .unwrap_or_default();
+    let keep_limit = max_entries.saturating_sub(1);
+    if domains.len() > keep_limit {
+        let mut ranked: Vec<(String, u64, u64)> = domains
+            .iter()
+            .map(|(k, c)| {
+                (
+                    k.clone(),
+                    c.upload_bytes.saturating_add(c.download_bytes),
+                    c.connections,
+                )
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (key, _, _) in ranked.into_iter().skip(keep_limit) {
+            if let Some(counter) = domains.remove(&key) {
+                other.add_delta(
+                    counter.upload_bytes,
+                    counter.download_bytes,
+                    counter.connections,
+                );
+            }
+        }
+    }
+    if !other.is_zero() {
+        domains.insert(TRAFFIC_OTHER_DOMAINS_KEY.to_string(), other);
+    }
+}
+
+fn record_domain_delta(
+    domains: &mut HashMap<String, TrafficCounter>,
+    domain_key: &str,
+    max_entries: usize,
+    up: u64,
+    down: u64,
+    conns: u64,
+) {
+    if max_entries == 0 {
+        return;
+    }
+    domains
+        .entry(domain_key.to_string())
+        .or_default()
+        .add_delta(up, down, conns);
+    enforce_domain_cap(domains, max_entries);
+}
+
+fn compact_hour_domains(hour: &mut HourBucket, pass: DomainCompactionPass) -> bool {
+    let mut changed = false;
+    match pass {
+        DomainCompactionPass::Trimmed => {
+            if hour.domains.len() > 16 {
+                enforce_domain_cap(&mut hour.domains, 16);
+                changed = true;
+            }
+            for rule in hour.rules.values_mut() {
+                if rule.domains.len() > 4 {
+                    enforce_domain_cap(&mut rule.domains, 4);
+                    changed = true;
+                }
+            }
+        }
+        DomainCompactionPass::Folded => {
+            if hour.domains.len() > 1 {
+                enforce_domain_cap(&mut hour.domains, 1);
+                changed = true;
+            }
+            for rule in hour.rules.values_mut() {
+                if !rule.domains.is_empty() {
+                    rule.domains.clear();
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn serialize_stats_within_budget(
     hours: &mut Vec<HourBucket>,
     max_bytes: usize,
-) -> Result<(String, Vec<i64>, Option<i64>)> {
+) -> Result<BudgetSerializationResult> {
     let mut json = serde_json::to_string(&PersistedTrafficStatsRef {
         schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
         hours: hours.as_slice(),
     })?;
     if json.len() <= max_bytes {
-        return Ok((json, Vec::new(), None));
+        return Ok(BudgetSerializationResult {
+            json,
+            removed_epochs: Vec::new(),
+            compacted_hour: None,
+            domain_compactions: Vec::new(),
+        });
+    }
+
+    let mut domain_compactions: Vec<(i64, DomainCompactionPass)> = Vec::new();
+    for pass in [DomainCompactionPass::Trimmed, DomainCompactionPass::Folded] {
+        if json.len() <= max_bytes {
+            break;
+        }
+        let check_interval = (hours.len() / 16).max(1);
+        let mut modified_since_check = 0usize;
+        for idx in 0..hours.len() {
+            if compact_hour_domains(&mut hours[idx], pass) {
+                domain_compactions.push((hours[idx].hour_epoch, pass));
+                modified_since_check += 1;
+                if modified_since_check >= check_interval || idx + 1 == hours.len() {
+                    json = serde_json::to_string(&PersistedTrafficStatsRef {
+                        schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
+                        hours: hours.as_slice(),
+                    })?;
+                    modified_since_check = 0;
+                    if json.len() <= max_bytes {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     let mut removed_epochs = Vec::new();
@@ -1701,13 +2029,19 @@ fn serialize_stats_within_budget(
         compacted_hour = Some(hours[0].hour_epoch);
         hours[0].rules.clear();
         hours[0].proxies.clear();
+        hours[0].domains.clear();
         json = serde_json::to_string(&PersistedTrafficStatsRef {
             schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
             hours: hours.as_slice(),
         })?;
     }
 
-    Ok((json, removed_epochs, compacted_hour))
+    Ok(BudgetSerializationResult {
+        json,
+        removed_epochs,
+        compacted_hour,
+        domain_compactions,
+    })
 }
 
 fn write_raw_json_atomic(path: &Path, json: &str) -> Result<()> {
@@ -1745,6 +2079,7 @@ fn record_delta_locked(
     app_name: &str,
     exe_path: &str,
     proxy_name: &str,
+    domain_key: &str,
     up: u64,
     down: u64,
     conns: u64,
@@ -1759,6 +2094,20 @@ fn record_delta_locked(
             ..Default::default()
         });
     hour.total.add_delta(up, down, conns);
+
+    let effective_domain_key = if domain_key.is_empty() {
+        TRAFFIC_UNRESOLVED_DOMAIN_KEY
+    } else {
+        domain_key
+    };
+    record_domain_delta(
+        &mut hour.domains,
+        effective_domain_key,
+        MAX_DOMAINS_PER_HOUR,
+        up,
+        down,
+        conns,
+    );
 
     let effective_rule_key = if hour.rules.contains_key(rule_key) || hour.rules.len() < MAX_RULES_PER_HOUR {
         rule_key
@@ -1781,6 +2130,14 @@ fn record_delta_locked(
         rule_entry.rule_name = effective_rule_name.to_string();
     }
     rule_entry.total.add_delta(up, down, conns);
+    record_domain_delta(
+        &mut rule_entry.domains,
+        effective_domain_key,
+        MAX_DOMAINS_PER_RULE_HOUR,
+        up,
+        down,
+        conns,
+    );
 
     let effective_app_key = if rule_entry.apps.contains_key(app_key)
         || rule_entry.apps.len() < MAX_APPS_PER_RULE_HOUR
@@ -2128,6 +2485,20 @@ mod tests {
         upload: u64,
         download: u64,
     ) -> MihomoConnectionItem {
+        make_conn_with_host(id, network, source_port, inbound_name, "", chains, upload, download)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_conn_with_host(
+        id: &str,
+        network: &str,
+        source_port: u16,
+        inbound_name: &str,
+        host: &str,
+        chains: Vec<&str>,
+        upload: u64,
+        download: u64,
+    ) -> MihomoConnectionItem {
         MihomoConnectionItem {
             id: id.to_string(),
             upload,
@@ -2140,6 +2511,7 @@ mod tests {
                 source_port: Some(source_port),
                 inbound_name: inbound_name.to_string(),
                 inbound_port: None,
+                host: host.to_string(),
                 ..Default::default()
             },
         }
@@ -2244,6 +2616,7 @@ mod tests {
             "C:\\chrome.exe".to_string(),
             Some("Proxy".to_string()),
             true,
+            None,
         );
         guard.add_up(120);
         guard.add_down(500);
@@ -2320,6 +2693,7 @@ mod tests {
             "C:\\app.exe".to_string(),
             None,
             false,
+            None,
         );
         guard.add_up(1000);
         guard.add_down(2000);
@@ -2398,6 +2772,7 @@ mod tests {
             "C:\\short.exe".to_string(),
             Some("Proxy".to_string()),
             true,
+            None,
         );
         guard.add_up(64);
         guard.add_down(256);
@@ -2546,6 +2921,7 @@ mod tests {
             "C:\\app.exe".to_string(),
             Some("Proxy".to_string()),
             true,
+            None,
         );
         guard.add_up(100);
         guard.add_down(500);
@@ -2596,8 +2972,8 @@ mod tests {
         let kept_h = now_h - 40 * 24;
 
         let mut map = BTreeMap::new();
-        record_delta_locked(&mut map, old_h, "r", "R", "a", "A", "", "P", 10, 20, 1);
-        record_delta_locked(&mut map, kept_h, "r", "R", "a", "A", "", "P", 30, 40, 1);
+        record_delta_locked(&mut map, old_h, "r", "R", "a", "A", "", "P", "example.com", 10, 20, 1);
+        record_delta_locked(&mut map, kept_h, "r", "R", "a", "A", "", "P", "example.com", 30, 40, 1);
         let persisted = PersistedTrafficStats {
             schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
             hours: map.into_values().collect(),
@@ -2640,6 +3016,7 @@ mod tests {
             "C:\\game.exe".to_string(),
             Some("Proxy".to_string()),
             true,
+            None,
         );
         guard.add_up(999);
         guard.add_down(999);
@@ -2767,6 +3144,7 @@ mod tests {
             "C:\\zero.exe".to_string(),
             Some("Proxy".to_string()),
             true,
+            None,
         );
         let snap = MihomoConnectionsSnapshot {
             connections: vec![
@@ -2829,6 +3207,7 @@ mod tests {
             "C:\\app.exe".to_string(),
             Some("Proxy".to_string()),
             true,
+            None,
         );
         guard.add_up(100);
         guard.add_down(200);
@@ -2876,6 +3255,7 @@ mod tests {
                 "app.exe",
                 "C:\\app.exe",
                 "HK-01",
+                "example.com",
                 100 + offset as u64,
                 200 + offset as u64,
                 1,
@@ -2890,13 +3270,16 @@ mod tests {
         .unwrap()
         .len();
         let budget = single_len * 3;
-        let (json, removed, compacted) = serialize_stats_within_budget(&mut hours, budget).unwrap();
-        assert!(!removed.is_empty());
-        assert_eq!(compacted, None);
-        assert!(json.len() <= budget);
+        let outcome = serialize_stats_within_budget(&mut hours, budget).unwrap();
+        assert!(!outcome.removed_epochs.is_empty());
+        assert_eq!(outcome.compacted_hour, None);
+        assert!(outcome.json.len() <= budget);
         assert!(!hours.is_empty());
         assert_eq!(hours.last().unwrap().hour_epoch, base_h + 9);
-        assert!(removed.iter().all(|&h| h < hours.first().unwrap().hour_epoch));
+        assert!(outcome
+            .removed_epochs
+            .iter()
+            .all(|&h| h < hours.first().unwrap().hour_epoch));
     }
 
     #[test]
@@ -2913,22 +3296,24 @@ mod tests {
                 "app.exe",
                 "C:\\app.exe",
                 &format!("Node-{idx}"),
+                &format!("d-{idx}.example.com"),
                 100,
                 200,
                 1,
             );
         }
         let mut hours: Vec<HourBucket> = map.into_values().collect();
-        let (json, removed, compacted) = serialize_stats_within_budget(&mut hours, 256).unwrap();
-        assert!(removed.is_empty());
-        assert_eq!(compacted, Some(hour));
+        let outcome = serialize_stats_within_budget(&mut hours, 256).unwrap();
+        assert!(outcome.removed_epochs.is_empty());
+        assert_eq!(outcome.compacted_hour, Some(hour));
         assert_eq!(hours.len(), 1);
         assert!(hours[0].rules.is_empty());
         assert!(hours[0].proxies.is_empty());
+        assert!(hours[0].domains.is_empty());
         assert_eq!(hours[0].total.upload_bytes, 2000);
         assert_eq!(hours[0].total.download_bytes, 4000);
         assert_eq!(hours[0].total.connections, 20);
-        let reparsed: PersistedTrafficStats = serde_json::from_str(&json).unwrap();
+        let reparsed: PersistedTrafficStats = serde_json::from_str(&outcome.json).unwrap();
         assert_eq!(reparsed.hours.len(), 1);
         assert_eq!(reparsed.hours[0].total.download_bytes, 4000);
     }
@@ -2956,6 +3341,7 @@ mod tests {
                     "app.exe",
                     "C:\\app.exe",
                     &format!("Node-{idx}"),
+                    &format!("d-{idx}.example.com"),
                     100,
                     200,
                     1,
@@ -2977,6 +3363,7 @@ mod tests {
             let b1 = buckets.get(&hour_1).unwrap();
             assert!(b1.rules.is_empty());
             assert!(b1.proxies.is_empty());
+            assert!(b1.domains.is_empty());
             assert_eq!(b1.total.upload_bytes, 2000);
             assert_eq!(b1.total.download_bytes, 4000);
             assert_eq!(b1.total.connections, 20);
@@ -2993,6 +3380,7 @@ mod tests {
                 "next.exe",
                 "C:\\next.exe",
                 "JP-01",
+                "next.example.com",
                 300,
                 700,
                 2,
@@ -3069,6 +3457,7 @@ mod tests {
                 TRAFFIC_MIXED_PORT_KEY,
                 "",
                 "US-01",
+                "mixed.example.com",
                 100,
                 500,
                 2,
@@ -3082,6 +3471,7 @@ mod tests {
                 "svchost.exe",
                 r"C:\Windows\System32\svchost.exe",
                 "US-01",
+                "update.microsoft.com",
                 50,
                 250,
                 1,
@@ -3095,6 +3485,7 @@ mod tests {
                 "SecretBrowser.exe",
                 r"C:\Users\alice\SecretBrowser.exe",
                 "US-01",
+                "secret-app.internal.example",
                 300,
                 1200,
                 4,
@@ -3108,6 +3499,7 @@ mod tests {
                 "vault.exe",
                 r"C:\Users\alice\vault.exe",
                 "JP-02",
+                "vault.corp.example",
                 70,
                 330,
                 3,
@@ -3191,6 +3583,7 @@ mod tests {
                 "secret-tool.exe",
                 r"C:\Users\alice\secret-tool.exe",
                 "Proxy",
+                "cli.secret.example",
                 120,
                 480,
                 2,
@@ -3275,6 +3668,7 @@ mod tests {
             r"C:\Users\alice\default-app.exe".to_string(),
             Some("Proxy".to_string()),
             false,
+            None,
         );
         guard.add_up(150);
         guard.add_down(650);
@@ -3290,6 +3684,7 @@ mod tests {
             r"C:\Users\alice\explicit.exe".to_string(),
             Some("Proxy".to_string()),
             false,
+            None,
         );
         explicit_guard.add_up(100);
         explicit_guard.add_down(300);
@@ -3364,6 +3759,7 @@ mod tests {
             r"C:\Program Files\Google\Chrome.exe".to_string(),
             None,
             false,
+            None,
         );
         let chrome_udp = collector.register_flow(
             FlowProto::Udp,
@@ -3375,6 +3771,7 @@ mod tests {
             r"C:\Program Files\Google\Chrome.exe".to_string(),
             None,
             false,
+            None,
         );
         assert_eq!(collector.live_counts(), (Some(2), 1));
 
@@ -3389,6 +3786,7 @@ mod tests {
             String::new(),
             None,
             false,
+            None,
         );
         assert_eq!(collector.live_counts(), (Some(3), 2));
 
@@ -3403,6 +3801,7 @@ mod tests {
             String::new(),
             None,
             false,
+            None,
         );
         assert_eq!(collector.live_counts(), (Some(4), 2));
 
@@ -3511,6 +3910,7 @@ mod tests {
             r"C:\app.exe".to_string(),
             None,
             false,
+            None,
         );
 
         let snap1 = MihomoConnectionsSnapshot {
@@ -3579,6 +3979,7 @@ mod tests {
             r"C:\app.exe".to_string(),
             None,
             false,
+            None,
         );
 
         // Inactive mixed listener + 0 mixed count: poll failure does NOT degrade transparent live_counts.
@@ -3653,6 +4054,7 @@ mod tests {
             r"C:\app.exe".to_string(),
             Some("Proxy".to_string()),
             false,
+            None,
         );
         let win_udp = collector.register_flow(
             FlowProto::Udp,
@@ -3664,6 +4066,7 @@ mod tests {
             r"C:\app.exe".to_string(),
             Some("Proxy".to_string()),
             false,
+            None,
         );
         win_udp.add_up(40);
         win_udp.add_down(80);
@@ -3747,6 +4150,7 @@ mod tests {
             r"C:\claude.exe".to_string(),
             Some("SG-01".to_string()),
             true,
+            None,
         );
         r_parent.add_up(100);
         r_parent.add_down(500);
@@ -3760,6 +4164,7 @@ mod tests {
             r"C:\node.exe".to_string(),
             Some("SG-01".to_string()),
             true,
+            None,
         );
         r_child.add_up(50);
         r_child.add_down(200);
@@ -3775,6 +4180,7 @@ mod tests {
             r"C:\alpha.exe".to_string(),
             None,
             false,
+            None,
         );
         d_a.add_down(30);
         let d_b = collector.register_flow(
@@ -3787,6 +4193,7 @@ mod tests {
             r"C:\beta.exe".to_string(),
             None,
             false,
+            None,
         );
         d_b.add_down(10);
 
@@ -3801,6 +4208,7 @@ mod tests {
             String::new(),
             None,
             false,
+            None,
         );
         wsl_tcp.add_up(25);
         wsl_tcp.add_down(75);
@@ -3897,6 +4305,7 @@ mod tests {
             r"C:\multi.exe".to_string(),
             None,
             false,
+            None,
         );
         light.add_up(40);
         light.add_down(60);
@@ -3911,6 +4320,7 @@ mod tests {
             r"C:\multi.exe".to_string(),
             None,
             false,
+            None,
         );
         heavy.add_up(200);
         heavy.add_down(300);
@@ -3974,6 +4384,7 @@ mod tests {
             r"C:\tcp-direct.exe".to_string(),
             None,
             false,
+            None,
         );
         tcp_direct.add_up(100);
         tcp_direct.add_down(200);
@@ -3988,6 +4399,7 @@ mod tests {
             r"C:\tcp-block.exe".to_string(),
             None,
             false,
+            None,
         );
         tcp_block.add_up(50);
 
@@ -4001,6 +4413,7 @@ mod tests {
             r"C:\udp-direct.exe".to_string(),
             None,
             false,
+            None,
         );
         udp_direct.add_up(80);
 
@@ -4014,6 +4427,7 @@ mod tests {
             r"C:\udp-proxy.exe".to_string(),
             None,
             false,
+            None,
         );
         udp_proxy.add_up(30);
 
@@ -4078,6 +4492,7 @@ mod tests {
             r"C:\udp-stale.exe".to_string(),
             None,
             false,
+            None,
         );
         udp.add_up(120);
 
@@ -4160,6 +4575,7 @@ mod tests {
             r"C:\udp-race.exe".to_string(),
             None,
             false,
+            None,
         );
         udp.add_up(64);
 
@@ -4215,6 +4631,7 @@ mod tests {
             "C:\\app.exe".into(),
             None,
             false,
+            None,
         );
         assert!(collector.has_unconfirmed_active_flows());
 
@@ -4242,6 +4659,7 @@ mod tests {
             "C:\\app.exe".into(),
             None,
             false,
+            None,
         );
         assert!(collector.has_unconfirmed_active_flows());
         drop(udp_guard);
@@ -4395,6 +4813,7 @@ mod tests {
             r"C:\app.exe".to_string(),
             Some("Proxy".to_string()),
             false,
+            None,
         );
         let snap = MihomoConnectionsSnapshot {
             connections: vec![make_conn(
@@ -4480,5 +4899,665 @@ mod tests {
             ),
             Some("BackupSub / 🇯🇵 东京 01".to_string())
         );
+    }
+
+    #[test]
+    fn domain_normalization_lowercases_trims_rejects_ips_and_caps_length() {
+        assert_eq!(
+            normalize_traffic_domain(Some("Example.COM.")),
+            "example.com"
+        );
+        assert_eq!(
+            normalize_traffic_domain(Some("  API.GitHub.COM...  ")),
+            "api.github.com"
+        );
+        assert_eq!(
+            normalize_traffic_domain(Some("Sub.Domain.Org.:443")),
+            "sub.domain.org"
+        );
+
+        for unresolved in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("."),
+            Some("..."),
+            Some("1.2.3.4"),
+            Some("1.2.3.4:443"),
+            Some("127.0.0.1"),
+            Some("2001:db8::1"),
+            Some("[2001:db8::1]"),
+            Some("[2001:db8::1]:443"),
+            Some("fe80::1%12"),
+            Some("[fe80::1%12]"),
+            Some(TRAFFIC_OTHER_DOMAINS_KEY),
+            Some(TRAFFIC_UNRESOLVED_DOMAIN_KEY),
+            Some("bad\ndomain.com"),
+        ] {
+            assert_eq!(
+                normalize_traffic_domain(unresolved),
+                TRAFFIC_UNRESOLVED_DOMAIN_KEY,
+                "expected unresolved sentinel for {:?}",
+                unresolved
+            );
+        }
+
+        let long_domain = format!("{}.example.com", "a".repeat(200));
+        let normalized = normalize_traffic_domain(Some(&long_domain));
+        assert_eq!(normalized.chars().count(), MAX_DOMAIN_LEN);
+        assert_eq!(normalized, "a".repeat(MAX_DOMAIN_LEN));
+    }
+
+    #[test]
+    fn v1_persisted_stats_deserializes_losslessly_and_upgrades_to_v2() {
+        let dir = std::env::temp_dir().join(format!("antlane-traffic-v1-{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic_stats.json");
+        let h1 = current_utc_hour_epoch() - 2;
+        let h2 = current_utc_hour_epoch();
+
+        let v1_json = serde_json::json!({
+            "schema_version": 1,
+            "hours": [{
+                "hour_epoch": h1,
+                "total": { "upload_bytes": 111, "download_bytes": 222, "connections": 3 },
+                "rules": {
+                    "rule-legacy": {
+                        "rule_name": "LegacyApp",
+                        "total": { "upload_bytes": 111, "download_bytes": 222, "connections": 3 },
+                        "apps": {
+                            "c:\\legacy.exe": {
+                                "app_name": "legacy.exe",
+                                "exe_path": "C:\\legacy.exe",
+                                "total": { "upload_bytes": 111, "download_bytes": 222, "connections": 3 }
+                            }
+                        }
+                    }
+                },
+                "proxies": {
+                    "HK-01": { "upload_bytes": 111, "download_bytes": 222, "connections": 3 }
+                }
+            }]
+        });
+        fs::write(&path, serde_json::to_string(&v1_json).unwrap()).unwrap();
+
+        let collector = TrafficStatsCollector::load_or_new(path.clone());
+        let windows = [
+            TrafficBucketWindow {
+                start_hour_epoch: h1,
+                end_hour_epoch: h1 + 1,
+            },
+            TrafficBucketWindow {
+                start_hour_epoch: h2,
+                end_hour_epoch: h2 + 1,
+            },
+        ];
+        let before = collector.query(&windows, &AppConfig::default()).unwrap();
+        assert_eq!(before.total_upload_bytes, 111);
+        assert_eq!(before.total_download_bytes, 222);
+        assert_eq!(before.total_connections, 3);
+        assert_eq!(before.rules.len(), 1);
+        assert_eq!(before.rules[0].rule_name, "LegacyApp");
+        assert!(before.rules[0].domains.is_empty());
+        assert!(before.domains.is_empty());
+
+        // Record v2 traffic with a domain, flush, and confirm disk upgrades to schema_version 2.
+        {
+            let mut buckets = collector.buckets.lock().unwrap();
+            record_delta_locked(
+                &mut buckets,
+                h2,
+                "rule-v2",
+                "V2App",
+                "c:\\v2.exe",
+                "v2.exe",
+                "C:\\v2.exe",
+                "JP-01",
+                "api.github.com",
+                40,
+                80,
+                1,
+            );
+        }
+        collector.dirty.store(true, Ordering::Release);
+        collector.flush_now().unwrap();
+
+        let disk_raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(disk_raw["schema_version"].as_u64(), Some(2));
+
+        let reloaded = TrafficStatsCollector::load_or_new(path);
+        let after = reloaded.query(&windows, &AppConfig::default()).unwrap();
+        assert_eq!(after.total_upload_bytes, 151);
+        assert_eq!(after.total_download_bytes, 302);
+        assert_eq!(after.domains.len(), 1);
+        assert_eq!(after.domains[0].domain, "api.github.com");
+        assert_eq!(after.domains[0].download_bytes, 80);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_extracts_domains_for_tcp_udp_mixed_wsl_and_custom_listeners() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let listener_id = Uuid::new_v4();
+        collector.update_custom_listener_names(HashMap::from([(
+            listener_id,
+            "Lab Inbound".to_string(),
+        )]));
+        let custom_inbound = antlane_common::custom_listener_mihomo_name(listener_id);
+        let custom_key = traffic_custom_listener_key(listener_id);
+        let hour = current_utc_hour_epoch();
+
+        // 1. TCP flow with explicit display_domain (uppercase + trailing dot)
+        let tcp_sni = collector.register_flow(
+            FlowProto::Tcp,
+            Some(56001),
+            "rule-browser".into(),
+            "Browser".into(),
+            "c:\\browser.exe".into(),
+            "browser.exe".into(),
+            "C:\\browser.exe".into(),
+            Some("Proxy".into()),
+            true,
+            Some("GitHub.COM.".into()),
+        );
+        tcp_sni.add_up(100);
+        tcp_sni.add_down(400);
+
+        // 2. TCP flow with no registered domain -> falls back to Mihomo metadata.host and preserves it on drop
+        let tcp_mihomo_host = collector.register_flow(
+            FlowProto::Tcp,
+            Some(56002),
+            "rule-browser".into(),
+            "Browser".into(),
+            "c:\\browser.exe".into(),
+            "browser.exe".into(),
+            "C:\\browser.exe".into(),
+            Some("Proxy".into()),
+            true,
+            None,
+        );
+        tcp_mihomo_host.add_up(50);
+        tcp_mihomo_host.add_down(200);
+
+        // 3. TCP flow with IP literal domain -> maps to TRAFFIC_UNRESOLVED_DOMAIN_KEY
+        let tcp_ip = collector.register_flow(
+            FlowProto::Tcp,
+            Some(56003),
+            "rule-browser".into(),
+            "Browser".into(),
+            "c:\\browser.exe".into(),
+            "browser.exe".into(),
+            "C:\\browser.exe".into(),
+            Some("Proxy".into()),
+            true,
+            Some("8.8.8.8".into()),
+        );
+        tcp_ip.add_up(20);
+        tcp_ip.add_down(30);
+
+        // 4. UDP flow multiplexed across domain and IP-literal connections
+        let udp_flow = collector.register_flow(
+            FlowProto::Udp,
+            Some(56004),
+            "rule-udp".into(),
+            "UdpApp".into(),
+            "c:\\udp.exe".into(),
+            "udp.exe".into(),
+            "C:\\udp.exe".into(),
+            Some("Proxy".into()),
+            true,
+            None,
+        );
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn_with_host(
+                    "t-1",
+                    "tcp",
+                    56001,
+                    "antlane-t-1",
+                    "ignored-when-registered.example",
+                    vec!["HK-01", "Proxy"],
+                    100,
+                    400,
+                ),
+                make_conn_with_host(
+                    "t-2",
+                    "tcp",
+                    56002,
+                    "antlane-t-1",
+                    "API.OpenAI.COM.",
+                    vec!["HK-01", "Proxy"],
+                    50,
+                    200,
+                ),
+                make_conn_with_host(
+                    "t-3",
+                    "tcp",
+                    56003,
+                    "antlane-t-1",
+                    "8.8.8.8",
+                    vec!["HK-01", "Proxy"],
+                    20,
+                    30,
+                ),
+                make_conn_with_host(
+                    "u-1",
+                    "udp",
+                    56004,
+                    "antlane-t-1",
+                    "QUIC.Google.COM.",
+                    vec!["HK-01", "Proxy"],
+                    60,
+                    180,
+                ),
+                make_conn_with_host(
+                    "u-2",
+                    "udp",
+                    56004,
+                    "antlane-t-1",
+                    "1.1.1.1",
+                    vec!["HK-01", "Proxy"],
+                    10,
+                    20,
+                ),
+                make_conn_with_host(
+                    "mix-1",
+                    "tcp",
+                    61101,
+                    MIXED_PORT_LISTENER_NAME,
+                    "CDN.Example.ORG.",
+                    vec!["US-01", "Proxy"],
+                    70,
+                    330,
+                ),
+                make_conn_with_host(
+                    "wsl-1",
+                    "tcp",
+                    61102,
+                    "antlane-wsl-mixed-lo",
+                    "Registry.Npmjs.Org",
+                    vec!["JP-01", "Proxy"],
+                    80,
+                    420,
+                ),
+                make_conn_with_host(
+                    "in-1",
+                    "tcp",
+                    61103,
+                    &custom_inbound,
+                    "[2606:4700::1]",
+                    vec!["SG-01", "Proxy"],
+                    15,
+                    25,
+                ),
+            ],
+        };
+        collector.reconcile_at_hour(&snap, &[], hour);
+
+        // Tail bytes on tcp_sni and tcp_mihomo_host stay attributed to their resolved domains.
+        tcp_sni.add_down(100);
+        tcp_mihomo_host.add_down(50);
+        drop(tcp_sni);
+        drop(tcp_mihomo_host);
+        drop(tcp_ip);
+        drop(udp_flow);
+
+        let res = collector
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: hour,
+                    end_hour_epoch: hour + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+
+        fn find_domain<'a>(list: &'a [TrafficDomainStat], name: &str) -> &'a TrafficDomainStat {
+            list.iter()
+                .find(|d| d.domain == name)
+                .unwrap_or_else(|| panic!("missing domain {name} in {:?}", list))
+        }
+
+        assert_eq!(find_domain(&res.domains, "github.com").download_bytes, 500);
+        assert_eq!(find_domain(&res.domains, "api.openai.com").download_bytes, 250);
+        assert_eq!(find_domain(&res.domains, "quic.google.com").download_bytes, 180);
+        assert_eq!(find_domain(&res.domains, "cdn.example.org").download_bytes, 330);
+        assert_eq!(find_domain(&res.domains, "registry.npmjs.org").download_bytes, 420);
+        // Unresolved combines tcp_ip (30) + u-2 (20) + custom listener IPv6 (25) = 75
+        assert_eq!(
+            find_domain(&res.domains, TRAFFIC_UNRESOLVED_DOMAIN_KEY).download_bytes,
+            75
+        );
+        assert_eq!(
+            find_domain(&res.domains, TRAFFIC_UNRESOLVED_DOMAIN_KEY).connections,
+            3
+        );
+
+        let browser_rule = res
+            .rules
+            .iter()
+            .find(|r| r.rule_key == "rule-browser")
+            .unwrap();
+        assert_eq!(find_domain(&browser_rule.domains, "github.com").download_bytes, 500);
+        assert_eq!(find_domain(&browser_rule.domains, "api.openai.com").download_bytes, 250);
+        assert_eq!(
+            find_domain(&browser_rule.domains, TRAFFIC_UNRESOLVED_DOMAIN_KEY).download_bytes,
+            30
+        );
+
+        let mixed_rule = res
+            .rules
+            .iter()
+            .find(|r| r.rule_key == TRAFFIC_MIXED_PORT_KEY)
+            .unwrap();
+        assert_eq!(find_domain(&mixed_rule.domains, "cdn.example.org").download_bytes, 330);
+
+        let wsl_rule = res
+            .rules
+            .iter()
+            .find(|r| r.rule_key == TRAFFIC_WSL_PROXY_KEY)
+            .unwrap();
+        assert_eq!(find_domain(&wsl_rule.domains, "registry.npmjs.org").download_bytes, 420);
+
+        let custom_rule = res.rules.iter().find(|r| r.rule_key == custom_key).unwrap();
+        assert_eq!(
+            find_domain(&custom_rule.domains, TRAFFIC_UNRESOLVED_DOMAIN_KEY).download_bytes,
+            25
+        );
+    }
+
+    #[test]
+    fn domain_top_k_folding_caps_hour_and_rule_buckets_and_conserves_totals() {
+        let hour = current_utc_hour_epoch();
+        let mut buckets = BTreeMap::new();
+
+        // Insert 300 distinct domains across multiple rules in one hour.
+        let mut expected_total_up = 0u64;
+        let mut expected_total_down = 0u64;
+        let mut expected_total_conns = 0u64;
+        for i in 0..300u64 {
+            let up = i + 1;
+            let down = (i + 1) * 10;
+            let rule_idx = i % 10;
+            record_delta_locked(
+                &mut buckets,
+                hour,
+                &format!("rule-{rule_idx}"),
+                &format!("Rule {rule_idx}"),
+                "app.exe",
+                "app.exe",
+                "C:\\app.exe",
+                "HK-01",
+                &format!("d-{i:03}.example.com"),
+                up,
+                down,
+                1,
+            );
+            expected_total_up += up;
+            expected_total_down += down;
+            expected_total_conns += 1;
+        }
+        // Heavy latecomer after cap is already reached MUST survive in top 255.
+        record_delta_locked(
+            &mut buckets,
+            hour,
+            "rule-0",
+            "Rule 0",
+            "app.exe",
+            "app.exe",
+            "C:\\app.exe",
+            "HK-01",
+            "heavy-latecomer.example.com",
+            50_000,
+            100_000,
+            2,
+        );
+        expected_total_up += 50_000;
+        expected_total_down += 100_000;
+        expected_total_conns += 2;
+
+        let bucket = buckets.get(&hour).unwrap();
+        assert_eq!(bucket.domains.len(), MAX_DOMAINS_PER_HOUR);
+        assert!(bucket.domains.contains_key("heavy-latecomer.example.com"));
+        assert!(bucket.domains.contains_key("d-299.example.com"));
+        assert!(!bucket.domains.contains_key("d-000.example.com"));
+        assert!(bucket.domains.contains_key(TRAFFIC_OTHER_DOMAINS_KEY));
+
+        let sum_up: u64 = bucket.domains.values().map(|c| c.upload_bytes).sum();
+        let sum_down: u64 = bucket.domains.values().map(|c| c.download_bytes).sum();
+        let sum_conns: u64 = bucket.domains.values().map(|c| c.connections).sum();
+        assert_eq!(sum_up, expected_total_up);
+        assert_eq!(sum_down, expected_total_down);
+        assert_eq!(sum_conns, expected_total_conns);
+
+        // Now insert 90 distinct domains into a single rule and verify per-rule cap (64).
+        let mut rule_buckets = BTreeMap::new();
+        let mut expected_rule_down = 0u64;
+        for i in 0..90u64 {
+            let down = (i + 1) * 100;
+            record_delta_locked(
+                &mut rule_buckets,
+                hour,
+                "single-rule",
+                "SingleRule",
+                "app.exe",
+                "app.exe",
+                "C:\\app.exe",
+                "HK-01",
+                &format!("r-{i:03}.example.org"),
+                10,
+                down,
+                1,
+            );
+            expected_rule_down += down;
+        }
+        let rule_entry = rule_buckets
+            .get(&hour)
+            .unwrap()
+            .rules
+            .get("single-rule")
+            .unwrap();
+        assert_eq!(rule_entry.domains.len(), MAX_DOMAINS_PER_RULE_HOUR);
+        assert!(rule_entry.domains.contains_key("r-089.example.org"));
+        assert!(!rule_entry.domains.contains_key("r-000.example.org"));
+        assert!(rule_entry.domains.contains_key(TRAFFIC_OTHER_DOMAINS_KEY));
+        let rule_sum_down: u64 = rule_entry.domains.values().map(|c| c.download_bytes).sum();
+        assert_eq!(rule_sum_down, expected_rule_down);
+    }
+
+    #[test]
+    fn soft_disk_compaction_compacts_oldest_hour_domains_before_dropping_hours() {
+        let dir = std::env::temp_dir().join(format!("antlane-traffic-soft-{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("traffic_stats.json");
+        let collector = TrafficStatsCollector::load_or_new(path.clone());
+        let base_h = current_utc_hour_epoch() - 6;
+
+        {
+            let mut buckets = collector.buckets.lock().unwrap();
+            for h_off in 0..6i64 {
+                for d in 0..60u64 {
+                    record_delta_locked(
+                        &mut buckets,
+                        base_h + h_off,
+                        "rule-1",
+                        "Rule 1",
+                        "app.exe",
+                        "app.exe",
+                        "C:\\app.exe",
+                        "HK-01",
+                        &format!("sub-{d:03}-very-long-domain-label.example.com"),
+                        10,
+                        (d + 1) * 100,
+                        1,
+                    );
+                }
+            }
+        }
+
+        let full_len = {
+            let buckets = collector.buckets.lock().unwrap();
+            let hours: Vec<HourBucket> = buckets.values().cloned().collect();
+            serde_json::to_string(&PersistedTrafficStatsRef {
+                schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
+                hours: hours.as_slice(),
+            })
+            .unwrap()
+            .len()
+        };
+
+        // Pick a budget strictly smaller than full_len, where compacting oldest hours' tail
+        // domains brings total JSON under budget WITHOUT dropping any hour.
+        let soft_budget = full_len / 2;
+        collector.flush_now_with_budget(soft_budget).unwrap();
+
+        let disk_len = fs::metadata(&path).unwrap().len() as usize;
+        assert!(
+            disk_len <= soft_budget,
+            "expected disk size {disk_len} <= soft_budget {soft_budget}"
+        );
+
+        let buckets = collector.buckets.lock().unwrap();
+        assert_eq!(buckets.len(), 6, "no hours should be dropped when domain compaction suffices");
+        let oldest = buckets.get(&base_h).unwrap();
+        let newest = buckets.get(&(base_h + 5)).unwrap();
+        assert!(
+            oldest.domains.len() <= 16,
+            "oldest hour domains should be compacted, got {}",
+            oldest.domains.len()
+        );
+        assert!(
+            newest.domains.len() > oldest.domains.len(),
+            "newest hour should retain more domain granularity than oldest"
+        );
+        // Every hour's total download bytes must remain 100% conserved.
+        let expected_per_hour_down: u64 = (0..60u64).map(|d| (d + 1) * 100).sum();
+        for h_off in 0..6i64 {
+            let b = buckets.get(&(base_h + h_off)).unwrap();
+            assert_eq!(b.total.download_bytes, expected_per_hour_down);
+            let dom_sum: u64 = b.domains.values().map(|c| c.download_bytes).sum();
+            assert_eq!(dom_sum, expected_per_hour_down);
+        }
+        drop(buckets);
+
+        // Now flush with a tiny budget that cannot fit all 6 hours even after full domain folding ->
+        // oldest hours are dropped while newest hour survives.
+        let tiny_budget = 600;
+        collector.flush_now_with_budget(tiny_budget).unwrap();
+        let disk_len_after = fs::metadata(&path).unwrap().len() as usize;
+        assert!(disk_len_after <= tiny_budget);
+        let buckets = collector.buckets.lock().unwrap();
+        assert!(buckets.len() < 6);
+        assert!(buckets.contains_key(&(base_h + 5)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standard_user_query_strips_all_global_and_per_rule_domains() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let h = current_utc_hour_epoch();
+        let app_rule_id = Uuid::new_v4().to_string();
+        let custom_id = Uuid::new_v4();
+        let custom_key = traffic_custom_listener_key(custom_id);
+
+        {
+            let mut buckets = collector.buckets.lock().unwrap();
+            record_delta_locked(
+                &mut buckets,
+                h,
+                &app_rule_id,
+                "SecretApp",
+                "c:\\secret.exe",
+                "secret.exe",
+                "C:\\secret.exe",
+                "HK-01",
+                "internal-secret.corp.example",
+                100,
+                500,
+                2,
+            );
+            record_delta_locked(
+                &mut buckets,
+                h,
+                TRAFFIC_MIXED_PORT_KEY,
+                TRAFFIC_MIXED_PORT_KEY,
+                TRAFFIC_MIXED_PORT_KEY,
+                TRAFFIC_MIXED_PORT_KEY,
+                "",
+                "US-01",
+                "mixed-target.example.org",
+                50,
+                250,
+                1,
+            );
+            record_delta_locked(
+                &mut buckets,
+                h,
+                TRAFFIC_WSL_PROXY_KEY,
+                TRAFFIC_WSL_PROXY_KEY,
+                TRAFFIC_WSL_PROXY_KEY,
+                "WSL 2",
+                "",
+                "JP-01",
+                "wsl-registry.example.net",
+                30,
+                120,
+                1,
+            );
+            record_delta_locked(
+                &mut buckets,
+                h,
+                &custom_key,
+                "CustomIn",
+                &custom_key,
+                "CustomIn",
+                "",
+                "SG-01",
+                "custom-inbound.example.io",
+                20,
+                80,
+                1,
+            );
+        }
+
+        let windows = [TrafficBucketWindow {
+            start_hour_epoch: h,
+            end_hour_epoch: h + 1,
+        }];
+        let cfg = AppConfig::default();
+
+        let elevated = collector.query_for_caller(&windows, &cfg, true).unwrap();
+        assert_eq!(elevated.domains.len(), 4);
+        assert!(elevated.rules.iter().all(|r| !r.domains.is_empty()));
+
+        let standard = collector.query_for_caller(&windows, &cfg, false).unwrap();
+        assert!(
+            standard.domains.is_empty(),
+            "standard user snapshot.domains must be empty"
+        );
+        for rule in &standard.rules {
+            assert!(
+                rule.domains.is_empty(),
+                "standard user rule {} domains must be empty",
+                rule.rule_key
+            );
+        }
+        let json = serde_json::to_string(&standard).unwrap();
+        for forbidden in [
+            "internal-secret.corp.example",
+            "mixed-target.example.org",
+            "wsl-registry.example.net",
+            "custom-inbound.example.io",
+        ] {
+            assert!(
+                !json.contains(forbidden),
+                "domain '{forbidden}' leaked into standard-user traffic stats: {json}"
+            );
+        }
     }
 }
