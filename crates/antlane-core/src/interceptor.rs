@@ -9148,7 +9148,7 @@ async fn handle_relayed_wsl_tcp(
                 String::new(),
                 cfg.wsl_proxy.target_override.clone(),
                 false,
-                display_domain,
+                display_domain.clone(),
             );
             if first_len > 0 {
                 upstream.write_all(&first_buf[..first_len]).await?;
@@ -9463,7 +9463,7 @@ async fn handle_relayed_tcp(
                 flow.process_path.clone(),
                 traffic_target,
                 flow.kill_switch,
-                display_domain,
+                display_domain.clone(),
             );
             if first_len > 0 {
                 upstream.write_all(&first_buf[..first_len]).await?;

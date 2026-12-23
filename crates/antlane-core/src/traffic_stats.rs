@@ -39,6 +39,10 @@ const MAX_PROXIES_PER_HOUR: usize = 512;
 const MAX_APPS_PER_RULE_HOUR: usize = 512;
 const MAX_DOMAINS_PER_HOUR: usize = 256;
 const MAX_DOMAINS_PER_RULE_HOUR: usize = 64;
+const DOMAIN_CANDIDATE_MULTIPLIER: usize = 4;
+const MAX_DOMAIN_CANDIDATES_PER_HOUR: usize = MAX_DOMAINS_PER_HOUR * DOMAIN_CANDIDATE_MULTIPLIER;
+const MAX_DOMAIN_CANDIDATES_PER_RULE_HOUR: usize =
+    MAX_DOMAINS_PER_RULE_HOUR * DOMAIN_CANDIDATE_MULTIPLIER;
 const MAX_DOMAIN_LEN: usize = 128;
 
 const VIRTUAL_OUTBOUNDS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
@@ -1313,10 +1317,23 @@ impl TrafficStatsCollector {
             return Ok(());
         };
         let _persist_guard = self.persist_lock.lock().unwrap();
+        let current_hour = current_utc_hour_epoch();
         let mut hours = {
             let mut buckets = self.buckets.lock().unwrap();
-            prune_old_buckets_locked(&mut buckets, current_utc_hour_epoch());
-            let list: Vec<HourBucket> = buckets.values().cloned().collect();
+            prune_old_buckets_locked(&mut buckets, current_hour);
+            for (&epoch, bucket) in buckets.iter_mut() {
+                if epoch < current_hour {
+                    enforce_hour_domain_caps(bucket);
+                }
+            }
+            let list: Vec<HourBucket> = buckets
+                .values()
+                .map(|b| {
+                    let mut cloned = b.clone();
+                    enforce_hour_domain_caps(&mut cloned);
+                    cloned
+                })
+                .collect();
             self.dirty.store(false, Ordering::Release);
             list
         };
@@ -1610,7 +1627,7 @@ impl TrafficStatsCollector {
         let mut rules: Vec<TrafficRuleStat> = rules_map
             .into_iter()
             .filter(|(_, r)| r.counter.has_bytes())
-            .map(|(rule_key, r)| {
+            .map(|(rule_key, mut r)| {
                 let mut child_apps: Vec<TrafficAppStat> = r
                     .apps
                     .into_iter()
@@ -1625,6 +1642,7 @@ impl TrafficStatsCollector {
                     })
                     .collect();
                 sort_apps(&mut child_apps);
+                enforce_domain_cap(&mut r.domains, MAX_DOMAINS_PER_RULE_HOUR);
                 let mut child_domains: Vec<TrafficDomainStat> = r
                     .domains
                     .into_iter()
@@ -1681,6 +1699,7 @@ impl TrafficStatsCollector {
             .collect();
         sort_apps(&mut apps);
 
+        enforce_domain_cap(&mut domains_map, MAX_DOMAINS_PER_HOUR);
         let mut domains: Vec<TrafficDomainStat> = domains_map
             .into_iter()
             .filter(|(_, c)| c.has_bytes())
@@ -1924,19 +1943,29 @@ fn enforce_domain_cap(domains: &mut HashMap<String, TrafficCounter>, max_entries
 fn record_domain_delta(
     domains: &mut HashMap<String, TrafficCounter>,
     domain_key: &str,
-    max_entries: usize,
+    max_candidates: usize,
+    compact_to: usize,
     up: u64,
     down: u64,
     conns: u64,
 ) {
-    if max_entries == 0 {
+    if max_candidates == 0 || compact_to == 0 {
         return;
     }
     domains
         .entry(domain_key.to_string())
         .or_default()
         .add_delta(up, down, conns);
-    enforce_domain_cap(domains, max_entries);
+    if domains.len() > max_candidates {
+        enforce_domain_cap(domains, compact_to);
+    }
+}
+
+fn enforce_hour_domain_caps(hour: &mut HourBucket) {
+    enforce_domain_cap(&mut hour.domains, MAX_DOMAINS_PER_HOUR);
+    for rule in hour.rules.values_mut() {
+        enforce_domain_cap(&mut rule.domains, MAX_DOMAINS_PER_RULE_HOUR);
+    }
 }
 
 fn compact_hour_domains(hour: &mut HourBucket, pass: DomainCompactionPass) -> bool {
@@ -1998,7 +2027,7 @@ fn serialize_stats_within_budget(
             if compact_hour_domains(&mut hours[idx], pass) {
                 domain_compactions.push((hours[idx].hour_epoch, pass));
                 modified_since_check += 1;
-                if modified_since_check >= check_interval || idx + 1 == hours.len() {
+                if modified_since_check >= check_interval {
                     json = serde_json::to_string(&PersistedTrafficStatsRef {
                         schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
                         hours: hours.as_slice(),
@@ -2009,6 +2038,12 @@ fn serialize_stats_within_budget(
                     }
                 }
             }
+        }
+        if modified_since_check > 0 {
+            json = serde_json::to_string(&PersistedTrafficStatsRef {
+                schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
+                hours: hours.as_slice(),
+            })?;
         }
     }
 
@@ -2103,6 +2138,7 @@ fn record_delta_locked(
     record_domain_delta(
         &mut hour.domains,
         effective_domain_key,
+        MAX_DOMAIN_CANDIDATES_PER_HOUR,
         MAX_DOMAINS_PER_HOUR,
         up,
         down,
@@ -2133,6 +2169,7 @@ fn record_delta_locked(
     record_domain_delta(
         &mut rule_entry.domains,
         effective_domain_key,
+        MAX_DOMAIN_CANDIDATES_PER_RULE_HOUR,
         MAX_DOMAINS_PER_RULE_HOUR,
         up,
         down,
@@ -5272,101 +5309,302 @@ mod tests {
 
     #[test]
     fn domain_top_k_folding_caps_hour_and_rule_buckets_and_conserves_totals() {
+        let dir = std::env::temp_dir().join(format!("antlane-traffic-topk-{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("traffic_stats.json");
+        let collector = TrafficStatsCollector::load_or_new(path.clone());
         let hour = current_utc_hour_epoch();
-        let mut buckets = BTreeMap::new();
 
-        // Insert 300 distinct domains across multiple rules in one hour.
+        // Insert > 4x candidate pool (1,100 distinct domains) across multiple rules in one hour
+        // to exercise candidate-overflow compaction as well as query/flush strict caps.
         let mut expected_total_up = 0u64;
         let mut expected_total_down = 0u64;
         let mut expected_total_conns = 0u64;
-        for i in 0..300u64 {
-            let up = i + 1;
-            let down = (i + 1) * 10;
-            let rule_idx = i % 10;
+        {
+            let mut buckets = collector.buckets.lock().unwrap();
+            for i in 0..1100u64 {
+                let up = i + 1;
+                let down = (i + 1) * 10;
+                let rule_idx = i % 10;
+                record_delta_locked(
+                    &mut buckets,
+                    hour,
+                    &format!("rule-{rule_idx}"),
+                    &format!("Rule {rule_idx}"),
+                    "app.exe",
+                    "app.exe",
+                    "C:\\app.exe",
+                    "HK-01",
+                    &format!("d-{i:04}.example.com"),
+                    up,
+                    down,
+                    1,
+                );
+                expected_total_up += up;
+                expected_total_down += down;
+                expected_total_conns += 1;
+            }
+            // Heavy latecomer after candidate overflow MUST survive in top 255.
             record_delta_locked(
                 &mut buckets,
                 hour,
-                &format!("rule-{rule_idx}"),
-                &format!("Rule {rule_idx}"),
+                "rule-0",
+                "Rule 0",
                 "app.exe",
                 "app.exe",
                 "C:\\app.exe",
                 "HK-01",
-                &format!("d-{i:03}.example.com"),
-                up,
-                down,
-                1,
+                "heavy-latecomer.example.com",
+                50_000,
+                100_000,
+                2,
             );
-            expected_total_up += up;
-            expected_total_down += down;
-            expected_total_conns += 1;
+            expected_total_up += 50_000;
+            expected_total_down += 100_000;
+            expected_total_conns += 2;
+
+            let bucket = buckets.get(&hour).unwrap();
+            assert!(
+                bucket.domains.len() <= MAX_DOMAIN_CANDIDATES_PER_HOUR,
+                "in-memory candidate pool must remain bounded, got {}",
+                bucket.domains.len()
+            );
+            let mem_sum_down: u64 = bucket.domains.values().map(|c| c.download_bytes).sum();
+            assert_eq!(mem_sum_down, expected_total_down);
         }
-        // Heavy latecomer after cap is already reached MUST survive in top 255.
-        record_delta_locked(
-            &mut buckets,
-            hour,
-            "rule-0",
-            "Rule 0",
-            "app.exe",
-            "app.exe",
-            "C:\\app.exe",
-            "HK-01",
-            "heavy-latecomer.example.com",
-            50_000,
-            100_000,
-            2,
-        );
-        expected_total_up += 50_000;
-        expected_total_down += 100_000;
-        expected_total_conns += 2;
 
-        let bucket = buckets.get(&hour).unwrap();
-        assert_eq!(bucket.domains.len(), MAX_DOMAINS_PER_HOUR);
-        assert!(bucket.domains.contains_key("heavy-latecomer.example.com"));
-        assert!(bucket.domains.contains_key("d-299.example.com"));
-        assert!(!bucket.domains.contains_key("d-000.example.com"));
-        assert!(bucket.domains.contains_key(TRAFFIC_OTHER_DOMAINS_KEY));
-
-        let sum_up: u64 = bucket.domains.values().map(|c| c.upload_bytes).sum();
-        let sum_down: u64 = bucket.domains.values().map(|c| c.download_bytes).sum();
-        let sum_conns: u64 = bucket.domains.values().map(|c| c.connections).sum();
+        // Query strictly enforces 256 global / 64 per-rule caps and conserves totals.
+        let snap = collector
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: hour,
+                    end_hour_epoch: hour + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(snap.domains.len(), MAX_DOMAINS_PER_HOUR);
+        let top_real_domain = snap
+            .domains
+            .iter()
+            .find(|d| d.domain != TRAFFIC_OTHER_DOMAINS_KEY)
+            .unwrap();
+        assert_eq!(top_real_domain.domain, "heavy-latecomer.example.com");
+        assert_eq!(top_real_domain.download_bytes, 100_000);
+        assert!(snap.domains.iter().any(|d| d.domain == "d-1099.example.com"));
+        assert!(!snap.domains.iter().any(|d| d.domain == "d-0000.example.com"));
+        assert!(snap
+            .domains
+            .iter()
+            .any(|d| d.domain == TRAFFIC_OTHER_DOMAINS_KEY));
+        let sum_up: u64 = snap.domains.iter().map(|c| c.upload_bytes).sum();
+        let sum_down: u64 = snap.domains.iter().map(|c| c.download_bytes).sum();
+        let sum_conns: u64 = snap.domains.iter().map(|c| c.connections).sum();
         assert_eq!(sum_up, expected_total_up);
         assert_eq!(sum_down, expected_total_down);
         assert_eq!(sum_conns, expected_total_conns);
 
-        // Now insert 90 distinct domains into a single rule and verify per-rule cap (64).
-        let mut rule_buckets = BTreeMap::new();
-        let mut expected_rule_down = 0u64;
-        for i in 0..90u64 {
-            let down = (i + 1) * 100;
+        let rule_0 = snap.rules.iter().find(|r| r.rule_key == "rule-0").unwrap();
+        assert_eq!(rule_0.domains.len(), MAX_DOMAINS_PER_RULE_HOUR);
+        let top_rule_real_domain = rule_0
+            .domains
+            .iter()
+            .find(|d| d.domain != TRAFFIC_OTHER_DOMAINS_KEY)
+            .unwrap();
+        assert_eq!(top_rule_real_domain.domain, "heavy-latecomer.example.com");
+        assert_eq!(top_rule_real_domain.download_bytes, 100_000);
+        assert!(rule_0
+            .domains
+            .iter()
+            .any(|d| d.domain == TRAFFIC_OTHER_DOMAINS_KEY));
+        let rule_0_sum_down: u64 = rule_0.domains.iter().map(|c| c.download_bytes).sum();
+        assert_eq!(rule_0_sum_down, rule_0.download_bytes);
+
+        // Persisted JSON strictly enforces 256 global / 64 per-rule caps.
+        collector.dirty.store(true, Ordering::Release);
+        collector.flush_now().unwrap();
+        let persisted: PersistedTrafficStats =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(persisted.hours.len(), 1);
+        assert_eq!(persisted.hours[0].domains.len(), MAX_DOMAINS_PER_HOUR);
+        for rule_entry in persisted.hours[0].rules.values() {
+            assert!(
+                rule_entry.domains.len() <= MAX_DOMAINS_PER_RULE_HOUR,
+                "persisted rule domains exceeded cap: {}",
+                rule_entry.domains.len()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sustained_heavy_hitter_ranks_first_and_persisted_json_enforces_strict_caps() {
+        let dir = std::env::temp_dir().join(format!("antlane-traffic-hitter-{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("traffic_stats.json");
+        let collector = TrafficStatsCollector::load_or_new(path.clone());
+        let hour = current_utc_hour_epoch();
+
+        {
+            let mut buckets = collector.buckets.lock().unwrap();
+            // Fill the rule with 64 existing domains × 100 B each.
+            for i in 0..64u64 {
+                record_delta_locked(
+                    &mut buckets,
+                    hour,
+                    "rule-stream",
+                    "StreamApp",
+                    "stream.exe",
+                    "stream.exe",
+                    "C:\\stream.exe",
+                    "HK-01",
+                    &format!("base-{i:02}.example.com"),
+                    0,
+                    100,
+                    1,
+                );
+            }
+            // Now a new domain receives 20 small deltas × 60 B = 1,200 B total.
+            for _ in 0..20 {
+                record_delta_locked(
+                    &mut buckets,
+                    hour,
+                    "rule-stream",
+                    "StreamApp",
+                    "stream.exe",
+                    "stream.exe",
+                    "C:\\stream.exe",
+                    "HK-01",
+                    "sustained-heavy.example.com",
+                    0,
+                    60,
+                    1,
+                );
+            }
+        }
+
+        let snap = collector
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: hour,
+                    end_hour_epoch: hour + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        let rule = snap
+            .rules
+            .iter()
+            .find(|r| r.rule_key == "rule-stream")
+            .unwrap();
+        assert_eq!(rule.domains.len(), MAX_DOMAINS_PER_RULE_HOUR);
+        assert_eq!(rule.domains[0].domain, "sustained-heavy.example.com");
+        assert_eq!(rule.domains[0].download_bytes, 1_200);
+        let other = rule
+            .domains
+            .iter()
+            .find(|d| d.domain == TRAFFIC_OTHER_DOMAINS_KEY)
+            .expect("tail domains folded into __other_domains__");
+        // 2 displaced 100 B base domains folded into __other_domains__; sustained-heavy NOT folded.
+        assert_eq!(other.download_bytes, 200);
+        assert_eq!(
+            rule.domains.iter().map(|d| d.download_bytes).sum::<u64>(),
+            64 * 100 + 1_200
+        );
+
+        // Flush to disk and verify persisted JSON enforces strict caps and retains #1 heavy hitter.
+        collector.dirty.store(true, Ordering::Release);
+        collector.flush_now().unwrap();
+        let disk_text = fs::read_to_string(&path).unwrap();
+        assert!(disk_text.len() <= SOFT_TRAFFIC_STATS_FILE_BYTES);
+        let persisted: PersistedTrafficStats = serde_json::from_str(&disk_text).unwrap();
+        let persisted_rule = persisted.hours[0].rules.get("rule-stream").unwrap();
+        assert_eq!(persisted_rule.domains.len(), MAX_DOMAINS_PER_RULE_HOUR);
+        assert_eq!(
+            persisted_rule
+                .domains
+                .get("sustained-heavy.example.com")
+                .map(|c| c.download_bytes),
+            Some(1_200)
+        );
+        assert_eq!(
+            persisted_rule
+                .domains
+                .get(TRAFFIC_OTHER_DOMAINS_KEY)
+                .map(|c| c.download_bytes),
+            Some(200)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serialize_stats_within_budget_rechecks_after_partial_pass_without_dropping_hours() {
+        let base_h = current_utc_hour_epoch() - 40;
+        let mut buckets = BTreeMap::new();
+
+        // Hour 0 has 30 domains (will be compacted in Trimmed pass, modified_since_check = 1).
+        for d in 0..30u64 {
             record_delta_locked(
-                &mut rule_buckets,
-                hour,
-                "single-rule",
-                "SingleRule",
+                &mut buckets,
+                base_h,
+                "rule-0",
+                "Rule 0",
                 "app.exe",
                 "app.exe",
                 "C:\\app.exe",
                 "HK-01",
-                &format!("r-{i:03}.example.org"),
+                &format!("h0-domain-{d:02}.example.com"),
                 10,
-                down,
+                (d + 1) * 50,
                 1,
             );
-            expected_rule_down += down;
         }
-        let rule_entry = rule_buckets
-            .get(&hour)
-            .unwrap()
-            .rules
-            .get("single-rule")
-            .unwrap();
-        assert_eq!(rule_entry.domains.len(), MAX_DOMAINS_PER_RULE_HOUR);
-        assert!(rule_entry.domains.contains_key("r-089.example.org"));
-        assert!(!rule_entry.domains.contains_key("r-000.example.org"));
-        assert!(rule_entry.domains.contains_key(TRAFFIC_OTHER_DOMAINS_KEY));
-        let rule_sum_down: u64 = rule_entry.domains.values().map(|c| c.download_bytes).sum();
-        assert_eq!(rule_sum_down, expected_rule_down);
+        // Hours 1..32 each have only 1 domain (no compaction needed in Trimmed pass).
+        // With 32 total hours, check_interval = 32 / 16 = 2 > modified_since_check (1).
+        for h_off in 1..32i64 {
+            record_delta_locked(
+                &mut buckets,
+                base_h + h_off,
+                "rule-tail",
+                "Rule Tail",
+                "app.exe",
+                "app.exe",
+                "C:\\app.exe",
+                "HK-01",
+                "single.example.com",
+                10,
+                100,
+                1,
+            );
+        }
+
+        let mut hours: Vec<HourBucket> = buckets.into_values().collect();
+        assert_eq!(hours.len(), 32);
+
+        let full_len = serde_json::to_string(&PersistedTrafficStatsRef {
+            schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
+            hours: hours.as_slice(),
+        })
+        .unwrap()
+        .len();
+        // Budget is 1 byte under full JSON size; compacting hour 0 alone suffices.
+        let budget = full_len - 1;
+        let outcome = serialize_stats_within_budget(&mut hours, budget).unwrap();
+
+        assert!(
+            outcome.removed_epochs.is_empty(),
+            "no historical hours should be dropped when hour 0 compaction brought JSON within budget; removed {:?}",
+            outcome.removed_epochs
+        );
+        assert_eq!(outcome.compacted_hour, None);
+        assert_eq!(hours.len(), 32);
+        assert!(outcome.json.len() <= budget);
+        assert_eq!(
+            outcome.domain_compactions,
+            vec![(base_h, DomainCompactionPass::Trimmed)]
+        );
     }
 
     #[test]
