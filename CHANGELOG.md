@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [1.5.0] - 2026-12-23
+
+### 中文说明
+
+#### 新增
+
+- **多条件网络自动切换与「恢复之前方案」回退**：将原有 Wi-Fi 自动切换扩展为多条件网络自动化，支持按 Wi-Fi 名称 (SSID)、IPv4 默认网关、本地子网 (CIDR)、网卡 / VPN（支持包含与精确匹配）、DNS 后缀以及 Windows 网络类别（公用 / 专用 / 域网络）触发配置方案切换；支持规则优先级排序、从当前实时网络上下文一键快速填入条件，并自动迁移历史 Wi-Fi 规则。未匹配任何规则时的回退策略新增「恢复之前方案」，同时在网络未变化期间尊重用户手动切换的配置方案。
+- **局域网暴露防护**：新增独立于自动切换规则的局域网暴露防护，提供「仅公用网络」（在公用网络或无法获取 Windows 网络类别时触发）与「仅信任匹配网络」（仅在命中标记为“信任局域网”的已启用规则时放行）两种模式。触发防护或在启动初始化阶段，自动将主混合端口与自定义局域网入站临时收窄至 `127.0.0.1` 并清理对应的 Windows 防火墙入站规则，且不覆盖用户已保存的局域网开关配置；同步接入仪表盘、自动化页、本地入口页、设置页、侧边栏状态指示、系统托盘、配置备份还原与命令行 `antlane inbound list`。
+- **连接日志展示内置内核实际出站与命中规则**：连接日志列表与详情弹窗现已同步展示内置 mihomo 内核的实际出站决策、代理链路与命中分流规则（例如显示实际命中的直连、具体代理节点及规则负载，而非仅显示透明代理层面的转发动作），并在多入站同源端口并发与筛选/合并视图下保持详情数据实时准确。
+
+#### 变更
+
+- **页面二级标签栏视觉重构**：将代理、规则、分流规则与系统日志页面的二级标签栏重构为下划线标签与圆角矩形计数徽章样式，优化窄窗口下的布局紧凑度并提升计数徽章对比度。
+
+#### 修复
+
+- **修复 ECH 连接绕过域名分流规则与规则变更后旧连接复用的问题**：当浏览器使用 TLS ECH 扩展（例如外部 SNI 为 `cloudflare-ech.com`）发起连接时，优先保留 Fake-IP 映射及安全消歧后的 DNS 真实目标域名参与内置内核分流，避免公共 ECH 外层域名覆盖用户自定义直连或代理规则，同时妥善处理分段或超长 TLS ClientHello、共享 IP 多域名歧义回退与首包读取超时；并在自定义分流规则、分流模板或内核模式热重载后自动关闭内置内核中的旧连接，使已复用的 HTTP/2 等长连接立即按新规则生效，无需重启浏览器。
+- **修复浅色与深色主题下的应用图标匹配与低对比度显示问题**：改进 Windows MSIX 应用图标解析逻辑，按当前应用主题优先匹配对应的浅色/深色图标资源、校验 PNG 候选并统一回退优先级；对浅色或深色主题下对比度过低的应用图标进行自适应增强，同时保留品牌主色识别度。
+
+---
+
+### English
+
+#### Added
+
+- **Multi-Condition Network Auto-Switch & Restore-Previous Fallback**: Expands Wi-Fi automation into multi-condition network auto-switching supporting Wi-Fi SSID, IPv4 Default Gateway, Local Subnet (CIDR), Network Adapter / VPN (contains or exact match), DNS Suffix, and Windows Network Category (Public / Private / Domain). Adds priority ordering, one-click quick-fill from live network context, automatic migration of legacy Wi-Fi rules, and a new **Restore Previous** fallback option while preserving manual preset selections until the network changes.
+- **LAN Exposure Guard**: Adds an independent LAN protection guard with **Public Network Only** (clamping on Public networks or when Windows network category is unavailable) and **Strict Trusted Only** (allowing LAN only when an enabled rule marked "Trust for LAN" matches) modes. While active or initializing fail-closed, it temporarily clamps the default Mixed port and custom LAN listeners to `127.0.0.1` and cleans up corresponding Windows Firewall rules without modifying saved LAN settings. Integrated across Dashboard, Automation, Local Inbounds, Settings, Sidebar status indicators, System Tray, config backup/restore, and `antlane inbound list` CLI output.
+- **Built-in Core Outbound & Matched Rule Visibility in Connection Logs**: Enriches connection log entries and the detail modal with the built-in mihomo core's actual outbound decision, proxy chain, and matched routing rule (such as actual `DIRECT` vs. proxy node/chain and rule payload rather than only the interceptor's forwarding decision), with per-inbound port isolation and live synchronization in filtered or grouped views.
+
+#### Changed
+
+- **Redesigned Sub-Tab Bar with Underline Tabs**: Updates secondary tab bars across Proxies, Rules, Routing Rules, and System Logs to an underline tab style with rounded-rectangle count badges, tighter narrow-window layout, and improved badge contrast.
+
+#### Fixed
+
+- **ECH Domain-Rule Bypass & Stale Connection Reuse After Routing Changes**: Preserves real target domains from Fake-IP mappings and ambiguity-checked DNS lookups when browsers use TLS ECH (such as `cloudflare-ech.com`) instead of allowing the public outer SNI to override domain routing rules, with safe handling for segmented or oversized TLS ClientHello payloads, shared-IP fallback, and initial read timeouts. Automatically closes stale built-in core connections after custom routing rule, routing template, or core mode changes so persistent HTTP/2 connections apply updated rules immediately without restarting the browser.
+- **Theme-Matched MSIX App Icons & Low-Contrast Icon Adaptation**: Resolves theme-matched light and dark MSIX app icon variants with PNG candidate validation and unified fallback priority across theme switches, and adapts low-contrast app icons in light and dark themes while preserving brand accent colors.
+
+---
+
 ## [1.4.0] - 2026-12-22
 
 ### 中文说明
