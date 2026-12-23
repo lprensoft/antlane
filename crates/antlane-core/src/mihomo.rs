@@ -5267,13 +5267,7 @@ fn parse_and_harden_profile_mapping(
                     .as_mapping()
                     .and_then(|m| mapping_get_ci(m, "name"))
                     .and_then(|v| v.as_str())
-                    .map(|n| {
-                        let t = n.trim();
-                        t.eq_ignore_ascii_case(SPLIT_DIRECT_LISTENER_NAME)
-                            || t.eq_ignore_ascii_case(SYSTEM_UPDATER_LISTENER_NAME)
-                            || t.eq_ignore_ascii_case(WSL_PROXY_LISTENER_NAME)
-                            || t.eq_ignore_ascii_case(MIXED_PORT_LISTENER_NAME)
-                    })
+                    .map(|n| n.trim().eq_ignore_ascii_case(SPLIT_DIRECT_LISTENER_NAME))
                     .unwrap_or(false);
                 !is_reserved
             });
@@ -77918,6 +77912,10 @@ proxies:
     type: socks5
     server: 198.51.100.2
     port: 1080
+  - name: {SYSTEM_UPDATER_LISTENER_NAME}
+    type: socks5
+    server: 198.51.100.3
+    port: 1080
 proxy-groups:
   - name: {SPLIT_DIRECT_LISTENER_NAME}
     type: select
@@ -78007,6 +78005,11 @@ rules:
         assert!(
             !built_off.yaml.contains(SPLIT_DIRECT_LISTENER_NAME),
             "untrusted YAML references to antlane-split-direct must be stripped:\n{}",
+            built_off.yaml
+        );
+        assert!(
+            built_off.yaml.contains(SYSTEM_UPDATER_LISTENER_NAME),
+            "subscription proxy literally named antlane-sys-updater must be preserved:\n{}",
             built_off.yaml
         );
 
