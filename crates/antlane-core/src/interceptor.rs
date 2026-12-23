@@ -13,8 +13,9 @@ use crate::proxy_client::{
 };
 use crate::service_resolver::{ServicePidResolver, TcpEndpointHint};
 use crate::sniffer::{
-    is_known_ech_public_name, normalize_and_validate_domain, sniff_domain_info,
-    tls_client_hello_expected_len, SniffedHost, MAX_TLS_CLIENT_HELLO_SNIFF_LEN,
+    is_known_ech_public_name, is_tls_client_hello_incomplete, normalize_and_validate_domain,
+    sniff_domain_info, tls_client_hello_expected_len, SniffedHost,
+    MAX_TLS_CLIENT_HELLO_SNIFF_LEN,
 };
 use crate::traffic_stats::{FlowByteCounters, FlowProto, TrafficStatsCollector};
 use crate::windivert_ffi::{
@@ -961,6 +962,27 @@ impl DnsEchCache {
         self.record_dns_response_at(dns_payload, Instant::now());
     }
 
+    fn ensure_ip_cache_capacity(&self, ip: Ipv4Addr, now: Instant) {
+        if self.ip_to_domain.len() >= DNS_ECH_IP_CACHE_MAX_ENTRIES
+            && !self.ip_to_domain.contains_key(&ip)
+        {
+            self.ip_to_domain.retain(|_, c| {
+                c.domains.retain(|(_, exp)| *exp > now);
+                if c.ambiguous_until.is_some_and(|u| u <= now) {
+                    c.ambiguous_until = None;
+                }
+                !c.domains.is_empty() || c.ambiguous_until.is_some()
+            });
+            if self.ip_to_domain.len() >= DNS_ECH_IP_CACHE_MAX_ENTRIES {
+                // Drop iterator read guard before calling remove() to avoid shard deadlock.
+                let evict_key = self.ip_to_domain.iter().next().map(|entry| *entry.key());
+                if let Some(evict_key) = evict_key {
+                    self.ip_to_domain.remove(&evict_key);
+                }
+            }
+        }
+    }
+
     pub(crate) fn record_dns_response_at(&self, dns_payload: &[u8], now: Instant) {
         let info = parse_dns_response_info(dns_payload);
 
@@ -971,30 +993,27 @@ impl DnsEchCache {
                 }
                 let is_fake = is_fake_ip_v4(ip);
                 if !is_fake && ttl_secs == 0 {
-                    // Do not cache TTL=0 records, but invalidate the same domain and mark any
-                    // remaining cached domain on this IP conservatively ambiguous to avoid misrouting.
-                    let mut remove_ip = false;
-                    if let Some(mut entry) = self.ip_to_domain.get_mut(&ip) {
-                        let c = entry.value_mut();
-                        c.domains.retain(|(dom, exp)| *exp > now && dom != &qname);
-                        if c.ambiguous_until.is_some_and(|u| u <= now) {
-                            c.ambiguous_until = None;
-                        }
-                        if let Some(max_remaining_exp) = c.domains.iter().map(|(_, exp)| *exp).max()
-                        {
-                            let conflict_until =
-                                max_remaining_exp.max(now + DNS_ECH_ZERO_TTL_CONFLICT_TTL);
-                            c.ambiguous_until = Some(
-                                c.ambiguous_until
-                                    .map_or(conflict_until, |prev| prev.max(conflict_until)),
-                            );
-                        } else if c.ambiguous_until.is_none() {
-                            remove_ip = true;
-                        }
+                    // Do not cache TTL=0 records, invalidate the same domain, and record a
+                    // short-lived ambiguity marker even if this IP is not yet cached so arrival
+                    // order (B[TTL=0] -> A[TTL=60] vs A[TTL=60] -> B[TTL=0]) yields the same result.
+                    self.ensure_ip_cache_capacity(ip, now);
+                    let mut entry = self.ip_to_domain.entry(ip).or_default();
+                    let c = entry.value_mut();
+                    c.domains.retain(|(dom, exp)| *exp > now && dom != &qname);
+                    if c.ambiguous_until.is_some_and(|u| u <= now) {
+                        c.ambiguous_until = None;
                     }
-                    if remove_ip {
-                        self.ip_to_domain.remove(&ip);
-                    }
+                    let base_conflict = now + DNS_ECH_ZERO_TTL_CONFLICT_TTL;
+                    let conflict_until = c
+                        .domains
+                        .iter()
+                        .map(|(_, exp)| *exp)
+                        .max()
+                        .map_or(base_conflict, |m| m.max(base_conflict));
+                    c.ambiguous_until = Some(
+                        c.ambiguous_until
+                            .map_or(conflict_until, |prev| prev.max(conflict_until)),
+                    );
                     continue;
                 }
 
@@ -1007,24 +1026,7 @@ impl DnsEchCache {
                 };
                 let expires_at = now + ttl;
 
-                if self.ip_to_domain.len() >= DNS_ECH_IP_CACHE_MAX_ENTRIES
-                    && !self.ip_to_domain.contains_key(&ip)
-                {
-                    self.ip_to_domain.retain(|_, c| {
-                        c.domains.retain(|(_, exp)| *exp > now);
-                        if c.ambiguous_until.is_some_and(|u| u <= now) {
-                            c.ambiguous_until = None;
-                        }
-                        !c.domains.is_empty() || c.ambiguous_until.is_some()
-                    });
-                    if self.ip_to_domain.len() >= DNS_ECH_IP_CACHE_MAX_ENTRIES {
-                        // Drop iterator read guard before calling remove() to avoid shard deadlock.
-                        let evict_key = self.ip_to_domain.iter().next().map(|entry| *entry.key());
-                        if let Some(evict_key) = evict_key {
-                            self.ip_to_domain.remove(&evict_key);
-                        }
-                    }
-                }
+                self.ensure_ip_cache_capacity(ip, now);
 
                 if is_fake {
                     self.ip_to_domain.insert(
@@ -8928,7 +8930,8 @@ async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
     })
     .await;
 
-    let mut tls_client_hello_incomplete = false;
+    let tls_client_hello_incomplete =
+        first_len > 0 && is_tls_client_hello_incomplete(&first_buf[..first_len]);
     match read_res {
         Ok(Err(e)) => return Err(e),
         Ok(Ok(())) if peer_eof && first_len == 0 => {
@@ -8941,9 +8944,6 @@ async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
         }
         Ok(Ok(())) | Err(_) => {
             if first_len > 0 && sniffed_info.is_none() {
-                tls_client_hello_incomplete =
-                    tls_client_hello_expected_len(&first_buf[..first_len])
-                        .is_some_and(|expected| first_len < expected);
                 sniffed_info = sniff_domain_info(&first_buf[..first_len]);
             }
         }
@@ -17347,5 +17347,127 @@ mod tests {
             cache.lookup_domain_for_ip_at(single_ip, t0 + Duration::from_secs(2)),
             None
         );
+
+        // Reverse arrival order: B (TTL=0) before A (TTL=60) must still return None
+        let rev_ip = Ipv4Addr::new(104, 26, 4, 109);
+        cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("b.example", rev_ip, 0),
+            t0,
+        );
+        cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("a.example", rev_ip, 60),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            cache.lookup_domain_for_ip_at(rev_ip, t0 + Duration::from_secs(2)),
+            None
+        );
+        // Once the TTL=0 conflict window expires, still-live A resolves cleanly
+        assert_eq!(
+            cache
+                .lookup_domain_for_ip_at(rev_ip, t0 + DNS_ECH_ZERO_TTL_CONFLICT_TTL + Duration::from_secs(1))
+                .as_deref(),
+            Some("a.example")
+        );
+
+        // TTL=0 insertions respect capacity limit without deadlocking
+        let cap_cache = DnsEchCache::default();
+        for i in 0..(DNS_ECH_IP_CACHE_MAX_ENTRIES + 32) {
+            let ip = Ipv4Addr::new(10, ((i >> 16) & 0xFF) as u8, ((i >> 8) & 0xFF) as u8, (i & 0xFF) as u8);
+            cap_cache.record_dns_response_at(
+                &build_dns_a_response_with_ttl(&format!("z{i}.example"), ip, 0),
+                t0,
+            );
+        }
+        assert!(cap_cache.ip_to_domain.len() <= DNS_ECH_IP_CACHE_MAX_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn read_initial_sniff_payload_marks_oversized_multi_record_client_hello_incomplete_and_falls_back_to_ip() {
+        let sni = "cloudflare-ech.com";
+        let mut sni_ext_data = Vec::new();
+        let list_len = (1 + 2 + sni.len()) as u16;
+        sni_ext_data.extend_from_slice(&list_len.to_be_bytes());
+        sni_ext_data.push(0x00);
+        sni_ext_data.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        sni_ext_data.extend_from_slice(sni.as_bytes());
+
+        let ech_payload = [0x00u8, 0x00, 0x01, 0x00, 0x01]; // 5B -> ext total 9B
+        let sni_ext_total_len = 4 + sni_ext_data.len();
+        let padding_data_len = 16384 - 47 - sni_ext_total_len - 4;
+        let mut extensions = Vec::new();
+        extensions.extend_from_slice(&0x0000u16.to_be_bytes());
+        extensions.extend_from_slice(&(sni_ext_data.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&sni_ext_data);
+        extensions.extend_from_slice(&0x0033u16.to_be_bytes());
+        extensions.extend_from_slice(&(padding_data_len as u16).to_be_bytes());
+        extensions.extend_from_slice(&vec![0x55u8; padding_data_len]);
+        extensions.extend_from_slice(&0xfe0du16.to_be_bytes());
+        extensions.extend_from_slice(&(ech_payload.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&ech_payload);
+
+        let mut hello_body = Vec::new();
+        hello_body.extend_from_slice(&[0x03, 0x03]);
+        hello_body.extend_from_slice(&[0xEE; 32]);
+        hello_body.push(0x00);
+        hello_body.extend_from_slice(&2u16.to_be_bytes());
+        hello_body.extend_from_slice(&[0x13, 0x01]);
+        hello_body.push(0x01);
+        hello_body.push(0x00);
+        hello_body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        hello_body.extend_from_slice(&extensions);
+
+        let mut hs = Vec::new();
+        hs.push(0x01);
+        let hs_len = hello_body.len() as u32;
+        hs.push(((hs_len >> 16) & 0xFF) as u8);
+        hs.push(((hs_len >> 8) & 0xFF) as u8);
+        hs.push((hs_len & 0xFF) as u8);
+        hs.extend_from_slice(&hello_body);
+
+        let mut wire = Vec::new();
+        wire.push(0x16);
+        wire.extend_from_slice(&[0x03, 0x01]);
+        wire.extend_from_slice(&16384u16.to_be_bytes());
+        wire.extend_from_slice(&hs[..16384]);
+        wire.push(0x16);
+        wire.extend_from_slice(&[0x03, 0x01]);
+        wire.extend_from_slice(&9u16.to_be_bytes());
+        wire.extend_from_slice(&hs[16384..]);
+        assert_eq!(wire.len(), MAX_TLS_CLIENT_HELLO_SNIFF_LEN + 14);
+
+        let (mut writer, mut reader) = tokio::io::duplex(32768);
+        tokio::spawn(async move {
+            writer.write_all(&wire).await.unwrap();
+        });
+
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let initial =
+            read_initial_sniff_payload(&mut reader, &mut buf, Duration::from_millis(120))
+                .await
+                .unwrap();
+        assert_eq!(initial.bytes_read, MAX_TLS_CLIENT_HELLO_SNIFF_LEN);
+        assert!(!initial.peer_closed_before_data);
+        assert!(initial.tls_client_hello_incomplete);
+        assert_eq!(
+            initial.sniffed,
+            Some(SniffedHost {
+                domain: "cloudflare-ech.com".to_string(),
+                has_tls_ech_outer: false,
+            })
+        );
+
+        let real_ip = Ipv4Addr::new(104, 26, 3, 109);
+        let (target, display) = resolve_relayed_tcp_target(
+            real_ip,
+            443,
+            BUILTIN_MIHOMO_PROXY_ID,
+            initial.sniffed.as_ref(),
+            true,
+            initial.tls_client_hello_incomplete,
+            Some("cdk.hybgzs.com"),
+        );
+        assert_eq!(target, TargetAddr::Ip(IpAddr::V4(real_ip), 443));
+        assert_eq!(display.as_deref(), Some("cloudflare-ech.com"));
     }
 }

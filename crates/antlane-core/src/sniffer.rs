@@ -137,6 +137,89 @@ pub fn tls_client_hello_expected_len(buf: &[u8]) -> Option<usize> {
     Some(MAX_TLS_CLIENT_HELLO_SNIFF_LEN)
 }
 
+/// Returns true when `buf` starts with a valid TLS ClientHello handshake prefix whose declared
+/// handshake length has not been fully received yet (including when truncated by
+/// `MAX_TLS_CLIENT_HELLO_SNIFF_LEN` across multiple TLS handshake records).
+pub fn is_tls_client_hello_incomplete(buf: &[u8]) -> bool {
+    if buf.is_empty() || buf[0] != 0x16 {
+        return false;
+    }
+    if buf.len() >= 2 && buf[1] != 0x03 {
+        return false;
+    }
+    if buf.len() >= 3 && !is_valid_tls_record_minor_version(buf[2]) {
+        return false;
+    }
+    if buf.len() < 5 {
+        return true;
+    }
+
+    let mut offset = 0usize;
+    let mut received_hs = 0usize;
+    let mut hs_hdr = [0u8; 4];
+    let mut hs_hdr_len = 0usize;
+    let mut needed_hs: Option<usize> = None;
+    let mut records_seen = 0usize;
+
+    loop {
+        if records_seen >= MAX_TLS_HANDSHAKE_RECORDS {
+            return needed_hs.is_some_and(|target| received_hs < target);
+        }
+        if offset >= buf.len() {
+            return true;
+        }
+        if buf[offset] != 0x16 {
+            return false;
+        }
+        let rem = buf.len() - offset;
+        if rem >= 2 && buf[offset + 1] != 0x03 {
+            return false;
+        }
+        if rem >= 3 && !is_valid_tls_record_minor_version(buf[offset + 2]) {
+            return false;
+        }
+        if rem < 5 {
+            return true;
+        }
+        let rec_len = u16::from_be_bytes([buf[offset + 3], buf[offset + 4]]) as usize;
+        if rec_len == 0 || rec_len > MAX_TLS_RECORD_PAYLOAD_LEN {
+            return false;
+        }
+        records_seen += 1;
+        let payload_start = offset + 5;
+        let payload_end = payload_start.saturating_add(rec_len);
+        let avail_end = buf.len().min(payload_end);
+        let avail = avail_end.saturating_sub(payload_start);
+
+        if hs_hdr_len < 4 && avail > 0 {
+            let take = avail.min(4 - hs_hdr_len);
+            hs_hdr[hs_hdr_len..hs_hdr_len + take]
+                .copy_from_slice(&buf[payload_start..payload_start + take]);
+            hs_hdr_len += take;
+            if hs_hdr[0] != 0x01 {
+                return false;
+            }
+            if hs_hdr_len == 4 {
+                let hs_len = ((hs_hdr[1] as usize) << 16)
+                    | ((hs_hdr[2] as usize) << 8)
+                    | (hs_hdr[3] as usize);
+                needed_hs = Some(4usize.saturating_add(hs_len));
+            }
+        }
+
+        received_hs = received_hs.saturating_add(avail);
+        if let Some(target_hs) = needed_hs {
+            if received_hs >= target_hs {
+                return false;
+            }
+        }
+        if payload_end > buf.len() {
+            return true;
+        }
+        offset = payload_end;
+    }
+}
+
 pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
     extract_tls_sni_info(buf).map(|h| h.domain)
 }
@@ -673,5 +756,79 @@ mod tests {
         assert!(!is_known_ech_public_name("cdk.hybgzs.com"));
         assert!(!is_known_ech_public_name("github.com"));
         assert!(!is_known_ech_public_name("mycloudflare-ech.com"));
+    }
+
+    #[test]
+    fn detects_incomplete_tls_client_hello_beyond_sniff_buffer_cap() {
+        let plain = build_tls_client_hello_with_ech("example.com", false, None);
+        assert!(!is_tls_client_hello_incomplete(&plain));
+        assert!(is_tls_client_hello_incomplete(&plain[..4]));
+        assert!(is_tls_client_hello_incomplete(&plain[..plain.len() - 1]));
+        assert!(!is_tls_client_hello_incomplete(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"));
+        assert!(!is_tls_client_hello_incomplete(&[0xFF, 0x00, 0x12, 0x34]));
+
+        // Construct a 2-record ClientHello totaling MAX_TLS_CLIENT_HELLO_SNIFF_LEN + 14 bytes
+        // with SNI in record 1 (16384B payload) and ECH (0xfe0d, outer=0x00) in record 2 (9B payload).
+        let sni = "cloudflare-ech.com";
+        let mut sni_ext_data = Vec::new();
+        let list_len = (1 + 2 + sni.len()) as u16;
+        sni_ext_data.extend_from_slice(&list_len.to_be_bytes());
+        sni_ext_data.push(0x00);
+        sni_ext_data.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        sni_ext_data.extend_from_slice(sni.as_bytes());
+
+        let ech_payload = [0x00u8, 0x00, 0x01, 0x00, 0x01]; // 5B -> ext total = 9B
+        let ech_ext_total_len = 4 + ech_payload.len();
+        assert_eq!(ech_ext_total_len, 9);
+
+        // Fixed ClientHello bytes before extensions:
+        // handshake hdr(4) + version(2) + random(32) + sid_len(1) + cs_len(2) + cs(2)
+        // + comp_len(1) + comp(1) + exts_len(2) = 47 bytes
+        let sni_ext_total_len = 4 + sni_ext_data.len();
+        let padding_data_len = MAX_TLS_RECORD_PAYLOAD_LEN - 47 - sni_ext_total_len - 4;
+        let mut extensions = Vec::new();
+        extensions.extend_from_slice(&0x0000u16.to_be_bytes());
+        extensions.extend_from_slice(&(sni_ext_data.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&sni_ext_data);
+        extensions.extend_from_slice(&0x0033u16.to_be_bytes());
+        extensions.extend_from_slice(&(padding_data_len as u16).to_be_bytes());
+        extensions.extend_from_slice(&vec![0x55u8; padding_data_len]);
+        extensions.extend_from_slice(&0xfe0du16.to_be_bytes());
+        extensions.extend_from_slice(&(ech_payload.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&ech_payload);
+
+        let mut hello_body = Vec::new();
+        hello_body.extend_from_slice(&[0x03, 0x03]);
+        hello_body.extend_from_slice(&[0xAA; 32]);
+        hello_body.push(0x00);
+        hello_body.extend_from_slice(&2u16.to_be_bytes());
+        hello_body.extend_from_slice(&[0x13, 0x01]);
+        hello_body.push(0x01);
+        hello_body.push(0x00);
+        hello_body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        hello_body.extend_from_slice(&extensions);
+
+        let mut hs = Vec::new();
+        hs.push(0x01);
+        let hs_len = hello_body.len() as u32;
+        hs.push(((hs_len >> 16) & 0xFF) as u8);
+        hs.push(((hs_len >> 8) & 0xFF) as u8);
+        hs.push((hs_len & 0xFF) as u8);
+        hs.extend_from_slice(&hello_body);
+        assert_eq!(hs.len(), MAX_TLS_RECORD_PAYLOAD_LEN + 9);
+
+        let mut wire = Vec::new();
+        wire.push(0x16);
+        wire.extend_from_slice(&[0x03, 0x01]);
+        wire.extend_from_slice(&(MAX_TLS_RECORD_PAYLOAD_LEN as u16).to_be_bytes());
+        wire.extend_from_slice(&hs[..MAX_TLS_RECORD_PAYLOAD_LEN]);
+        wire.push(0x16);
+        wire.extend_from_slice(&[0x03, 0x01]);
+        wire.extend_from_slice(&9u16.to_be_bytes());
+        wire.extend_from_slice(&hs[MAX_TLS_RECORD_PAYLOAD_LEN..]);
+        assert_eq!(wire.len(), MAX_TLS_CLIENT_HELLO_SNIFF_LEN + 14);
+
+        assert!(is_tls_client_hello_incomplete(&wire[..MAX_TLS_CLIENT_HELLO_SNIFF_LEN]));
+        assert!(!is_tls_client_hello_incomplete(&wire));
     }
 }
