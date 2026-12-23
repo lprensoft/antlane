@@ -932,6 +932,7 @@ pub struct SharedInterceptorState {
 const DNS_ECH_IP_CACHE_MAX_ENTRIES: usize = 2048;
 const DNS_ECH_IP_CACHE_TTL: Duration = Duration::from_secs(120);
 const DNS_ECH_FAKE_IP_MIN_TTL: Duration = Duration::from_secs(30);
+const DNS_ECH_ZERO_TTL_CONFLICT_TTL: Duration = Duration::from_secs(30);
 const DNS_ECH_MAX_DOMAINS_PER_IP: usize = 8;
 const DNS_ECH_PUBLIC_NAME_MAX_ENTRIES: usize = 256;
 const DNS_ECH_PUBLIC_NAME_TTL: Duration = Duration::from_secs(3600);
@@ -944,8 +945,14 @@ pub(crate) struct DnsResponseInfo {
 }
 
 #[derive(Default)]
+struct IpDomainCandidates {
+    domains: Vec<(String, Instant)>,
+    ambiguous_until: Option<Instant>,
+}
+
+#[derive(Default)]
 pub struct DnsEchCache {
-    ip_to_domain: DashMap<Ipv4Addr, Vec<(String, Instant)>>,
+    ip_to_domain: DashMap<Ipv4Addr, IpDomainCandidates>,
     ech_public_names: DashMap<String, Instant>,
 }
 
@@ -963,14 +970,39 @@ impl DnsEchCache {
                     continue;
                 }
                 let is_fake = is_fake_ip_v4(ip);
+                if !is_fake && ttl_secs == 0 {
+                    // Do not cache TTL=0 records, but invalidate the same domain and mark any
+                    // remaining cached domain on this IP conservatively ambiguous to avoid misrouting.
+                    let mut remove_ip = false;
+                    if let Some(mut entry) = self.ip_to_domain.get_mut(&ip) {
+                        let c = entry.value_mut();
+                        c.domains.retain(|(dom, exp)| *exp > now && dom != &qname);
+                        if c.ambiguous_until.is_some_and(|u| u <= now) {
+                            c.ambiguous_until = None;
+                        }
+                        if let Some(max_remaining_exp) = c.domains.iter().map(|(_, exp)| *exp).max()
+                        {
+                            let conflict_until =
+                                max_remaining_exp.max(now + DNS_ECH_ZERO_TTL_CONFLICT_TTL);
+                            c.ambiguous_until = Some(
+                                c.ambiguous_until
+                                    .map_or(conflict_until, |prev| prev.max(conflict_until)),
+                            );
+                        } else if c.ambiguous_until.is_none() {
+                            remove_ip = true;
+                        }
+                    }
+                    if remove_ip {
+                        self.ip_to_domain.remove(&ip);
+                    }
+                    continue;
+                }
+
                 let ttl = if is_fake {
                     Duration::from_secs(u64::from(ttl_secs))
                         .max(DNS_ECH_FAKE_IP_MIN_TTL)
                         .min(DNS_ECH_IP_CACHE_TTL)
                 } else {
-                    if ttl_secs == 0 {
-                        continue;
-                    }
                     Duration::from_secs(u64::from(ttl_secs).min(DNS_ECH_IP_CACHE_TTL.as_secs()))
                 };
                 let expires_at = now + ttl;
@@ -978,9 +1010,12 @@ impl DnsEchCache {
                 if self.ip_to_domain.len() >= DNS_ECH_IP_CACHE_MAX_ENTRIES
                     && !self.ip_to_domain.contains_key(&ip)
                 {
-                    self.ip_to_domain.retain(|_, entries| {
-                        entries.retain(|(_, exp)| *exp > now);
-                        !entries.is_empty()
+                    self.ip_to_domain.retain(|_, c| {
+                        c.domains.retain(|(_, exp)| *exp > now);
+                        if c.ambiguous_until.is_some_and(|u| u <= now) {
+                            c.ambiguous_until = None;
+                        }
+                        !c.domains.is_empty() || c.ambiguous_until.is_some()
                     });
                     if self.ip_to_domain.len() >= DNS_ECH_IP_CACHE_MAX_ENTRIES {
                         // Drop iterator read guard before calling remove() to avoid shard deadlock.
@@ -992,17 +1027,32 @@ impl DnsEchCache {
                 }
 
                 if is_fake {
-                    self.ip_to_domain.insert(ip, vec![(qname.clone(), expires_at)]);
+                    self.ip_to_domain.insert(
+                        ip,
+                        IpDomainCandidates {
+                            domains: vec![(qname.clone(), expires_at)],
+                            ambiguous_until: None,
+                        },
+                    );
                 } else {
                     let mut entry = self.ip_to_domain.entry(ip).or_default();
-                    let entries = entry.value_mut();
-                    entries.retain(|(_, exp)| *exp > now);
+                    let c = entry.value_mut();
+                    c.domains.retain(|(_, exp)| *exp > now);
+                    if c.ambiguous_until.is_some_and(|u| u <= now) {
+                        c.ambiguous_until = None;
+                    }
                     if let Some((_, existing_exp)) =
-                        entries.iter_mut().find(|(dom, _)| dom == &qname)
+                        c.domains.iter_mut().find(|(dom, _)| dom == &qname)
                     {
                         *existing_exp = expires_at;
-                    } else if entries.len() < DNS_ECH_MAX_DOMAINS_PER_IP {
-                        entries.push((qname.clone(), expires_at));
+                    } else if c.domains.len() < DNS_ECH_MAX_DOMAINS_PER_IP {
+                        c.domains.push((qname.clone(), expires_at));
+                    } else {
+                        // Candidate overflow: conservatively mark IP ambiguous until overflow expires.
+                        c.ambiguous_until = Some(
+                            c.ambiguous_until
+                                .map_or(expires_at, |prev| prev.max(expires_at)),
+                        );
                     }
                 }
             }
@@ -1037,9 +1087,14 @@ impl DnsEchCache {
 
     pub(crate) fn lookup_domain_for_ip_at(&self, ip: Ipv4Addr, now: Instant) -> Option<String> {
         let entry = self.ip_to_domain.get(&ip)?;
+        let c = entry.value();
+        let has_active_ambiguity = c.ambiguous_until.is_some_and(|u| u > now);
+        if has_active_ambiguity {
+            return None;
+        }
         let mut live_domain: Option<&str> = None;
         let mut live_count = 0usize;
-        for (dom, exp) in entry.value() {
+        for (dom, exp) in &c.domains {
             if *exp > now {
                 live_count += 1;
                 if live_count == 1 {
@@ -1308,6 +1363,7 @@ pub(crate) fn resolve_relayed_tcp_target(
     proxy_id: Uuid,
     sniffed: Option<&SniffedHost>,
     is_ech_public_name: bool,
+    tls_client_hello_incomplete: bool,
     dns_cached_domain: Option<&str>,
 ) -> (TargetAddr, Option<String>) {
     // 1. Fake-IP + built-in Mihomo: always hand the Fake-IP directly to Mihomo so it resolves
@@ -1319,15 +1375,18 @@ pub(crate) fn resolve_relayed_tcp_target(
         return (TargetAddr::Ip(IpAddr::V4(orig_dst_ip), orig_dst_port), display_domain);
     }
 
-    // 2. Non-Fake-IP + confirmed ECH outer placeholder SNI (e.g., cloudflare-ech.com):
-    // recover real domain from recent DNS A/HTTPS response if cached; otherwise connect by exact IP.
+    // 2. Non-Fake-IP + confirmed or potentially incomplete ECH outer placeholder SNI
+    // (e.g., cloudflare-ech.com): recover real domain from DNS cache only when ClientHello is
+    // complete and ECH outer is confirmed; otherwise conservatively connect by exact IP.
     if let Some(s) = sniffed {
-        if s.has_tls_ech_outer && is_ech_public_name {
-            if let Some(real_domain) = dns_cached_domain {
-                return (
-                    TargetAddr::Domain(real_domain.to_string(), orig_dst_port),
-                    Some(real_domain.to_string()),
-                );
+        if (s.has_tls_ech_outer || tls_client_hello_incomplete) && is_ech_public_name {
+            if s.has_tls_ech_outer && !tls_client_hello_incomplete {
+                if let Some(real_domain) = dns_cached_domain {
+                    return (
+                        TargetAddr::Domain(real_domain.to_string(), orig_dst_port),
+                        Some(real_domain.to_string()),
+                    );
+                }
             }
             return (
                 TargetAddr::Ip(IpAddr::V4(orig_dst_ip), orig_dst_port),
@@ -8821,12 +8880,21 @@ async fn relay_bidirectional_with_half_close_timeout<A, B>(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InitialSniffRead {
+    bytes_read: usize,
+    peer_closed_before_data: bool,
+    sniffed: Option<SniffedHost>,
+    tls_client_hello_incomplete: bool,
+}
+
 async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
     client_stream: &mut S,
     first_buf: &mut [u8],
     read_timeout: Duration,
-) -> Result<(usize, Option<SniffedHost>)> {
+) -> Result<InitialSniffRead> {
     let mut first_len = 0usize;
+    let mut peer_eof = false;
     let mut sniffed_info: Option<SniffedHost> = None;
 
     let read_res = tokio::time::timeout(read_timeout, async {
@@ -8835,7 +8903,10 @@ async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
                 break;
             }
             match client_stream.read(&mut first_buf[first_len..]).await {
-                Ok(0) => break,
+                Ok(0) => {
+                    peer_eof = true;
+                    break;
+                }
                 Ok(n) => {
                     first_len += n;
                     if let Some(expected) = tls_client_hello_expected_len(&first_buf[..first_len]) {
@@ -8857,17 +8928,33 @@ async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
     })
     .await;
 
+    let mut tls_client_hello_incomplete = false;
     match read_res {
         Ok(Err(e)) => return Err(e),
-        Ok(Ok(())) if first_len == 0 => return Ok((0, None)),
+        Ok(Ok(())) if peer_eof && first_len == 0 => {
+            return Ok(InitialSniffRead {
+                bytes_read: 0,
+                peer_closed_before_data: true,
+                sniffed: None,
+                tls_client_hello_incomplete: false,
+            });
+        }
         Ok(Ok(())) | Err(_) => {
             if first_len > 0 && sniffed_info.is_none() {
+                tls_client_hello_incomplete =
+                    tls_client_hello_expected_len(&first_buf[..first_len])
+                        .is_some_and(|expected| first_len < expected);
                 sniffed_info = sniff_domain_info(&first_buf[..first_len]);
             }
         }
     }
 
-    Ok((first_len, sniffed_info))
+    Ok(InitialSniffRead {
+        bytes_read: first_len,
+        peer_closed_before_data: false,
+        sniffed: sniffed_info,
+        tls_client_hello_incomplete,
+    })
 }
 
 async fn handle_relayed_wsl_tcp(
@@ -8999,27 +9086,32 @@ async fn handle_relayed_wsl_tcp(
         .ok_or_else(|| anyhow!("WSL proxy listener is not available"))?;
 
     let mut first_buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
-    let (first_len, sniffed_info) =
+    let initial =
         read_initial_sniff_payload(&mut client_stream, &mut first_buf, Duration::from_millis(120))
             .await?;
-    if first_len == 0 {
+    if initial.peer_closed_before_data {
         return Ok(());
     }
+    let first_len = initial.bytes_read;
+    let sniffed_info = initial.sniffed;
 
     let is_ech_pub = sniffed_info.as_ref().is_some_and(|s| {
-        s.has_tls_ech_outer && state.dns_ech_cache.is_ech_public_name(&s.domain)
+        (s.has_tls_ech_outer || initial.tls_client_hello_incomplete)
+            && state.dns_ech_cache.is_ech_public_name(&s.domain)
     });
-    let dns_cached = if is_fake_ip_v4(orig_dst_ip) || is_ech_pub {
-        state.dns_ech_cache.lookup_domain_for_ip(orig_dst_ip)
-    } else {
-        None
-    };
+    let dns_cached =
+        if is_fake_ip_v4(orig_dst_ip) || (is_ech_pub && !initial.tls_client_hello_incomplete) {
+            state.dns_ech_cache.lookup_domain_for_ip(orig_dst_ip)
+        } else {
+            None
+        };
     let (target, display_domain) = resolve_relayed_tcp_target(
         orig_dst_ip,
         flow.orig_dst_port,
         proxy.id,
         sniffed_info.as_ref(),
         is_ech_pub,
+        initial.tls_client_hello_incomplete,
         dns_cached.as_deref(),
     );
     let mut policy_rx = state.policy_tx.subscribe();
@@ -9299,27 +9391,32 @@ async fn handle_relayed_tcp(
 
     // Read initial bytes (looping if TLS ClientHello is split across TCP segments or records, e.g., MLKEM768)
     let mut first_buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
-    let (first_len, sniffed_info) =
+    let initial =
         read_initial_sniff_payload(&mut client_stream, &mut first_buf, Duration::from_millis(120))
             .await?;
-    if first_len == 0 {
+    if initial.peer_closed_before_data {
         return Ok(());
     }
+    let first_len = initial.bytes_read;
+    let sniffed_info = initial.sniffed;
 
     let is_ech_pub = sniffed_info.as_ref().is_some_and(|s| {
-        s.has_tls_ech_outer && state.dns_ech_cache.is_ech_public_name(&s.domain)
+        (s.has_tls_ech_outer || initial.tls_client_hello_incomplete)
+            && state.dns_ech_cache.is_ech_public_name(&s.domain)
     });
-    let dns_cached = if is_fake_ip_v4(orig_dst_ip) || is_ech_pub {
-        state.dns_ech_cache.lookup_domain_for_ip(orig_dst_ip)
-    } else {
-        None
-    };
+    let dns_cached =
+        if is_fake_ip_v4(orig_dst_ip) || (is_ech_pub && !initial.tls_client_hello_incomplete) {
+            state.dns_ech_cache.lookup_domain_for_ip(orig_dst_ip)
+        } else {
+            None
+        };
     let (target, display_domain) = resolve_relayed_tcp_target(
         orig_dst_ip,
         flow.orig_dst_port,
         proxy.id,
         sniffed_info.as_ref(),
         is_ech_pub,
+        initial.tls_client_hello_incomplete,
         dns_cached.as_deref(),
     );
 
@@ -16782,6 +16879,7 @@ mod tests {
             BUILTIN_MIHOMO_PROXY_ID,
             Some(&cf_ech),
             true,
+            false,
             Some("cdk.hybgzs.com"),
         );
         assert_eq!(target, TargetAddr::Ip(IpAddr::V4(fake_ip), 443));
@@ -16793,6 +16891,7 @@ mod tests {
             443,
             BUILTIN_MIHOMO_PROXY_ID,
             Some(&normal),
+            false,
             false,
             None,
         );
@@ -16806,6 +16905,7 @@ mod tests {
             BUILTIN_MIHOMO_PROXY_ID,
             Some(&cf_ech),
             true,
+            false,
             Some("cdk.hybgzs.com"),
         );
         assert_eq!(target, TargetAddr::Domain("cdk.hybgzs.com".to_string(), 443));
@@ -16818,6 +16918,7 @@ mod tests {
             BUILTIN_MIHOMO_PROXY_ID,
             Some(&cf_ech),
             true,
+            false,
             None,
         );
         assert_eq!(target, TargetAddr::Ip(IpAddr::V4(real_ip), 443));
@@ -16830,6 +16931,7 @@ mod tests {
             BUILTIN_MIHOMO_PROXY_ID,
             Some(&grease),
             false,
+            false,
             None,
         );
         assert_eq!(target, TargetAddr::Domain("github.com".to_string(), 443));
@@ -16841,6 +16943,7 @@ mod tests {
             443,
             BUILTIN_MIHOMO_PROXY_ID,
             None,
+            false,
             false,
             None,
         );
@@ -16909,6 +17012,7 @@ mod tests {
             BUILTIN_MIHOMO_PROXY_ID,
             Some(&cf_ech),
             true,
+            false,
             cache
                 .lookup_domain_for_ip_at(shared_ip, t0 + Duration::from_secs(2))
                 .as_deref(),
@@ -17035,17 +17139,213 @@ mod tests {
         });
 
         let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
-        let (read_len, info) =
+        let initial =
             read_initial_sniff_payload(&mut reader, &mut buf, Duration::from_millis(120))
                 .await
                 .unwrap();
-        assert_eq!(read_len, pkt.len());
+        assert_eq!(initial.bytes_read, pkt.len());
+        assert!(!initial.peer_closed_before_data);
+        assert!(!initial.tls_client_hello_incomplete);
         assert_eq!(
-            info,
+            initial.sniffed,
             Some(SniffedHost {
                 domain: "cloudflare-ech.com".to_string(),
                 has_tls_ech_outer: true,
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn read_initial_sniff_payload_distinguishes_timeout_from_eof() {
+        let (_writer_open, mut reader_timeout) = tokio::io::duplex(128);
+        let mut buf = vec![0u8; 256];
+        let timed_out =
+            read_initial_sniff_payload(&mut reader_timeout, &mut buf, Duration::from_millis(20))
+                .await
+                .unwrap();
+        assert_eq!(timed_out.bytes_read, 0);
+        assert!(!timed_out.peer_closed_before_data);
+        assert_eq!(timed_out.sniffed, None);
+        assert!(!timed_out.tls_client_hello_incomplete);
+
+        let (writer_eof, mut reader_eof) = tokio::io::duplex(128);
+        drop(writer_eof);
+        let eof =
+            read_initial_sniff_payload(&mut reader_eof, &mut buf, Duration::from_millis(50))
+                .await
+                .unwrap();
+        assert_eq!(eof.bytes_read, 0);
+        assert!(eof.peer_closed_before_data);
+        assert_eq!(eof.sniffed, None);
+        assert!(!eof.tls_client_hello_incomplete);
+    }
+
+    #[tokio::test]
+    async fn read_initial_sniff_payload_timeout_on_incomplete_tls_client_hello_avoids_ech_placeholder_domain() {
+        let sni = "cloudflare-ech.com";
+        let mut sni_ext_data = Vec::new();
+        let list_len = (1 + 2 + sni.len()) as u16;
+        sni_ext_data.extend_from_slice(&list_len.to_be_bytes());
+        sni_ext_data.push(0x00);
+        sni_ext_data.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        sni_ext_data.extend_from_slice(sni.as_bytes());
+
+        let mut extensions = Vec::new();
+        extensions.extend_from_slice(&0x0000u16.to_be_bytes());
+        extensions.extend_from_slice(&(sni_ext_data.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&sni_ext_data);
+        let sni_end_offset_in_exts = extensions.len();
+
+        let ech_payload = [0x00u8, 0x00, 0x01, 0x00, 0x01];
+        extensions.extend_from_slice(&0xfe0du16.to_be_bytes());
+        extensions.extend_from_slice(&(ech_payload.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&ech_payload);
+
+        let mut hello_body = Vec::new();
+        hello_body.extend_from_slice(&[0x03, 0x03]);
+        hello_body.extend_from_slice(&[0xDD; 32]);
+        hello_body.push(0x00);
+        hello_body.extend_from_slice(&2u16.to_be_bytes());
+        hello_body.extend_from_slice(&[0x13, 0x01]);
+        hello_body.push(0x01);
+        hello_body.push(0x00);
+        let exts_start_in_hello = hello_body.len() + 2;
+        hello_body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        hello_body.extend_from_slice(&extensions);
+
+        let mut hs = Vec::new();
+        hs.push(0x01);
+        let hs_len = hello_body.len() as u32;
+        hs.push(((hs_len >> 16) & 0xFF) as u8);
+        hs.push(((hs_len >> 8) & 0xFF) as u8);
+        hs.push((hs_len & 0xFF) as u8);
+        hs.extend_from_slice(&hello_body);
+
+        let mut pkt = Vec::new();
+        pkt.push(0x16);
+        pkt.extend_from_slice(&[0x03, 0x01]);
+        pkt.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(&hs);
+
+        let split_at = 5 + 4 + exts_start_in_hello + sni_end_offset_in_exts;
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        let first_part = pkt[..split_at].to_vec();
+        tokio::spawn(async move {
+            writer.write_all(&first_part).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        });
+
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let initial =
+            read_initial_sniff_payload(&mut reader, &mut buf, Duration::from_millis(20))
+                .await
+                .unwrap();
+        assert_eq!(initial.bytes_read, split_at);
+        assert!(!initial.peer_closed_before_data);
+        assert!(initial.tls_client_hello_incomplete);
+        assert_eq!(
+            initial.sniffed,
+            Some(SniffedHost {
+                domain: "cloudflare-ech.com".to_string(),
+                has_tls_ech_outer: false,
+            })
+        );
+
+        let real_ip = Ipv4Addr::new(104, 26, 3, 109);
+        let (target, display) = resolve_relayed_tcp_target(
+            real_ip,
+            443,
+            BUILTIN_MIHOMO_PROXY_ID,
+            initial.sniffed.as_ref(),
+            true,
+            initial.tls_client_hello_incomplete,
+            Some("cdk.hybgzs.com"),
+        );
+        assert_eq!(target, TargetAddr::Ip(IpAddr::V4(real_ip), 443));
+        assert_eq!(display.as_deref(), Some("cloudflare-ech.com"));
+    }
+
+    #[test]
+    fn dns_ech_cache_overflow_preserves_ambiguity_until_overflow_expires() {
+        let cache = DnsEchCache::default();
+        let shared_ip = Ipv4Addr::new(104, 26, 3, 109);
+        let t0 = Instant::now();
+
+        // Domain #1 (TTL 60s), Domains #2..#8 (TTL 5s), Domain #9 (TTL 60s, overflows 8-entry cap)
+        cache.record_dns_response_at(&build_dns_a_response_with_ttl("d1.example", shared_ip, 60), t0);
+        for i in 2..=8 {
+            cache.record_dns_response_at(
+                &build_dns_a_response_with_ttl(&format!("d{i}.example"), shared_ip, 5),
+                t0,
+            );
+        }
+        cache.record_dns_response_at(&build_dns_a_response_with_ttl("d9.example", shared_ip, 60), t0);
+
+        // At t0 + 6s, #2..#8 expired, but #1 and overflowed #9 are both still live -> must return None
+        assert_eq!(
+            cache.lookup_domain_for_ip_at(shared_ip, t0 + Duration::from_secs(6)),
+            None
+        );
+
+        // After t0 + 61s, all expired; recording a fresh single domain resolves cleanly again
+        assert_eq!(
+            cache.lookup_domain_for_ip_at(shared_ip, t0 + Duration::from_secs(61)),
+            None
+        );
+        cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("fresh.example", shared_ip, 60),
+            t0 + Duration::from_secs(61),
+        );
+        assert_eq!(
+            cache
+                .lookup_domain_for_ip_at(shared_ip, t0 + Duration::from_secs(62))
+                .as_deref(),
+            Some("fresh.example")
+        );
+    }
+
+    #[test]
+    fn dns_ech_cache_zero_ttl_conflicting_record_invalidates_prior_unique_domain() {
+        let cache = DnsEchCache::default();
+        let shared_ip = Ipv4Addr::new(104, 26, 2, 109);
+        let t0 = Instant::now();
+
+        cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("first.example", shared_ip, 60),
+            t0,
+        );
+        assert_eq!(
+            cache.lookup_domain_for_ip_at(shared_ip, t0).as_deref(),
+            Some("first.example")
+        );
+
+        // A conflicting TTL=0 domain on the same IP must prevent returning `first.example`
+        cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("ephemeral.example", shared_ip, 0),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            cache.lookup_domain_for_ip_at(shared_ip, t0 + Duration::from_secs(2)),
+            None
+        );
+
+        // Same-domain TTL=0 invalidates the cached domain
+        let single_ip = Ipv4Addr::new(104, 26, 3, 200);
+        cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("solo.example", single_ip, 60),
+            t0,
+        );
+        assert_eq!(
+            cache.lookup_domain_for_ip_at(single_ip, t0).as_deref(),
+            Some("solo.example")
+        );
+        cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("solo.example", single_ip, 0),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            cache.lookup_domain_for_ip_at(single_ip, t0 + Duration::from_secs(2)),
+            None
         );
     }
 }
