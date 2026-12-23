@@ -332,7 +332,7 @@ fn resolve_mihomo_outbound_label(
 
 struct RingEventSink {
     events: Mutex<VecDeque<ConnectionEvent>>,
-    pending_mihomo_flows: Mutex<HashMap<(String, u16), (u64, std::time::Instant)>>,
+    pending_mihomo_flows: Mutex<HashMap<(String, u16, u16), (u64, std::time::Instant)>>,
     capacity: usize,
 }
 
@@ -383,15 +383,49 @@ impl RingEventSink {
                 return;
             }
             for (idx, conn) in snap.connections.iter().enumerate() {
+                let is_wsl = conn
+                    .metadata
+                    .inbound_name
+                    .starts_with(antlane_common::WSL_MIXED_LISTENER_PREFIX);
+                let custom_listener_id =
+                    parse_custom_listener_mihomo_name(&conn.metadata.inbound_name);
+                if conn.metadata.inbound_name == MIXED_PORT_LISTENER_NAME
+                    || is_wsl
+                    || custom_listener_id.is_some()
+                {
+                    continue;
+                }
                 let Some(src_port) = conn.metadata.source_port.filter(|&p| p > 0) else {
                     continue;
                 };
                 if conn.metadata.network.is_empty() {
                     continue;
                 }
-                let key = (conn.metadata.network.to_ascii_lowercase(), src_port);
-                if let Some((event_id, _)) = pending.remove(&key) {
-                    matched.push((event_id, idx));
+                let net = conn.metadata.network.to_ascii_lowercase();
+                let matched_key = match conn.metadata.inbound_port.filter(|&p| p > 0) {
+                    Some(in_port) => {
+                        let exact = (net, src_port, in_port);
+                        pending.contains_key(&exact).then_some(exact)
+                    }
+                    None => {
+                        let mut found: Option<(String, u16, u16)> = None;
+                        let mut ambiguous = false;
+                        for k in pending.keys() {
+                            if k.0 == net && k.1 == src_port {
+                                if found.is_some() {
+                                    ambiguous = true;
+                                    break;
+                                }
+                                found = Some(k.clone());
+                            }
+                        }
+                        if ambiguous { None } else { found }
+                    }
+                };
+                if let Some(key) = matched_key {
+                    if let Some((event_id, _)) = pending.remove(&key) {
+                        matched.push((event_id, idx));
+                    }
                 }
             }
         }
@@ -435,11 +469,17 @@ impl EventSink for RingEventSink {
         guard.push_back(event);
     }
 
-    fn register_mihomo_flow_event(&self, network: &str, local_port: u16, event_id: u64) {
-        if local_port == 0 {
+    fn register_mihomo_flow_event(
+        &self,
+        network: &str,
+        local_port: u16,
+        inbound_port: u16,
+        event_id: u64,
+    ) {
+        if local_port == 0 || inbound_port == 0 {
             return;
         }
-        let key = (network.to_ascii_lowercase(), local_port);
+        let key = (network.to_ascii_lowercase(), local_port, inbound_port);
         let now = std::time::Instant::now();
         let mut pending = self.pending_mihomo_flows.lock().unwrap();
         if pending.len() >= PENDING_MIHOMO_FLOW_MAX_ENTRIES && !pending.contains_key(&key) {
@@ -30152,9 +30192,9 @@ rules:
         sink.emit(mk_ev(1, Some("cloudflare-ech.com")));
         sink.emit(mk_ev(2, Some("example.com")));
         sink.emit(mk_ev(3, Some("ads.example.com")));
-        sink.register_mihomo_flow_event("tcp", 51001, 1);
-        sink.register_mihomo_flow_event("tcp", 51002, 2);
-        sink.register_mihomo_flow_event("tcp", 51003, 3);
+        sink.register_mihomo_flow_event("tcp", 51001, 19080, 1);
+        sink.register_mihomo_flow_event("tcp", 51002, 19080, 2);
+        sink.register_mihomo_flow_event("tcp", 51003, 19080, 3);
 
         let snap = MihomoConnectionsSnapshot {
             connections: vec![
@@ -30234,6 +30274,195 @@ rules:
         // Event 3: REJECT
         assert_eq!(events[2].mihomo_outbound.as_deref(), Some("REJECT"));
         assert_eq!(events[2].mihomo_rule.as_deref(), Some("RuleSet, Anti-AD"));
+    }
+
+    #[test]
+    fn ring_event_sink_isolates_inbounds_and_inbound_ports_on_source_port_collision() {
+        use crate::mihomo::{MihomoConnectionItem, MihomoConnectionMetadata};
+
+        let sink = RingEventSink::new(16);
+        let custom_id = Uuid::new_v4();
+        let ev = ConnectionEvent {
+            id: 1,
+            timestamp_ms: 1000,
+            pid: 1234,
+            process_name: "chrome.exe".into(),
+            process_path: r"C:\chrome.exe".into(),
+            root_process_name: None,
+            protocol: "TCP".into(),
+            dst_ip: "104.26.3.109".into(),
+            dst_port: 443,
+            domain_sni: Some("cloudflare-ech.com".into()),
+            decision: "PROXY".into(),
+            rule_name: Some("浏览器".into()),
+            error: None,
+            mihomo_outbound: None,
+            mihomo_rule: None,
+            mihomo_chains: None,
+        };
+        sink.emit(ev);
+        sink.register_mihomo_flow_event("tcp", 51001, 19080, 1);
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                MihomoConnectionItem {
+                    id: "mixed-collision".into(),
+                    upload: 0,
+                    download: 0,
+                    chains: vec!["WRONG-MIXED".into()],
+                    rule: "Match".into(),
+                    rule_payload: String::new(),
+                    metadata: MihomoConnectionMetadata {
+                        network: "tcp".into(),
+                        source_port: Some(51001),
+                        inbound_name: MIXED_PORT_LISTENER_NAME.into(),
+                        inbound_port: Some(7890),
+                        host: "wrong-mixed.example".into(),
+                        destination_ip: "1.1.1.1".into(),
+                        destination_port: Some(443),
+                    },
+                },
+                MihomoConnectionItem {
+                    id: "wsl-collision".into(),
+                    upload: 0,
+                    download: 0,
+                    chains: vec!["WRONG-WSL".into()],
+                    rule: "Match".into(),
+                    rule_payload: String::new(),
+                    metadata: MihomoConnectionMetadata {
+                        network: "tcp".into(),
+                        source_port: Some(51001),
+                        inbound_name: "antlane-wsl-mixed-lo".into(),
+                        inbound_port: Some(7898),
+                        host: "wrong-wsl.example".into(),
+                        destination_ip: "2.2.2.2".into(),
+                        destination_port: Some(443),
+                    },
+                },
+                MihomoConnectionItem {
+                    id: "custom-collision".into(),
+                    upload: 0,
+                    download: 0,
+                    chains: vec!["WRONG-CUSTOM".into()],
+                    rule: "Match".into(),
+                    rule_payload: String::new(),
+                    metadata: MihomoConnectionMetadata {
+                        network: "tcp".into(),
+                        source_port: Some(51001),
+                        inbound_name: antlane_common::custom_listener_mihomo_name(custom_id),
+                        inbound_port: Some(8888),
+                        host: "wrong-custom.example".into(),
+                        destination_ip: "3.3.3.3".into(),
+                        destination_port: Some(443),
+                    },
+                },
+                MihomoConnectionItem {
+                    id: "other-inbound-port".into(),
+                    upload: 0,
+                    download: 0,
+                    chains: vec!["WRONG-PORT".into()],
+                    rule: "Match".into(),
+                    rule_payload: String::new(),
+                    metadata: MihomoConnectionMetadata {
+                        network: "tcp".into(),
+                        source_port: Some(51001),
+                        inbound_name: "antlane-t-other".into(),
+                        inbound_port: Some(31001),
+                        host: "wrong-port.example".into(),
+                        destination_ip: "4.4.4.4".into(),
+                        destination_port: Some(443),
+                    },
+                },
+                MihomoConnectionItem {
+                    id: "real-match".into(),
+                    upload: 0,
+                    download: 0,
+                    chains: vec!["DIRECT".into()],
+                    rule: "DomainKeyword".into(),
+                    rule_payload: "hybgzs".into(),
+                    metadata: MihomoConnectionMetadata {
+                        network: "tcp".into(),
+                        source_port: Some(51001),
+                        inbound_name: "antlane-internal-socks".into(),
+                        inbound_port: Some(19080),
+                        host: "cdk.hybgzs.com".into(),
+                        destination_ip: "104.26.3.109".into(),
+                        destination_port: Some(443),
+                    },
+                },
+            ],
+        };
+
+        let profile_names = HashMap::new();
+        sink.reconcile_mihomo_connections(&snap, None, &[], &profile_names);
+        let events = sink.recent(0, 10);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].mihomo_outbound.as_deref(), Some("DIRECT"));
+        assert_eq!(events[0].mihomo_rule.as_deref(), Some("DomainKeyword, hybgzs"));
+        assert_eq!(events[0].domain_sni.as_deref(), Some("cdk.hybgzs.com"));
+
+        // Ambiguous None inbound_port must not guess when multiple pending entries share (net, src_port)
+        sink.emit(ConnectionEvent {
+            id: 2,
+            timestamp_ms: 1001,
+            pid: 1234,
+            process_name: "a.exe".into(),
+            process_path: r"C:\a.exe".into(),
+            root_process_name: None,
+            protocol: "TCP".into(),
+            dst_ip: "5.5.5.5".into(),
+            dst_port: 443,
+            domain_sni: None,
+            decision: "PROXY".into(),
+            rule_name: Some("A".into()),
+            error: None,
+            mihomo_outbound: None,
+            mihomo_rule: None,
+            mihomo_chains: None,
+        });
+        sink.emit(ConnectionEvent {
+            id: 3,
+            timestamp_ms: 1002,
+            pid: 1234,
+            process_name: "b.exe".into(),
+            process_path: r"C:\b.exe".into(),
+            root_process_name: None,
+            protocol: "TCP".into(),
+            dst_ip: "6.6.6.6".into(),
+            dst_port: 443,
+            domain_sni: None,
+            decision: "PROXY".into(),
+            rule_name: Some("B".into()),
+            error: None,
+            mihomo_outbound: None,
+            mihomo_rule: None,
+            mihomo_chains: None,
+        });
+        sink.register_mihomo_flow_event("tcp", 52000, 19080, 2);
+        sink.register_mihomo_flow_event("tcp", 52000, 31001, 3);
+        let ambig_snap = MihomoConnectionsSnapshot {
+            connections: vec![MihomoConnectionItem {
+                id: "ambig".into(),
+                upload: 0,
+                download: 0,
+                chains: vec!["HK-01".into()],
+                rule: "Match".into(),
+                rule_payload: String::new(),
+                metadata: MihomoConnectionMetadata {
+                    network: "tcp".into(),
+                    source_port: Some(52000),
+                    inbound_name: "antlane-internal-socks".into(),
+                    inbound_port: None,
+                    host: "ambig.example".into(),
+                    destination_ip: "5.5.5.5".into(),
+                    destination_port: Some(443),
+                },
+            }],
+        };
+        sink.reconcile_mihomo_connections(&ambig_snap, None, &[], &profile_names);
+        let events = sink.recent(0, 10);
+        assert_eq!(events[1].mihomo_outbound, None);
+        assert_eq!(events[2].mihomo_outbound, None);
     }
 
     #[tokio::test]

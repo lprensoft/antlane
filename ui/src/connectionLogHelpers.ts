@@ -1,0 +1,55 @@
+import type { ConnectionEvent } from "./types";
+
+export interface CompactConnectionRow {
+  event: ConnectionEvent;
+  count: number;
+  memberIds: number[];
+}
+
+export function compactConnectionEvents(
+  filteredEvents: ConnectionEvent[],
+): CompactConnectionRow[] {
+  const rows: CompactConnectionRow[] = [];
+  let prevKey = "";
+  for (const ev of filteredEvents) {
+    const key = [
+      ev.process_name,
+      ev.process_path,
+      ev.root_process_name ?? "",
+      ev.protocol,
+      ev.domain_sni ?? "",
+      ev.dst_ip,
+      ev.dst_port,
+      ev.decision,
+      ev.rule_name ?? "",
+      ev.mihomo_outbound ?? "",
+      ev.mihomo_rule ?? "",
+      ev.error ?? "",
+    ].join("\0");
+    if (rows.length > 0 && key === prevKey) {
+      rows[rows.length - 1].count += 1;
+      rows[rows.length - 1].memberIds.push(ev.id);
+    } else {
+      rows.push({ event: ev, count: 1, memberIds: [ev.id] });
+      prevKey = key;
+    }
+  }
+  return rows;
+}
+
+export function resolveSelectedConnectionDetail(
+  selectedEvent: ConnectionEvent | null,
+  rawEvents: ConnectionEvent[],
+  compactRows: CompactConnectionRow[],
+): { event: ConnectionEvent; count: number } | null {
+  if (!selectedEvent) return null;
+  const liveEvent =
+    rawEvents.find((e) => e.id === selectedEvent.id) ?? selectedEvent;
+  const compactRow = compactRows.find(
+    (r) => r.event.id === liveEvent.id || r.memberIds.includes(liveEvent.id),
+  );
+  return {
+    event: liveEvent,
+    count: compactRow ? compactRow.count : 1,
+  };
+}

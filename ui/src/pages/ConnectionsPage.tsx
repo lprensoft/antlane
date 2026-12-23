@@ -12,6 +12,11 @@ import {
   type EngineStatus,
   type Locale,
 } from "../types";
+import {
+  compactConnectionEvents,
+  resolveSelectedConnectionDetail,
+  type CompactConnectionRow,
+} from "../connectionLogHelpers";
 import { GlobeIcon, InfoIcon, ServerIcon, ShieldIcon, TrashIcon } from "../components/Icons";
 import { CompactProcessIcon, RuleAppIcon } from "../components/RuleAppIcon";
 import {
@@ -28,11 +33,6 @@ import {
 
 type DecisionFilter = "all" | "proxy" | "block" | "direct";
 type SearchMatchMode = "include" | "exclude";
-
-interface CompactConnectionRow {
-  event: ConnectionEvent;
-  count: number;
-}
 
 interface DecisionMeta {
   labelKey: TranslationKey;
@@ -488,42 +488,24 @@ export function ConnectionsPage({
     });
   }, [events, eventSearch, eventMatchMode, decisionFilter, t]);
 
-  const compactEvents = useMemo(() => {
-    const rows: CompactConnectionRow[] = [];
-    let prevKey = "";
-    for (const ev of filteredEvents) {
-      const key = [
-        ev.process_name,
-        ev.process_path,
-        ev.root_process_name ?? "",
-        ev.protocol,
-        ev.domain_sni ?? "",
-        ev.dst_ip,
-        ev.dst_port,
-        ev.decision,
-        ev.rule_name ?? "",
-        ev.mihomo_outbound ?? "",
-        ev.mihomo_rule ?? "",
-        ev.error ?? "",
-      ].join("\0");
-      if (rows.length > 0 && key === prevKey) {
-        rows[rows.length - 1].count += 1;
-      } else {
-        rows.push({ event: ev, count: 1 });
-        prevKey = key;
-      }
-    }
-    return rows;
-  }, [filteredEvents]);
+  const compactEvents = useMemo(
+    () => compactConnectionEvents(filteredEvents),
+    [filteredEvents],
+  );
 
-  const activeSelectedRow = selectedLogRow
-    ? (compactEvents.find((r) => r.event.id === selectedLogRow.event.id) ??
-        selectedLogRow)
-    : null;
+  const activeSelected = useMemo(
+    () =>
+      resolveSelectedConnectionDetail(
+        selectedLogRow?.event ?? null,
+        events,
+        compactEvents,
+      ),
+    [selectedLogRow, events, compactEvents],
+  );
 
-  const detail = activeSelectedRow
+  const detail = activeSelected
     ? (() => {
-        const ev = activeSelectedRow.event;
+        const ev = activeSelected.event;
         const decision = resolveEffectiveDecision(ev, t);
         const rawError = ev.error?.trim() ?? "";
         const note = rawError ? formatEventNote(rawError, t) : null;
@@ -534,7 +516,7 @@ export function ConnectionsPage({
           rawError,
           note,
           isDnsProxy,
-          count: activeSelectedRow.count,
+          count: activeSelected.count,
         };
       })()
     : null;
