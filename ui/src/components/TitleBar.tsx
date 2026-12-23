@@ -38,7 +38,7 @@ export function TitleBar({
     <header className="titlebar">
       <div className="titlebar-drag" onMouseDown={handleDragMouseDown}>
         <img
-          src="/app-icon.png"
+          src="/app-icon-small.svg"
           alt="Antlane"
           className="titlebar-logo"
           draggable={false}

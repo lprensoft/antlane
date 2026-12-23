@@ -306,7 +306,6 @@ textarea,
 .titlebar-logo {
   width: 18px;
   height: 18px;
-  border-radius: 4px;
   display: block;
   flex-shrink: 0;
   object-fit: contain;

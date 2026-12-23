@@ -2110,6 +2110,27 @@ where
     });
 }
 
+fn tray_icon(app: &tauri::App) -> Option<tauri::image::Image<'_>> {
+    #[cfg(target_os = "windows")]
+    {
+        use tauri::utils::platform::WINDOWS_APP_ICON_RESOURCE_ID;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+
+        // Load the small ICO frame directly instead of shrinking the taskbar icon.
+        let size = unsafe { GetSystemMetrics(SM_CXSMICON) };
+        if size > 0 {
+            if let Ok(icon) = tauri::image::Image::from_icon_resource(
+                WINDOWS_APP_ICON_RESOURCE_ID,
+                size as u32,
+                size as u32,
+            ) {
+                return Some(icon);
+            }
+        }
+    }
+    app.default_window_icon().cloned()
+}
+
 pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let lifecycle = app.state::<AppLifecycleState>();
     let locale = lifecycle.locale();
@@ -2446,7 +2467,7 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             _ => {}
         });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
+    if let Some(icon) = tray_icon(app) {
         builder = builder.icon(icon);
     }
 
