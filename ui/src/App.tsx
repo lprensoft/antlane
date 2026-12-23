@@ -291,6 +291,7 @@ export default function App() {
   const updateRunningRef = useRef(false);
   const pendingRuleIdsRef = useRef<Set<string>>(new Set());
   const lastEventIdRef = useRef(0);
+  const pendingEnrichAttemptsRef = useRef<Map<number, number>>(new Map());
   const lastServiceStartedAtRef = useRef<number | null>(null);
   const initialProfileErrorsCapturedRef = useRef(false);
   const ignoredInitialProfileErrorsRef = useRef<Map<string, string>>(new Map());
@@ -860,6 +861,7 @@ export default function App() {
           wasOfflineRef.current = false;
           setErrorMsg(null);
           lastEventIdRef.current = 0;
+          pendingEnrichAttemptsRef.current.clear();
         }
         setStartupState((prev) =>
           prev?.phase === "running"
@@ -1460,9 +1462,24 @@ export default function App() {
       if (!active || inFlight) return;
       inFlight = true;
       try {
-        const limit = resolveRecentEventsFetchLimit(lastEventIdRef.current);
-        const items = await api.getRecentEvents(lastEventIdRef.current, limit);
+        const pendingMap = pendingEnrichAttemptsRef.current;
+        let minPendingId: number | null = null;
+        for (const id of pendingMap.keys()) {
+          if (minPendingId === null || id < minPendingId) {
+            minPendingId = id;
+          }
+        }
+        const fetchSinceId =
+          minPendingId !== null
+            ? Math.max(0, minPendingId - 1)
+            : lastEventIdRef.current;
+        const limit =
+          minPendingId !== null
+            ? 400
+            : resolveRecentEventsFetchLimit(lastEventIdRef.current);
+        const items = await api.getRecentEvents(fetchSinceId, limit);
         if (!active) return;
+        const nowMs = Date.now();
         if (items.length > 0) {
           setEvents((prev) => {
             if (prev.length === 0) return items.slice(-400);
@@ -1477,7 +1494,40 @@ export default function App() {
             }
             return [...prev, ...items].slice(-400);
           });
-          lastEventIdRef.current = items[items.length - 1].id;
+          const fetchedById = new Map<number, ConnectionEvent>();
+          for (const ev of items) {
+            fetchedById.set(ev.id, ev);
+          }
+          for (const [pendingId, attempts] of Array.from(pendingMap.entries())) {
+            const ev = fetchedById.get(pendingId);
+            if (!ev || ev.mihomo_outbound || attempts >= 3 || nowMs - ev.timestamp_ms > 15_000) {
+              pendingMap.delete(pendingId);
+            } else {
+              pendingMap.set(pendingId, attempts + 1);
+            }
+          }
+          for (const ev of items) {
+            if (
+              ev.decision.trim().toLowerCase() === "proxy" &&
+              !ev.mihomo_outbound &&
+              ev.id > lastEventIdRef.current &&
+              nowMs - ev.timestamp_ms <= 15_000
+            ) {
+              pendingMap.set(ev.id, 1);
+            }
+          }
+          if (pendingMap.size > 64) {
+            const ids = Array.from(pendingMap.keys()).sort((a, b) => a - b);
+            for (const staleId of ids.slice(0, ids.length - 64)) {
+              pendingMap.delete(staleId);
+            }
+          }
+          lastEventIdRef.current = Math.max(
+            lastEventIdRef.current,
+            items[items.length - 1].id,
+          );
+        } else {
+          pendingMap.clear();
         }
         setEventsSettled(true);
       } catch {
@@ -3343,7 +3393,10 @@ export default function App() {
               locale={locale}
               t={t}
               onToggleRecordingLogs={setRecordingLogs}
-              onClearEvents={() => setEvents([])}
+              onClearEvents={() => {
+                pendingEnrichAttemptsRef.current.clear();
+                setEvents([]);
+              }}
               onError={setErrorMsg}
               onScrollContainerChange={handlePageScrollContainerChange}
             />

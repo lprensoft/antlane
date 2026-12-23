@@ -12,6 +12,11 @@ import {
   type EngineStatus,
   type Locale,
 } from "../types";
+import {
+  compactConnectionEvents,
+  resolveSelectedConnectionDetail,
+  type CompactConnectionRow,
+} from "../connectionLogHelpers";
 import { GlobeIcon, InfoIcon, ServerIcon, ShieldIcon, TrashIcon } from "../components/Icons";
 import { CompactProcessIcon, RuleAppIcon } from "../components/RuleAppIcon";
 import {
@@ -28,11 +33,6 @@ import {
 
 type DecisionFilter = "all" | "proxy" | "block" | "direct";
 type SearchMatchMode = "include" | "exclude";
-
-interface CompactConnectionRow {
-  event: ConnectionEvent;
-  count: number;
-}
 
 interface DecisionMeta {
   labelKey: TranslationKey;
@@ -235,6 +235,46 @@ function resolveDecisionDisplay(raw: string, t: (key: TranslationKey) => string)
   };
 }
 
+type TranslateFn = (
+  key: TranslationKey,
+  vars?: Record<string, string | number>,
+) => string;
+
+function resolveEffectiveDecision(ev: ConnectionEvent, t: TranslateFn) {
+  const baseDec = ev.decision.trim().toLowerCase();
+  const outbound = ev.mihomo_outbound?.trim() ?? "";
+  if (baseDec === "proxy" && outbound) {
+    const upperOut = outbound.toUpperCase();
+    const ruleLabel = ev.mihomo_rule?.trim() || "-";
+    if (upperOut === "DIRECT") {
+      return {
+        label: t("conn.decision.mihomoDirect"),
+        tooltip: `${t("conn.decisionTip.mihomoDirect", { rule: ruleLabel })}\n[${ev.decision} → DIRECT]`,
+        badgeClass: "direct",
+        noteTone: "danger" as const,
+        filterGroup: "direct" as "proxy" | "direct" | "block" | null,
+      };
+    }
+    if (upperOut === "REJECT" || upperOut === "REJECT-DROP") {
+      return {
+        label: t("conn.decision.mihomoReject"),
+        tooltip: `${t("conn.decisionTip.mihomoReject", { rule: ruleLabel })}\n[${ev.decision} → ${upperOut}]`,
+        badgeClass: "block",
+        noteTone: "danger" as const,
+        filterGroup: "block" as "proxy" | "direct" | "block" | null,
+      };
+    }
+    return {
+      label: t("conn.decision.proxy"),
+      tooltip: `${t("conn.decisionTip.mihomoProxy", { outbound, rule: ruleLabel })}\n[${ev.decision} → ${outbound}]`,
+      badgeClass: "proxy",
+      noteTone: "danger" as const,
+      filterGroup: "proxy" as "proxy" | "direct" | "block" | null,
+    };
+  }
+  return resolveDecisionDisplay(ev.decision, t);
+}
+
 function formatEventNote(raw: string, t: (key: TranslationKey) => string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -400,12 +440,15 @@ export function ConnectionsPage({
     const q = eventSearch.trim().toLowerCase();
     return [...events].reverse().filter((ev) => {
       const dec = ev.decision.trim().toLowerCase();
-      const meta = KNOWN_DECISIONS.get(dec);
-      if (decisionFilter !== "all" && meta?.filterGroup !== decisionFilter) {
+      const effectiveDecision = resolveEffectiveDecision(ev, t);
+      if (
+        decisionFilter !== "all" &&
+        effectiveDecision.filterGroup !== decisionFilter
+      ) {
         return false;
       }
       if (!q) return true;
-      const decisionLabel = resolveDecisionDisplay(ev.decision, t).label.toLowerCase();
+      const decisionLabel = effectiveDecision.label.toLowerCase();
       const rawNote = ev.error?.trim() ?? "";
       const localizedNote = rawNote ? (formatEventNote(rawNote, t) ?? "") : "";
       const noteMatch = rawNote
@@ -434,6 +477,9 @@ export function ConnectionsPage({
         targetEndpoint.toLowerCase().includes(q) ||
         ev.protocol.toLowerCase().includes(q) ||
         (ev.rule_name?.toLowerCase().includes(q) ?? false) ||
+        (ev.mihomo_outbound?.toLowerCase().includes(q) ?? false) ||
+        (ev.mihomo_rule?.toLowerCase().includes(q) ?? false) ||
+        (ev.mihomo_chains?.some((c) => c.toLowerCase().includes(q)) ?? false) ||
         dec.includes(q) ||
         dec.replace(/_/g, " ").includes(q) ||
         decisionLabel.includes(q) ||
@@ -442,40 +488,36 @@ export function ConnectionsPage({
     });
   }, [events, eventSearch, eventMatchMode, decisionFilter, t]);
 
-  const compactEvents = useMemo(() => {
-    const rows: CompactConnectionRow[] = [];
-    let prevKey = "";
-    for (const ev of filteredEvents) {
-      const key = [
-        ev.process_name,
-        ev.process_path,
-        ev.root_process_name ?? "",
-        ev.protocol,
-        ev.domain_sni ?? "",
-        ev.dst_ip,
-        ev.dst_port,
-        ev.decision,
-        ev.rule_name ?? "",
-        ev.error ?? "",
-      ].join("\0");
-      if (rows.length > 0 && key === prevKey) {
-        rows[rows.length - 1].count += 1;
-      } else {
-        rows.push({ event: ev, count: 1 });
-        prevKey = key;
-      }
-    }
-    return rows;
-  }, [filteredEvents]);
+  const compactEvents = useMemo(
+    () => compactConnectionEvents(filteredEvents),
+    [filteredEvents],
+  );
 
-  const detail = selectedLogRow
+  const activeSelected = useMemo(
+    () =>
+      resolveSelectedConnectionDetail(
+        selectedLogRow?.event ?? null,
+        events,
+        compactEvents,
+      ),
+    [selectedLogRow, events, compactEvents],
+  );
+
+  const detail = activeSelected
     ? (() => {
-        const ev = selectedLogRow.event;
-        const decision = resolveDecisionDisplay(ev.decision, t);
+        const ev = activeSelected.event;
+        const decision = resolveEffectiveDecision(ev, t);
         const rawError = ev.error?.trim() ?? "";
         const note = rawError ? formatEventNote(rawError, t) : null;
         const isDnsProxy = ev.decision.trim().toLowerCase() === "dns_proxy";
-        return { ev, decision, rawError, note, isDnsProxy, count: selectedLogRow.count };
+        return {
+          ev,
+          decision,
+          rawError,
+          note,
+          isDnsProxy,
+          count: activeSelected.count,
+        };
       })()
     : null;
 
@@ -624,7 +666,7 @@ export function ConnectionsPage({
               const isCustomInboundEvent = customInboundLabel !== null;
               const isVirtualEvent =
                 isMixedEvent || isWslEvent || isCustomInboundEvent;
-              const decision = resolveDecisionDisplay(ev.decision, t);
+              const decision = resolveEffectiveDecision(ev, t);
               const rawError = ev.error?.trim() ?? "";
               const note = rawError ? formatEventNote(rawError, t) : null;
               const isDnsProxy = ev.decision.trim().toLowerCase() === "dns_proxy";
@@ -770,6 +812,25 @@ export function ConnectionsPage({
                         {ev.rule_name}
                       </span>
                     )}
+                    {ev.mihomo_outbound &&
+                      !["DIRECT", "REJECT", "REJECT-DROP"].includes(
+                        ev.mihomo_outbound.toUpperCase(),
+                      ) &&
+                      ev.mihomo_outbound !== ev.rule_name && (
+                        <span
+                          className="conn-outbound-text"
+                          title={[
+                            ev.mihomo_chains && ev.mihomo_chains.length > 0
+                              ? [...ev.mihomo_chains].reverse().join(" → ")
+                              : ev.mihomo_outbound,
+                            ev.mihomo_rule,
+                          ]
+                            .filter(Boolean)
+                            .join("\n")}
+                        >
+                          {ev.mihomo_outbound}
+                        </span>
+                      )}
                     <span
                       className={`conn-action-cell is-${lane}`}
                       title={decision.tooltip}
@@ -958,6 +1019,35 @@ export function ConnectionsPage({
               <span className="conn-detail-label">{t("conn.detailRule")}</span>
               <span className="conn-detail-value">{detail.ev.rule_name ?? "-"}</span>
             </div>
+            {detail.ev.mihomo_outbound && (
+              <div className="conn-detail-row">
+                <span className="conn-detail-label">
+                  {t("conn.detailMihomoOutbound")}
+                </span>
+                <div className="conn-detail-value">
+                  <span className="mono">{detail.ev.mihomo_outbound}</span>
+                  {detail.ev.mihomo_chains &&
+                    detail.ev.mihomo_chains.length > 1 && (
+                      <div
+                        className="muted mono"
+                        style={{ fontSize: 11, marginTop: 3 }}
+                      >
+                        {[...detail.ev.mihomo_chains].reverse().join(" → ")}
+                      </div>
+                    )}
+                </div>
+              </div>
+            )}
+            {detail.ev.mihomo_rule && (
+              <div className="conn-detail-row">
+                <span className="conn-detail-label">
+                  {t("conn.detailMihomoRule")}
+                </span>
+                <span className="conn-detail-value mono">
+                  {detail.ev.mihomo_rule}
+                </span>
+              </div>
+            )}
             {detail.count > 1 && (
               <div className="conn-detail-row">
                 <span className="conn-detail-label">{t("conn.detailCount")}</span>

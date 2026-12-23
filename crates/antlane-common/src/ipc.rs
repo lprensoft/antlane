@@ -194,6 +194,12 @@ pub struct ConnectionEvent {
     pub rule_name: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mihomo_outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mihomo_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mihomo_chains: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
