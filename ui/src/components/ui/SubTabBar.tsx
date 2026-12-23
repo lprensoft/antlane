@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 export interface SubTabOption<T extends string = string> {
   value: T;
   label: ReactNode;
+  count?: number;
   disabled?: boolean;
 }
 
@@ -41,7 +42,10 @@ export function SubTabBar<T extends string = string>({
               className={`subtab-btn ${selected ? "active" : ""}`}
               onClick={() => onChange(tab.value)}
             >
-              {tab.label}
+              <span className="subtab-label">{tab.label}</span>
+              {tab.count !== undefined && (
+                <span className="subtab-count">{tab.count}</span>
+              )}
             </button>
           );
         })}

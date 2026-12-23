@@ -4419,13 +4419,14 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   }
 }
 
-/* Segmented Page Sub-Tabs (Proxies & Logs Pages) */
+/* Underline Page Sub-Tabs */
 .subtab-row {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+  border-bottom: 1px solid var(--divider);
   margin-bottom: 14px;
   flex-shrink: 0;
 }
@@ -4434,61 +4435,132 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   margin-bottom: 12px;
 }
 
-.subtab-row .subtab-bar {
+.picker-toolbar .subtab-row {
   margin-bottom: 0;
+}
+
+.subtab-row .subtab-bar {
+  margin-bottom: -1px;
 }
 
 .subtab-row-extra {
   display: flex;
   align-items: center;
   gap: 8px;
+  padding-bottom: 6px;
 }
 
 .subtab-bar {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  height: var(--control-height-md);
-  padding: 2px;
-  border-radius: var(--control-radius-md);
-  background: var(--seg-track-bg);
-  border: 1px solid var(--border);
+  gap: 4px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
   margin-bottom: 14px;
 }
 
+.subtab-bar::-webkit-scrollbar {
+  display: none;
+}
+
 .subtab-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 100%;
+  gap: 6px;
+  height: var(--control-height-md);
+  padding: 0 10px 6px;
   border: none;
+  border-radius: 6px 6px 0 0;
   background: transparent;
-  color: var(--text-secondary);
-  font-size: 12.5px;
+  color: var(--muted);
+  font-size: 13px;
   font-weight: 500;
   line-height: 1;
-  padding: 0 12px;
-  border-radius: 6px;
   white-space: nowrap;
   cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease;
+  transition: color 0.14s ease;
+}
+
+.subtab-btn::before {
+  content: "";
+  position: absolute;
+  inset: 2px 2px 7px 2px;
+  border-radius: 6px;
+  background: transparent;
+  transition: background-color 0.14s ease;
+  z-index: 0;
+}
+
+.subtab-btn::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--accent);
+  transform: scaleX(0);
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.subtab-label,
+.subtab-count {
+  position: relative;
+  z-index: 1;
+}
+
+.subtab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--nav-count-bg);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 
 .subtab-btn:hover:not(:disabled):not(.active) {
   color: var(--text);
+}
+
+.subtab-btn:hover:not(:disabled):not(.active)::before {
   background: var(--nav-hover-bg);
 }
 
 .subtab-btn.active {
-  background: var(--seg-active-bg);
   color: var(--text);
   font-weight: 600;
-  box-shadow: var(--seg-active-shadow);
+}
+
+.subtab-btn.active::after {
+  transform: scaleX(1);
+}
+
+.subtab-btn.active .subtab-count {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .subtab-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.subtab-btn:focus-visible {
+  outline-offset: -2px;
 }
 
 /* Mihomo Proxies Groups & Nodes */

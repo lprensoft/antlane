@@ -441,14 +441,16 @@ export function ProxiesPage({
           { value: "mihomo", label: t("proxies.tabMihomo") },
           {
             value: "providers",
-            label:
+            label: t("proxies.tabProviders"),
+            count:
               mihomoRunning && proxyProviders !== null
-                ? t("proxies.tabProviders", { count: proxyProviders.length })
-                : t("proxies.tabProvidersEmpty"),
+                ? proxyProviders.length
+                : undefined,
           },
           {
             value: "external",
-            label: t("proxies.tabExternal", { count: proxies.length }),
+            label: t("proxies.tabExternal"),
+            count: proxies.length,
           },
         ]}
       />

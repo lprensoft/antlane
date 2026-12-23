@@ -1118,26 +1118,26 @@ export function RoutingRulesPage({
         tabs={[
           {
             value: "active",
-            label: mihomoRunning
-              ? t("routing.tabActive", { count: activeRules.length })
-              : t("routing.tabActiveEmpty"),
+            label: t("routing.tabActive"),
+            count: mihomoRunning ? activeRules.length : undefined,
           },
           {
             value: "providers",
-            label:
+            label: t("routing.tabProviders"),
+            count:
               mihomoRunning && ruleProviders !== null
-                ? t("routing.tabProviders", { count: ruleProviders.length })
-                : t("routing.tabProvidersEmpty"),
+                ? ruleProviders.length
+                : undefined,
           },
           {
             value: "templates",
-            label: t("routing.tabTemplates", {
-              count: 1 + routingTemplates.length,
-            }),
+            label: t("routing.tabTemplates"),
+            count: 1 + routingTemplates.length,
           },
           {
             value: "custom",
-            label: t("routing.tabCustom", { count: customRulesDraft.length }),
+            label: t("routing.tabCustom"),
+            count: customRulesDraft.length,
           },
         ]}
       />

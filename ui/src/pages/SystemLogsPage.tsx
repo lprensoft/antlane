@@ -650,17 +650,15 @@ export function SystemLogsPage({
         tabs={[
           {
             value: "antlane",
-            label:
-              activeSubTab === "antlane"
-                ? `${t("logs.tabAntlane")} (${antlaneEntries.length})`
-                : t("logs.tabAntlane"),
+            label: t("logs.tabAntlane"),
+            count:
+              activeSubTab === "antlane" ? antlaneEntries.length : undefined,
           },
           {
             value: "mihomo",
-            label:
-              activeSubTab === "mihomo"
-                ? `${t("logs.tabMihomo")} (${mihomoEntries.length})`
-                : t("logs.tabMihomo"),
+            label: t("logs.tabMihomo"),
+            count:
+              activeSubTab === "mihomo" ? mihomoEntries.length : undefined,
           },
         ]}
         extra={

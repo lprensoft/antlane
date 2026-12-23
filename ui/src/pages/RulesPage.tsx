@@ -2109,11 +2109,13 @@ export function RulesPage({
         tabs={[
           {
             value: "apps",
-            label: `${t("rules.tabApps")} (${totalRulesCount})`,
+            label: t("rules.tabApps"),
+            count: totalRulesCount,
           },
           {
             value: "inbounds",
-            label: `${t("rules.tabInbounds")} (${activeInboundsCount})`,
+            label: t("rules.tabInbounds"),
+            count: activeInboundsCount,
           },
         ]}
       />
