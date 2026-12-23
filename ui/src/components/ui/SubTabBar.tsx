@@ -1,8 +1,9 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 
 export interface SubTabOption<T extends string = string> {
   value: T;
   label: ReactNode;
+  count?: number;
   disabled?: boolean;
 }
 
@@ -16,6 +17,16 @@ export interface SubTabBarProps<T extends string = string> {
   className?: string;
 }
 
+/** Keep the active sub-tab fully visible when the tablist scrolls horizontally. */
+export function scrollActiveSubTabIntoView(tablist: HTMLElement | null): void {
+  const activeTab = tablist?.querySelector?.<HTMLElement>(
+    '[role="tab"][aria-selected="true"]',
+  );
+  if (typeof activeTab?.scrollIntoView === "function") {
+    activeTab.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+}
+
 /** Shared page sub-tab switcher with optional right-aligned extra slot. */
 export function SubTabBar<T extends string = string>({
   value,
@@ -26,9 +37,20 @@ export function SubTabBar<T extends string = string>({
   compact = false,
   className = "",
 }: SubTabBarProps<T>) {
+  const tablistRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    scrollActiveSubTabIntoView(tablistRef.current);
+  }, [value]);
+
   return (
     <div className={`subtab-row ${compact ? "is-compact" : ""} ${className}`.trim()}>
-      <div className="subtab-bar" role="tablist" aria-label={ariaLabel}>
+      <div
+        ref={tablistRef}
+        className="subtab-bar"
+        role="tablist"
+        aria-label={ariaLabel}
+      >
         {tabs.map((tab) => {
           const selected = tab.value === value;
           return (
@@ -41,7 +63,10 @@ export function SubTabBar<T extends string = string>({
               className={`subtab-btn ${selected ? "active" : ""}`}
               onClick={() => onChange(tab.value)}
             >
-              {tab.label}
+              <span className="subtab-label">{tab.label}</span>
+              {tab.count !== undefined && (
+                <span className="subtab-count">{tab.count}</span>
+              )}
             </button>
           );
         })}
