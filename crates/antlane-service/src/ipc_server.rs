@@ -2509,6 +2509,7 @@ mod tests {
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 expected_preset_id: None,
                 expected_revision: None,
@@ -2985,6 +2986,7 @@ mod tests {
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 expected_preset_id: None,
                 expected_revision: None,
@@ -3003,6 +3005,7 @@ mod tests {
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 expected_preset_id: None,
                 expected_revision: None,
@@ -3711,6 +3714,7 @@ rules:
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         match engine.save_rule(rule).await {
             Ok(()) => {}
@@ -3775,6 +3779,7 @@ rules:
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
 
         // Case 1: Mock WFP sync succeeds -> persisted = true, apply_error = None.

@@ -1,4 +1,4 @@
-use crate::mihomo::SystemUpdaterRuntimeRoute;
+use crate::mihomo::{is_direct_like_outbound, SystemUpdaterRuntimeRoute};
 use crate::nat_table::{
     rewrite_ipv4_tcp_packet, rewrite_wsl_forward_ipv4_tcp_to_relay, rewrite_wsl_relay_reply_ipv4_tcp,
     FlowLifecycleState, NatFlowEntry, NatKey, NatTable, PacketRewriteOutcome, WslForwardNatKey,
@@ -32,7 +32,7 @@ use antlane_common::{
     parse_cross_profile_node_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
     ConnectionEvent, DefaultAppPolicy,
     DnsEnhancedMode, DnsProxyScope, MatchMode, ParsedLanTarget, ProxyHealthStatus, ProxyProtocol,
-    ProxyServerConfig, RuleAction, WslRuntimeStatus, BUILTIN_MIHOMO_PROXY_ID,
+    ProxyServerConfig, RuleAction, SplitLaneTarget, WslRuntimeStatus, BUILTIN_MIHOMO_PROXY_ID,
     DEFAULT_POLICY_RULE_ID, SYSTEM_UPDATER_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID,
     TRAFFIC_DEFAULT_POLICY_KEY, TRAFFIC_RUN_SESSION_KEY, TRAFFIC_SYSTEM_UPDATER_KEY,
     TRAFFIC_WSL_PROXY_KEY,
@@ -198,10 +198,22 @@ pub struct UdpPolicyKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct UdpSessionKey {
+pub struct UdpSocketKey {
     pub client_ip: Ipv4Addr,
     pub client_port: u16,
     pub pid: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UdpOutboundLaneKey {
+    pub proxy_id: Uuid,
+    pub proxy_port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UdpSessionKey {
+    pub socket: UdpSocketKey,
+    pub lane: UdpOutboundLaneKey,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -898,7 +910,8 @@ pub struct SharedInterceptorState {
     pub flow_layer_active: AtomicBool,
     pub tcp_bypass: DashMap<(IpAddr, u16, IpAddr, u16), Instant>,
     pub udp_policies: DashMap<UdpPolicyKey, UdpBindPolicy>,
-    pub udp_relays: DashMap<UdpSessionKey, UdpRelayChannel>,
+    pub udp_relays:
+        DashMap<UdpSocketKey, std::collections::HashMap<UdpOutboundLaneKey, UdpRelayChannel>>,
     pub policy_tx: tokio::sync::watch::Sender<u64>,
     pub counters: InterceptorCounters,
     pub event_sink: Arc<dyn EventSink>,
@@ -912,6 +925,7 @@ pub struct SharedInterceptorState {
     pub mihomo_ks_rules_port: RwLock<Option<u16>>,
     pub mihomo_ks_quic_rules_port: RwLock<Option<u16>>,
     pub mihomo_ks_target_ports: RwLock<std::collections::HashMap<String, u16>>,
+    pub mihomo_split_direct_port: RwLock<Option<u16>>,
     pub mihomo_direct_blocked_rules: RwLock<std::collections::HashMap<Uuid, String>>,
     pub mihomo_ks_strict_epoch: AtomicU64,
     pub mihomo_system_updater_port: RwLock<Option<u16>>,
@@ -2170,10 +2184,22 @@ impl SharedInterceptorState {
                 && p.pid == pid
                 && local_v4_filter.map_or(true, |ip| k.local_ip == ip))
         });
-        self.udp_relays.retain(|k, _| {
-            !(k.client_port == local_port
-                && k.pid == pid
-                && local_v4_filter.map_or(true, |ip| k.client_ip == ip))
+        if let Some(client_ip) = local_v4_filter {
+            self.udp_relays.remove(&UdpSocketKey {
+                client_ip,
+                client_port: local_port,
+                pid,
+            });
+        } else {
+            self.udp_relays
+                .retain(|k, _| !(k.client_port == local_port && k.pid == pid));
+        }
+    }
+
+    pub fn prune_idle_udp_relays(&self, now: Instant, max_idle: Duration) {
+        self.udp_relays.retain(|_, lanes| {
+            lanes.retain(|_, ch| ch.is_recent(now, max_idle));
+            !lanes.is_empty()
         });
     }
 
@@ -2672,6 +2698,7 @@ impl SharedInterceptorState {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             },
             root_process_name: Some(matched.service_label),
         })
@@ -6403,17 +6430,31 @@ fn insert_udp_policy_bounded(
     state.udp_policies.insert(key, policy);
 }
 
+fn insert_udp_relay(
+    state: &SharedInterceptorState,
+    key: UdpSessionKey,
+    channel: UdpRelayChannel,
+) {
+    state
+        .udp_relays
+        .entry(key.socket)
+        .or_default()
+        .insert(key.lane, channel);
+}
+
 fn try_reuse_udp_relay(
     state: &SharedInterceptorState,
     key: &UdpSessionKey,
     expected_route: &UdpRelayRouteKey,
     pkt: (Ipv4Addr, u16, Vec<u8>),
 ) -> std::result::Result<(), (Ipv4Addr, u16, Vec<u8>)> {
-    if let Some(mut existing) = state.udp_relays.get_mut(key) {
-        if existing.route == *expected_route {
-            existing.last_active = Instant::now();
-            let _ = existing.tx.try_send(pkt);
-            return Ok(());
+    if let Some(mut lanes) = state.udp_relays.get_mut(&key.socket) {
+        if let Some(existing) = lanes.get_mut(&key.lane) {
+            if existing.route == *expected_route {
+                existing.last_active = Instant::now();
+                let _ = existing.tx.try_send(pkt);
+                return Ok(());
+            }
         }
     }
     Err(pkt)
@@ -6424,18 +6465,44 @@ fn remove_udp_relay_if_matching(
     key: &UdpSessionKey,
     relay_id: u64,
 ) {
-    state.udp_relays.remove_if(key, |_, ch| ch.relay_id == relay_id);
+    if let Entry::Occupied(mut entry) = state.udp_relays.entry(key.socket) {
+        let lanes = entry.get_mut();
+        if lanes
+            .get(&key.lane)
+            .is_some_and(|ch| ch.relay_id == relay_id)
+        {
+            lanes.remove(&key.lane);
+            if lanes.is_empty() {
+                entry.remove();
+            }
+        }
+    }
+}
+
+fn remove_udp_relays_for_socket(
+    state: &SharedInterceptorState,
+    socket_key: &UdpSocketKey,
+) {
+    state.udp_relays.remove(socket_key);
 }
 
 fn prune_udp_relay_for_direct_packet(
     state: &SharedInterceptorState,
-    key: &UdpSessionKey,
+    socket_key: &UdpSocketKey,
     rule_id: Uuid,
     roots_epoch: u64,
 ) {
-    state.udp_relays.remove_if(key, |_, ch| {
-        !(ch.route.is_fake_ip && ch.route.rule_id == rule_id && ch.route.roots_epoch == roots_epoch)
-    });
+    if let Entry::Occupied(mut entry) = state.udp_relays.entry(*socket_key) {
+        let lanes = entry.get_mut();
+        lanes.retain(|_, ch| {
+            ch.route.is_fake_ip
+                && ch.route.rule_id == rule_id
+                && ch.route.roots_epoch == roots_epoch
+        });
+        if lanes.is_empty() {
+            entry.remove();
+        }
+    }
 }
 
 fn handle_inbound_wsl_udp(
@@ -6760,14 +6827,14 @@ fn handle_outbound_ipv4_udp(
                                 }
                             } else {
                                 state.udp_policies.remove(&policy_key);
-                                let relay_key = UdpSessionKey {
+                                let socket_key = UdpSocketKey {
                                     client_ip: src_ip,
                                     client_port: src_port,
                                     pid,
                                 };
                                 prune_udp_relay_for_direct_packet(
                                     state,
-                                    &relay_key,
+                                    &socket_key,
                                     Uuid::nil(),
                                     roots_epoch,
                                 );
@@ -6838,7 +6905,7 @@ fn handle_outbound_ipv4_udp(
         policy.mihomo_target = None;
     }
 
-    let relay_key = UdpSessionKey {
+    let socket_key = UdpSocketKey {
         client_ip: src_ip,
         client_port: src_port,
         pid: policy.pid,
@@ -6846,11 +6913,16 @@ fn handle_outbound_ipv4_udp(
 
     match &policy.action {
         RuleAction::Direct => {
-            prune_udp_relay_for_direct_packet(state, &relay_key, policy.rule_id, policy.roots_epoch);
+            prune_udp_relay_for_direct_packet(
+                state,
+                &socket_key,
+                policy.rule_id,
+                policy.roots_epoch,
+            );
             false
         }
         RuleAction::Block => {
-            state.udp_relays.remove(&relay_key);
+            remove_udp_relays_for_socket(state, &socket_key);
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
             if !policy.event_logged {
                 if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
@@ -6982,13 +7054,48 @@ fn handle_outbound_ipv4_udp(
                 }
                 return true;
             }
+            if !healthy && policy.kill_switch {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                if !policy.event_logged {
+                    if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
+                        entry.event_logged = true;
+                    }
+                    state.emit_event(
+                        policy.pid,
+                        policy.process_name,
+                        policy.process_path,
+                        policy.root_process_name,
+                        "UDP",
+                        dst_ip.to_string(),
+                        dst_port,
+                        None,
+                        "KILL_SWITCH_DROP",
+                        Some(policy.rule_name),
+                        Some("Upstream proxy unhealthy with Kill Switch enabled".into()),
+                    );
+                }
+                return true;
+            }
+            let mut effective_rule_name = policy.rule_name.clone();
+            let mut effective_mihomo_target = policy.mihomo_target.clone();
+            let udp_domain = if policy.rule_id != SYSTEM_UPDATER_RULE_ID
+                && policy.rule_id != DEFAULT_POLICY_RULE_ID
+                && !is_run_session_id(policy.rule_id)
+                && !is_fake_ip_relay
+                && !policy.rule_id.is_nil()
+                && *proxy_id == BUILTIN_MIHOMO_PROXY_ID
+            {
+                state.dns_ech_cache.lookup_domain_for_ip(dst_ip)
+            } else {
+                None
+            };
             let (proxy, default_fallback_warning) = if policy.rule_id == DEFAULT_POLICY_RULE_ID {
                 match state.resolve_proxy_for_default_policy(
                     policy.mihomo_target.as_deref(),
                     policy.allow_quic,
                 ) {
                     DefaultProxyResolution::FailOpenDirect { reason } => {
-                        state.udp_relays.remove(&relay_key);
+                        remove_udp_relays_for_socket(state, &socket_key);
                         state.emit_default_policy_event_rate_limited(
                             policy.pid,
                             policy.process_name,
@@ -7023,42 +7130,89 @@ fn handle_outbound_ipv4_udp(
                     }
                 }
             } else {
-                let proxy_opt = state.resolve_proxy_for_rule(
-                    *proxy_id,
-                    policy.mihomo_target.as_deref(),
-                    policy.rule_id,
-                    policy.kill_switch,
-                    policy.allow_quic,
-                    &cfg,
-                );
-                let Some(proxy) = proxy_opt else {
-                    state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                    return true;
+                let split_res = if !is_fake_ip_relay
+                    && !policy.rule_id.is_nil()
+                    && !is_run_session_id(policy.rule_id)
+                    && *proxy_id == BUILTIN_MIHOMO_PROXY_ID
+                {
+                    cfg.rules
+                        .iter()
+                        .find(|r| r.id == policy.rule_id && r.enabled)
+                        .map(|rule| {
+                            resolve_split_lane_for_flow(
+                                state,
+                                &cfg,
+                                rule,
+                                &policy.process_name,
+                                policy.root_process_name.is_some(),
+                                udp_domain.as_deref(),
+                                dst_port,
+                            )
+                        })
+                        .unwrap_or(SplitLaneResolution::Primary)
+                } else {
+                    SplitLaneResolution::Primary
                 };
-                (proxy, false)
-            };
-            if !healthy && policy.kill_switch {
-                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                if !policy.event_logged {
-                    if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
-                        entry.event_logged = true;
+                match split_res {
+                    SplitLaneResolution::Matched {
+                        lane_name,
+                        proxy: split_proxy,
+                        traffic_target,
+                        ..
+                    } => {
+                        effective_rule_name = format!("{} · {}", policy.rule_name, lane_name);
+                        effective_mihomo_target = traffic_target;
+                        (split_proxy, false)
                     }
-                    state.emit_event(
-                        policy.pid,
-                        policy.process_name,
-                        policy.process_path,
-                        policy.root_process_name,
-                        "UDP",
-                        dst_ip.to_string(),
-                        dst_port,
-                        None,
-                        "KILL_SWITCH_DROP",
-                        Some(policy.rule_name),
-                        Some("Upstream proxy unhealthy with Kill Switch enabled".into()),
-                    );
+                    SplitLaneResolution::Blocked {
+                        lane_name,
+                        reason,
+                        is_kill_switch_drop,
+                        ..
+                    } => {
+                        state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                        if !policy.event_logged {
+                            if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
+                                entry.event_logged = true;
+                            }
+                            let decision = if is_kill_switch_drop {
+                                "KILL_SWITCH_DROP"
+                            } else {
+                                "PROXY_ERROR"
+                            };
+                            state.emit_event(
+                                policy.pid,
+                                policy.process_name,
+                                policy.process_path,
+                                policy.root_process_name,
+                                "UDP",
+                                dst_ip.to_string(),
+                                dst_port,
+                                udp_domain,
+                                decision,
+                                Some(format!("{} · {}", policy.rule_name, lane_name)),
+                                Some(reason),
+                            );
+                        }
+                        return true;
+                    }
+                    SplitLaneResolution::Primary => {
+                        let proxy_opt = state.resolve_proxy_for_rule(
+                            *proxy_id,
+                            policy.mihomo_target.as_deref(),
+                            policy.rule_id,
+                            policy.kill_switch,
+                            policy.allow_quic,
+                            &cfg,
+                        );
+                        let Some(proxy) = proxy_opt else {
+                            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                            return true;
+                        };
+                        (proxy, false)
+                    }
                 }
-                return true;
-            }
+            };
             if dst_port == 443 && !policy.allow_quic {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if !policy.event_logged {
@@ -7073,9 +7227,9 @@ fn handle_outbound_ipv4_udp(
                         "UDP",
                         dst_ip.to_string(),
                         dst_port,
-                        None,
+                        udp_domain,
                         "QUIC_FALLBACK_DROP",
-                        Some(policy.rule_name),
+                        Some(effective_rule_name),
                         Some(
                             "QUIC (UDP/443) blocked by default; enable Allow QUIC on rule to pass via proxy"
                                 .into(),
@@ -7087,7 +7241,7 @@ fn handle_outbound_ipv4_udp(
             if proxy.protocol == ProxyProtocol::Http
                 || !proxy.udp_enabled
                 || (!default_fallback_warning
-                    && custom_target_disallows_udp(policy.mihomo_target.as_deref(), &cfg))
+                    && custom_target_disallows_udp(effective_mihomo_target.as_deref(), &cfg))
             {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if !policy.event_logged {
@@ -7102,9 +7256,9 @@ fn handle_outbound_ipv4_udp(
                         "UDP",
                         dst_ip.to_string(),
                         dst_port,
-                        None,
+                        udp_domain,
                         "QUIC_FALLBACK_DROP",
-                        Some(policy.rule_name),
+                        Some(effective_rule_name),
                         Some("UDP blocked to enforce TCP fallback over proxy".into()),
                     );
                 }
@@ -7124,7 +7278,13 @@ fn handle_outbound_ipv4_udp(
                 proxy_username: proxy.username.clone(),
                 proxy_password: proxy.password.clone(),
             };
-            let key = relay_key;
+            let key = UdpSessionKey {
+                socket: socket_key,
+                lane: UdpOutboundLaneKey {
+                    proxy_id: proxy.id,
+                    proxy_port: proxy.port,
+                },
+            };
 
             let payload = match try_reuse_udp_relay(
                 state,
@@ -7139,7 +7299,8 @@ fn handle_outbound_ipv4_udp(
             let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
             let _ = tx.try_send((dst_ip, dst_port, payload));
             let relay_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
-            state.udp_relays.insert(
+            insert_udp_relay(
+                state,
                 key,
                 UdpRelayChannel {
                     relay_id,
@@ -7160,7 +7321,7 @@ fn handle_outbound_ipv4_udp(
             let udp_rule_name = policy.rule_name.clone();
             let udp_process_name = policy.process_name.clone();
             let udp_process_path = policy.process_path.clone();
-            let udp_mihomo_target = policy.mihomo_target.clone();
+            let udp_mihomo_target = effective_mihomo_target;
             let udp_kill_switch = policy.kill_switch;
 
             let udp_event_id = state.emit_event(
@@ -7171,9 +7332,9 @@ fn handle_outbound_ipv4_udp(
                 "UDP",
                 dst_ip.to_string(),
                 dst_port,
-                None,
+                udp_domain,
                 "PROXY",
-                Some(policy.rule_name.clone()),
+                Some(effective_rule_name),
                 None,
             );
 
@@ -7270,8 +7431,8 @@ fn handle_outbound_ipv4_udp(
                                         let mut raw = build_ipv4_udp_packet(
                                             remote_ip,
                                             remote_port,
-                                            key.client_ip,
-                                            key.client_port,
+                                            key.socket.client_ip,
+                                            key.socket.client_port,
                                             &recv_buf[..n],
                                         );
                                         let mut inject_addr = base_addr;
@@ -9417,11 +9578,103 @@ async fn handle_relayed_tcp(
         dns_cached.as_deref(),
     );
 
+    let mut proxy = proxy;
+    let mut event_rule_name = flow.rule_name.clone();
+    let mut effective_traffic_target =
+        if flow.rule_id == SYSTEM_UPDATER_RULE_ID || default_fallback_warning {
+            None
+        } else {
+            flow.mihomo_target.clone()
+        };
+    let mut active_split_lane: Option<ActiveSplitLaneState> = None;
+
+    if flow.rule_id != DEFAULT_POLICY_RULE_ID
+        && flow.rule_id != SYSTEM_UPDATER_RULE_ID
+        && !is_run_session_id(flow.rule_id)
+        && !flow.is_fake_ip_fallback
+        && !flow.rule_id.is_nil()
+        && flow.proxy_id == BUILTIN_MIHOMO_PROXY_ID
+    {
+        let split_res = {
+            let cfg = state.config.read().unwrap();
+            cfg.rules
+                .iter()
+                .find(|r| r.id == flow.rule_id && r.enabled)
+                .map(|rule| {
+                    resolve_split_lane_for_flow(
+                        &state,
+                        &cfg,
+                        rule,
+                        &flow.process_name,
+                        flow.root_process_name.is_some(),
+                        display_domain.as_deref(),
+                        flow.orig_dst_port,
+                    )
+                })
+                .unwrap_or(SplitLaneResolution::Primary)
+        };
+        match split_res {
+            SplitLaneResolution::Primary => {}
+            SplitLaneResolution::Matched {
+                lane_id,
+                lane_name,
+                target: lane_target,
+                proxy: split_proxy,
+                traffic_target,
+                upstream_fingerprint,
+            } => {
+                let effective_port = split_proxy.port;
+                proxy = split_proxy;
+                event_rule_name = format!("{} · {}", flow.rule_name, lane_name);
+                effective_traffic_target = traffic_target;
+                active_split_lane = Some(ActiveSplitLaneState {
+                    lane_id,
+                    target: lane_target,
+                    proxy_port: effective_port,
+                    upstream_fingerprint,
+                });
+            }
+            SplitLaneResolution::Blocked {
+                lane_name,
+                reason,
+                is_kill_switch_drop,
+                ..
+            } => {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                let decision = if is_kill_switch_drop {
+                    "KILL_SWITCH_DROP"
+                } else {
+                    "PROXY_ERROR"
+                };
+                state.emit_event(
+                    flow.pid,
+                    flow.process_name.clone(),
+                    flow.process_path.clone(),
+                    flow.root_process_name.clone(),
+                    "TCP",
+                    orig_dst_ip.to_string(),
+                    flow.orig_dst_port,
+                    display_domain,
+                    decision,
+                    Some(format!("{} · {}", flow.rule_name, lane_name)),
+                    Some(reason.clone()),
+                );
+                return Err(anyhow!(reason));
+            }
+        }
+    }
+
     let mut policy_rx = state.policy_tx.subscribe();
 
     match connect_via_proxy(&proxy, &target, Duration::from_secs(10)).await {
         Ok(mut upstream) => {
-            if !is_tcp_flow_still_authorized(&state, &flow, orig_dst_ip) {
+            if !is_relayed_tcp_flow_still_authorized(
+                &state,
+                &flow,
+                orig_dst_ip,
+                display_domain.as_deref(),
+                active_split_lane.as_ref(),
+            ) {
                 return Ok(());
             }
             let event_id = state.emit_event(
@@ -9434,7 +9687,7 @@ async fn handle_relayed_tcp(
                 flow.orig_dst_port,
                 display_domain.clone(),
                 "PROXY",
-                Some(flow.rule_name.clone()),
+                Some(event_rule_name),
                 None,
             );
             let local_port = upstream.local_addr().ok().map(|a| a.port());
@@ -9447,12 +9700,6 @@ async fn handle_relayed_tcp(
             }
             let (rule_key, rule_name) = traffic_rule_identity(flow.rule_id, &flow.rule_name);
             let app_key = traffic_app_key(&flow.process_name, &flow.process_path);
-            let traffic_target =
-                if flow.rule_id == SYSTEM_UPDATER_RULE_ID || default_fallback_warning {
-                    None
-                } else {
-                    flow.mihomo_target.clone()
-                };
             let traffic_guard = state.traffic_stats.register_flow(
                 FlowProto::Tcp,
                 local_port,
@@ -9461,7 +9708,7 @@ async fn handle_relayed_tcp(
                 app_key,
                 flow.process_name.clone(),
                 flow.process_path.clone(),
-                traffic_target,
+                effective_traffic_target,
                 flow.kill_switch,
                 display_domain.clone(),
             );
@@ -9472,7 +9719,13 @@ async fn handle_relayed_tcp(
             let mut counted_upstream = CountingStream::new(upstream, traffic_guard.counters());
             let wait_revoked = async {
                 while policy_rx.changed().await.is_ok() {
-                    if !is_tcp_flow_still_authorized(&state, &flow, orig_dst_ip) {
+                    if !is_relayed_tcp_flow_still_authorized(
+                        &state,
+                        &flow,
+                        orig_dst_ip,
+                        display_domain.as_deref(),
+                        active_split_lane.as_ref(),
+                    ) {
                         break;
                     }
                 }
@@ -9501,7 +9754,7 @@ async fn handle_relayed_tcp(
                 flow.orig_dst_port,
                 display_domain,
                 "PROXY_ERROR",
-                Some(flow.rule_name.clone()),
+                Some(event_rule_name),
                 Some(e.to_string()),
             );
             return Err(e);
@@ -9510,6 +9763,259 @@ async fn handle_relayed_tcp(
 
     flow_guard.finish_with_delay(Duration::from_secs(3));
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveSplitLaneState {
+    pub lane_id: Uuid,
+    pub target: SplitLaneTarget,
+    pub proxy_port: u16,
+    pub upstream_fingerprint: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SplitLaneResolution {
+    Primary,
+    Matched {
+        lane_id: Uuid,
+        lane_name: String,
+        target: SplitLaneTarget,
+        proxy: ProxyServerConfig,
+        traffic_target: Option<String>,
+        upstream_fingerprint: Option<u64>,
+    },
+    Blocked {
+        lane_id: Uuid,
+        lane_name: String,
+        reason: String,
+        is_kill_switch_drop: bool,
+    },
+}
+
+pub(crate) fn resolve_split_lane_for_flow(
+    state: &SharedInterceptorState,
+    cfg: &AppConfig,
+    rule: &AppRule,
+    process_name: &str,
+    is_child_process: bool,
+    domain: Option<&str>,
+    dst_port: u16,
+) -> SplitLaneResolution {
+    if !matches!(
+        rule.action,
+        RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+    ) {
+        return SplitLaneResolution::Primary;
+    }
+    for lane in rule.split_lanes.iter().filter(|l| l.enabled) {
+        if !lane
+            .criteria
+            .matches(process_name, is_child_process, domain)
+        {
+            continue;
+        }
+        // Security redline: port 53 and 853 MUST NEVER route via SplitLaneTarget::Direct.
+        if matches!(lane.target, SplitLaneTarget::Direct) && matches!(dst_port, 53 | 853) {
+            continue;
+        }
+        let Some(mut base_proxy) = state.mihomo_proxy.read().unwrap().clone() else {
+            return SplitLaneResolution::Blocked {
+                lane_id: lane.id,
+                lane_name: lane.name.clone(),
+                reason: "Built-in Mihomo proxy listener unavailable for split lane".to_string(),
+                is_kill_switch_drop: rule.kill_switch,
+            };
+        };
+        match &lane.target {
+            SplitLaneTarget::Direct => {
+                let Some(port) = (*state.mihomo_split_direct_port.read().unwrap())
+                    .filter(|&p| p > 0)
+                else {
+                    return SplitLaneResolution::Blocked {
+                        lane_id: lane.id,
+                        lane_name: lane.name.clone(),
+                        reason: "Split-lane DIRECT listener port unavailable".to_string(),
+                        is_kill_switch_drop: rule.kill_switch,
+                    };
+                };
+                base_proxy.port = port;
+                return SplitLaneResolution::Matched {
+                    lane_id: lane.id,
+                    lane_name: lane.name.clone(),
+                    target: lane.target.clone(),
+                    proxy: base_proxy,
+                    traffic_target: Some("DIRECT".to_string()),
+                    upstream_fingerprint: None,
+                };
+            }
+            SplitLaneTarget::BuiltinAuto => {
+                if rule.allow_quic {
+                    if let Some(qp) = (*state.mihomo_quic_rules_port.read().unwrap())
+                        .filter(|&p| p > 0)
+                    {
+                        base_proxy.port = qp;
+                    }
+                }
+                return SplitLaneResolution::Matched {
+                    lane_id: lane.id,
+                    lane_name: lane.name.clone(),
+                    target: lane.target.clone(),
+                    proxy: base_proxy,
+                    traffic_target: None,
+                    upstream_fingerprint: None,
+                };
+            }
+            SplitLaneTarget::Proxy { mihomo_target } => {
+                let target_str = mihomo_target.trim();
+                if target_str.is_empty() {
+                    return SplitLaneResolution::Blocked {
+                        lane_id: lane.id,
+                        lane_name: lane.name.clone(),
+                        reason: "Split-lane Proxy target is empty".to_string(),
+                        is_kill_switch_drop: rule.kill_switch,
+                    };
+                }
+                if rule.kill_switch {
+                    if let Some(reason) = state.direct_block_reason(lane.id) {
+                        return SplitLaneResolution::Blocked {
+                            lane_id: lane.id,
+                            lane_name: lane.name.clone(),
+                            reason,
+                            is_kill_switch_drop: true,
+                        };
+                    }
+                    if is_direct_like_outbound(target_str) {
+                        return SplitLaneResolution::Blocked {
+                            lane_id: lane.id,
+                            lane_name: lane.name.clone(),
+                            reason: format!(
+                                "Kill Switch fail-closed: split-lane Proxy target '{target_str}' resolves to direct outbound"
+                            ),
+                            is_kill_switch_drop: true,
+                        };
+                    }
+                    let Some(port) = state
+                        .mihomo_ks_target_ports
+                        .read()
+                        .unwrap()
+                        .get(target_str)
+                        .copied()
+                        .filter(|&p| p > 0)
+                    else {
+                        return SplitLaneResolution::Blocked {
+                            lane_id: lane.id,
+                            lane_name: lane.name.clone(),
+                            reason: format!(
+                                "Kill Switch fail-closed: split-lane target '{target_str}' is missing, stale, or blocked"
+                            ),
+                            is_kill_switch_drop: true,
+                        };
+                    };
+                    base_proxy.port = port;
+                    let fp = SharedInterceptorState::custom_proxy_fingerprint_for_target(
+                        Some(target_str),
+                        cfg,
+                    );
+                    return SplitLaneResolution::Matched {
+                        lane_id: lane.id,
+                        lane_name: lane.name.clone(),
+                        target: lane.target.clone(),
+                        proxy: base_proxy,
+                        traffic_target: Some(target_str.to_string()),
+                        upstream_fingerprint: fp,
+                    };
+                }
+                if let Some(port) = state
+                    .mihomo_target_ports
+                    .read()
+                    .unwrap()
+                    .get(target_str)
+                    .copied()
+                    .filter(|&p| p > 0)
+                {
+                    base_proxy.port = port;
+                } else if parse_custom_proxy_mihomo_name(target_str).is_some()
+                    || parse_cross_profile_node_mihomo_name(target_str).is_some()
+                {
+                    return SplitLaneResolution::Blocked {
+                        lane_id: lane.id,
+                        lane_name: lane.name.clone(),
+                        reason: format!(
+                            "Split-lane custom or cross-profile target '{target_str}' is unavailable"
+                        ),
+                        is_kill_switch_drop: false,
+                    };
+                }
+                let fp = SharedInterceptorState::custom_proxy_fingerprint_for_target(
+                    Some(target_str),
+                    cfg,
+                );
+                return SplitLaneResolution::Matched {
+                    lane_id: lane.id,
+                    lane_name: lane.name.clone(),
+                    target: lane.target.clone(),
+                    proxy: base_proxy,
+                    traffic_target: Some(target_str.to_string()),
+                    upstream_fingerprint: fp,
+                };
+            }
+        }
+    }
+    SplitLaneResolution::Primary
+}
+
+pub(crate) fn is_relayed_tcp_flow_still_authorized(
+    state: &SharedInterceptorState,
+    flow: &NatFlowEntry,
+    orig_dst_ip: Ipv4Addr,
+    display_domain: Option<&str>,
+    active_split: Option<&ActiveSplitLaneState>,
+) -> bool {
+    if !is_tcp_flow_still_authorized(state, flow, orig_dst_ip) {
+        return false;
+    }
+    if flow.direct_dns_port.is_some()
+        || flow.is_fake_ip_fallback
+        || flow.rule_id.is_nil()
+        || flow.rule_id == SYSTEM_UPDATER_RULE_ID
+        || flow.rule_id == DEFAULT_POLICY_RULE_ID
+        || is_run_session_id(flow.rule_id)
+        || flow.proxy_id != BUILTIN_MIHOMO_PROXY_ID
+    {
+        return active_split.is_none();
+    }
+    let cfg = state.config.read().unwrap().clone();
+    let Some(rule) = cfg.rules.iter().find(|r| r.id == flow.rule_id && r.enabled) else {
+        return false;
+    };
+    let current = resolve_split_lane_for_flow(
+        state,
+        &cfg,
+        rule,
+        &flow.process_name,
+        flow.root_process_name.is_some(),
+        display_domain,
+        flow.orig_dst_port,
+    );
+    match (active_split, current) {
+        (None, SplitLaneResolution::Primary) => true,
+        (
+            Some(expected),
+            SplitLaneResolution::Matched {
+                lane_id,
+                target,
+                proxy,
+                upstream_fingerprint,
+                ..
+            },
+        ) => {
+            expected.lane_id == lane_id
+                && expected.target == target
+                && expected.proxy_port == proxy.port
+                && expected.upstream_fingerprint == upstream_fingerprint
+        }
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9785,6 +10291,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -10560,6 +11067,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -10665,6 +11173,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let mut cfg = AppConfig::default();
         cfg.rules.push(rule.clone());
@@ -10708,6 +11217,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(Some(19080)),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -10825,6 +11335,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let mut cfg = AppConfig::default();
         cfg.proxies.push(custom_proxy);
@@ -10874,6 +11385,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(target_ports),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11040,6 +11552,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(Some(31020)),
@@ -11133,6 +11646,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         }]);
         assert!(!is_tcp_flow_still_authorized(&state, &self_flow, dst));
         state.process_tree.update_rules(&[]);
@@ -11296,6 +11810,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11395,6 +11910,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11414,9 +11930,15 @@ mod tests {
         };
 
         let key = UdpSessionKey {
-            client_ip: Ipv4Addr::new(192, 168, 1, 10),
-            client_port: 55555,
-            pid: 4242,
+            socket: UdpSocketKey {
+                client_ip: Ipv4Addr::new(192, 168, 1, 10),
+                client_port: 55555,
+                pid: 4242,
+            },
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 31001,
+            },
         };
         let route_a = UdpRelayRouteKey {
             pid: 4242,
@@ -11431,7 +11953,8 @@ mod tests {
             proxy_password: Some("p".into()),
         };
         let (tx_a, mut rx_a) = mpsc::channel(8);
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             key,
             UdpRelayChannel {
                 relay_id: 10,
@@ -11468,9 +11991,11 @@ mod tests {
         );
         assert!(rx_a.try_recv().is_err());
 
-        // Replacing with relay B (id 11) and letting old relay A exit must keep relay B intact.
+        // Replacing with relay B (id 11) and letting old relay A exit must keep relay B intact,
+        // and removing relay B cleans up the outer socket bucket with zero empty-bucket leak.
         let (tx_b, _rx_b) = mpsc::channel(8);
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             key,
             UdpRelayChannel {
                 relay_id: 11,
@@ -11480,9 +12005,12 @@ mod tests {
             },
         );
         remove_udp_relay_if_matching(&state, &key, 10);
-        assert!(state.udp_relays.get(&key).is_some());
+        assert!(state
+            .udp_relays
+            .get(&key.socket)
+            .is_some_and(|m| m.contains_key(&key.lane)));
         remove_udp_relay_if_matching(&state, &key, 11);
-        assert!(state.udp_relays.get(&key).is_none());
+        assert!(!state.udp_relays.contains_key(&key.socket));
     }
 
     #[test]
@@ -11518,6 +12046,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11536,10 +12065,18 @@ mod tests {
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
-        let key = UdpSessionKey {
-            client_ip: Ipv4Addr::new(192, 168, 1, 10),
+        let client_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let socket_key = UdpSocketKey {
+            client_ip,
             client_port: 55666,
             pid: 4343,
+        };
+        let key = UdpSessionKey {
+            socket: socket_key,
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 19080,
+            },
         };
         let direct_rule_id = Uuid::new_v4();
         let fake_ip_route = UdpRelayRouteKey {
@@ -11555,7 +12092,8 @@ mod tests {
             proxy_password: None,
         };
         let (tx, _rx) = mpsc::channel(4);
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             key,
             UdpRelayChannel {
                 relay_id: 1,
@@ -11567,17 +12105,21 @@ mod tests {
 
         // Regular LAN/direct packet matching the exact same Direct rule at the same roots_epoch
         // must preserve the Fake-IP SOCKS5 relay on that socket.
-        prune_udp_relay_for_direct_packet(&state, &key, direct_rule_id, 5);
-        assert!(state.udp_relays.get(&key).is_some());
+        prune_udp_relay_for_direct_packet(&state, &socket_key, direct_rule_id, 5);
+        assert!(state
+            .udp_relays
+            .get(&socket_key)
+            .is_some_and(|m| m.contains_key(&key.lane)));
 
-        // Rule change or package-volume epoch change DOES prune the old relay.
-        prune_udp_relay_for_direct_packet(&state, &key, direct_rule_id, 6);
-        assert!(state.udp_relays.get(&key).is_none());
+        // Rule change or package-volume epoch change DOES prune the old relay and removes the empty bucket.
+        prune_udp_relay_for_direct_packet(&state, &socket_key, direct_rule_id, 6);
+        assert!(!state.udp_relays.contains_key(&socket_key));
 
-        // Normal non-Fake-IP proxy relay transition to Direct also prunes the relay.
+        // Normal non-Fake-IP proxy relay transition to Direct also prunes the relay and removes the empty bucket.
         let mut normal_proxy_route = fake_ip_route;
         normal_proxy_route.is_fake_ip = false;
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             key,
             UdpRelayChannel {
                 relay_id: 2,
@@ -11586,8 +12128,8 @@ mod tests {
                 last_active: Instant::now(),
             },
         );
-        prune_udp_relay_for_direct_packet(&state, &key, direct_rule_id, 5);
-        assert!(state.udp_relays.get(&key).is_none());
+        prune_udp_relay_for_direct_packet(&state, &socket_key, direct_rule_id, 5);
+        assert!(!state.udp_relays.contains_key(&socket_key));
     }
 
     #[test]
@@ -11639,6 +12181,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11770,6 +12313,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let mut cfg = AppConfig::default();
         cfg.rules.push(rule.clone());
@@ -11825,6 +12369,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(Some(31050)),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11916,6 +12461,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12346,6 +12892,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         let dns_with_bootstrap = RuntimeDnsState {
             scope: DnsProxyScope::ControlledApps,
@@ -12401,14 +12948,26 @@ mod tests {
         let (tx_6161, _rx_6161) = mpsc::channel(4);
         let (tx_9999, _rx_9999) = mpsc::channel(4);
         let key_6161 = UdpSessionKey {
-            client_ip: loop_ip,
-            client_port: 61003,
-            pid: 6161,
+            socket: UdpSocketKey {
+                client_ip: loop_ip,
+                client_port: 61003,
+                pid: 6161,
+            },
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 19080,
+            },
         };
         let key_9999 = UdpSessionKey {
-            client_ip: loop_ip,
-            client_port: 61003,
-            pid: 9999,
+            socket: UdpSocketKey {
+                client_ip: loop_ip,
+                client_port: 61003,
+                pid: 9999,
+            },
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 19080,
+            },
         };
         let dummy_route = |pid: u32| UdpRelayRouteKey {
             pid,
@@ -12422,7 +12981,8 @@ mod tests {
             proxy_username: None,
             proxy_password: None,
         };
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             key_6161,
             UdpRelayChannel {
                 relay_id: 1,
@@ -12431,7 +12991,8 @@ mod tests {
                 last_active: Instant::now(),
             },
         );
-        state.udp_relays.insert(
+        insert_udp_relay(
+            &state,
             key_9999,
             UdpRelayChannel {
                 relay_id: 2,
@@ -12445,9 +13006,12 @@ mod tests {
             state.lookup_ipv4_udp_flow_pid(loop_ip, 61003, probe_dst, 443),
             Some(6161)
         );
-        assert!(state.udp_relays.get(&key_9999).is_none());
+        assert!(!state.udp_relays.contains_key(&key_9999.socket));
         assert!(
-            state.udp_relays.get(&key_6161).is_some(),
+            state
+                .udp_relays
+                .get(&key_6161.socket)
+                .is_some_and(|m| m.contains_key(&key_6161.lane)),
             "closing PID 9999 socket must not evict PID 6161 relay on same local port"
         );
         state.remove_ipv4_udp_flow(loop_ip, 61003, probe_dst, 443, 6161);
@@ -12749,6 +13313,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(Some(31050)),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12909,6 +13474,7 @@ mod tests {
             allow_quic: true,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         };
         let mut cfg = AppConfig::default();
         cfg.rules.push(rule.clone());
@@ -12950,6 +13516,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(Some(31088)),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -13241,6 +13808,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -13313,6 +13881,7 @@ mod tests {
             allow_quic: true,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         let dns_with_bootstrap = RuntimeDnsState {
             scope: DnsProxyScope::ControlledApps,
@@ -13385,6 +13954,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -13497,6 +14067,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -13565,6 +14136,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14531,6 +15103,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14572,6 +15145,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
 
         // Ambiguous and TableQueryFailed must drop ordinary outbound TCP SYN when protective rules exist
@@ -14644,6 +15218,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            split_lanes: Vec::new(),
         });
         assert_eq!(
             classify_unresolved_ipv4_tcp_packet(
@@ -14749,6 +15324,7 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             },
             owner_client_pid: 900_000,
             owner_client_creation_time: 50,
@@ -14827,6 +15403,7 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             },
             owner_client_pid: 900_000,
             owner_client_creation_time: 50,
@@ -14925,6 +15502,7 @@ mod tests {
             allow_quic: false,
             bypass_tailscale: true,
             bypass_lan_direct: true,
+            split_lanes: Vec::new(),
         };
         assert!(should_force_block_ipv6_for_proxy_rule(&cfg, &strict_rule));
         assert_eq!(
@@ -15018,6 +15596,7 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             },
             owner_client_pid: 901_000,
             owner_client_creation_time: 50,
@@ -15086,6 +15665,7 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                split_lanes: Vec::new(),
             },
             owner_client_pid: 901_000,
             owner_client_creation_time: 50,
@@ -15426,6 +16006,7 @@ mod tests {
             mihomo_ks_rules_port: RwLock::new(None),
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15838,6 +16419,7 @@ mod tests {
                     allow_quic: false,
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
                 },
                 owner_client_pid: 1234,
                 owner_client_creation_time: 100,
@@ -17478,5 +18060,546 @@ mod tests {
         );
         assert_eq!(target, TargetAddr::Ip(IpAddr::V4(real_ip), 443));
         assert_eq!(display.as_deref(), Some("cloudflare-ech.com"));
+    }
+
+    #[test]
+    fn split_lane_resolution_enforces_child_process_port_53_853_redline_and_ks_fail_closed() {
+        use antlane_common::{AppSplitLaneRule, SplitLaneCombineMode, SplitLaneMatchCriteria};
+
+        let state = make_forward_test_state();
+        let base_proxy = ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 31000,
+            username: Some("antlane".into()),
+            password: Some("secret".into()),
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        *state.mihomo_proxy.write().unwrap() = Some(base_proxy);
+        *state.mihomo_split_direct_port.write().unwrap() = Some(31050);
+        *state.mihomo_quic_rules_port.write().unwrap() = Some(31060);
+        state
+            .mihomo_ks_target_ports
+            .write()
+            .unwrap()
+            .insert("BulkProxy".into(), 31070);
+        state
+            .mihomo_ks_target_ports
+            .write()
+            .unwrap()
+            .insert("PrimaryGroup".into(), 31010);
+
+        let lane_direct_id = Uuid::new_v4();
+        let lane_ks_good_id = Uuid::new_v4();
+        let lane_ks_stale_id = Uuid::new_v4();
+        let lane_auto_id = Uuid::new_v4();
+        let rule_id = Uuid::new_v4();
+
+        let rule = AppRule {
+            id: rule_id,
+            name: "Cursor".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "cursor.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("PrimaryGroup".into()),
+            allow_quic: true,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: vec![
+                AppSplitLaneRule {
+                    id: lane_direct_id,
+                    name: "Git Direct".into(),
+                    enabled: true,
+                    criteria: SplitLaneMatchCriteria {
+                        child_processes: vec!["git.exe".into()],
+                        domains: vec![],
+                        domain_presets: vec![],
+                        combine_mode: SplitLaneCombineMode::Any,
+                    },
+                    target: SplitLaneTarget::Direct,
+                },
+                AppSplitLaneRule {
+                    id: lane_ks_good_id,
+                    name: "Bulk Downloads".into(),
+                    enabled: true,
+                    criteria: SplitLaneMatchCriteria {
+                        child_processes: vec![],
+                        domains: vec![],
+                        domain_presets: vec!["dev_packages".into()],
+                        combine_mode: SplitLaneCombineMode::Any,
+                    },
+                    target: SplitLaneTarget::Proxy {
+                        mihomo_target: "BulkProxy".into(),
+                    },
+                },
+                AppSplitLaneRule {
+                    id: lane_ks_stale_id,
+                    name: "Stale KS Proxy".into(),
+                    enabled: true,
+                    criteria: SplitLaneMatchCriteria {
+                        child_processes: vec![],
+                        domains: vec!["+.stale.example.com".into()],
+                        domain_presets: vec![],
+                        combine_mode: SplitLaneCombineMode::Any,
+                    },
+                    target: SplitLaneTarget::Proxy {
+                        mihomo_target: "MissingGroup".into(),
+                    },
+                },
+                AppSplitLaneRule {
+                    id: lane_auto_id,
+                    name: "Auto Fallback".into(),
+                    enabled: true,
+                    criteria: SplitLaneMatchCriteria {
+                        child_processes: vec!["curl.exe".into()],
+                        domains: vec![],
+                        domain_presets: vec![],
+                        combine_mode: SplitLaneCombineMode::Any,
+                    },
+                    target: SplitLaneTarget::BuiltinAuto,
+                },
+            ],
+        };
+        let cfg = AppConfig {
+            rules: vec![rule.clone()],
+            ..AppConfig::default()
+        };
+
+        // 1. Child process matches Direct split lane on port 443
+        match resolve_split_lane_for_flow(&state, &cfg, &rule, "git.exe", true, Some("github.com"), 443) {
+            SplitLaneResolution::Matched { lane_id, proxy, traffic_target, .. } => {
+                assert_eq!(lane_id, lane_direct_id);
+                assert_eq!(proxy.port, 31050);
+                assert_eq!(traffic_target.as_deref(), Some("DIRECT"));
+            }
+            other => panic!("expected Matched Direct, got {other:?}"),
+        }
+
+        // 2. Root process (is_child_process == false) MUST NOT match child_processes
+        assert_eq!(
+            resolve_split_lane_for_flow(&state, &cfg, &rule, "git.exe", false, Some("github.com"), 443),
+            SplitLaneResolution::Primary
+        );
+
+        // 3. Port 53 and 853 REDLINE: MUST NEVER route via SplitLaneTarget::Direct
+        assert_eq!(
+            resolve_split_lane_for_flow(&state, &cfg, &rule, "git.exe", true, Some("dns.google"), 53),
+            SplitLaneResolution::Primary
+        );
+        assert_eq!(
+            resolve_split_lane_for_flow(&state, &cfg, &rule, "git.exe", true, Some("dns.google"), 853),
+            SplitLaneResolution::Primary
+        );
+
+        // 4. Built-in domain preset routes to KS split target port
+        match resolve_split_lane_for_flow(&state, &cfg, &rule, "cursor.exe", false, Some("static.crates.io"), 443) {
+            SplitLaneResolution::Matched { lane_id, proxy, traffic_target, .. } => {
+                assert_eq!(lane_id, lane_ks_good_id);
+                assert_eq!(proxy.port, 31070);
+                assert_eq!(traffic_target.as_deref(), Some("BulkProxy"));
+            }
+            other => panic!("expected Matched BulkProxy, got {other:?}"),
+        }
+
+        // 5. KS fail-closed when matched Proxy target is missing/stale
+        match resolve_split_lane_for_flow(&state, &cfg, &rule, "cursor.exe", false, Some("dl.stale.example.com"), 443) {
+            SplitLaneResolution::Blocked { lane_id, is_kill_switch_drop, .. } => {
+                assert_eq!(lane_id, lane_ks_stale_id);
+                assert!(is_kill_switch_drop);
+            }
+            other => panic!("expected KS Blocked, got {other:?}"),
+        }
+
+        // 6. KS fail-closed when split lane is in mihomo_direct_blocked_rules (group switched to DIRECT)
+        state
+            .mihomo_direct_blocked_rules
+            .write()
+            .unwrap()
+            .insert(lane_ks_good_id, "Group selected DIRECT".into());
+        match resolve_split_lane_for_flow(&state, &cfg, &rule, "cursor.exe", false, Some("static.crates.io"), 443) {
+            SplitLaneResolution::Blocked { lane_id, is_kill_switch_drop, .. } => {
+                assert_eq!(lane_id, lane_ks_good_id);
+                assert!(is_kill_switch_drop);
+            }
+            other => panic!("expected KS Blocked on direct_blocked_rules, got {other:?}"),
+        }
+        state.mihomo_direct_blocked_rules.write().unwrap().clear();
+
+        // 7. BuiltinAuto with allow_quic=true routes to mihomo_quic_rules_port
+        match resolve_split_lane_for_flow(&state, &cfg, &rule, "curl.exe", true, Some("example.com"), 443) {
+            SplitLaneResolution::Matched { lane_id, proxy, traffic_target, .. } => {
+                assert_eq!(lane_id, lane_auto_id);
+                assert_eq!(proxy.port, 31060);
+                assert_eq!(traffic_target, None);
+            }
+            other => panic!("expected Matched BuiltinAuto, got {other:?}"),
+        }
+
+        // 8. TCP flow revocation when split_lanes change
+        *state.config.write().unwrap() = cfg.clone();
+        state.health.write().unwrap().insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: true,
+                latency_ms: Some(10),
+                last_checked_ms: 1,
+                last_error: None,
+            },
+        );
+        let fake_flow = NatFlowEntry {
+            flow_id: 1,
+            orig_dst_port: 443,
+            pid: 999_999, // non-live PID falls back to cfg.rules check
+            process_name: "git.exe".into(),
+            process_path: "c:\\git\\git.exe".into(),
+            root_process_name: Some("cursor.exe".into()),
+            rule_id,
+            rule_name: "Cursor".into(),
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: "cursor.exe".into(),
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            mihomo_target: Some("PrimaryGroup".into()),
+            upstream_fingerprint: None,
+            kill_switch: true,
+            ks_strict_epoch: 0,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            if_idx: 0,
+            sub_if_idx: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new_attached()),
+        };
+        let active_split = ActiveSplitLaneState {
+            lane_id: lane_direct_id,
+            target: SplitLaneTarget::Direct,
+            proxy_port: 31050,
+            upstream_fingerprint: None,
+        };
+        assert!(is_relayed_tcp_flow_still_authorized(
+            &state,
+            &fake_flow,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Some("github.com"),
+            Some(&active_split),
+        ));
+        // Changing split_direct port revokes active split flow immediately
+        *state.mihomo_split_direct_port.write().unwrap() = Some(31051);
+        assert!(!is_relayed_tcp_flow_still_authorized(
+            &state,
+            &fake_flow,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Some("github.com"),
+            Some(&active_split),
+        ));
+    }
+
+    #[test]
+    fn run_session_tcp_flow_remains_authorized_under_relayed_split_lane_check() {
+        let state = make_forward_test_state();
+        let mut cfg = AppConfig::default();
+        cfg.engine_enabled = true;
+        *state.config.write().unwrap() = cfg;
+        *state.mihomo_proxy.write().unwrap() = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 31000,
+            username: Some("u".into()),
+            password: Some("p".into()),
+            udp_enabled: true,
+            tls: false,
+            tls_server_name: None,
+            probe_target: None,
+        });
+        state.health.write().unwrap().insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: true,
+                latency_ms: Some(5),
+                last_checked_ms: 1,
+                last_error: None,
+            },
+        );
+
+        let cur_pid = std::process::id();
+        let live = crate::process_tree::query_live_process(cur_pid)
+            .expect("query current process for run session test");
+        let sid = antlane_common::new_run_session_id();
+        assert!(is_run_session_id(sid));
+        let run_rule = AppRule {
+            id: sid,
+            name: "RunSession".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: live.exe_name.clone(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: vec![],
+        };
+        state.process_tree.register_run_session(
+            crate::process_tree::EphemeralRunSession {
+                session_id: sid,
+                root_pid: cur_pid,
+                root_creation_time: live.creation_time,
+                root_exe_path: live.exe_path.clone(),
+                root_exe_name: live.exe_name.clone(),
+                rule: run_rule,
+                owner_client_pid: cur_pid,
+                owner_client_creation_time: live.creation_time,
+                owner_sid: vec![1, 2, 3, 4],
+                detached: false,
+                created_at: Instant::now(),
+            },
+        );
+
+        let flow = NatFlowEntry {
+            flow_id: 99,
+            orig_dst_port: 443,
+            pid: cur_pid,
+            process_name: live.exe_name.clone(),
+            process_path: live.exe_path.clone(),
+            root_process_name: None,
+            rule_id: sid,
+            rule_name: "RunSession".into(),
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: live.exe_name.to_ascii_lowercase(),
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            mihomo_target: None,
+            upstream_fingerprint: None,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            if_idx: 0,
+            sub_if_idx: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new_attached()),
+        };
+
+        // Ephemeral run session is NOT in cfg.rules, yet active TCP flow MUST stay authorized.
+        assert!(is_relayed_tcp_flow_still_authorized(
+            &state,
+            &flow,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Some("example.com"),
+            None,
+        ));
+
+        // Unexpected split-lane metadata on a run-session flow is rejected.
+        let bogus_split = ActiveSplitLaneState {
+            lane_id: Uuid::new_v4(),
+            target: SplitLaneTarget::Direct,
+            proxy_port: 31050,
+            upstream_fingerprint: None,
+        };
+        assert!(!is_relayed_tcp_flow_still_authorized(
+            &state,
+            &flow,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Some("example.com"),
+            Some(&bogus_split),
+        ));
+
+        // A flow referencing a different / ended run session ID is rejected.
+        let mut ended_flow = flow.clone();
+        ended_flow.rule_id = antlane_common::new_run_session_id();
+        assert!(!is_relayed_tcp_flow_still_authorized(
+            &state,
+            &ended_flow,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Some("example.com"),
+            None,
+        ));
+
+        // Disabling the engine immediately revokes the active run-session flow.
+        state.config.write().unwrap().engine_enabled = false;
+        assert!(!is_relayed_tcp_flow_still_authorized(
+            &state,
+            &flow,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Some("example.com"),
+            None,
+        ));
+    }
+
+    #[test]
+    fn udp_relays_coexist_across_primary_and_split_lane_ports_on_same_socket() {
+        let state = make_forward_test_state();
+        let client_ip = Ipv4Addr::new(192, 168, 1, 20);
+        let client_port = 54321u16;
+        let pid = 7777u32;
+        let rule_id = Uuid::new_v4();
+
+        let socket_7777 = UdpSocketKey {
+            client_ip,
+            client_port,
+            pid,
+        };
+        let socket_8888 = UdpSocketKey {
+            client_ip,
+            client_port,
+            pid: 8888,
+        };
+        let primary_key = UdpSessionKey {
+            socket: socket_7777,
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 31001,
+            },
+        };
+        let split_key = UdpSessionKey {
+            socket: socket_7777,
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 31050,
+            },
+        };
+        let other_pid_key = UdpSessionKey {
+            socket: socket_8888,
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 31001,
+            },
+        };
+
+        let make_route = |p_pid: u32, port: u16| UdpRelayRouteKey {
+            pid: p_pid,
+            is_fake_ip: false,
+            rule_id,
+            roots_epoch: 1,
+            ks_strict_epoch: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_host: "127.0.0.1".into(),
+            proxy_port: port,
+            proxy_username: Some("u".into()),
+            proxy_password: Some("p".into()),
+        };
+
+        let (tx_primary, mut rx_primary) = mpsc::channel(4);
+        let (tx_split, mut rx_split) = mpsc::channel(4);
+        let (tx_other, _rx_other) = mpsc::channel(4);
+
+        insert_udp_relay(
+            &state,
+            primary_key,
+            UdpRelayChannel {
+                relay_id: 1,
+                route: make_route(pid, 31001),
+                tx: tx_primary,
+                last_active: Instant::now(),
+            },
+        );
+        insert_udp_relay(
+            &state,
+            split_key,
+            UdpRelayChannel {
+                relay_id: 2,
+                route: make_route(pid, 31050),
+                tx: tx_split,
+                last_active: Instant::now(),
+            },
+        );
+        insert_udp_relay(
+            &state,
+            other_pid_key,
+            UdpRelayChannel {
+                relay_id: 3,
+                route: make_route(8888, 31001),
+                tx: tx_other,
+                last_active: Instant::now(),
+            },
+        );
+
+        // Two-level index stores both lanes under ONE outer socket bucket for PID 7777.
+        assert_eq!(state.udp_relays.len(), 2);
+        assert_eq!(state.udp_relays.get(&socket_7777).unwrap().len(), 2);
+
+        // Both primary and split-lane relays reuse independently on the same socket.
+        assert!(try_reuse_udp_relay(
+            &state,
+            &primary_key,
+            &make_route(pid, 31001),
+            (Ipv4Addr::new(1, 1, 1, 1), 443, b"primary".to_vec())
+        )
+        .is_ok());
+        assert!(try_reuse_udp_relay(
+            &state,
+            &split_key,
+            &make_route(pid, 31050),
+            (Ipv4Addr::new(8, 8, 8, 8), 443, b"split".to_vec())
+        )
+        .is_ok());
+        assert_eq!(rx_primary.try_recv().unwrap().2, b"primary");
+        assert_eq!(rx_split.try_recv().unwrap().2, b"split");
+
+        // Removing a single lane preserves the sibling lane; removing the last lane drops the outer bucket.
+        remove_udp_relay_if_matching(&state, &split_key, 2);
+        assert_eq!(state.udp_relays.get(&socket_7777).unwrap().len(), 1);
+        assert!(state
+            .udp_relays
+            .get(&socket_7777)
+            .unwrap()
+            .contains_key(&primary_key.lane));
+        remove_udp_relay_if_matching(&state, &primary_key, 1);
+        assert!(
+            !state.udp_relays.contains_key(&socket_7777),
+            "emptied outer socket bucket must be removed immediately"
+        );
+        assert!(state.udp_relays.contains_key(&socket_8888));
+
+        // Re-insert both lanes on socket_7777 and verify O(1) socket-level removal leaves other sockets intact.
+        let (tx_p2, _rx_p2) = mpsc::channel(4);
+        let (tx_s2, _rx_s2) = mpsc::channel(4);
+        insert_udp_relay(
+            &state,
+            primary_key,
+            UdpRelayChannel {
+                relay_id: 4,
+                route: make_route(pid, 31001),
+                tx: tx_p2,
+                last_active: Instant::now(),
+            },
+        );
+        insert_udp_relay(
+            &state,
+            split_key,
+            UdpRelayChannel {
+                relay_id: 5,
+                route: make_route(pid, 31050),
+                tx: tx_s2,
+                last_active: Instant::now(),
+            },
+        );
+        remove_udp_relays_for_socket(&state, &socket_7777);
+        assert!(!state.udp_relays.contains_key(&socket_7777));
+        assert!(state.udp_relays.contains_key(&socket_8888));
+
+        // Background idle pruning removes expired lanes and drops emptied buckets cleanly.
+        let stale_ts = Instant::now() - Duration::from_secs(120);
+        if let Some(mut bucket) = state.udp_relays.get_mut(&socket_8888) {
+            bucket.get_mut(&other_pid_key.lane).unwrap().last_active = stale_ts;
+        }
+        state.prune_idle_udp_relays(Instant::now(), Duration::from_secs(65));
+        assert!(state.udp_relays.is_empty());
     }
 }

@@ -33,6 +33,7 @@ import {
 import {
   BUILTIN_MIHOMO_PROXY_ID,
   MAX_CUSTOM_LISTENERS,
+  MAX_SPLIT_LANES_PER_RULE,
   PASSWORD_MASK,
   crossProfileNodeMihomoName,
   customProxyMihomoName,
@@ -40,6 +41,7 @@ import {
   parseCrossProfileNodeMihomoName,
   parseCustomProxyMihomoName,
   type AppRule,
+  type AppSplitLaneRule,
   type CustomListenerConfig,
   type CustomListenerRuntimeStatus,
   type EngineStatus,
@@ -56,8 +58,22 @@ import {
   type ResolvedRuleTarget,
   type RuleAction,
   type RunningProcessInfo,
+  type SplitLaneCombineMode,
   type WslProxyConfig,
 } from "../types";
+import {
+  SPLIT_LANE_DOMAIN_PRESETS,
+  SPLIT_LANE_QUICK_PROCESSES,
+  canAddSplitLane,
+  formatSplitLaneTargetLabel,
+  formatSplitLanesTooltip,
+  parseSplitLaneTokens,
+  reorderSplitLanes,
+  resolveSplitLanesForRuleSave,
+  shouldShowKillSwitchSplitWarning,
+  type SplitLanePresetId,
+  type SplitLaneValidationError,
+} from "../splitLaneHelpers";
 import {
   AlertIcon,
   CheckCircleIcon,
@@ -301,6 +317,21 @@ export function RulesPage({
   const [allowQuic, setAllowQuic] = useState(false);
   const [bypassTailscale, setBypassTailscale] = useState(false);
   const [bypassLanDirect, setBypassLanDirect] = useState(false);
+  const [splitLanes, setSplitLanes] = useState<AppSplitLaneRule[]>([]);
+  const [showSplitLanes, setShowSplitLanes] = useState(false);
+  const [editingSplitLaneId, setEditingSplitLaneId] = useState<string | null>(null);
+  const [splitLaneIsNew, setSplitLaneIsNew] = useState(false);
+  const [splitLaneName, setSplitLaneName] = useState("");
+  const [splitLaneEnabled, setSplitLaneEnabled] = useState(true);
+  const [splitLaneChildProcsText, setSplitLaneChildProcsText] = useState("");
+  const [splitLaneDomainsText, setSplitLaneDomainsText] = useState("");
+  const [splitLanePresets, setSplitLanePresets] = useState<string[]>([]);
+  const [splitLanePreviewPresetId, setSplitLanePreviewPresetId] = useState<string | null>(null);
+  const [splitLaneCombineMode, setSplitLaneCombineMode] = useState<SplitLaneCombineMode>("any");
+  const [splitLaneTargetType, setSplitLaneTargetType] = useState<"builtin_auto" | "proxy" | "direct">("builtin_auto");
+  const [splitLaneTargetSource, setSplitLaneTargetSource] = useState("");
+  const [splitLaneProxyTarget, setSplitLaneProxyTarget] = useState("");
+  const [splitLaneFormError, setSplitLaneFormError] = useState<string | null>(null);
   const [sysUpdaterQuickPending, setSysUpdaterQuickPending] = useState(false);
   const [wslConfigOpen, setWslConfigOpen] = useState(false);
   const [wslSaving, setWslSaving] = useState(false);
@@ -1220,6 +1251,12 @@ export function RulesPage({
     setAllowQuic(false);
     setBypassTailscale(false);
     setBypassLanDirect(false);
+    setSplitLanes([]);
+    setShowSplitLanes(false);
+    setEditingSplitLaneId(null);
+    setSplitLaneIsNew(false);
+    setSplitLaneFormError(null);
+    setSplitLanePreviewPresetId(null);
     inspectPathReqSeqRef.current += 1;
     targetPickTracker.invalidate();
     setInspectedTargetState(null);
@@ -1823,6 +1860,31 @@ export function RulesPage({
     }
   };
 
+  const formatSplitLaneError = (err: SplitLaneValidationError): string => {
+    switch (err.code) {
+      case "max_lanes":
+        return t("rules.splitLaneMaxHint", { max: err.max });
+      case "empty_name":
+        return t("rules.splitLaneErrEmptyName");
+      case "name_too_long":
+        return t("rules.splitLaneErrNameTooLong");
+      case "empty_criteria":
+        return t("rules.splitLaneErrEmptyCriteria");
+      case "invalid_process":
+        return t("rules.splitLaneErrInvalidProcess", { value: err.value });
+      case "invalid_domain":
+        return t("rules.splitLaneErrInvalidDomain", { value: err.value });
+      case "max_patterns":
+        return t("rules.splitLaneErrMaxPatterns", { max: err.max });
+      case "missing_proxy_target":
+        return t("rules.splitLaneErrMissingTarget");
+      case "reserved_target":
+        return t("rules.splitLaneErrReservedTarget", { value: err.value });
+      case "ks_direct_proxy_target":
+        return t("rules.splitLaneErrKsDirectProxyTarget");
+    }
+  };
+
   const handleSaveRule = async (e: FormEvent) => {
     e.preventDefault();
     if (
@@ -1877,6 +1939,44 @@ export function RulesPage({
       actionType === "proxy" ? bypassTailscale : false;
     const finalBypassLanDirect =
       actionType === "proxy" ? bypassLanDirect : false;
+    let finalSplitLanes: AppSplitLaneRule[] = [];
+    if (actionType === "proxy") {
+      const liveExistingLane = editingSplitLaneId
+        ? splitLanes.find((l) => l.id === editingSplitLaneId)
+        : undefined;
+      const splitRes = resolveSplitLanesForRuleSave(
+        splitLanes,
+        editingSplitLaneId
+          ? {
+              id: editingSplitLaneId,
+              name: splitLaneName,
+              enabled: liveExistingLane ? liveExistingLane.enabled : splitLaneEnabled,
+              childProcessesText: splitLaneChildProcsText,
+              domainsText: splitLaneDomainsText,
+              domainPresets: splitLanePresets,
+              combineMode: splitLaneCombineMode,
+              targetType: splitLaneTargetType,
+              proxyTarget: splitLaneProxyTarget,
+            }
+          : null,
+        { parentKillSwitch: finalKillSwitch, preserveExistingEnabled: true },
+      );
+      if (!splitRes.ok) {
+        const errMsg = formatSplitLaneError(splitRes.error);
+        setShowSplitLanes(true);
+        setSplitLaneFormError(errMsg);
+        onError(errMsg);
+        return;
+      }
+      finalSplitLanes = splitRes.lanes;
+      if (splitRes.committedDraft) {
+        setSplitLanes(splitRes.lanes);
+        setEditingSplitLaneId(null);
+        setSplitLaneIsNew(false);
+        setSplitLaneFormError(null);
+        setSplitLanePreviewPresetId(null);
+      }
+    }
 
     const saveEpoch = ruleFormEpochRef.current;
     const draftRule: AppRule = {
@@ -1892,6 +1992,7 @@ export function RulesPage({
       allow_quic: finalAllowQuic,
       bypass_tailscale: finalBypassTailscale,
       bypass_lan_direct: finalBypassLanDirect,
+      ...(finalSplitLanes.length > 0 ? { split_lanes: finalSplitLanes } : {}),
     };
 
     setFormSubmitting(true);
@@ -1970,6 +2071,13 @@ export function RulesPage({
       setAllowQuic(Boolean(rule.allow_quic));
       setBypassTailscale(Boolean(rule.bypass_tailscale));
       setBypassLanDirect(Boolean(rule.bypass_lan_direct));
+      const existingSplitLanes = rule.split_lanes ?? [];
+      setSplitLanes(existingSplitLanes);
+      setShowSplitLanes(existingSplitLanes.length > 0);
+      setEditingSplitLaneId(null);
+      setSplitLaneIsNew(false);
+      setSplitLaneFormError(null);
+      setSplitLanePreviewPresetId(null);
     } else {
       setActionType(rule.action.type);
       setRuleTargetSource("");
@@ -1977,6 +2085,12 @@ export function RulesPage({
       setAllowQuic(false);
       setBypassTailscale(false);
       setBypassLanDirect(false);
+      setSplitLanes([]);
+      setShowSplitLanes(false);
+      setEditingSplitLaneId(null);
+      setSplitLaneIsNew(false);
+      setSplitLaneFormError(null);
+      setSplitLanePreviewPresetId(null);
     }
     onScrollTop();
   };
@@ -2939,6 +3053,752 @@ export function RulesPage({
                       </Button>
                     </div>
                   )}
+
+                  {(() => {
+                    const activeSplitCount = splitLanes.filter((l) => l.enabled).length;
+                    const splitPresetLabel = (id: SplitLanePresetId): string => {
+                      switch (id) {
+                        case "dev_packages":
+                          return t("rules.splitLanePresetDevPackages");
+                        case "github_assets":
+                          return t("rules.splitLanePresetGithubAssets");
+                        case "ai_model_hubs":
+                          return t("rules.splitLanePresetAiModelHubs");
+                        case "ide_extensions":
+                          return t("rules.splitLanePresetIdeExtensions");
+                      }
+                    };
+                    const openAddSplitLane = () => {
+                      if (!canAddSplitLane(splitLanes.length) || formDisabled) return;
+                      setShowSplitLanes(true);
+                      setEditingSplitLaneId(crypto.randomUUID());
+                      setSplitLaneIsNew(true);
+                      setSplitLaneName("");
+                      setSplitLaneEnabled(true);
+                      setSplitLaneChildProcsText("");
+                      setSplitLaneDomainsText("");
+                      setSplitLanePresets([]);
+                      setSplitLanePreviewPresetId(null);
+                      setSplitLaneCombineMode("any");
+                      setSplitLaneTargetType("builtin_auto");
+                      setSplitLaneTargetSource("");
+                      setSplitLaneProxyTarget("");
+                      setSplitLaneFormError(null);
+                    };
+                    const openEditSplitLane = (lane: AppSplitLaneRule) => {
+                      if (formDisabled) return;
+                      setShowSplitLanes(true);
+                      setEditingSplitLaneId(lane.id);
+                      setSplitLaneIsNew(false);
+                      setSplitLaneName(lane.name);
+                      setSplitLaneEnabled(lane.enabled);
+                      setSplitLaneChildProcsText((lane.criteria.child_processes ?? []).join(", "));
+                      setSplitLaneDomainsText((lane.criteria.domains ?? []).join("\n"));
+                      setSplitLanePresets(lane.criteria.domain_presets ?? []);
+                      setSplitLanePreviewPresetId(null);
+                      setSplitLaneCombineMode(lane.criteria.combine_mode ?? "any");
+                      setSplitLaneTargetType(lane.target.type);
+                      if (lane.target.type === "proxy") {
+                        const xp = parseCrossProfileNodeMihomoName(lane.target.mihomo_target);
+                        setSplitLaneTargetSource(xp ? xp.profileId : "");
+                        setSplitLaneProxyTarget(lane.target.mihomo_target);
+                      } else {
+                        setSplitLaneTargetSource("");
+                        setSplitLaneProxyTarget("");
+                      }
+                      setSplitLaneFormError(null);
+                    };
+                    const cancelSplitLaneEditor = () => {
+                      setEditingSplitLaneId(null);
+                      setSplitLaneIsNew(false);
+                      setSplitLaneFormError(null);
+                      setSplitLanePreviewPresetId(null);
+                    };
+                    const commitSplitLaneEditor = () => {
+                      if (!editingSplitLaneId) return;
+                      const liveExistingLane = splitLanes.find(
+                        (l) => l.id === editingSplitLaneId,
+                      );
+                      const res = resolveSplitLanesForRuleSave(
+                        splitLanes,
+                        {
+                          id: editingSplitLaneId,
+                          name: splitLaneName,
+                          enabled: liveExistingLane
+                            ? liveExistingLane.enabled
+                            : splitLaneEnabled,
+                          childProcessesText: splitLaneChildProcsText,
+                          domainsText: splitLaneDomainsText,
+                          domainPresets: splitLanePresets,
+                          combineMode: splitLaneCombineMode,
+                          targetType: splitLaneTargetType,
+                          proxyTarget: splitLaneProxyTarget,
+                        },
+                        { parentKillSwitch: killSwitch, preserveExistingEnabled: true },
+                      );
+                      if (!res.ok) {
+                        setSplitLaneFormError(formatSplitLaneError(res.error));
+                        return;
+                      }
+                      setSplitLanes(res.lanes);
+                      cancelSplitLaneEditor();
+                    };
+                    const toggleQuickProcess = (proc: string) => {
+                      const current = parseSplitLaneTokens(splitLaneChildProcsText);
+                      const next = current.includes(proc)
+                        ? current.filter((p) => p !== proc)
+                        : [...current, proc];
+                      setSplitLaneChildProcsText(next.join(", "));
+                    };
+                    const selectedSplitProcs = new Set(
+                      parseSplitLaneTokens(splitLaneChildProcsText),
+                    );
+                    const splitShowSourcePicker =
+                      profileBindableNodes.length >= 2 || splitLaneTargetSource !== "";
+                    const splitSourceOptions: SelectOption[] = [
+                      { value: "", label: t("rules.targetSourceActive") },
+                      ...profileBindableNodes.map((entry) => ({
+                        value: entry.profile_id,
+                        label: `${entry.profile_name} (${t("rules.targetSourceNodeCount", { count: entry.nodes.length })})`,
+                      })),
+                      ...(splitLaneTargetSource &&
+                      !profileBindableNodes.some(
+                        (e) =>
+                          e.profile_id.toLowerCase() ===
+                          splitLaneTargetSource.toLowerCase(),
+                      )
+                        ? [{ value: splitLaneTargetSource, label: t("rules.unknownProfile") }]
+                        : []),
+                    ];
+                    const splitSelectedSourceEntry = splitLaneTargetSource
+                      ? profileBindableNodes.find(
+                          (e) =>
+                            e.profile_id.toLowerCase() ===
+                            splitLaneTargetSource.toLowerCase(),
+                        )
+                      : undefined;
+                    let splitProxyOptions: SelectOption[];
+                    if (splitLaneTargetSource !== "") {
+                      const opts: SelectOption[] = [];
+                      const known = new Set<string>();
+                      for (const node of splitSelectedSourceEntry?.nodes ?? []) {
+                        const encoded = crossProfileNodeMihomoName(
+                          splitSelectedSourceEntry!.profile_id,
+                          node.name,
+                        );
+                        if (!encoded) continue;
+                        known.add(encoded);
+                        opts.push({
+                          value: encoded,
+                          group: splitSelectedSourceEntry?.profile_name,
+                          label: node.proxy_type
+                            ? `${node.name} (${node.proxy_type})`
+                            : node.name,
+                        });
+                      }
+                      if (
+                        splitLaneProxyTarget.trim() &&
+                        !known.has(splitLaneProxyTarget)
+                      ) {
+                        const xp = parseCrossProfileNodeMihomoName(splitLaneProxyTarget);
+                        opts.push({
+                          value: splitLaneProxyTarget,
+                          label: xp
+                            ? t("rules.crossProfileTargetStaleOpt", {
+                                name: xp.nodeName,
+                              })
+                            : splitLaneProxyTarget,
+                        });
+                      }
+                      splitProxyOptions = opts;
+                    } else {
+                      const opts: SelectOption[] = [
+                        ...proxies.map((p) => ({
+                          value: customProxyMihomoName(p.id),
+                          group: t("rules.customProxyOptGroup"),
+                          label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+                        })),
+                        ...groups.map((g) => ({
+                          value: g.name,
+                          group: t("rules.mihomoGroupOptGroup"),
+                          label: `${g.name} (${g.now || g.group_type})`,
+                        })),
+                        {
+                          value: "GLOBAL",
+                          group: t("rules.mihomoGroupOptGroup"),
+                          label: "GLOBAL",
+                        },
+                        {
+                          value: "REJECT",
+                          group: t("rules.mihomoGroupOptGroup"),
+                          label: "REJECT",
+                        },
+                        ...bindableNodes.map((nodeName) => {
+                          const node = mihomoProxiesSnap?.nodes[nodeName];
+                          return {
+                            value: nodeName,
+                            group: t("rules.mihomoNodeOptGroup"),
+                            label: node
+                              ? `${nodeName} (${node.proxy_type})`
+                              : nodeName,
+                          };
+                        }),
+                      ];
+                      if (
+                        splitLaneProxyTarget.trim() &&
+                        !opts.some((o) => o.value === splitLaneProxyTarget)
+                      ) {
+                        opts.push({
+                          value: splitLaneProxyTarget,
+                          label: t("rules.mihomoTargetStaleOpt", {
+                            name: splitLaneProxyTarget,
+                          }),
+                        });
+                      }
+                      splitProxyOptions = opts;
+                    }
+                    const splitTargetLabels = {
+                      builtinAuto: t("rules.splitLaneTargetBuiltinAuto"),
+                      direct: t("rules.splitLaneTargetDirect"),
+                      unknownProxy: t("rules.unknownProxy"),
+                      proxiesById: proxiesMap,
+                      profiles,
+                    };
+
+                    return (
+                      <div className="rule-adv-net rule-split-lane-panel">
+                        <button
+                          type="button"
+                          className="rule-adv-net-toggle"
+                          aria-expanded={showSplitLanes}
+                          disabled={formDisabled}
+                          title={adminTip}
+                          onClick={() => setShowSplitLanes((v) => !v)}
+                        >
+                          <span className="rule-adv-net-left">
+                            <ChevronRightIcon
+                              width={14}
+                              height={14}
+                              className={`rule-adv-net-chevron${
+                                showSplitLanes ? " is-open" : ""
+                              }`}
+                            />
+                            <span className="rule-adv-net-title">
+                              {t("rules.splitLaneTitle")}
+                            </span>
+                            <span className="rule-adv-net-sub">
+                              {t("rules.splitLaneSubtitle")}
+                            </span>
+                          </span>
+                          <span className="rule-adv-net-badges">
+                            <Badge tone={activeSplitCount > 0 ? "info" : "neutral"}>
+                              {splitLanes.length > 0
+                                ? t("rules.splitLaneSummaryCount", {
+                                    active: activeSplitCount,
+                                    total: splitLanes.length,
+                                  })
+                                : t("rules.splitLaneSummaryNone")}
+                            </Badge>
+                          </span>
+                        </button>
+
+                        {showSplitLanes && (
+                          <div className="rule-adv-net-body rule-split-lane-body">
+                            {splitLanes.length === 0 && !editingSplitLaneId && (
+                              <div className="rule-split-lane-empty">
+                                {t("rules.splitLaneEmptyHint")}
+                              </div>
+                            )}
+
+                            {splitLanes.length > 0 && (
+                              <div className="rule-split-lane-list">
+                                {splitLanes.map((lane, idx) => {
+                                  const tgtLabel = formatSplitLaneTargetLabel(
+                                    lane.target,
+                                    splitTargetLabels,
+                                  );
+                                  const laneDirectBlocked =
+                                    status?.mihomo?.direct_blocked_rules?.find(
+                                      (b) => b.rule_id === lane.id,
+                                    );
+                                  const laneStale =
+                                    status?.mihomo?.stale_rule_bindings?.includes(
+                                      lane.id,
+                                    );
+                                  const criteriaBits: string[] = [];
+                                  if ((lane.criteria.child_processes?.length ?? 0) > 0) {
+                                    criteriaBits.push(
+                                      lane.criteria.child_processes!.slice(0, 3).join(", ") +
+                                        (lane.criteria.child_processes!.length > 3
+                                          ? ` +${lane.criteria.child_processes!.length - 3}`
+                                          : ""),
+                                    );
+                                  }
+                                  if ((lane.criteria.domain_presets?.length ?? 0) > 0) {
+                                    criteriaBits.push(
+                                      lane.criteria.domain_presets!
+                                        .map((pid) =>
+                                          splitPresetLabel(pid as SplitLanePresetId),
+                                        )
+                                        .join(", "),
+                                    );
+                                  }
+                                  if ((lane.criteria.domains?.length ?? 0) > 0) {
+                                    criteriaBits.push(
+                                      lane.criteria.domains!.slice(0, 2).join(", ") +
+                                        (lane.criteria.domains!.length > 2
+                                          ? ` +${lane.criteria.domains!.length - 2}`
+                                          : ""),
+                                    );
+                                  }
+                                  return (
+                                    <div
+                                      key={lane.id}
+                                      className={`rule-split-lane-row${
+                                        lane.enabled ? "" : " is-disabled"
+                                      }`}
+                                    >
+                                      <div className="rule-split-lane-row-main">
+                                        <div className="rule-split-lane-row-top">
+                                          <span className="rule-split-lane-idx mono">
+                                            #{idx + 1}
+                                          </span>
+                                          <span className="rule-split-lane-name">
+                                            {lane.name}
+                                          </span>
+                                          <Badge
+                                            tone={
+                                              lane.target.type === "direct"
+                                                ? "accent"
+                                                : lane.target.type === "proxy"
+                                                  ? "info"
+                                                  : "neutral"
+                                            }
+                                          >
+                                            {tgtLabel}
+                                          </Badge>
+                                          {laneDirectBlocked && (
+                                            <Badge
+                                              tone="danger"
+                                              title={laneDirectBlocked.detail}
+                                            >
+                                              {t("rules.directBlockedBadge")}
+                                            </Badge>
+                                          )}
+                                          {laneStale && !laneDirectBlocked && (
+                                            <Badge tone="warn">
+                                              {t("rules.mihomoTargetStaleBadge")}
+                                            </Badge>
+                                          )}
+                                        </div>
+                                        <div className="rule-split-lane-row-meta mono">
+                                          {criteriaBits.join(" · ")}
+                                          {(lane.criteria.child_processes?.length ?? 0) > 0 &&
+                                            ((lane.criteria.domains?.length ?? 0) > 0 ||
+                                              (lane.criteria.domain_presets?.length ?? 0) >
+                                                0) && (
+                                              <span className="rule-split-lane-mode-tag">
+                                                {lane.criteria.combine_mode === "all"
+                                                  ? "AND"
+                                                  : "OR"}
+                                              </span>
+                                            )}
+                                        </div>
+                                      </div>
+                                      <div className="rule-split-lane-row-actions">
+                                        <ToggleSwitch
+                                          size="sm"
+                                          checked={lane.enabled}
+                                          disabled={formDisabled}
+                                          title={adminTip}
+                                          ariaLabel={lane.name}
+                                          onChange={(checked) => {
+                                            setSplitLanes((prev) =>
+                                              prev.map((item) =>
+                                                item.id === lane.id
+                                                  ? { ...item, enabled: checked }
+                                                  : item,
+                                              ),
+                                            );
+                                            if (editingSplitLaneId === lane.id) {
+                                              setSplitLaneEnabled(checked);
+                                            }
+                                          }}
+                                        />
+                                        <Button
+                                          size="sm"
+                                          variant="ghost"
+                                          disabled={formDisabled || idx === 0}
+                                          title={getAdminRequiredTooltip(t, adminLocked, {
+                                            actionLabel: t("rules.splitLaneMoveUp"),
+                                            fallbackTitle: t("rules.splitLaneMoveUp"),
+                                          })}
+                                          onClick={() =>
+                                            setSplitLanes((prev) =>
+                                              reorderSplitLanes(prev, idx, idx - 1),
+                                            )
+                                          }
+                                        >
+                                          ↑
+                                        </Button>
+                                        <Button
+                                          size="sm"
+                                          variant="ghost"
+                                          disabled={
+                                            formDisabled || idx === splitLanes.length - 1
+                                          }
+                                          title={getAdminRequiredTooltip(t, adminLocked, {
+                                            actionLabel: t("rules.splitLaneMoveDown"),
+                                            fallbackTitle: t("rules.splitLaneMoveDown"),
+                                          })}
+                                          onClick={() =>
+                                            setSplitLanes((prev) =>
+                                              reorderSplitLanes(prev, idx, idx + 1),
+                                            )
+                                          }
+                                        >
+                                          ↓
+                                        </Button>
+                                        <Button
+                                          size="sm"
+                                          variant="ghost"
+                                          disabled={formDisabled}
+                                          title={getAdminRequiredTooltip(t, adminLocked, {
+                                            actionLabel: t("rules.splitLaneEditBtn"),
+                                            fallbackTitle: t("rules.splitLaneEditBtn"),
+                                          })}
+                                          onClick={() => openEditSplitLane(lane)}
+                                        >
+                                          <EditIcon width={13} height={13} />
+                                        </Button>
+                                        <Button
+                                          size="sm"
+                                          variant="ghost"
+                                          disabled={formDisabled}
+                                          title={getAdminRequiredTooltip(t, adminLocked, {
+                                            actionLabel: t("rules.splitLaneDeleteBtn"),
+                                            fallbackTitle: t("rules.splitLaneDeleteBtn"),
+                                          })}
+                                          onClick={() => {
+                                            setSplitLanes((prev) =>
+                                              prev.filter((item) => item.id !== lane.id),
+                                            );
+                                            if (editingSplitLaneId === lane.id) {
+                                              cancelSplitLaneEditor();
+                                            }
+                                          }}
+                                        >
+                                          <TrashIcon width={13} height={13} />
+                                        </Button>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {editingSplitLaneId ? (
+                              <div className="rule-split-lane-editor">
+                                <div className="rule-split-lane-editor-title">
+                                  {splitLaneIsNew
+                                    ? t("rules.splitLaneEditorAddTitle")
+                                    : t("rules.splitLaneEditorEditTitle")}
+                                </div>
+
+                                <div className="field">
+                                  <label>{t("rules.splitLaneNameLabel")}</label>
+                                  <input
+                                    type="text"
+                                    className="input"
+                                    maxLength={64}
+                                    disabled={formDisabled}
+                                    value={splitLaneName}
+                                    placeholder={t("rules.splitLaneNamePlaceholder")}
+                                    onChange={(ev) => setSplitLaneName(ev.target.value)}
+                                  />
+                                </div>
+
+                                <div className="field">
+                                  <label>{t("rules.splitLaneChildProcsLabel")}</label>
+                                  <input
+                                    type="text"
+                                    className="input mono"
+                                    disabled={formDisabled}
+                                    value={splitLaneChildProcsText}
+                                    placeholder={t("rules.splitLaneChildProcsPlaceholder")}
+                                    onChange={(ev) =>
+                                      setSplitLaneChildProcsText(ev.target.value)
+                                    }
+                                  />
+                                  <div className="rule-split-lane-chips">
+                                    {SPLIT_LANE_QUICK_PROCESSES.map((proc) => {
+                                      const active = selectedSplitProcs.has(proc);
+                                      return (
+                                        <button
+                                          key={proc}
+                                          type="button"
+                                          disabled={formDisabled}
+                                          className={`rule-split-lane-chip mono${
+                                            active ? " is-active" : ""
+                                          }`}
+                                          onClick={() => toggleQuickProcess(proc)}
+                                        >
+                                          {active ? "✓ " : "+ "}
+                                          {proc}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                  <div className="inline-hint">
+                                    {t("rules.splitLaneChildProcsHint")}
+                                  </div>
+                                </div>
+
+                                <div className="field">
+                                  <label>{t("rules.splitLanePresetsLabel")}</label>
+                                  <div className="rule-split-lane-presets">
+                                    {SPLIT_LANE_DOMAIN_PRESETS.map((preset) => {
+                                      const checked = splitLanePresets.includes(preset.id);
+                                      const previewOpen =
+                                        splitLanePreviewPresetId === preset.id;
+                                      return (
+                                        <div
+                                          key={preset.id}
+                                          className="rule-split-lane-preset-item"
+                                        >
+                                          <div className="rule-split-lane-preset-row">
+                                            <label
+                                              className="rule-split-lane-preset-check"
+                                              title={preset.patterns.join("\n")}
+                                            >
+                                              <input
+                                                type="checkbox"
+                                                disabled={formDisabled}
+                                                checked={checked}
+                                                onChange={(ev) => {
+                                                  setSplitLanePresets((prev) =>
+                                                    ev.target.checked
+                                                      ? Array.from(
+                                                          new Set([...prev, preset.id]),
+                                                        )
+                                                      : prev.filter(
+                                                          (id) => id !== preset.id,
+                                                        ),
+                                                  );
+                                                }}
+                                              />
+                                              <span>
+                                                {splitPresetLabel(preset.id)} (
+                                                {preset.patterns.length})
+                                              </span>
+                                            </label>
+                                            <button
+                                              type="button"
+                                              className="rule-split-lane-preset-preview-btn"
+                                              onClick={() =>
+                                                setSplitLanePreviewPresetId((cur) =>
+                                                  cur === preset.id ? null : preset.id,
+                                                )
+                                              }
+                                            >
+                                              {t("rules.splitLanePresetPreviewBtn")}
+                                            </button>
+                                          </div>
+                                          {previewOpen && (
+                                            <div className="rule-split-lane-preset-domains mono">
+                                              {preset.patterns.join(", ")}
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+
+                                <div className="field">
+                                  <label>{t("rules.splitLaneDomainsLabel")}</label>
+                                  <textarea
+                                    className="input mono"
+                                    rows={3}
+                                    disabled={formDisabled}
+                                    value={splitLaneDomainsText}
+                                    placeholder={t("rules.splitLaneDomainsPlaceholder")}
+                                    onChange={(ev) =>
+                                      setSplitLaneDomainsText(ev.target.value)
+                                    }
+                                  />
+                                  <div className="inline-hint">
+                                    {t("rules.splitLaneDomainsHint")}
+                                  </div>
+                                </div>
+
+                                <div className="field">
+                                  <label>{t("rules.splitLaneCombineLabel")}</label>
+                                  <SegmentedControl<SplitLaneCombineMode>
+                                    role="radiogroup"
+                                    ariaLabel={t("rules.splitLaneCombineLabel")}
+                                    disabled={formDisabled}
+                                    value={splitLaneCombineMode}
+                                    onChange={setSplitLaneCombineMode}
+                                    options={[
+                                      {
+                                        value: "any",
+                                        label: t("rules.splitLaneCombineAny"),
+                                      },
+                                      {
+                                        value: "all",
+                                        label: t("rules.splitLaneCombineAll"),
+                                      },
+                                    ]}
+                                  />
+                                  <div className="inline-hint">
+                                    {t("rules.splitLaneCombineHint")}
+                                  </div>
+                                </div>
+
+                                <div className="field">
+                                  <label>{t("rules.splitLaneTargetLabel")}</label>
+                                  <CustomSelect
+                                    fullWidth
+                                    disabled={formDisabled}
+                                    value={splitLaneTargetType}
+                                    onChange={(val) => {
+                                      setSplitLaneTargetType(
+                                        val as "builtin_auto" | "proxy" | "direct",
+                                      );
+                                      setSplitLaneFormError(null);
+                                    }}
+                                    options={[
+                                      {
+                                        value: "builtin_auto",
+                                        label: t("rules.splitLaneTargetBuiltinAuto"),
+                                      },
+                                      {
+                                        value: "proxy",
+                                        label: t("rules.splitLaneTargetProxy"),
+                                      },
+                                      {
+                                        value: "direct",
+                                        label: t("rules.splitLaneTargetDirect"),
+                                      },
+                                    ]}
+                                  />
+                                </div>
+
+                                {splitLaneTargetType === "proxy" && (
+                                  <>
+                                    {splitShowSourcePicker && (
+                                      <div className="field">
+                                        <label>
+                                          {t("rules.splitLaneTargetSourceLabel")}
+                                        </label>
+                                        <CustomSelect
+                                          fullWidth
+                                          disabled={formDisabled}
+                                          value={splitLaneTargetSource}
+                                          onChange={(nextSource) => {
+                                            setSplitLaneTargetSource(nextSource);
+                                            setSplitLaneProxyTarget("");
+                                          }}
+                                          options={splitSourceOptions}
+                                        />
+                                      </div>
+                                    )}
+                                    <div className="field">
+                                      <label>
+                                        {t("rules.splitLaneTargetSelectLabel")}
+                                      </label>
+                                      <CustomSelect
+                                        fullWidth
+                                        searchable
+                                        searchPlaceholder={t(
+                                          "rules.proxyTargetSearchPlaceholder",
+                                        )}
+                                        emptySearchText={t("rules.proxyTargetSearchEmpty")}
+                                        placeholder={t(
+                                          "rules.splitLaneTargetSelectLabel",
+                                        )}
+                                        disabled={formDisabled}
+                                        value={splitLaneProxyTarget}
+                                        onChange={setSplitLaneProxyTarget}
+                                        options={splitProxyOptions}
+                                      />
+                                    </div>
+                                  </>
+                                )}
+
+                                {shouldShowKillSwitchSplitWarning(
+                                  killSwitch,
+                                  splitLaneTargetType,
+                                ) && (
+                                  <div className="inline-hint warn">
+                                    <AlertIcon
+                                      width={14}
+                                      height={14}
+                                      style={{ verticalAlign: "middle", marginRight: 6 }}
+                                    />
+                                    {t("rules.splitLaneKsSecondaryWarn")}
+                                  </div>
+                                )}
+
+                                {splitLaneFormError && (
+                                  <div className="inline-hint danger">
+                                    {splitLaneFormError}
+                                  </div>
+                                )}
+
+                                <div className="rule-split-lane-editor-actions">
+                                  <Button
+                                    size="sm"
+                                    variant="primary"
+                                    disabled={formDisabled}
+                                    onClick={commitSplitLaneEditor}
+                                  >
+                                    {t("rules.splitLaneSaveItemBtn")}
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    onClick={cancelSplitLaneEditor}
+                                  >
+                                    {t("rules.splitLaneCancelItemBtn")}
+                                  </Button>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="rule-split-lane-footer">
+                                <Button
+                                  size="sm"
+                                  disabled={
+                                    formDisabled || !canAddSplitLane(splitLanes.length)
+                                  }
+                                  title={
+                                    adminTip ??
+                                    (!canAddSplitLane(splitLanes.length)
+                                      ? t("rules.splitLaneMaxHint", {
+                                          max: MAX_SPLIT_LANES_PER_RULE,
+                                        })
+                                      : undefined)
+                                  }
+                                  onClick={openAddSplitLane}
+                                >
+                                  <PlusIcon width={13} height={13} />
+                                  <span>{t("rules.splitLaneAddBtn")}</span>
+                                </Button>
+                                {!canAddSplitLane(splitLanes.length) && (
+                                  <span className="rule-adv-net-sub">
+                                    {t("rules.splitLaneMaxHint", {
+                                      max: MAX_SPLIT_LANES_PER_RULE,
+                                    })}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </>
               )}
             </section>
@@ -3282,6 +4142,76 @@ export function RulesPage({
                                     LAN
                                   </Badge>
                                 )}
+                                {(r.split_lanes?.length ?? 0) > 0 && (() => {
+                                  const lanes = r.split_lanes ?? [];
+                                  const activeCount = lanes.filter((l) => l.enabled).length;
+                                  const splitTip = formatSplitLanesTooltip(lanes, {
+                                    builtinAuto: t("rules.splitLaneTargetBuiltinAuto"),
+                                    direct: t("rules.splitLaneTargetDirect"),
+                                    unknownProxy: t("rules.unknownProxy"),
+                                    disabledSuffix: t("rules.splitLaneDisabledShort"),
+                                    proxiesById: proxiesMap,
+                                    profiles,
+                                  });
+                                  const hasSplitIssue = lanes.some((l) => {
+                                    if (!l.enabled) return false;
+                                    if (
+                                      status?.mihomo?.stale_rule_bindings?.includes(l.id) ||
+                                      status?.mihomo?.direct_blocked_rules?.some(
+                                        (b) => b.rule_id === l.id,
+                                      )
+                                    ) {
+                                      return true;
+                                    }
+                                    if (l.target.type === "proxy") {
+                                      const cid = parseCustomProxyMihomoName(
+                                        l.target.mihomo_target,
+                                      );
+                                      if (cid && !proxiesMap.get(cid.toLowerCase())) {
+                                        return true;
+                                      }
+                                      const xp = parseCrossProfileNodeMihomoName(
+                                        l.target.mihomo_target,
+                                      );
+                                      if (
+                                        xp &&
+                                        !profiles.some(
+                                          (p) =>
+                                            p.id.toLowerCase() ===
+                                            xp.profileId.toLowerCase(),
+                                        )
+                                      ) {
+                                        return true;
+                                      }
+                                    }
+                                    return false;
+                                  });
+                                  return (
+                                    <>
+                                      <Badge
+                                        tone={activeCount > 0 ? "info" : "neutral"}
+                                        className="rule-feature-badge"
+                                        title={splitTip}
+                                      >
+                                        {t("rules.splitLaneBadge", {
+                                          count:
+                                            activeCount === lanes.length
+                                              ? activeCount
+                                              : `${activeCount}/${lanes.length}`,
+                                        })}
+                                      </Badge>
+                                      {hasSplitIssue && (
+                                        <Badge
+                                          tone="warn"
+                                          className="rule-stale-badge"
+                                          title={t("rules.splitLaneStaleTip")}
+                                        >
+                                          {t("rules.splitLaneStaleBadge")}
+                                        </Badge>
+                                      )}
+                                    </>
+                                  );
+                                })()}
                                 {directBlockInfo && (
                                   <Badge
                                     tone="danger"
