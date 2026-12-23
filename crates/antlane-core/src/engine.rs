@@ -29,7 +29,8 @@ use crate::presets::{
 };
 use crate::process_tree::{
     find_direct_rule, is_process_alive_with_creation_time, query_live_process,
-    query_process_user_sid, EphemeralRunSession, ProcessTreeTracker,
+    query_process_user_sid, strict_persistent_rule_incompatibility, EphemeralRunSession,
+    ProcessTreeTracker, StrictPersistentRuleIncompatibility,
 };
 use crate::proxy_client::{lookup_exit_ip_via_proxy, probe_ai_exits_via_proxy, probe_proxy};
 use crate::service_resolver::ServicePidResolver;
@@ -5437,45 +5438,41 @@ fn check_strict_run_persistent_rule_conflict(
     } else {
         String::new()
     };
-    match rule.action {
-        RuleAction::Direct => Err(anyhow!(
+    match strict_persistent_rule_incompatibility(
+        rule,
+        policy.bypass_tailscale,
+        policy.bypass_lan_direct,
+        block_ipv6_on_proxy,
+    ) {
+        None => Ok(()),
+        Some(StrictPersistentRuleIncompatibility::DirectAction) => Err(anyhow!(
             "无法以 --fail-closed / --strict 模式启动：目标程序已被管理员持久化直连（DIRECT）规则{}覆盖，无法兑现严格防泄漏保护",
             rule_label
         )),
-        RuleAction::Proxy { .. } => {
-            if !rule.kill_switch {
-                return Err(anyhow!(
-                    "无法以 --fail-closed / --strict 模式启动：目标程序已匹配管理员持久化代理规则{}（未开启 Kill Switch），该规则优先于临时参数生效，无法兑现严格防泄漏保护",
-                    rule_label
-                ));
-            }
-            if !block_ipv6_on_proxy {
-                return Err(anyhow!(
-                    "无法以 --fail-closed / --strict 模式启动：目标程序已匹配管理员持久化代理规则{}且全局代理 IPv6 阻断未开启，严格防泄漏无法独立保证",
-                    rule_label
-                ));
-            }
-            if (rule.bypass_tailscale && !policy.bypass_tailscale)
-                || (rule.bypass_lan_direct && !policy.bypass_lan_direct)
-            {
-                return Err(anyhow!(
-                    "无法以 --fail-closed / --strict 模式启动：目标程序已匹配允许额外直连旁路的管理员持久化规则{}，与本次严格会话策略冲突",
-                    rule_label
-                ));
-            }
-            if rule
-                .mihomo_target
-                .as_deref()
-                .is_some_and(is_direct_like_outbound)
-            {
-                return Err(anyhow!(
-                    "无法以 --fail-closed / --strict 模式启动：目标程序已匹配指向直连出站的管理员持久化规则{}，无法兑现严格防泄漏保护",
-                    rule_label
-                ));
-            }
-            Ok(())
-        }
-        RuleAction::Block => Ok(()),
+        Some(StrictPersistentRuleIncompatibility::ProxyWithoutKillSwitch) => Err(anyhow!(
+            "无法以 --fail-closed / --strict 模式启动：目标程序已匹配管理员持久化代理规则{}（未开启 Kill Switch），该规则优先于临时参数生效，无法兑现严格防泄漏保护",
+            rule_label
+        )),
+        Some(StrictPersistentRuleIncompatibility::Ipv6BlockDisabled) => Err(anyhow!(
+            "无法以 --fail-closed / --strict 模式启动：目标程序已匹配管理员持久化代理规则{}且全局代理 IPv6 阻断未开启，严格防泄漏无法独立保证",
+            rule_label
+        )),
+        Some(StrictPersistentRuleIncompatibility::ExtraDirectBypass) => Err(anyhow!(
+            "无法以 --fail-closed / --strict 模式启动：目标程序已匹配允许额外直连旁路的管理员持久化规则{}，与本次严格会话策略冲突",
+            rule_label
+        )),
+        Some(StrictPersistentRuleIncompatibility::DirectMihomoTarget) => Err(anyhow!(
+            "无法以 --fail-closed / --strict 模式启动：目标程序已匹配指向直连出站的管理员持久化规则{}，无法兑现严格防泄漏保护",
+            rule_label
+        )),
+        Some(StrictPersistentRuleIncompatibility::SplitLaneDirectOrAuto) => Err(anyhow!(
+            "无法以 --fail-closed / --strict 模式启动：目标程序已匹配包含已启用「直连出站」或「跟随内核默认分流」副通道的管理员持久化规则{}，无法兑现严格防泄漏保护",
+            rule_label
+        )),
+        Some(StrictPersistentRuleIncompatibility::SplitLaneDirectOrEmptyProxyTarget) => Err(anyhow!(
+            "无法以 --fail-closed / --strict 模式启动：目标程序已匹配包含指向直连或无效代理出站副通道的管理员持久化规则{}，无法兑现严格防泄漏保护",
+            rule_label
+        )),
     }
 }
 
@@ -21317,7 +21314,97 @@ rules:
         )
         .is_err());
 
-        // 5. Compatible Proxy+KillSwitch+IPv6-block and Block rules allow --strict
+        // 5. Proxy+KillSwitch rules with enabled Direct/BuiltinAuto/DIRECT-proxy split lanes block --strict
+        let make_lane = |enabled: bool, target: antlane_common::SplitLaneTarget| {
+            antlane_common::AppSplitLaneRule {
+                id: Uuid::new_v4(),
+                name: "Split".into(),
+                enabled,
+                criteria: antlane_common::SplitLaneMatchCriteria {
+                    child_processes: vec!["git.exe".into()],
+                    domains: vec![],
+                    domain_presets: vec![],
+                    combine_mode: antlane_common::SplitLaneCombineMode::Any,
+                },
+                target,
+            }
+        };
+        let mut proxy_split_direct = proxy_ks.clone();
+        proxy_split_direct.split_lanes =
+            vec![make_lane(true, antlane_common::SplitLaneTarget::Direct)];
+        let err_split_elev = check_strict_run_persistent_rule_conflict(
+            Some(&proxy_split_direct),
+            &strict_policy,
+            true,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_split_elev.contains("KsProxy"));
+        let err_split_std = check_strict_run_persistent_rule_conflict(
+            Some(&proxy_split_direct),
+            &strict_policy,
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err_split_std.contains("KsProxy"));
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&proxy_split_direct),
+            &non_strict_policy,
+            true,
+            true,
+        )
+        .is_ok());
+
+        let mut proxy_split_auto = proxy_ks.clone();
+        proxy_split_auto.split_lanes =
+            vec![make_lane(true, antlane_common::SplitLaneTarget::BuiltinAuto)];
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&proxy_split_auto),
+            &strict_policy,
+            true,
+            true,
+        )
+        .is_err());
+
+        let mut proxy_split_direct_target = proxy_ks.clone();
+        proxy_split_direct_target.split_lanes = vec![make_lane(
+            true,
+            antlane_common::SplitLaneTarget::Proxy {
+                mihomo_target: "DIRECT".into(),
+            },
+        )];
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&proxy_split_direct_target),
+            &strict_policy,
+            true,
+            true,
+        )
+        .is_err());
+
+        // Disabled Direct/BuiltinAuto split lanes and enabled non-direct Proxy split lanes allow --strict
+        let mut proxy_split_safe = proxy_ks.clone();
+        proxy_split_safe.split_lanes = vec![
+            make_lane(false, antlane_common::SplitLaneTarget::Direct),
+            make_lane(false, antlane_common::SplitLaneTarget::BuiltinAuto),
+            make_lane(
+                true,
+                antlane_common::SplitLaneTarget::Proxy {
+                    mihomo_target: "BulkProxy".into(),
+                },
+            ),
+        ];
+        assert!(check_strict_run_persistent_rule_conflict(
+            Some(&proxy_split_safe),
+            &strict_policy,
+            true,
+            true,
+        )
+        .is_ok());
+
+        // 6. Compatible Proxy+KillSwitch+IPv6-block and Block rules allow --strict
         assert!(check_strict_run_persistent_rule_conflict(
             Some(&proxy_ks),
             &strict_policy,

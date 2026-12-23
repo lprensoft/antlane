@@ -202,6 +202,8 @@ pub struct UdpSessionKey {
     pub client_ip: Ipv4Addr,
     pub client_port: u16,
     pub pid: u32,
+    pub proxy_id: Uuid,
+    pub proxy_port: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6428,14 +6430,30 @@ fn remove_udp_relay_if_matching(
     state.udp_relays.remove_if(key, |_, ch| ch.relay_id == relay_id);
 }
 
+fn remove_udp_relays_for_socket(
+    state: &SharedInterceptorState,
+    client_ip: Ipv4Addr,
+    client_port: u16,
+    pid: u32,
+) {
+    state.udp_relays.retain(|k, _| {
+        !(k.client_ip == client_ip && k.client_port == client_port && k.pid == pid)
+    });
+}
+
 fn prune_udp_relay_for_direct_packet(
     state: &SharedInterceptorState,
-    key: &UdpSessionKey,
+    client_ip: Ipv4Addr,
+    client_port: u16,
+    pid: u32,
     rule_id: Uuid,
     roots_epoch: u64,
 ) {
-    state.udp_relays.remove_if(key, |_, ch| {
-        !(ch.route.is_fake_ip && ch.route.rule_id == rule_id && ch.route.roots_epoch == roots_epoch)
+    state.udp_relays.retain(|k, ch| {
+        if k.client_ip != client_ip || k.client_port != client_port || k.pid != pid {
+            return true;
+        }
+        ch.route.is_fake_ip && ch.route.rule_id == rule_id && ch.route.roots_epoch == roots_epoch
     });
 }
 
@@ -6761,14 +6779,11 @@ fn handle_outbound_ipv4_udp(
                                 }
                             } else {
                                 state.udp_policies.remove(&policy_key);
-                                let relay_key = UdpSessionKey {
-                                    client_ip: src_ip,
-                                    client_port: src_port,
-                                    pid,
-                                };
                                 prune_udp_relay_for_direct_packet(
                                     state,
-                                    &relay_key,
+                                    src_ip,
+                                    src_port,
+                                    pid,
                                     Uuid::nil(),
                                     roots_epoch,
                                 );
@@ -6839,19 +6854,20 @@ fn handle_outbound_ipv4_udp(
         policy.mihomo_target = None;
     }
 
-    let relay_key = UdpSessionKey {
-        client_ip: src_ip,
-        client_port: src_port,
-        pid: policy.pid,
-    };
-
     match &policy.action {
         RuleAction::Direct => {
-            prune_udp_relay_for_direct_packet(state, &relay_key, policy.rule_id, policy.roots_epoch);
+            prune_udp_relay_for_direct_packet(
+                state,
+                src_ip,
+                src_port,
+                policy.pid,
+                policy.rule_id,
+                policy.roots_epoch,
+            );
             false
         }
         RuleAction::Block => {
-            state.udp_relays.remove(&relay_key);
+            remove_udp_relays_for_socket(state, src_ip, src_port, policy.pid);
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
             if !policy.event_logged {
                 if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
@@ -7009,6 +7025,7 @@ fn handle_outbound_ipv4_udp(
             let mut effective_mihomo_target = policy.mihomo_target.clone();
             let udp_domain = if policy.rule_id != SYSTEM_UPDATER_RULE_ID
                 && policy.rule_id != DEFAULT_POLICY_RULE_ID
+                && !is_run_session_id(policy.rule_id)
                 && !is_fake_ip_relay
                 && !policy.rule_id.is_nil()
                 && *proxy_id == BUILTIN_MIHOMO_PROXY_ID
@@ -7023,7 +7040,7 @@ fn handle_outbound_ipv4_udp(
                     policy.allow_quic,
                 ) {
                     DefaultProxyResolution::FailOpenDirect { reason } => {
-                        state.udp_relays.remove(&relay_key);
+                        remove_udp_relays_for_socket(state, src_ip, src_port, policy.pid);
                         state.emit_default_policy_event_rate_limited(
                             policy.pid,
                             policy.process_name,
@@ -7060,6 +7077,7 @@ fn handle_outbound_ipv4_udp(
             } else {
                 let split_res = if !is_fake_ip_relay
                     && !policy.rule_id.is_nil()
+                    && !is_run_session_id(policy.rule_id)
                     && *proxy_id == BUILTIN_MIHOMO_PROXY_ID
                 {
                     cfg.rules
@@ -7205,7 +7223,13 @@ fn handle_outbound_ipv4_udp(
                 proxy_username: proxy.username.clone(),
                 proxy_password: proxy.password.clone(),
             };
-            let key = relay_key;
+            let key = UdpSessionKey {
+                client_ip: src_ip,
+                client_port: src_port,
+                pid: policy.pid,
+                proxy_id: proxy.id,
+                proxy_port: proxy.port,
+            };
 
             let payload = match try_reuse_udp_relay(
                 state,
@@ -9508,6 +9532,7 @@ async fn handle_relayed_tcp(
 
     if flow.rule_id != DEFAULT_POLICY_RULE_ID
         && flow.rule_id != SYSTEM_UPDATER_RULE_ID
+        && !is_run_session_id(flow.rule_id)
         && !flow.is_fake_ip_fallback
         && !flow.rule_id.is_nil()
         && flow.proxy_id == BUILTIN_MIHOMO_PROXY_ID
@@ -9895,6 +9920,7 @@ pub(crate) fn is_relayed_tcp_flow_still_authorized(
         || flow.rule_id.is_nil()
         || flow.rule_id == SYSTEM_UPDATER_RULE_ID
         || flow.rule_id == DEFAULT_POLICY_RULE_ID
+        || is_run_session_id(flow.rule_id)
         || flow.proxy_id != BUILTIN_MIHOMO_PROXY_ID
     {
         return active_split.is_none();
@@ -11848,6 +11874,8 @@ mod tests {
             client_ip: Ipv4Addr::new(192, 168, 1, 10),
             client_port: 55555,
             pid: 4242,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_port: 31001,
         };
         let route_a = UdpRelayRouteKey {
             pid: 4242,
@@ -11968,10 +11996,13 @@ mod tests {
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
 
+        let client_ip = Ipv4Addr::new(192, 168, 1, 10);
         let key = UdpSessionKey {
-            client_ip: Ipv4Addr::new(192, 168, 1, 10),
+            client_ip,
             client_port: 55666,
             pid: 4343,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_port: 19080,
         };
         let direct_rule_id = Uuid::new_v4();
         let fake_ip_route = UdpRelayRouteKey {
@@ -11999,11 +12030,11 @@ mod tests {
 
         // Regular LAN/direct packet matching the exact same Direct rule at the same roots_epoch
         // must preserve the Fake-IP SOCKS5 relay on that socket.
-        prune_udp_relay_for_direct_packet(&state, &key, direct_rule_id, 5);
+        prune_udp_relay_for_direct_packet(&state, client_ip, 55666, 4343, direct_rule_id, 5);
         assert!(state.udp_relays.get(&key).is_some());
 
         // Rule change or package-volume epoch change DOES prune the old relay.
-        prune_udp_relay_for_direct_packet(&state, &key, direct_rule_id, 6);
+        prune_udp_relay_for_direct_packet(&state, client_ip, 55666, 4343, direct_rule_id, 6);
         assert!(state.udp_relays.get(&key).is_none());
 
         // Normal non-Fake-IP proxy relay transition to Direct also prunes the relay.
@@ -12018,7 +12049,7 @@ mod tests {
                 last_active: Instant::now(),
             },
         );
-        prune_udp_relay_for_direct_packet(&state, &key, direct_rule_id, 5);
+        prune_udp_relay_for_direct_packet(&state, client_ip, 55666, 4343, direct_rule_id, 5);
         assert!(state.udp_relays.get(&key).is_none());
     }
 
@@ -12841,11 +12872,15 @@ mod tests {
             client_ip: loop_ip,
             client_port: 61003,
             pid: 6161,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_port: 19080,
         };
         let key_9999 = UdpSessionKey {
             client_ip: loop_ip,
             client_port: 61003,
             pid: 9999,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_port: 19080,
         };
         let dummy_route = |pid: u32| UdpRelayRouteKey {
             pid,
@@ -18175,5 +18210,245 @@ mod tests {
             Some("github.com"),
             Some(&active_split),
         ));
+    }
+
+    #[test]
+    fn run_session_tcp_flow_remains_authorized_under_relayed_split_lane_check() {
+        let state = make_forward_test_state();
+        let mut cfg = AppConfig::default();
+        cfg.engine_enabled = true;
+        *state.config.write().unwrap() = cfg;
+        *state.mihomo_proxy.write().unwrap() = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 31000,
+            username: Some("u".into()),
+            password: Some("p".into()),
+            udp_enabled: true,
+            tls: false,
+            tls_server_name: None,
+            probe_target: None,
+        });
+        state.health.write().unwrap().insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: true,
+                latency_ms: Some(5),
+                last_checked_ms: 1,
+                last_error: None,
+            },
+        );
+
+        let cur_pid = std::process::id();
+        let live = crate::process_tree::query_live_process(cur_pid)
+            .expect("query current process for run session test");
+        let sid = antlane_common::new_run_session_id();
+        assert!(is_run_session_id(sid));
+        let run_rule = AppRule {
+            id: sid,
+            name: "RunSession".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: live.exe_name.clone(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: vec![],
+        };
+        state.process_tree.register_run_session(
+            crate::process_tree::EphemeralRunSession {
+                session_id: sid,
+                root_pid: cur_pid,
+                root_creation_time: live.creation_time,
+                root_exe_path: live.exe_path.clone(),
+                root_exe_name: live.exe_name.clone(),
+                rule: run_rule,
+                owner_client_pid: cur_pid,
+                owner_client_creation_time: live.creation_time,
+                owner_sid: vec![1, 2, 3, 4],
+                detached: false,
+                created_at: Instant::now(),
+            },
+        );
+
+        let flow = NatFlowEntry {
+            flow_id: 99,
+            orig_dst_port: 443,
+            pid: cur_pid,
+            process_name: live.exe_name.clone(),
+            process_path: live.exe_path.clone(),
+            root_process_name: None,
+            rule_id: sid,
+            rule_name: "RunSession".into(),
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: live.exe_name.to_ascii_lowercase(),
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            mihomo_target: None,
+            upstream_fingerprint: None,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            if_idx: 0,
+            sub_if_idx: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new_attached()),
+        };
+
+        // Ephemeral run session is NOT in cfg.rules, yet active TCP flow MUST stay authorized.
+        assert!(is_relayed_tcp_flow_still_authorized(
+            &state,
+            &flow,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Some("example.com"),
+            None,
+        ));
+
+        // Unexpected split-lane metadata on a run-session flow is rejected.
+        let bogus_split = ActiveSplitLaneState {
+            lane_id: Uuid::new_v4(),
+            target: SplitLaneTarget::Direct,
+            proxy_port: 31050,
+            upstream_fingerprint: None,
+        };
+        assert!(!is_relayed_tcp_flow_still_authorized(
+            &state,
+            &flow,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Some("example.com"),
+            Some(&bogus_split),
+        ));
+
+        // A flow referencing a different / ended run session ID is rejected.
+        let mut ended_flow = flow.clone();
+        ended_flow.rule_id = antlane_common::new_run_session_id();
+        assert!(!is_relayed_tcp_flow_still_authorized(
+            &state,
+            &ended_flow,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Some("example.com"),
+            None,
+        ));
+
+        // Disabling the engine immediately revokes the active run-session flow.
+        state.config.write().unwrap().engine_enabled = false;
+        assert!(!is_relayed_tcp_flow_still_authorized(
+            &state,
+            &flow,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Some("example.com"),
+            None,
+        ));
+    }
+
+    #[test]
+    fn udp_relays_coexist_across_primary_and_split_lane_ports_on_same_socket() {
+        let state = make_forward_test_state();
+        let client_ip = Ipv4Addr::new(192, 168, 1, 20);
+        let client_port = 54321u16;
+        let pid = 7777u32;
+        let rule_id = Uuid::new_v4();
+
+        let primary_key = UdpSessionKey {
+            client_ip,
+            client_port,
+            pid,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_port: 31001,
+        };
+        let split_key = UdpSessionKey {
+            client_ip,
+            client_port,
+            pid,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_port: 31050,
+        };
+        let other_pid_key = UdpSessionKey {
+            client_ip,
+            client_port,
+            pid: 8888,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_port: 31001,
+        };
+
+        let make_route = |p_pid: u32, port: u16| UdpRelayRouteKey {
+            pid: p_pid,
+            is_fake_ip: false,
+            rule_id,
+            roots_epoch: 1,
+            ks_strict_epoch: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_host: "127.0.0.1".into(),
+            proxy_port: port,
+            proxy_username: Some("u".into()),
+            proxy_password: Some("p".into()),
+        };
+
+        let (tx_primary, mut rx_primary) = mpsc::channel(4);
+        let (tx_split, mut rx_split) = mpsc::channel(4);
+        let (tx_other, _rx_other) = mpsc::channel(4);
+
+        state.udp_relays.insert(
+            primary_key,
+            UdpRelayChannel {
+                relay_id: 1,
+                route: make_route(pid, 31001),
+                tx: tx_primary,
+                last_active: Instant::now(),
+            },
+        );
+        state.udp_relays.insert(
+            split_key,
+            UdpRelayChannel {
+                relay_id: 2,
+                route: make_route(pid, 31050),
+                tx: tx_split,
+                last_active: Instant::now(),
+            },
+        );
+        state.udp_relays.insert(
+            other_pid_key,
+            UdpRelayChannel {
+                relay_id: 3,
+                route: make_route(8888, 31001),
+                tx: tx_other,
+                last_active: Instant::now(),
+            },
+        );
+
+        // Both primary and split-lane relays reuse independently on the same socket.
+        assert!(try_reuse_udp_relay(
+            &state,
+            &primary_key,
+            &make_route(pid, 31001),
+            (Ipv4Addr::new(1, 1, 1, 1), 443, b"primary".to_vec())
+        )
+        .is_ok());
+        assert!(try_reuse_udp_relay(
+            &state,
+            &split_key,
+            &make_route(pid, 31050),
+            (Ipv4Addr::new(8, 8, 8, 8), 443, b"split".to_vec())
+        )
+        .is_ok());
+        assert_eq!(rx_primary.try_recv().unwrap().2, b"primary");
+        assert_eq!(rx_split.try_recv().unwrap().2, b"split");
+        assert!(state.udp_relays.get(&primary_key).is_some());
+        assert!(state.udp_relays.get(&split_key).is_some());
+
+        // Socket-level block revocation clears both primary & split lanes for PID 7777, keeping PID 8888.
+        remove_udp_relays_for_socket(&state, client_ip, client_port, pid);
+        assert!(state.udp_relays.get(&primary_key).is_none());
+        assert!(state.udp_relays.get(&split_key).is_none());
+        assert!(state.udp_relays.get(&other_pid_key).is_some());
     }
 }

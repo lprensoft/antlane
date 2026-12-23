@@ -64,12 +64,12 @@ import {
 import {
   SPLIT_LANE_DOMAIN_PRESETS,
   SPLIT_LANE_QUICK_PROCESSES,
-  buildValidatedSplitLane,
   canAddSplitLane,
   formatSplitLaneTargetLabel,
   formatSplitLanesTooltip,
   parseSplitLaneTokens,
   reorderSplitLanes,
+  resolveSplitLanesForRuleSave,
   shouldShowKillSwitchSplitWarning,
   type SplitLanePresetId,
   type SplitLaneValidationError,
@@ -1860,6 +1860,31 @@ export function RulesPage({
     }
   };
 
+  const formatSplitLaneError = (err: SplitLaneValidationError): string => {
+    switch (err.code) {
+      case "max_lanes":
+        return t("rules.splitLaneMaxHint", { max: err.max });
+      case "empty_name":
+        return t("rules.splitLaneErrEmptyName");
+      case "name_too_long":
+        return t("rules.splitLaneErrNameTooLong");
+      case "empty_criteria":
+        return t("rules.splitLaneErrEmptyCriteria");
+      case "invalid_process":
+        return t("rules.splitLaneErrInvalidProcess", { value: err.value });
+      case "invalid_domain":
+        return t("rules.splitLaneErrInvalidDomain", { value: err.value });
+      case "max_patterns":
+        return t("rules.splitLaneErrMaxPatterns", { max: err.max });
+      case "missing_proxy_target":
+        return t("rules.splitLaneErrMissingTarget");
+      case "reserved_target":
+        return t("rules.splitLaneErrReservedTarget", { value: err.value });
+      case "ks_direct_proxy_target":
+        return t("rules.splitLaneErrKsDirectProxyTarget");
+    }
+  };
+
   const handleSaveRule = async (e: FormEvent) => {
     e.preventDefault();
     if (
@@ -1914,7 +1939,41 @@ export function RulesPage({
       actionType === "proxy" ? bypassTailscale : false;
     const finalBypassLanDirect =
       actionType === "proxy" ? bypassLanDirect : false;
-    const finalSplitLanes = actionType === "proxy" ? splitLanes : [];
+    let finalSplitLanes: AppSplitLaneRule[] = [];
+    if (actionType === "proxy") {
+      const splitRes = resolveSplitLanesForRuleSave(
+        splitLanes,
+        editingSplitLaneId
+          ? {
+              id: editingSplitLaneId,
+              name: splitLaneName,
+              enabled: splitLaneEnabled,
+              childProcessesText: splitLaneChildProcsText,
+              domainsText: splitLaneDomainsText,
+              domainPresets: splitLanePresets,
+              combineMode: splitLaneCombineMode,
+              targetType: splitLaneTargetType,
+              proxyTarget: splitLaneProxyTarget,
+            }
+          : null,
+        { parentKillSwitch: finalKillSwitch },
+      );
+      if (!splitRes.ok) {
+        const errMsg = formatSplitLaneError(splitRes.error);
+        setShowSplitLanes(true);
+        setSplitLaneFormError(errMsg);
+        onError(errMsg);
+        return;
+      }
+      finalSplitLanes = splitRes.lanes;
+      if (splitRes.committedDraft) {
+        setSplitLanes(splitRes.lanes);
+        setEditingSplitLaneId(null);
+        setSplitLaneIsNew(false);
+        setSplitLaneFormError(null);
+        setSplitLanePreviewPresetId(null);
+      }
+    }
 
     const saveEpoch = ruleFormEpochRef.current;
     const draftRule: AppRule = {
@@ -3006,30 +3065,6 @@ export function RulesPage({
                           return t("rules.splitLanePresetIdeExtensions");
                       }
                     };
-                    const formatSplitLaneError = (err: SplitLaneValidationError): string => {
-                      switch (err.code) {
-                        case "max_lanes":
-                          return t("rules.splitLaneMaxHint", { max: err.max });
-                        case "empty_name":
-                          return t("rules.splitLaneErrEmptyName");
-                        case "name_too_long":
-                          return t("rules.splitLaneErrNameTooLong");
-                        case "empty_criteria":
-                          return t("rules.splitLaneErrEmptyCriteria");
-                        case "invalid_process":
-                          return t("rules.splitLaneErrInvalidProcess", { value: err.value });
-                        case "invalid_domain":
-                          return t("rules.splitLaneErrInvalidDomain", { value: err.value });
-                        case "max_patterns":
-                          return t("rules.splitLaneErrMaxPatterns", { max: err.max });
-                        case "missing_proxy_target":
-                          return t("rules.splitLaneErrMissingTarget");
-                        case "reserved_target":
-                          return t("rules.splitLaneErrReservedTarget", { value: err.value });
-                        case "ks_direct_proxy_target":
-                          return t("rules.splitLaneErrKsDirectProxyTarget");
-                      }
-                    };
                     const openAddSplitLane = () => {
                       if (!canAddSplitLane(splitLanes.length) || formDisabled) return;
                       setShowSplitLanes(true);
@@ -3078,7 +3113,8 @@ export function RulesPage({
                     };
                     const commitSplitLaneEditor = () => {
                       if (!editingSplitLaneId) return;
-                      const res = buildValidatedSplitLane(
+                      const res = resolveSplitLanesForRuleSave(
+                        splitLanes,
                         {
                           id: editingSplitLaneId,
                           name: splitLaneName,
@@ -3096,13 +3132,7 @@ export function RulesPage({
                         setSplitLaneFormError(formatSplitLaneError(res.error));
                         return;
                       }
-                      setSplitLanes((prev) => {
-                        if (prev.some((l) => l.id === res.lane.id)) {
-                          return prev.map((l) => (l.id === res.lane.id ? res.lane : l));
-                        }
-                        if (!canAddSplitLane(prev.length)) return prev;
-                        return [...prev, res.lane];
-                      });
+                      setSplitLanes(res.lanes);
                       cancelSplitLaneEditor();
                     };
                     const toggleQuickProcess = (proc: string) => {

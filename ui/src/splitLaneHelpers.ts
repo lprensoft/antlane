@@ -347,6 +347,53 @@ export function canAddSplitLane(currentCount: number): boolean {
   return currentCount < MAX_SPLIT_LANES_PER_RULE;
 }
 
+export function resolveSplitLanesForRuleSave(
+  existingLanes: readonly AppSplitLaneRule[],
+  openDraft: SplitLaneDraftInput | null,
+  options: { parentKillSwitch: boolean },
+):
+  | { ok: true; lanes: AppSplitLaneRule[]; committedDraft: boolean }
+  | { ok: false; error: SplitLaneValidationError } {
+  let merged: AppSplitLaneRule[];
+  let committedDraft = false;
+
+  if (openDraft) {
+    const res = buildValidatedSplitLane(openDraft, options);
+    if (!res.ok) {
+      return res;
+    }
+    const exists = existingLanes.some((l) => l.id === res.lane.id);
+    if (exists) {
+      merged = existingLanes.map((l) => (l.id === res.lane.id ? res.lane : l));
+    } else if (!canAddSplitLane(existingLanes.length)) {
+      return {
+        ok: false,
+        error: { code: "max_lanes", max: MAX_SPLIT_LANES_PER_RULE },
+      };
+    } else {
+      merged = [...existingLanes, res.lane];
+    }
+    committedDraft = true;
+  } else {
+    merged = [...existingLanes];
+  }
+
+  if (options.parentKillSwitch) {
+    const invalidKsDirect = merged.find(
+      (l) =>
+        l.target.type === "proxy" &&
+        ["DIRECT", "PASS", "COMPATIBLE"].includes(
+          l.target.mihomo_target.trim().toUpperCase(),
+        ),
+    );
+    if (invalidKsDirect) {
+      return { ok: false, error: { code: "ks_direct_proxy_target" } };
+    }
+  }
+
+  return { ok: true, lanes: merged, committedDraft };
+}
+
 export function reorderSplitLanes(
   lanes: readonly AppSplitLaneRule[],
   fromIndex: number,

@@ -3144,23 +3144,39 @@ fn initiate_terminate_untracked_strict_root(root_pid: u32, root_ct: u64) -> Untr
     UntrackedTerminationInit::Terminating
 }
 
-pub fn is_persistent_rule_compatible_with_strict_policy(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrictPersistentRuleIncompatibility {
+    DirectAction,
+    ProxyWithoutKillSwitch,
+    Ipv6BlockDisabled,
+    ExtraDirectBypass,
+    DirectMihomoTarget,
+    SplitLaneDirectOrAuto,
+    SplitLaneDirectOrEmptyProxyTarget,
+}
+
+pub fn strict_persistent_rule_incompatibility(
     persistent_rule: &AppRule,
     strict_bypass_tailscale: bool,
     strict_bypass_lan_direct: bool,
     block_ipv6_on_proxy: bool,
-) -> bool {
+) -> Option<StrictPersistentRuleIncompatibility> {
     match persistent_rule.action {
-        antlane_common::RuleAction::Block => true,
-        antlane_common::RuleAction::Direct => false,
+        antlane_common::RuleAction::Block => None,
+        antlane_common::RuleAction::Direct => {
+            Some(StrictPersistentRuleIncompatibility::DirectAction)
+        }
         antlane_common::RuleAction::Proxy { .. } => {
-            if !persistent_rule.kill_switch || !block_ipv6_on_proxy {
-                return false;
+            if !persistent_rule.kill_switch {
+                return Some(StrictPersistentRuleIncompatibility::ProxyWithoutKillSwitch);
+            }
+            if !block_ipv6_on_proxy {
+                return Some(StrictPersistentRuleIncompatibility::Ipv6BlockDisabled);
             }
             if (persistent_rule.bypass_tailscale && !strict_bypass_tailscale)
                 || (persistent_rule.bypass_lan_direct && !strict_bypass_lan_direct)
             {
-                return false;
+                return Some(StrictPersistentRuleIncompatibility::ExtraDirectBypass);
             }
             if persistent_rule
                 .mihomo_target
@@ -3172,11 +3188,46 @@ pub fn is_persistent_rule_compatible_with_strict_policy(
                         || t.eq_ignore_ascii_case("COMPATIBLE")
                 })
             {
-                return false;
+                return Some(StrictPersistentRuleIncompatibility::DirectMihomoTarget);
             }
-            true
+            for lane in persistent_rule.split_lanes.iter().filter(|l| l.enabled) {
+                match &lane.target {
+                    antlane_common::SplitLaneTarget::Direct
+                    | antlane_common::SplitLaneTarget::BuiltinAuto => {
+                        return Some(StrictPersistentRuleIncompatibility::SplitLaneDirectOrAuto);
+                    }
+                    antlane_common::SplitLaneTarget::Proxy { mihomo_target } => {
+                        let target = mihomo_target.trim();
+                        if target.is_empty()
+                            || target.eq_ignore_ascii_case("DIRECT")
+                            || target.eq_ignore_ascii_case("PASS")
+                            || target.eq_ignore_ascii_case("COMPATIBLE")
+                        {
+                            return Some(
+                                StrictPersistentRuleIncompatibility::SplitLaneDirectOrEmptyProxyTarget,
+                            );
+                        }
+                    }
+                }
+            }
+            None
         }
     }
+}
+
+pub fn is_persistent_rule_compatible_with_strict_policy(
+    persistent_rule: &AppRule,
+    strict_bypass_tailscale: bool,
+    strict_bypass_lan_direct: bool,
+    block_ipv6_on_proxy: bool,
+) -> bool {
+    strict_persistent_rule_incompatibility(
+        persistent_rule,
+        strict_bypass_tailscale,
+        strict_bypass_lan_direct,
+        block_ipv6_on_proxy,
+    )
+    .is_none()
 }
 
 fn synthesize_strict_conflict_block_rule(persistent_rule: &AppRule) -> AppRule {
@@ -6212,6 +6263,144 @@ mod tests {
             tracker.resolve_record(parent_live).unwrap().rule.action,
             antlane_common::RuleAction::Block
         );
+    }
+
+    #[test]
+    fn strict_policy_compatibility_rejects_unsafe_split_lanes_and_blocks_runtime_match() {
+        use antlane_common::{
+            AppSplitLaneRule, SplitLaneCombineMode, SplitLaneMatchCriteria, SplitLaneTarget,
+            BUILTIN_MIHOMO_PROXY_ID,
+        };
+
+        let make_lane = |enabled: bool, target: SplitLaneTarget| AppSplitLaneRule {
+            id: Uuid::new_v4(),
+            name: "Lane".into(),
+            enabled,
+            criteria: SplitLaneMatchCriteria {
+                child_processes: vec!["git.exe".into()],
+                domains: vec![],
+                domain_presets: vec![],
+                combine_mode: SplitLaneCombineMode::Any,
+            },
+            target,
+        };
+        let base_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "CursorKS".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "cursor.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: antlane_common::RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("PrimaryGroup".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: vec![],
+        };
+
+        // Enabled Direct / BuiltinAuto / DIRECT-or-empty Proxy split lanes are incompatible.
+        let mut with_direct = base_rule.clone();
+        with_direct.split_lanes = vec![make_lane(true, SplitLaneTarget::Direct)];
+        assert_eq!(
+            strict_persistent_rule_incompatibility(&with_direct, false, false, true),
+            Some(StrictPersistentRuleIncompatibility::SplitLaneDirectOrAuto)
+        );
+        assert!(!is_persistent_rule_compatible_with_strict_policy(
+            &with_direct,
+            false,
+            false,
+            true
+        ));
+
+        let mut with_auto = base_rule.clone();
+        with_auto.split_lanes = vec![make_lane(true, SplitLaneTarget::BuiltinAuto)];
+        assert_eq!(
+            strict_persistent_rule_incompatibility(&with_auto, false, false, true),
+            Some(StrictPersistentRuleIncompatibility::SplitLaneDirectOrAuto)
+        );
+
+        let mut with_direct_proxy = base_rule.clone();
+        with_direct_proxy.split_lanes = vec![make_lane(
+            true,
+            SplitLaneTarget::Proxy {
+                mihomo_target: "DIRECT".into(),
+            },
+        )];
+        assert_eq!(
+            strict_persistent_rule_incompatibility(&with_direct_proxy, false, false, true),
+            Some(StrictPersistentRuleIncompatibility::SplitLaneDirectOrEmptyProxyTarget)
+        );
+
+        let mut with_empty_proxy = base_rule.clone();
+        with_empty_proxy.split_lanes = vec![make_lane(
+            true,
+            SplitLaneTarget::Proxy {
+                mihomo_target: "   ".into(),
+            },
+        )];
+        assert_eq!(
+            strict_persistent_rule_incompatibility(&with_empty_proxy, false, false, true),
+            Some(StrictPersistentRuleIncompatibility::SplitLaneDirectOrEmptyProxyTarget)
+        );
+
+        // Disabled unsafe split lanes and enabled non-direct Proxy split lanes remain compatible.
+        let mut with_safe_and_disabled = base_rule.clone();
+        with_safe_and_disabled.split_lanes = vec![
+            make_lane(false, SplitLaneTarget::Direct),
+            make_lane(false, SplitLaneTarget::BuiltinAuto),
+            make_lane(
+                true,
+                SplitLaneTarget::Proxy {
+                    mihomo_target: "BulkProxy".into(),
+                },
+            ),
+        ];
+        assert!(is_persistent_rule_compatible_with_strict_policy(
+            &with_safe_and_disabled,
+            false,
+            false,
+            true
+        ));
+
+        // Runtime strict session resolution converts an incompatible split-lane rule into Block.
+        let tracker = ProcessTreeTracker::new();
+        tracker.set_block_ipv6_on_proxy(true);
+        tracker.update_rules(&[with_direct.clone()]);
+        let strict_root_pid = 88401u32;
+        let strict_sid = antlane_common::new_run_session_id();
+        let mut sess = make_test_run_session(
+            strict_sid,
+            strict_root_pid,
+            1000,
+            "cmd.exe",
+            true,
+            99999,
+            500,
+        );
+        sess.rule.kill_switch = true;
+        tracker.register_run_session(sess);
+        let child_rec = ProcessRecord {
+            pid: 88402,
+            parent_pid: strict_root_pid,
+            creation_time: 1100,
+            exe_path: r"c:\apps\cursor\cursor.exe".into(),
+            exe_name: "cursor.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            strict_conflict_blocked: false,
+            exited: false,
+        };
+        let resolved = tracker.resolve_record(child_rec).expect("must resolve");
+        assert_eq!(resolved.rule.action, antlane_common::RuleAction::Block);
     }
 
     #[test]

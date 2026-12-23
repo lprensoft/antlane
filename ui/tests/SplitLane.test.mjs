@@ -155,6 +155,106 @@ describe("per-app split-lane helpers", () => {
     assert.equal(helpers.canAddSplitLane(types.MAX_SPLIT_LANES_PER_RULE), false);
   });
 
+  it("validates and merges open split-lane draft during main rule save", () => {
+    const existing = [
+      {
+        id: "11111111-1111-4111-8111-111111111111",
+        name: "Existing",
+        enabled: true,
+        criteria: { child_processes: ["git.exe"], combine_mode: "any" },
+        target: { type: "direct" },
+      },
+    ];
+
+    // No open draft passes existing lanes through untouched
+    const passthrough = helpers.resolveSplitLanesForRuleSave(existing, null, {
+      parentKillSwitch: false,
+    });
+    assert.equal(passthrough.ok, true);
+    assert.equal(passthrough.committedDraft, false);
+    assert.deepEqual(passthrough.lanes, existing);
+
+    // Valid new draft is appended instead of discarded
+    const appended = helpers.resolveSplitLanesForRuleSave(
+      existing,
+      {
+        id: "22222222-2222-4222-8222-222222222222",
+        name: "Bulk",
+        enabled: true,
+        childProcessesText: "",
+        domainsText: "+.crates.io",
+        domainPresets: ["dev_packages"],
+        combineMode: "any",
+        targetType: "proxy",
+        proxyTarget: "BulkProxy",
+      },
+      { parentKillSwitch: true },
+    );
+    assert.equal(appended.ok, true);
+    assert.equal(appended.committedDraft, true);
+    assert.equal(appended.lanes.length, 2);
+    assert.equal(appended.lanes[1].name, "Bulk");
+
+    // Valid edit draft updates existing lane in-place
+    const edited = helpers.resolveSplitLanesForRuleSave(
+      existing,
+      {
+        id: existing[0].id,
+        name: "Renamed Git",
+        enabled: false,
+        childProcessesText: "git.exe, cargo.exe",
+        domainsText: "",
+        domainPresets: [],
+        combineMode: "any",
+        targetType: "builtin_auto",
+        proxyTarget: "",
+      },
+      { parentKillSwitch: false },
+    );
+    assert.equal(edited.ok, true);
+    assert.equal(edited.committedDraft, true);
+    assert.equal(edited.lanes.length, 1);
+    assert.equal(edited.lanes[0].name, "Renamed Git");
+    assert.equal(edited.lanes[0].enabled, false);
+
+    // Invalid open draft blocks save with validation error
+    const invalidDraft = helpers.resolveSplitLanesForRuleSave(
+      existing,
+      {
+        id: "33333333-3333-4333-8333-333333333333",
+        name: "Broken",
+        enabled: true,
+        childProcessesText: "",
+        domainsText: "",
+        domainPresets: [],
+        combineMode: "any",
+        targetType: "direct",
+        proxyTarget: "",
+      },
+      { parentKillSwitch: false },
+    );
+    assert.equal(invalidDraft.ok, false);
+    assert.equal(invalidDraft.error.code, "empty_criteria");
+
+    // Existing Proxy { DIRECT } lane is rejected when parent Kill Switch is toggled on
+    const existingDirectProxy = [
+      {
+        id: "44444444-4444-4444-8444-444444444444",
+        name: "DirectProxy",
+        enabled: true,
+        criteria: { child_processes: ["git.exe"], combine_mode: "any" },
+        target: { type: "proxy", mihomo_target: "DIRECT" },
+      },
+    ];
+    const ksRejected = helpers.resolveSplitLanesForRuleSave(
+      existingDirectProxy,
+      null,
+      { parentKillSwitch: true },
+    );
+    assert.equal(ksRejected.ok, false);
+    assert.equal(ksRejected.error.code, "ks_direct_proxy_target");
+  });
+
   it("reorders split lanes, computes KS warnings, and formats target tooltips", () => {
     const profileId = "12345678-1234-4234-8234-123456789abc";
     const proxyId = "22222222-2222-4222-8222-222222222222";
