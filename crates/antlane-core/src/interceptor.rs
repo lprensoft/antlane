@@ -1003,13 +1003,7 @@ impl DnsEchCache {
                     if c.ambiguous_until.is_some_and(|u| u <= now) {
                         c.ambiguous_until = None;
                     }
-                    let base_conflict = now + DNS_ECH_ZERO_TTL_CONFLICT_TTL;
-                    let conflict_until = c
-                        .domains
-                        .iter()
-                        .map(|(_, exp)| *exp)
-                        .max()
-                        .map_or(base_conflict, |m| m.max(base_conflict));
+                    let conflict_until = now + DNS_ECH_ZERO_TTL_CONFLICT_TTL;
                     c.ambiguous_until = Some(
                         c.ambiguous_until
                             .map_or(conflict_until, |prev| prev.max(conflict_until)),
@@ -17348,27 +17342,38 @@ mod tests {
             None
         );
 
-        // Reverse arrival order: B (TTL=0) before A (TTL=60) must still return None
-        let rev_ip = Ipv4Addr::new(104, 26, 4, 109);
+        // Both arrival orders recorded at t0 must produce identical results at every timestamp
+        let ip_ab = Ipv4Addr::new(104, 26, 4, 109);
+        let ip_ba = Ipv4Addr::new(104, 26, 4, 110);
         cache.record_dns_response_at(
-            &build_dns_a_response_with_ttl("b.example", rev_ip, 0),
+            &build_dns_a_response_with_ttl("a.example", ip_ab, 60),
             t0,
         );
         cache.record_dns_response_at(
-            &build_dns_a_response_with_ttl("a.example", rev_ip, 60),
-            t0 + Duration::from_secs(1),
+            &build_dns_a_response_with_ttl("b.example", ip_ab, 0),
+            t0,
         );
-        assert_eq!(
-            cache.lookup_domain_for_ip_at(rev_ip, t0 + Duration::from_secs(2)),
-            None
+        cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("b.example", ip_ba, 0),
+            t0,
         );
-        // Once the TTL=0 conflict window expires, still-live A resolves cleanly
-        assert_eq!(
-            cache
-                .lookup_domain_for_ip_at(rev_ip, t0 + DNS_ECH_ZERO_TTL_CONFLICT_TTL + Duration::from_secs(1))
-                .as_deref(),
-            Some("a.example")
+        cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("a.example", ip_ba, 60),
+            t0,
         );
+        for (secs, expected) in [
+            (1u64, None),
+            (29, None),
+            (31, Some("a.example")),
+            (59, Some("a.example")),
+            (60, None),
+        ] {
+            let at = t0 + Duration::from_secs(secs);
+            let res_ab = cache.lookup_domain_for_ip_at(ip_ab, at);
+            let res_ba = cache.lookup_domain_for_ip_at(ip_ba, at);
+            assert_eq!(res_ab.as_deref(), expected, "A->B mismatch at t+{secs}s");
+            assert_eq!(res_ba.as_deref(), expected, "B->A mismatch at t+{secs}s");
+        }
 
         // TTL=0 insertions respect capacity limit without deadlocking
         let cap_cache = DnsEchCache::default();
