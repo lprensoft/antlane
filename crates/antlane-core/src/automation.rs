@@ -787,6 +787,17 @@ fn lan_guard_probe_error(
     None
 }
 
+fn compute_display_probe_error(
+    config: &AutomationConfig,
+    ctx: &NetworkContextSnapshot,
+) -> Option<String> {
+    if config.enabled {
+        first_rule_probe_error(config, ctx).or_else(|| lan_guard_probe_error(config, ctx))
+    } else {
+        lan_guard_probe_error(config, ctx)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AutomationStateMachine {
     last_evaluated_ssids: Option<BTreeSet<String>>,
@@ -965,6 +976,27 @@ impl AutomationStateMachine {
         self.pre_automation_preset_id = None;
         self.pending_pre_automation_preset_id = None;
         self.runtime_status.pre_automation_preset_id = None;
+    }
+
+    /// Marks that the user manually switched the active preset and binds the override to the
+    /// live [`NetworkContextSnapshot`] while deriving probe errors from `config`.
+    pub fn notify_manual_preset_switch_with_config_and_context(
+        &mut self,
+        config: &AutomationConfig,
+        active_preset_id: Uuid,
+        ctx: &NetworkContextSnapshot,
+    ) {
+        self.notify_manual_preset_switch(active_preset_id);
+        self.update_runtime_from_context(ctx);
+        let fp = NetworkContextFingerprint::from_snapshot(ctx);
+        self.last_fingerprint = Some(match &self.last_fingerprint {
+            Some(prev) => fp.merge_over(prev),
+            None => fp,
+        });
+        self.last_probe_availability = Some(ProbeAvailability::from_snapshot(ctx));
+        self.runtime_status.has_enabled_wifi_rules = config.has_enabled_wifi_rules();
+        self.probe_error = compute_display_probe_error(config, ctx);
+        self.recompute_last_error();
     }
 
     /// Marks that the user manually switched the active preset and binds the override to the
@@ -1238,11 +1270,7 @@ impl AutomationStateMachine {
         self.update_runtime_from_context(ctx);
         self.runtime_status.has_enabled_wifi_rules = config.has_enabled_wifi_rules();
 
-        let rule_probe_err = first_rule_probe_error(config, ctx);
         let lan_guard_err = lan_guard_probe_error(config, ctx);
-        let display_probe_err = rule_probe_err.clone().or(lan_guard_err);
-        let curr_avail = ProbeAvailability::from_snapshot(ctx);
-
         if !config.enabled {
             self.last_evaluated_ssids = None;
             self.last_fingerprint = None;
@@ -1252,17 +1280,14 @@ impl AutomationStateMachine {
             self.pending_manual_override_clear = false;
             self.clear_matched_and_restore_state();
             self.switch_error = None;
-            self.probe_error = if config.lan_guard.enabled {
-                match &ctx.category_state {
-                    NetworkCategoryProbeState::Unavailable { reason } => Some(reason.clone()),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            self.probe_error = lan_guard_err;
             self.recompute_last_error();
             return AutomationDecision::Noop;
         }
+
+        let rule_probe_err = first_rule_probe_error(config, ctx);
+        let display_probe_err = rule_probe_err.clone().or(lan_guard_err);
+        let curr_avail = ProbeAvailability::from_snapshot(ctx);
 
         let source_recovered = self
             .last_probe_availability
@@ -3390,5 +3415,110 @@ mod tests {
         // Eval 3: gateway probe recovers -> last_error clears to None
         sm.evaluate_context(&cfg, DEFAULT_PRESET_ID, &healthy_gw_ctx);
         assert_eq!(sm.runtime_status().last_error, None);
+    }
+
+    #[test]
+    fn manual_preset_switch_preserves_gateway_probe_error_and_ignores_unrelated_wlan_unavailable() {
+        let gw_cfg = AutomationConfig {
+            enabled: true,
+            fallback: AutomationFallback::KeepCurrent,
+            rules: vec![make_rule(
+                NetworkTriggerCondition::DefaultGateway {
+                    gateway: "10.0.0.1".into(),
+                },
+                Uuid::new_v4(),
+            )],
+            wifi_rules: Vec::new(),
+            lan_guard: LanGuardConfig::default(),
+        };
+        let desktop_gw_err_ctx = NetworkContextSnapshot {
+            wlan_supported: false,
+            wlan_state: WlanProbeState::Unavailable {
+                reason: "no_wireless_interface: none".into(),
+            },
+            gateways_v4: Vec::new(),
+            gateways_error: Some("gateway probe failed".into()),
+            adapters: Vec::new(),
+            adapters_error: None,
+            category_state: NetworkCategoryProbeState::Resolved {
+                categories: vec![NetworkProfileCategory::Private],
+                profiles: Vec::new(),
+            },
+        };
+        let desktop_healthy_ctx = NetworkContextSnapshot {
+            wlan_supported: false,
+            wlan_state: WlanProbeState::Unavailable {
+                reason: "no_wireless_interface: none".into(),
+            },
+            gateways_v4: vec!["10.0.0.1".into()],
+            gateways_error: None,
+            adapters: Vec::new(),
+            adapters_error: None,
+            category_state: NetworkCategoryProbeState::Resolved {
+                categories: vec![NetworkProfileCategory::Private],
+                profiles: Vec::new(),
+            },
+        };
+
+        let mut sm = AutomationStateMachine::new();
+        sm.notify_manual_preset_switch_with_config_and_context(
+            &gw_cfg,
+            DEFAULT_PRESET_ID,
+            &desktop_gw_err_ctx,
+        );
+        assert!(sm.is_manual_override_active());
+        assert_eq!(
+            sm.runtime_status().last_error.as_deref(),
+            Some("gateway probe failed")
+        );
+
+        // Desktop without wireless NIC + no Wi-Fi rules + healthy gateway -> last_error stays None
+        sm.notify_manual_preset_switch_with_config_and_context(
+            &gw_cfg,
+            DEFAULT_PRESET_ID,
+            &desktop_healthy_ctx,
+        );
+        assert!(sm.is_manual_override_active());
+        assert_eq!(sm.runtime_status().last_error, None);
+    }
+
+    #[test]
+    fn strict_lan_guard_only_surfaces_trusted_rule_probe_error_when_automation_disabled() {
+        let mut trusted_rule = make_rule(
+            NetworkTriggerCondition::DefaultGateway {
+                gateway: "192.168.1.1".into(),
+            },
+            DEFAULT_PRESET_ID,
+        );
+        trusted_rule.trusted_for_lan = true;
+        let cfg = AutomationConfig {
+            enabled: false,
+            fallback: AutomationFallback::KeepCurrent,
+            rules: vec![trusted_rule],
+            wifi_rules: Vec::new(),
+            lan_guard: LanGuardConfig {
+                enabled: true,
+                mode: LanGuardMode::StrictTrustedOnly,
+            },
+        };
+        let failing_gw_ctx = NetworkContextSnapshot {
+            gateways_v4: Vec::new(),
+            gateways_error: Some("gateway probe failed".into()),
+            category_state: NetworkCategoryProbeState::Resolved {
+                categories: vec![NetworkProfileCategory::Private],
+                profiles: Vec::new(),
+            },
+            ..NetworkContextSnapshot::default()
+        };
+
+        let mut sm = AutomationStateMachine::new();
+        assert_eq!(
+            sm.evaluate_context(&cfg, DEFAULT_PRESET_ID, &failing_gw_ctx),
+            AutomationDecision::Noop
+        );
+        assert_eq!(
+            sm.runtime_status().last_error.as_deref(),
+            Some("gateway probe failed")
+        );
     }
 }

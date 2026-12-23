@@ -451,9 +451,12 @@ impl AutomationCoordinator {
             state.min_probe_seq = state.min_probe_seq.max(probe_seq);
             state.last_probe_seq = state.last_probe_seq.max(probe_seq);
             state.last_probe = Some(snapshot.clone());
-            state
-                .sm
-                .notify_manual_preset_switch_with_context(result.active_preset_id, &snapshot);
+            let s = &mut *state;
+            s.sm.notify_manual_preset_switch_with_config_and_context(
+                &s.config,
+                result.active_preset_id,
+                &snapshot,
+            );
             self.apply_lan_guard(&mut state, &snapshot).await;
             self.sync_summary(&state);
         }
@@ -2159,6 +2162,86 @@ mod tests {
         assert_eq!(recovered.runtime.last_error, None);
         assert!(engine.get_status().await.mihomo.lan_guard_active);
         assert_eq!(engine.get_automation_runtime_summary().last_error, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manual_switch_uses_config_aware_probe_error_for_gateway_rule_and_no_wifi_desktop() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-coord-manual-probe-err-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(dir.join("config.json")));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let preset_a = create_preset(&engine, "PresetA").await;
+        let preset_b = create_preset(&engine, "PresetB").await;
+
+        let shared_ctx = Arc::new(std::sync::Mutex::new(NetworkContextSnapshot {
+            wlan_supported: false,
+            wlan_state: WlanProbeState::Unavailable {
+                reason: "no_wireless_interface".into(),
+            },
+            gateways_v4: Vec::new(),
+            gateways_error: Some("gateway_probe_failed".into()),
+            adapters: Vec::new(),
+            adapters_error: None,
+            category_state: NetworkCategoryProbeState::NoConnectedNetwork,
+        }));
+        let reader = Arc::clone(&shared_ctx);
+        let coord = AutomationCoordinator::new_with_probe(
+            Arc::clone(&engine),
+            Arc::new(move || reader.lock().unwrap().clone()),
+        );
+
+        coord
+            .save_config(AutomationConfig {
+                enabled: true,
+                fallback: AutomationFallback::KeepCurrent,
+                rules: vec![NetworkAutomationRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    name: Some("GW".into()),
+                    condition: NetworkTriggerCondition::DefaultGateway {
+                        gateway: "10.0.0.1".into(),
+                    },
+                    target_preset_id: preset_a,
+                    trusted_for_lan: false,
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 1. Gateway rule + failing gateway probe -> manual switch preserves gateway error.
+        coord
+            .manual_switch_preset_for_caller(preset_a, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            coord.get_status().await.runtime.last_error.as_deref(),
+            Some("gateway_probe_failed")
+        );
+
+        // 2. Desktop without Wi-Fi (no Wi-Fi rules) and healthy gateway -> manual switch has no error.
+        *shared_ctx.lock().unwrap() = NetworkContextSnapshot {
+            wlan_supported: false,
+            wlan_state: WlanProbeState::Unavailable {
+                reason: "no_wireless_interface".into(),
+            },
+            gateways_v4: vec!["192.168.1.1".into()],
+            gateways_error: None,
+            adapters: Vec::new(),
+            adapters_error: None,
+            category_state: NetworkCategoryProbeState::NoConnectedNetwork,
+        };
+        coord
+            .manual_switch_preset_for_caller(preset_b, true)
+            .await
+            .unwrap();
+        assert_eq!(coord.get_status().await.runtime.last_error, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
