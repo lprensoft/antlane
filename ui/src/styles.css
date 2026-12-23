@@ -26,6 +26,7 @@
   --input-bg: #202522;
   --icon-badge-bg: #252a27;
   --nav-count-bg: var(--icon-badge-bg);
+  --subtab-count-active-fg: var(--accent);
   --nav-active-bg: #2e3430;
   --nav-hover-bg: #242926;
   --seg-track-bg: var(--pane-bg);
@@ -85,6 +86,7 @@
   --input-bg: #ffffff;
   --icon-badge-bg: #eef2ef;
   --nav-count-bg: rgba(15, 23, 19, 0.065);
+  --subtab-count-active-fg: #116e3f;
   --nav-active-bg: #e1e7e3;
   --nav-hover-bg: #e8ece9;
   --seg-track-bg: var(--icon-badge-bg);
@@ -4456,6 +4458,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   gap: 4px;
   max-width: 100%;
   overflow-x: auto;
+  scroll-padding-inline: 12px;
   scrollbar-width: none;
   margin-bottom: 14px;
 }
@@ -4522,7 +4525,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   padding: 0 5px;
   border-radius: 5px;
   background: var(--nav-count-bg);
-  color: var(--muted);
+  color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-weight: 500;
@@ -4550,7 +4553,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 
 .subtab-btn.active .subtab-count {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--subtab-count-active-fg);
   font-weight: 600;
 }
 
@@ -4561,6 +4564,29 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 
 .subtab-btn:focus-visible {
   outline-offset: -2px;
+}
+
+@media (max-width: 960px) {
+  .subtab-bar {
+    gap: 2px;
+  }
+
+  .subtab-btn {
+    gap: 4px;
+    padding: 0 7px 6px;
+    font-size: 12.5px;
+  }
+
+  .subtab-btn::after {
+    left: 5px;
+    right: 5px;
+  }
+
+  .subtab-count {
+    min-width: 16px;
+    padding: 0 4px;
+    font-size: 11px;
+  }
 }
 
 /* Mihomo Proxies Groups & Nodes */
