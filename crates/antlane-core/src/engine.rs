@@ -6538,12 +6538,21 @@ impl AntlaneEngine {
         if let Err(ref e) = apply_res {
             warn!("LAN Guard hot-reload of mihomo runtime failed: {}", e);
         }
-        if suppressed {
+        let state_changed_or_failed = matches!(apply_res, Ok(true) | Err(_));
+        let should_close_lan_conns =
+            suppressed && (state_changed_or_failed || self.mihomo.has_any_running_lan_listener());
+        if should_close_lan_conns {
             self.mihomo.close_non_loopback_lan_inbound_connections().await;
         }
         // Defense-in-depth: firewall sync reads desired state so LAN firewall rules are removed
-        // even if hot-reload failed.
-        self.sync_custom_listeners_firewall_rules().await;
+        // even if hot-reload failed, while skipping redundant netsh calls on no-op evaluations.
+        let needs_fw_sync = state_changed_or_failed
+            || self
+                .mihomo
+                .needs_lan_firewall_resync(&self.state.config.read().unwrap().custom_listeners);
+        if needs_fw_sync {
+            self.sync_custom_listeners_firewall_rules().await;
+        }
         let (applied_active, applied_reason, apply_err) = self.get_lan_guard_runtime_state();
         {
             let mut summary = self.automation_summary.write().unwrap();
@@ -10470,12 +10479,29 @@ impl AntlaneEngine {
             }
         }
 
+        let injected_auto_save_err = {
+            #[cfg(test)]
+            {
+                let mut map = backup_auto_save_failpoints().lock().unwrap();
+                map.get_mut(&self.config_path).and_then(|fp| {
+                    fp.observed_desired_suppressed =
+                        Some(self.mihomo.is_lan_inbound_desired_suppressed());
+                    fp.fail_message.take()
+                })
+            }
+            #[cfg(not(test))]
+            {
+                None::<String>
+            }
+        };
         let post_mihomo_err = if let Err(preset_save_err) =
             save_presets_registry(&presets_path(&self.config_path), &prepared.presets)
         {
             Some(anyhow!(
                 "写入导入预设配置 (presets.json) 失败: {preset_save_err}"
             ))
+        } else if let Some(msg) = injected_auto_save_err {
+            Some(anyhow!("写入导入自动化配置 (automation.json) 失败: {msg}"))
         } else if let Err(auto_save_err) =
             save_automation_config_file(&self.config_path, &prepared.automation)
         {
@@ -13341,6 +13367,20 @@ fn should_refresh_dns_caches_after_mihomo_save(
         dns_yaml_changed || dns_changed || runtime_dns_changed,
         dns_yaml_changed || runtime_dns_changed,
     )
+}
+
+#[cfg(test)]
+struct BackupAutoSaveFailpoint {
+    fail_message: Option<String>,
+    observed_desired_suppressed: Option<bool>,
+}
+
+#[cfg(test)]
+fn backup_auto_save_failpoints(
+) -> &'static Mutex<HashMap<PathBuf, BackupAutoSaveFailpoint>> {
+    static MAP: std::sync::OnceLock<Mutex<HashMap<PathBuf, BackupAutoSaveFailpoint>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[cfg(test)]
@@ -29510,24 +29550,131 @@ rules:
             "import of LAN + lan_guard backup must never install LAN firewall rules"
         );
 
-        // Now test failed import restores previous unguarded desired state.
+        // Now test failed post-restore automation.json save rolls back pre-clamped desired state.
         let fail_dir = dir.join("fail");
         std::fs::create_dir_all(&fail_dir).unwrap();
         let fail_cfg_path = fail_dir.join("config.json");
         save_config(&fail_cfg_path, &AppConfig::default()).unwrap();
         let fail_eng = AntlaneEngine::new_offline_for_test(fail_cfg_path.clone());
         assert!(!fail_eng.mihomo.is_lan_inbound_desired_suppressed());
-        // Block automation.json write with a directory so post-restore save fails and rolls back.
-        std::fs::create_dir_all(automation_config_path(&fail_cfg_path)).unwrap();
-        let _err = fail_eng
+        backup_auto_save_failpoints().lock().unwrap().insert(
+            fail_cfg_path.clone(),
+            BackupAutoSaveFailpoint {
+                fail_message: Some("injected post-restore automation save failure".into()),
+                observed_desired_suppressed: None,
+            },
+        );
+        let err = fail_eng
             .import_backup_with_automation(backup_json, None)
             .await
             .unwrap_err();
+        let observed = backup_auto_save_failpoints()
+            .lock()
+            .unwrap()
+            .remove(&fail_cfg_path)
+            .unwrap()
+            .observed_desired_suppressed;
+        assert_eq!(
+            observed,
+            Some(true),
+            "LAN Guard must already be pre-clamped right after restore_from_backup_with_quic_locked"
+        );
+        assert!(
+            err.to_string()
+                .contains("injected post-restore automation save failure"),
+            "unexpected error: {err}"
+        );
         assert!(
             !fail_eng.mihomo.is_lan_inbound_desired_suppressed(),
             "failed import must roll back pre-clamped desired LAN Guard state"
         );
         assert!(!fail_eng.mihomo.is_lan_guard_effectively_active());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_guard_noop_evaluations_skip_redundant_firewall_syncs() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-lan-guard-noop-fw-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        let fake_exe = dir.join("mihomo.exe");
+        std::fs::write(&fake_exe, b"fake").unwrap();
+
+        engine
+            .save_mihomo_config(
+                MihomoConfig {
+                    mixed_port_enabled: true,
+                    mixed_port: 7897,
+                    mixed_allow_lan: true,
+                    ..MihomoConfig::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        engine.mihomo.set_published_mixed_runtime_for_test(
+            4242,
+            Some(fake_exe),
+            Some(7897),
+            Some("0.0.0.0:7897".to_string()),
+        );
+
+        let fw_counts = || match engine.custom_listeners_fw.as_ref() {
+            CustomListenersFirewallBackend::Mock {
+                ensure_calls,
+                remove_calls,
+                ..
+            } => (
+                ensure_calls.lock().unwrap().len(),
+                remove_calls.load(Ordering::Relaxed),
+            ),
+            CustomListenersFirewallBackend::Live => panic!("expected mock backend"),
+        };
+
+        // First unsuppressed evaluation syncs firewall once (since rules not yet installed).
+        engine.set_lan_inbound_suppressed(false, None).await.unwrap();
+        let (e1, r1) = fw_counts();
+        assert_eq!(e1, 1);
+
+        // Repeated no-op unsuppressed calls must emit ZERO extra ensure/remove calls.
+        engine.set_lan_inbound_suppressed(false, None).await.unwrap();
+        engine.set_lan_inbound_suppressed(false, None).await.unwrap();
+        assert_eq!(fw_counts(), (e1, r1));
+
+        // Transition to suppressed removes firewall rules once.
+        engine
+            .set_lan_inbound_suppressed(true, Some(LanGuardReason::PublicNetwork))
+            .await
+            .unwrap();
+        let (e2, r2) = fw_counts();
+        assert_eq!(e2, e1);
+        assert!(r2 > r1);
+
+        // Repeated already-clamped calls must emit ZERO extra ensure/remove calls.
+        engine
+            .set_lan_inbound_suppressed(true, Some(LanGuardReason::PublicNetwork))
+            .await
+            .unwrap();
+        engine
+            .set_lan_inbound_suppressed(true, Some(LanGuardReason::CategoryUnavailable))
+            .await
+            .unwrap();
+        assert_eq!(fw_counts(), (e2, r2));
+
+        // If a mock firewall rule state is out of sync (e.g. cleared cache), next call re-syncs.
+        engine.mihomo.set_lan_firewall_rules_installed(true);
+        engine
+            .set_lan_inbound_suppressed(true, Some(LanGuardReason::PublicNetwork))
+            .await
+            .unwrap();
+        let (_, r3) = fw_counts();
+        assert!(r3 > r2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -42,6 +42,8 @@ pub struct AutomationCoordinator {
     probe_fn: NetworkProbeFn,
     next_event_seq: AtomicU64,
     state: Mutex<CoordinatorState>,
+    #[cfg(test)]
+    next_lan_guard_apply_error: Mutex<Option<String>>,
 }
 
 impl AutomationCoordinator {
@@ -85,9 +87,7 @@ impl AutomationCoordinator {
                 );
             }
         }
-        if let Some(ref msg) = config_load_error {
-            sm.record_switch_failure(&AutomationDecision::Noop, msg.clone());
-        }
+        sm.set_config_load_error(config_load_error.clone());
         engine.update_automation_runtime_summary(sm.runtime_summary(&config));
         Self {
             engine,
@@ -102,6 +102,8 @@ impl AutomationCoordinator {
                 min_probe_seq: 0,
                 last_config_write_seq: 0,
             }),
+            #[cfg(test)]
+            next_lan_guard_apply_error: Mutex::new(None),
         }
     }
 
@@ -138,11 +140,19 @@ impl AutomationCoordinator {
         &self,
         state: &mut CoordinatorState,
         lan_decision: &LanGuardDecision,
-    ) -> Option<String> {
-        let apply_res = self
-            .engine
-            .set_lan_inbound_suppressed(lan_decision.suppressed, lan_decision.reason)
-            .await;
+    ) {
+        #[cfg(test)]
+        let injected_err = self.next_lan_guard_apply_error.lock().await.take();
+        #[cfg(not(test))]
+        let injected_err: Option<String> = None;
+
+        let apply_res = if let Some(err) = injected_err {
+            Err(anyhow::anyhow!(err))
+        } else {
+            self.engine
+                .set_lan_inbound_suppressed(lan_decision.suppressed, lan_decision.reason)
+                .await
+        };
         let (active, reason, engine_apply_error) = self.engine.get_lan_guard_runtime_state();
         let err_msg = match (apply_res, engine_apply_error) {
             (Err(e), Some(engine_err)) => {
@@ -162,20 +172,20 @@ impl AutomationCoordinator {
             (Ok(()), Some(engine_err)) => Some(engine_err),
             (Ok(()), None) => None,
         };
+        state.sm.set_config_load_error(state.config_load_error.clone());
         state.sm.apply_lan_guard_runtime_state(
             &state.config,
             active,
             reason,
-            err_msg.clone(),
+            err_msg,
         );
-        err_msg.map(|e| format!("LAN Guard 应用失败: {e}"))
     }
 
     async fn apply_lan_guard(
         &self,
         state: &mut CoordinatorState,
         snapshot: &NetworkContextSnapshot,
-    ) -> Option<String> {
+    ) {
         let lan_decision = if state.config_load_error.is_some() {
             LanGuardDecision {
                 suppressed: true,
@@ -184,27 +194,7 @@ impl AutomationCoordinator {
         } else {
             evaluate_lan_guard(&state.config, snapshot)
         };
-        self.apply_lan_guard_decision(state, &lan_decision).await
-    }
-
-    fn record_lan_guard_err_if_clear(
-        &self,
-        state: &mut CoordinatorState,
-        lan_err: Option<String>,
-    ) {
-        if let Some(err) = lan_err {
-            if state.sm.runtime_status().last_error.is_none() {
-                state
-                    .sm
-                    .record_switch_failure(&AutomationDecision::Noop, err);
-            }
-        } else if let Some(load_err) = state.config_load_error.clone() {
-            if state.sm.runtime_status().last_error.is_none() {
-                state
-                    .sm
-                    .record_switch_failure(&AutomationDecision::Noop, load_err);
-            }
-        }
+        self.apply_lan_guard_decision(state, &lan_decision).await;
     }
 
     async fn apply_decision(
@@ -371,10 +361,9 @@ impl AutomationCoordinator {
             let s = &mut *state;
             s.sm.evaluate_context(&s.config, preset_snap.active_preset_id, &snapshot)
         };
-        let lan_err = self.apply_lan_guard(&mut state, &snapshot).await;
+        self.apply_lan_guard(&mut state, &snapshot).await;
         self.apply_decision(&mut state, &decision, Some(preset_snap.revision))
             .await;
-        self.record_lan_guard_err_if_clear(&mut state, lan_err);
         self.sync_summary(&state);
         state.sm.status_snapshot(&state.config)
     }
@@ -399,10 +388,9 @@ impl AutomationCoordinator {
                 &snapshot,
             )
         };
-        let lan_err = self.apply_lan_guard(&mut state, &snapshot).await;
+        self.apply_lan_guard(&mut state, &snapshot).await;
         self.apply_decision(&mut state, &decision, Some(preset_snap.revision))
             .await;
-        self.record_lan_guard_err_if_clear(&mut state, lan_err);
         self.sync_summary(&state);
         state.sm.status_snapshot(&state.config)
     }
@@ -434,10 +422,9 @@ impl AutomationCoordinator {
                 &snapshot,
             )
         };
-        let lan_err = self.apply_lan_guard(&mut state, &snapshot).await;
+        self.apply_lan_guard(&mut state, &snapshot).await;
         self.apply_decision(&mut state, &decision, Some(preset_snap.revision))
             .await;
-        self.record_lan_guard_err_if_clear(&mut state, lan_err);
         self.sync_summary(&state);
         Ok(state.sm.status_snapshot(&state.config))
     }
@@ -467,8 +454,7 @@ impl AutomationCoordinator {
             state
                 .sm
                 .notify_manual_preset_switch_with_context(result.active_preset_id, &snapshot);
-            let lan_err = self.apply_lan_guard(&mut state, &snapshot).await;
-            self.record_lan_guard_err_if_clear(&mut state, lan_err);
+            self.apply_lan_guard(&mut state, &snapshot).await;
             self.sync_summary(&state);
         }
         Ok(result)
@@ -529,8 +515,7 @@ impl AutomationCoordinator {
             preset_snap.active_preset_id,
             &snapshot,
         );
-        let lan_err = self.apply_lan_guard(state, &snapshot).await;
-        self.record_lan_guard_err_if_clear(state, lan_err);
+        self.apply_lan_guard(state, &snapshot).await;
         self.sync_summary(state);
     }
 
@@ -566,16 +551,15 @@ impl AutomationCoordinator {
                     preset_snap.active_preset_id,
                     &snapshot,
                 );
-                let lan_err = self.apply_lan_guard(state, &snapshot).await;
+                self.apply_lan_guard(state, &snapshot).await;
                 self.apply_decision(state, &decision, Some(preset_snap.revision))
                     .await;
-                self.record_lan_guard_err_if_clear(state, lan_err);
                 self.sync_summary(state);
             }
             Err(err) => {
                 let msg = format!("备份恢复后读取自动化配置失败，已启用安全保护（LAN 防护已收紧）：{err}");
                 warn!("{}", msg);
-                state.config_load_error = Some(msg.clone());
+                state.config_load_error = Some(msg);
                 state.config = AutomationConfig {
                     enabled: false,
                     lan_guard: LanGuardConfig {
@@ -590,11 +574,7 @@ impl AutomationCoordinator {
                     preset_snap.active_preset_id,
                     &snapshot,
                 );
-                let lan_err = self.apply_lan_guard(state, &snapshot).await;
-                state
-                    .sm
-                    .record_switch_failure(&AutomationDecision::Noop, msg);
-                self.record_lan_guard_err_if_clear(state, lan_err);
+                self.apply_lan_guard(state, &snapshot).await;
                 self.sync_summary(state);
             }
         }
@@ -2121,5 +2101,65 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[tokio::test]
+    async fn lan_guard_retry_success_on_same_network_clears_last_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-coord-lg-retry-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(dir.join("config.json")));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let coord = AutomationCoordinator::new_with_probe(
+            Arc::clone(&engine),
+            Arc::new(|| ctx_with_category(NetworkProfileCategory::Public)),
+        );
+
+        // Save config with LAN Guard enabled, injecting a transient apply failure.
+        *coord.next_lan_guard_apply_error.lock().await =
+            Some("simulated mihomo reload timeout".into());
+        let failed = coord
+            .save_config(AutomationConfig {
+                enabled: false,
+                fallback: AutomationFallback::KeepCurrent,
+                lan_guard: LanGuardConfig {
+                    enabled: true,
+                    mode: LanGuardMode::PublicNetworkOnly,
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!failed.runtime.lan_guard_active);
+        assert_eq!(
+            failed.runtime.lan_guard_apply_error.as_deref(),
+            Some("simulated mihomo reload timeout")
+        );
+        assert_eq!(
+            failed.runtime.last_error.as_deref(),
+            Some("simulated mihomo reload timeout")
+        );
+        assert_eq!(
+            engine.get_automation_runtime_summary().last_error.as_deref(),
+            Some("simulated mihomo reload timeout")
+        );
+
+        // Re-evaluate on the exact same Public network; retry succeeds and must clear BOTH
+        // lan_guard_apply_error AND last_error (not stuck as LastErrorSource::Switch).
+        let recovered = coord.evaluate_current_network().await;
+        assert!(recovered.runtime.lan_guard_active);
+        assert_eq!(
+            recovered.runtime.lan_guard_reason,
+            Some(LanGuardReason::PublicNetwork)
+        );
+        assert_eq!(recovered.runtime.lan_guard_apply_error, None);
+        assert_eq!(recovered.runtime.last_error, None);
+        assert!(engine.get_status().await.mihomo.lan_guard_active);
+        assert_eq!(engine.get_automation_runtime_summary().last_error, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

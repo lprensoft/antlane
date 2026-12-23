@@ -1413,13 +1413,8 @@ impl RequestHandler for AntlaneEngine {
                         let _ = sm.evaluate_context(&config, active_id, c);
                     }
                     let (active, reason, apply_error) = self.get_lan_guard_runtime_state();
+                    sm.set_config_load_error(load_err);
                     sm.apply_lan_guard_runtime_state(&config, active, reason, apply_error);
-                    if let Some(err) = load_err {
-                        sm.record_switch_failure(
-                            &antlane_core::automation::AutomationDecision::Noop,
-                            err,
-                        );
-                    }
                     let mut snapshot = sm.status_snapshot(&config);
                     let summary = self.get_automation_runtime_summary();
                     if summary.last_error.is_some() && snapshot.runtime.last_error.is_none() {
@@ -1478,7 +1473,7 @@ impl RequestHandler for AntlaneEngine {
                                     &saved,
                                     active,
                                     reason,
-                                    apply_err_msg.clone(),
+                                    apply_err_msg,
                                 );
                                 let active_id = self.list_presets().active_preset_id;
                                 let decision = sm.evaluate_context(&saved, active_id, &snapshot);
@@ -1526,14 +1521,6 @@ impl RequestHandler for AntlaneEngine {
                                         }
                                     }
                                     antlane_core::automation::AutomationDecision::Noop => {}
-                                }
-                                if let Some(err) = apply_err_msg {
-                                    if sm.runtime_status().last_error.is_none() {
-                                        sm.record_switch_failure(
-                                            &antlane_core::automation::AutomationDecision::Noop,
-                                            format!("LAN Guard 应用失败: {err}"),
-                                        );
-                                    }
                                 }
                             }
                             self.update_automation_runtime_summary(sm.runtime_summary(&saved));
@@ -1599,11 +1586,12 @@ impl RequestHandler for AntlaneEngine {
                             }
                             (Ok(()), err) => err,
                         };
+                        sm.set_config_load_error(load_err);
                         sm.apply_lan_guard_runtime_state(
                             &config,
                             active,
                             reason,
-                            apply_err_msg.clone(),
+                            apply_err_msg,
                         );
                         let active_id = self.list_presets().active_preset_id;
                         let decision = sm.refresh_evaluate_context(&config, active_id, &snapshot);
@@ -1652,26 +1640,8 @@ impl RequestHandler for AntlaneEngine {
                             }
                             antlane_core::automation::AutomationDecision::Noop => {}
                         }
-                        if let Some(err) = apply_err_msg {
-                            if sm.runtime_status().last_error.is_none() {
-                                sm.record_switch_failure(
-                                    &antlane_core::automation::AutomationDecision::Noop,
-                                    format!("LAN Guard 应用失败: {err}"),
-                                );
-                            }
-                        } else if let Some(err) = load_err {
-                            if sm.runtime_status().last_error.is_none() {
-                                sm.record_switch_failure(
-                                    &antlane_core::automation::AutomationDecision::Noop,
-                                    err,
-                                );
-                            }
-                        }
-                    } else if let Some(err) = load_err {
-                        sm.record_switch_failure(
-                            &antlane_core::automation::AutomationDecision::Noop,
-                            err,
-                        );
+                    } else {
+                        sm.set_config_load_error(load_err);
                     }
                     self.update_automation_runtime_summary(sm.runtime_summary(&config));
                     IpcResponse::AutomationStatus {

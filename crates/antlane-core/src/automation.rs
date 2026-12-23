@@ -787,6 +787,16 @@ fn lan_guard_probe_error(
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LastErrorSource {
+    #[default]
+    None,
+    Probe,
+    Switch,
+    LanGuard,
+    ConfigLoad,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AutomationStateMachine {
     last_evaluated_ssids: Option<BTreeSet<String>>,
@@ -802,7 +812,8 @@ pub struct AutomationStateMachine {
     runtime_status: AutomationRuntimeStatus,
     network_context_revision: u64,
     last_triggered_rule_label: Option<String>,
-    last_error_from_switch: bool,
+    config_load_error: Option<String>,
+    last_error_source: LastErrorSource,
 }
 
 impl AutomationStateMachine {
@@ -834,6 +845,37 @@ impl AutomationStateMachine {
         self.network_context_revision
     }
 
+    pub fn set_config_load_error(&mut self, error: Option<String>) {
+        self.config_load_error = error.clone();
+        match error {
+            Some(err) => {
+                if self.runtime_status.last_error.is_none()
+                    || matches!(
+                        self.last_error_source,
+                        LastErrorSource::None
+                            | LastErrorSource::ConfigLoad
+                            | LastErrorSource::LanGuard
+                            | LastErrorSource::Probe
+                    )
+                {
+                    self.runtime_status.last_error = Some(err);
+                    self.last_error_source = LastErrorSource::ConfigLoad;
+                }
+            }
+            None => {
+                if self.last_error_source == LastErrorSource::ConfigLoad {
+                    if let Some(lg_err) = self.runtime_status.lan_guard_apply_error.clone() {
+                        self.runtime_status.last_error = Some(lg_err);
+                        self.last_error_source = LastErrorSource::LanGuard;
+                    } else {
+                        self.runtime_status.last_error = None;
+                        self.last_error_source = LastErrorSource::None;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn apply_lan_guard_runtime_state(
         &mut self,
         config: &AutomationConfig,
@@ -843,8 +885,66 @@ impl AutomationStateMachine {
     ) {
         self.runtime_status.lan_guard_active = active;
         self.runtime_status.lan_guard_reason = reason;
-        self.runtime_status.lan_guard_apply_error = apply_error;
+        self.runtime_status.lan_guard_apply_error = apply_error.clone();
         self.runtime_status.has_enabled_wifi_rules = config.has_enabled_wifi_rules();
+
+        match apply_error {
+            Some(err) => {
+                if self.runtime_status.last_error.is_none()
+                    || matches!(
+                        self.last_error_source,
+                        LastErrorSource::None
+                            | LastErrorSource::LanGuard
+                            | LastErrorSource::Probe
+                    )
+                {
+                    self.runtime_status.last_error = Some(err);
+                    self.last_error_source = LastErrorSource::LanGuard;
+                }
+            }
+            None => {
+                if self.last_error_source == LastErrorSource::LanGuard {
+                    if let Some(cfg_err) = self.config_load_error.clone() {
+                        self.runtime_status.last_error = Some(cfg_err);
+                        self.last_error_source = LastErrorSource::ConfigLoad;
+                    } else {
+                        self.runtime_status.last_error = None;
+                        self.last_error_source = LastErrorSource::None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn restore_error_after_switch_or_edge(&mut self, probe_err: Option<String>) {
+        if let Some(cfg_err) = self.config_load_error.clone() {
+            self.runtime_status.last_error = Some(cfg_err);
+            self.last_error_source = LastErrorSource::ConfigLoad;
+        } else if let Some(lg_err) = self.runtime_status.lan_guard_apply_error.clone() {
+            self.runtime_status.last_error = Some(lg_err);
+            self.last_error_source = LastErrorSource::LanGuard;
+        } else if let Some(p_err) = probe_err {
+            self.runtime_status.last_error = Some(p_err);
+            self.last_error_source = LastErrorSource::Probe;
+        } else {
+            self.runtime_status.last_error = None;
+            self.last_error_source = LastErrorSource::None;
+        }
+    }
+
+    fn set_probe_error_if_overwritable(&mut self, err: Option<String>) {
+        if matches!(
+            self.last_error_source,
+            LastErrorSource::None | LastErrorSource::Probe
+        ) {
+            if let Some(e) = err {
+                self.runtime_status.last_error = Some(e);
+                self.last_error_source = LastErrorSource::Probe;
+            } else {
+                self.runtime_status.last_error = None;
+                self.last_error_source = LastErrorSource::None;
+            }
+        }
     }
 
     pub fn apply_lan_guard_decision(
@@ -965,15 +1065,10 @@ impl AutomationStateMachine {
             None => fp,
         });
         self.last_probe_availability = Some(ProbeAvailability::from_snapshot(ctx));
-        if matches!(ctx.wlan_state, WlanProbeState::Unavailable { .. }) {
-            // Preserve legacy behavior only when switch error isn't already recorded
-            if !self.last_error_from_switch {
-                if let WlanProbeState::Unavailable { reason } = &ctx.wlan_state {
-                    self.runtime_status.last_error = Some(reason.clone());
-                }
-            }
-        } else if !self.last_error_from_switch {
-            self.runtime_status.last_error = None;
+        if let WlanProbeState::Unavailable { reason } = &ctx.wlan_state {
+            self.set_probe_error_if_overwritable(Some(reason.clone()));
+        } else {
+            self.set_probe_error_if_overwritable(None);
         }
     }
 
@@ -1180,8 +1275,7 @@ impl AutomationStateMachine {
                 self.runtime_status.last_matched_rule_id = *matched_rule_id;
                 self.runtime_status.last_switched_preset_id = Some(*preset_id);
                 self.runtime_status.last_switch_at_ms = Some(now_ms);
-                self.runtime_status.last_error = None;
-                self.last_error_from_switch = false;
+                self.restore_error_after_switch_or_edge(None);
                 let matched_rule = matched_rule_id.and_then(|id| {
                     config
                         .effective_rules()
@@ -1198,8 +1292,7 @@ impl AutomationStateMachine {
                 self.clear_matched_and_restore_state();
                 self.runtime_status.last_switched_preset_id = Some(*preset_id);
                 self.runtime_status.last_switch_at_ms = Some(now_ms);
-                self.runtime_status.last_error = None;
-                self.last_error_from_switch = false;
+                self.restore_error_after_switch_or_edge(None);
             }
         }
     }
@@ -1213,7 +1306,7 @@ impl AutomationStateMachine {
             self.pending_pre_automation_preset_id = None;
         }
         self.runtime_status.last_error = Some(error.into());
-        self.last_error_from_switch = true;
+        self.last_error_source = LastErrorSource::Switch;
     }
 
     fn evaluate_context_inner(
@@ -1239,15 +1332,15 @@ impl AutomationStateMachine {
             self.pending_config_reeval_baseline = None;
             self.pending_manual_override_clear = false;
             self.clear_matched_and_restore_state();
-            if config.lan_guard.enabled {
-                if let NetworkCategoryProbeState::Unavailable { reason } = &ctx.category_state {
-                    self.runtime_status.last_error = Some(reason.clone());
-                    self.last_error_from_switch = false;
-                    return AutomationDecision::Noop;
+            let disabled_probe_err = if config.lan_guard.enabled {
+                match &ctx.category_state {
+                    NetworkCategoryProbeState::Unavailable { reason } => Some(reason.clone()),
+                    _ => None,
                 }
-            }
-            self.runtime_status.last_error = None;
-            self.last_error_from_switch = false;
+            } else {
+                None
+            };
+            self.restore_error_after_switch_or_edge(disabled_probe_err);
             return AutomationDecision::Noop;
         }
 
@@ -1297,37 +1390,30 @@ impl AutomationStateMachine {
                 .is_some_and(|kind| required_source_unavailable(kind, ctx))
         {
             if let Some(err) = display_probe_err {
-                self.runtime_status.last_error = Some(err);
-                self.last_error_from_switch = false;
+                self.set_probe_error_if_overwritable(Some(err));
             }
             return AutomationDecision::Noop;
         }
 
         if matched_rule.is_none() && self.last_matched_rule_id.is_none() {
             if let Some(ref err) = rule_probe_err {
-                self.runtime_status.last_error = Some(err.clone());
-                self.last_error_from_switch = false;
+                self.set_probe_error_if_overwritable(Some(err.clone()));
                 return AutomationDecision::Noop;
             }
         }
 
         if !fp_changed && !effective_force_re_eval && !source_recovered {
-            if !self.last_error_from_switch {
-                self.runtime_status.last_error = display_probe_err;
-            }
+            self.set_probe_error_if_overwritable(display_probe_err);
             return AutomationDecision::Noop;
         }
 
         if self.manual_override_active {
-            if !self.last_error_from_switch {
-                self.runtime_status.last_error = display_probe_err;
-            }
+            self.set_probe_error_if_overwritable(display_probe_err);
             self.last_fingerprint = Some(merged_fp);
             return AutomationDecision::Noop;
         }
 
-        self.runtime_status.last_error = display_probe_err;
-        self.last_error_from_switch = false;
+        self.restore_error_after_switch_or_edge(display_probe_err);
         self.last_fingerprint = Some(merged_fp);
 
         if let Some(rule) = matched_rule {
@@ -3179,5 +3265,138 @@ mod tests {
             Some("hot-reload failed")
         );
         assert_eq!(summary.network_context_revision, r1 + 4);
+    }
+
+    #[test]
+    fn lan_guard_retry_success_clears_last_error_while_preserving_switch_and_config_errors() {
+        let cfg = AutomationConfig {
+            enabled: true,
+            lan_guard: LanGuardConfig {
+                enabled: true,
+                mode: LanGuardMode::PublicNetworkOnly,
+            },
+            ..AutomationConfig::default()
+        };
+        let ctx = NetworkContextSnapshot {
+            category_state: NetworkCategoryProbeState::Resolved {
+                categories: vec![NetworkProfileCategory::Public],
+                profiles: Vec::new(),
+            },
+            ..NetworkContextSnapshot::default()
+        };
+
+        // 1) LAN Guard error is set, survives same-network re-eval, and clears completely when retry succeeds.
+        let mut sm = AutomationStateMachine::new();
+        sm.evaluate_context(&cfg, DEFAULT_PRESET_ID, &ctx);
+        assert_eq!(sm.runtime_status().last_error, None);
+
+        sm.apply_lan_guard_runtime_state(&cfg, false, None, Some("reload failed".into()));
+        assert_eq!(
+            sm.runtime_status().lan_guard_apply_error.as_deref(),
+            Some("reload failed")
+        );
+        assert_eq!(
+            sm.runtime_status().last_error.as_deref(),
+            Some("reload failed")
+        );
+
+        // Unchanged network evaluation must not wipe active LAN Guard apply error.
+        sm.evaluate_context(&cfg, DEFAULT_PRESET_ID, &ctx);
+        assert_eq!(
+            sm.runtime_status().last_error.as_deref(),
+            Some("reload failed")
+        );
+
+        // Retry succeeds -> BOTH lan_guard_apply_error AND last_error clear.
+        sm.apply_lan_guard_runtime_state(
+            &cfg,
+            true,
+            Some(LanGuardReason::PublicNetwork),
+            None,
+        );
+        assert!(sm.runtime_status().lan_guard_active);
+        assert_eq!(sm.runtime_status().lan_guard_apply_error, None);
+        assert_eq!(sm.runtime_status().last_error, None);
+
+        // 2) Real Switch error is NOT cleared by LAN Guard succeeding.
+        let dummy_decision = AutomationDecision::SwitchPreset {
+            preset_id: Uuid::new_v4(),
+            matched_rule_id: None,
+        };
+        sm.record_switch_failure(&dummy_decision, "missing subscription");
+        assert_eq!(
+            sm.runtime_status().last_error.as_deref(),
+            Some("missing subscription")
+        );
+        sm.apply_lan_guard_runtime_state(
+            &cfg,
+            true,
+            Some(LanGuardReason::PublicNetwork),
+            None,
+        );
+        assert_eq!(
+            sm.runtime_status().last_error.as_deref(),
+            Some("missing subscription")
+        );
+        sm.apply_lan_guard_runtime_state(&cfg, false, None, Some("secondary lg err".into()));
+        assert_eq!(
+            sm.runtime_status().last_error.as_deref(),
+            Some("missing subscription")
+        );
+        assert_eq!(
+            sm.runtime_status().lan_guard_apply_error.as_deref(),
+            Some("secondary lg err")
+        );
+        // Once switch succeeds, remaining LAN Guard error surfaces.
+        sm.record_switch_success(&dummy_decision, &cfg, 1000);
+        assert_eq!(
+            sm.runtime_status().last_error.as_deref(),
+            Some("secondary lg err")
+        );
+
+        // 3) ConfigLoad error overrides LAN Guard/Probe errors, survives LAN Guard success, and clears on None.
+        let mut sm2 = AutomationStateMachine::new();
+        sm2.apply_lan_guard_runtime_state(&cfg, false, None, Some("lg err".into()));
+        sm2.set_config_load_error(Some("corrupted automation.json".into()));
+        assert_eq!(
+            sm2.runtime_status().last_error.as_deref(),
+            Some("corrupted automation.json")
+        );
+        sm2.apply_lan_guard_runtime_state(
+            &cfg,
+            true,
+            Some(LanGuardReason::PublicNetwork),
+            None,
+        );
+        assert_eq!(sm2.runtime_status().lan_guard_apply_error, None);
+        assert_eq!(
+            sm2.runtime_status().last_error.as_deref(),
+            Some("corrupted automation.json")
+        );
+        // Even disabling automation keeps ConfigLoad error visible.
+        let disabled_cfg = AutomationConfig {
+            enabled: false,
+            ..cfg.clone()
+        };
+        sm2.evaluate_context(&disabled_cfg, DEFAULT_PRESET_ID, &ctx);
+        assert_eq!(
+            sm2.runtime_status().last_error.as_deref(),
+            Some("corrupted automation.json")
+        );
+        sm2.set_config_load_error(None);
+        assert_eq!(sm2.runtime_status().last_error, None);
+
+        // Clearing ConfigLoad error restores pending LAN Guard error if still active.
+        sm2.apply_lan_guard_runtime_state(&cfg, false, None, Some("still failing".into()));
+        sm2.set_config_load_error(Some("corrupted again".into()));
+        assert_eq!(
+            sm2.runtime_status().last_error.as_deref(),
+            Some("corrupted again")
+        );
+        sm2.set_config_load_error(None);
+        assert_eq!(
+            sm2.runtime_status().last_error.as_deref(),
+            Some("still failing")
+        );
     }
 }
