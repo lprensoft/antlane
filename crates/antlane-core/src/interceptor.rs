@@ -7098,24 +7098,29 @@ fn handle_outbound_ipv4_udp(
                         ..
                     } => {
                         state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                        let decision = if is_kill_switch_drop {
-                            "KILL_SWITCH_DROP"
-                        } else {
-                            "PROXY_ERROR"
-                        };
-                        state.emit_event(
-                            policy.pid,
-                            policy.process_name,
-                            policy.process_path,
-                            policy.root_process_name,
-                            "UDP",
-                            dst_ip.to_string(),
-                            dst_port,
-                            udp_domain,
-                            decision,
-                            Some(format!("{} · {}", policy.rule_name, lane_name)),
-                            Some(reason),
-                        );
+                        if !policy.event_logged {
+                            if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
+                                entry.event_logged = true;
+                            }
+                            let decision = if is_kill_switch_drop {
+                                "KILL_SWITCH_DROP"
+                            } else {
+                                "PROXY_ERROR"
+                            };
+                            state.emit_event(
+                                policy.pid,
+                                policy.process_name,
+                                policy.process_path,
+                                policy.root_process_name,
+                                "UDP",
+                                dst_ip.to_string(),
+                                dst_port,
+                                udp_domain,
+                                decision,
+                                Some(format!("{} · {}", policy.rule_name, lane_name)),
+                                Some(reason),
+                            );
+                        }
                         return true;
                     }
                     SplitLaneResolution::Primary => {

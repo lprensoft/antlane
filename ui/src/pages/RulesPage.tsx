@@ -3388,7 +3388,10 @@ export function RulesPage({
                                           size="sm"
                                           variant="ghost"
                                           disabled={formDisabled || idx === 0}
-                                          title={t("rules.splitLaneMoveUp")}
+                                          title={getAdminRequiredTooltip(t, adminLocked, {
+                                            actionLabel: t("rules.splitLaneMoveUp"),
+                                            fallbackTitle: t("rules.splitLaneMoveUp"),
+                                          })}
                                           onClick={() =>
                                             setSplitLanes((prev) =>
                                               reorderSplitLanes(prev, idx, idx - 1),
@@ -3403,7 +3406,10 @@ export function RulesPage({
                                           disabled={
                                             formDisabled || idx === splitLanes.length - 1
                                           }
-                                          title={t("rules.splitLaneMoveDown")}
+                                          title={getAdminRequiredTooltip(t, adminLocked, {
+                                            actionLabel: t("rules.splitLaneMoveDown"),
+                                            fallbackTitle: t("rules.splitLaneMoveDown"),
+                                          })}
                                           onClick={() =>
                                             setSplitLanes((prev) =>
                                               reorderSplitLanes(prev, idx, idx + 1),
@@ -3416,7 +3422,10 @@ export function RulesPage({
                                           size="sm"
                                           variant="ghost"
                                           disabled={formDisabled}
-                                          title={adminTip ?? t("rules.splitLaneEditBtn")}
+                                          title={getAdminRequiredTooltip(t, adminLocked, {
+                                            actionLabel: t("rules.splitLaneEditBtn"),
+                                            fallbackTitle: t("rules.splitLaneEditBtn"),
+                                          })}
                                           onClick={() => openEditSplitLane(lane)}
                                         >
                                           <EditIcon width={13} height={13} />
@@ -3425,7 +3434,10 @@ export function RulesPage({
                                           size="sm"
                                           variant="ghost"
                                           disabled={formDisabled}
-                                          title={adminTip ?? t("rules.splitLaneDeleteBtn")}
+                                          title={getAdminRequiredTooltip(t, adminLocked, {
+                                            actionLabel: t("rules.splitLaneDeleteBtn"),
+                                            fallbackTitle: t("rules.splitLaneDeleteBtn"),
+                                          })}
                                           onClick={() => {
                                             setSplitLanes((prev) =>
                                               prev.filter((item) => item.id !== lane.id),

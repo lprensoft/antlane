@@ -5131,6 +5131,7 @@ impl AntlaneEngine {
             Vec<KillSwitchRulePolicy>,
             bool,
             bool,
+            bool,
         ) -> Fut,
         Fut: std::future::Future<Output = Result<bool>>,
     {
@@ -5146,6 +5147,7 @@ impl AntlaneEngine {
             extract_mihomo_rule_bindings_with_default(&combined, &default_policy),
             extract_mihomo_kill_switch_rules(&combined),
             has_non_ks_allow_quic_auto_with_default(&combined, &default_policy),
+            has_split_direct_rules(&combined),
             block_ipv6,
         )
         .await
@@ -5173,6 +5175,7 @@ impl AntlaneEngine {
             Vec<KillSwitchRulePolicy>,
             bool,
             bool,
+            bool,
         ) -> Fut,
         Fut: std::future::Future<Output = Result<bool>>,
     {
@@ -5196,8 +5199,8 @@ impl AntlaneEngine {
     }
 
     async fn reap_exited_run_sessions(&self) {
-        self.reap_exited_run_sessions_with(std::time::Instant::now(), |b, k, q, v6| {
-            self.mihomo.set_rule_policies(b, k, q, v6)
+        self.reap_exited_run_sessions_with(std::time::Instant::now(), |b, k, q, sd, v6| {
+            self.mihomo.set_rule_policies_with_split_direct(b, k, q, sd, v6)
         })
         .await;
     }
@@ -5486,10 +5489,11 @@ impl AntlaneEngine {
         let default_policy = self.state.config.read().unwrap().default_app_policy.clone();
         match self
             .mihomo
-            .set_rule_policies(
+            .set_rule_policies_with_split_direct(
                 extract_mihomo_rule_bindings_with_default(prev_combined, &default_policy),
                 extract_mihomo_kill_switch_rules(prev_combined),
                 has_non_ks_allow_quic_auto_with_default(prev_combined, &default_policy),
+                has_split_direct_rules(prev_combined),
                 block_ipv6,
             )
             .await
@@ -5657,7 +5661,7 @@ impl AntlaneEngine {
             let mut next_combined = prev_combined.clone();
             next_combined.push(rule.clone());
             self.mihomo
-                .set_rule_policies(
+                .set_rule_policies_with_split_direct(
                     extract_mihomo_rule_bindings_with_default(
                         &next_combined,
                         &cfg_snapshot.default_app_policy,
@@ -5667,6 +5671,7 @@ impl AntlaneEngine {
                         &next_combined,
                         &cfg_snapshot.default_app_policy,
                     ),
+                    has_split_direct_rules(&next_combined),
                     block_ipv6,
                 )
                 .await?;
@@ -5791,7 +5796,7 @@ impl AntlaneEngine {
             if let Err(e) = self
                 .sync_effective_mihomo_policies_with(
                     std::time::Instant::now(),
-                    |b, k, q, v6| self.mihomo.set_rule_policies(b, k, q, v6),
+                    |b, k, q, sd, v6| self.mihomo.set_rule_policies_with_split_direct(b, k, q, sd, v6),
                 )
                 .await
             {
@@ -5854,6 +5859,15 @@ impl AntlaneEngine {
 
         let (prev_rules, next_rules_preview, default_policy, block_ipv6) = {
             let cfg = self.state.config.read().unwrap();
+            // Reject cross-rule UUID collision: rule.id must not collide with any other rule's split_lanes ID
+            if cfg.rules.iter().any(|other| {
+                other.id != rule.id && other.split_lanes.iter().any(|l| l.id == rule.id)
+            }) {
+                return Err(anyhow!(
+                    "规则 ID（{}）与其他规则的副通道分流 ID 冲突",
+                    rule.id
+                ));
+            }
             match rule.action {
                 RuleAction::Proxy { proxy_id } => {
                     if proxy_id != BUILTIN_MIHOMO_PROXY_ID {
@@ -5910,6 +5924,17 @@ impl AntlaneEngine {
                                 return Err(anyhow!(
                                     "副通道「{}」的 ID 与规则或系统保留标识冲突",
                                     lane.name
+                                ));
+                            }
+                            if cfg.rules.iter().any(|other| {
+                                other.id != rule.id
+                                    && (other.id == lane.id
+                                        || other.split_lanes.iter().any(|ol| ol.id == lane.id))
+                            }) {
+                                return Err(anyhow!(
+                                    "副通道「{}」的 ID（{}）与其他规则或其副通道 ID 冲突",
+                                    lane.name,
+                                    lane.id
                                 ));
                             }
                             if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
@@ -21082,7 +21107,7 @@ rules:
 
         // 1. Session A is dead -> pruned immediately; simulated Mihomo reload error schedules retry (+2s backoff)
         engine
-            .reap_exited_run_sessions_with(t0, |bindings, _ks, _quic, _v6| {
+            .reap_exited_run_sessions_with(t0, |bindings, _ks, _quic, _sd, _v6| {
                 let ids: Vec<Uuid> = bindings.iter().map(|b| b.rule_id).collect();
                 async move {
                     Err(anyhow!("simulated mihomo reload failure for {ids:?}"))
@@ -21101,7 +21126,7 @@ rules:
         engine
             .reap_exited_run_sessions_with(
                 t0 + Duration::from_millis(500),
-                |_bindings, _ks, _quic, _v6| {
+                |_bindings, _ks, _quic, _sd, _v6| {
                     called_before_backoff = true;
                     async move { Ok(true) }
                 },
@@ -21153,7 +21178,7 @@ rules:
         // 4. Call after backoff (+3s): prune_exited_run_sessions returns empty, yet dirty flag triggers retry
         //    with recomputed rules containing live Session B and excluding reaped Session A.
         engine
-            .reap_exited_run_sessions_with(t0 + Duration::from_secs(3), |bindings, ks, _quic, _v6| {
+            .reap_exited_run_sessions_with(t0 + Duration::from_secs(3), |bindings, ks, _quic, _sd, _v6| {
                 let ids: Vec<Uuid> = bindings.iter().map(|b| b.rule_id).collect();
                 let ks_ids: Vec<Uuid> = ks.iter().map(|k| k.rule_id).collect();
                 calls.push(ids.clone());
@@ -30972,6 +30997,83 @@ rules:
 
         // 5. Subscription profile deletion must be blocked while referenced by a split lane
         assert!(engine.delete_mihomo_profile(prof_b.id).await.is_err());
+
+        // 6. Cross-rule ID collision rejection:
+        //    (a) Another rule's lane.id colliding with existing rule's id
+        let colliding_with_rule_id = AppRule {
+            id: Uuid::new_v4(),
+            name: "OtherApp1".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "other1.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: vec![AppSplitLaneRule {
+                id: valid_rule.id,
+                name: "CollidesWithParentRuleId".into(),
+                enabled: true,
+                criteria: SplitLaneMatchCriteria {
+                    child_processes: vec!["git.exe".into()],
+                    ..Default::default()
+                },
+                target: SplitLaneTarget::Direct,
+            }],
+        };
+        assert!(engine.save_rule(colliding_with_rule_id).await.is_err());
+
+        //    (b) Another rule's lane.id colliding with existing rule's lane.id
+        let colliding_with_lane_id = AppRule {
+            id: Uuid::new_v4(),
+            name: "OtherApp2".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "other2.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: vec![AppSplitLaneRule {
+                id: lane_direct_id,
+                name: "CollidesWithOtherLaneId".into(),
+                enabled: true,
+                criteria: SplitLaneMatchCriteria {
+                    child_processes: vec!["git.exe".into()],
+                    ..Default::default()
+                },
+                target: SplitLaneTarget::Direct,
+            }],
+        };
+        assert!(engine.save_rule(colliding_with_lane_id).await.is_err());
+
+        //    (c) New rule's rule.id colliding with existing rule's lane.id
+        let rule_id_collides_with_lane = AppRule {
+            id: lane_direct_id,
+            name: "OtherApp3".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "other3.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+        };
+        assert!(engine.save_rule(rule_id_collides_with_lane).await.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

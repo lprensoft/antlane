@@ -1662,14 +1662,14 @@ fn validate_and_normalize_rules(
     skipped_items: &mut Vec<String>,
     missing_local_paths: &mut Vec<String>,
 ) -> Result<Vec<AppRule>> {
-    let mut seen_rule_ids = HashSet::new();
+    let mut seen_entity_ids = HashSet::new();
     let mut validated_rules = Vec::with_capacity(raw_rules.len());
     for mut rule in raw_rules {
         if crate::engine::is_reserved_rule_id(rule.id) {
             bail!("备份包含系统保留的应用规则 ID：{}", rule.id);
         }
-        if !seen_rule_ids.insert(rule.id) {
-            bail!("备份包含重复的应用规则 ID：{}", rule.id);
+        if !seen_entity_ids.insert(rule.id) {
+            bail!("备份包含重复或与副通道冲突的应用规则 ID：{}", rule.id);
         }
         if rule.name.chars().any(|c| c.is_control()) {
             bail!("应用规则名称包含非法控制字符");
@@ -1796,10 +1796,27 @@ fn validate_and_normalize_rules(
                                 lane.name
                             );
                         }
+                        if !seen_entity_ids.insert(lane.id) {
+                            bail!(
+                                "规则「{}」副通道「{}」的 ID（{}）与其他规则或副通道 ID 冲突",
+                                rule.name,
+                                lane.name,
+                                lane.id
+                            );
+                        }
                         if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
                             if !is_valid_rule_target_input(mihomo_target) {
                                 bail!(
                                     "规则「{}」副通道「{}」的策略组或节点名称包含非法字符",
+                                    rule.name,
+                                    lane.name
+                                );
+                            }
+                            if rule.kill_switch
+                                && crate::mihomo::is_direct_like_outbound(mihomo_target)
+                            {
+                                bail!(
+                                    "开启防泄露（Kill Switch）的规则「{}」不允许副通道「{}」代理目标直接绑定 DIRECT / PASS / COMPATIBLE",
                                     rule.name,
                                     lane.name
                                 );
@@ -6225,5 +6242,109 @@ mod tests {
         )
         .unwrap();
         assert!(prepare_backup_import(&bad_json, None, 19080, &[], None).is_err());
+
+        // Reject KS rule with SplitLaneTarget::Proxy { mihomo_target: "DIRECT" }
+        let ks_direct_cfg = AppConfig {
+            rules: vec![AppRule {
+                id: Uuid::new_v4(),
+                name: "KsDirectSplit".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "cursor.exe".into(),
+                include_children: true,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some("MainGroup".into()),
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+                split_lanes: vec![AppSplitLaneRule {
+                    id: Uuid::new_v4(),
+                    name: "BadDirectProxy".into(),
+                    enabled: true,
+                    criteria: SplitLaneMatchCriteria {
+                        child_processes: vec!["git.exe".into()],
+                        ..Default::default()
+                    },
+                    target: SplitLaneTarget::Proxy {
+                        mihomo_target: "DIRECT".into(),
+                    },
+                }],
+            }],
+            ..AppConfig::default()
+        };
+        let ks_direct_json = build_backup_json(
+            &ks_direct_cfg,
+            &mihomo_cfg,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(prepare_backup_import(&ks_direct_json, None, 19080, &[], None).is_err());
+
+        // Reject cross-rule ID collision (shared lane.id across two rules, or lane.id == other rule.id)
+        let shared_id = Uuid::new_v4();
+        let collision_cfg = AppConfig {
+            rules: vec![
+                AppRule {
+                    id: Uuid::new_v4(),
+                    name: "RuleA".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "a.exe".into(),
+                    include_children: true,
+                    kill_switch: false,
+                    action: RuleAction::Proxy {
+                        proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    },
+                    mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
+                    split_lanes: vec![AppSplitLaneRule {
+                        id: shared_id,
+                        name: "LaneA".into(),
+                        enabled: true,
+                        criteria: SplitLaneMatchCriteria {
+                            child_processes: vec!["git.exe".into()],
+                            ..Default::default()
+                        },
+                        target: SplitLaneTarget::Direct,
+                    }],
+                },
+                AppRule {
+                    id: shared_id,
+                    name: "RuleB".into(),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "b.exe".into(),
+                    include_children: true,
+                    kill_switch: false,
+                    action: RuleAction::Direct,
+                    mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
+                },
+            ],
+            ..AppConfig::default()
+        };
+        let collision_json = build_backup_json(
+            &collision_cfg,
+            &mihomo_cfg,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(prepare_backup_import(&collision_json, None, 19080, &[], None).is_err());
     }
 }
