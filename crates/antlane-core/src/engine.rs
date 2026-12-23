@@ -6538,11 +6538,16 @@ impl AntlaneEngine {
         if let Err(ref e) = apply_res {
             warn!("LAN Guard hot-reload of mihomo runtime failed: {}", e);
         }
+        if !suppressed {
+            self.mihomo.clear_lan_connection_cleanup_pending();
+        }
         let state_changed_or_failed = matches!(apply_res, Ok(true) | Err(_));
-        let should_close_lan_conns =
-            suppressed && (state_changed_or_failed || self.mihomo.has_any_running_lan_listener());
+        let should_close_lan_conns = suppressed
+            && (state_changed_or_failed
+                || self.mihomo.has_any_running_lan_listener()
+                || self.mihomo.is_lan_connection_cleanup_pending());
         if should_close_lan_conns {
-            self.mihomo.close_non_loopback_lan_inbound_connections().await;
+            let _ = self.mihomo.close_non_loopback_lan_inbound_connections().await;
         }
         // Defense-in-depth: firewall sync reads desired state so LAN firewall rules are removed
         // even if hot-reload failed, while skipping redundant netsh calls on no-op evaluations.
@@ -6673,6 +6678,7 @@ impl AntlaneEngine {
                     Some(guard)
                 }
                 Ok((guard, Err(e))) => {
+                    self.mihomo.mark_lan_firewall_remove_failed();
                     warn!(
                         "Failed removing inbound listener LAN firewall rules: {}",
                         e
@@ -6680,6 +6686,7 @@ impl AntlaneEngine {
                     Some(guard)
                 }
                 Err(e) => {
+                    self.mihomo.mark_lan_firewall_remove_failed();
                     warn!(
                         "Failed joining inbound listener LAN firewall removal task: {}",
                         e
@@ -29676,6 +29683,195 @@ rules:
         let (_, r3) = fw_counts();
         assert!(r3 > r2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_guard_retries_firewall_removal_from_unknown_until_success_then_skips() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-lan-guard-fw-unknown-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        save_automation_config_file(
+            &cfg_path,
+            &AutomationConfig {
+                enabled: false,
+                lan_guard: antlane_common::LanGuardConfig {
+                    enabled: true,
+                    mode: antlane_common::LanGuardMode::PublicNetworkOnly,
+                },
+                ..AutomationConfig::default()
+            },
+        )
+        .unwrap();
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        assert!(engine.mihomo.is_lan_inbound_desired_suppressed());
+        assert!(
+            engine.mihomo.needs_lan_firewall_resync(&[]),
+            "fresh Unknown firewall state must trigger removal attempt"
+        );
+
+        let (remove_calls, next_error) = match engine.custom_listeners_fw.as_ref() {
+            CustomListenersFirewallBackend::Mock {
+                remove_calls,
+                next_error,
+                ..
+            } => (remove_calls, next_error),
+            CustomListenersFirewallBackend::Live => panic!("expected mock backend"),
+        };
+
+        // 1. First removal attempt fails -> stays non-Removed so retry remains armed.
+        *next_error.write().unwrap() = Some("netsh transient failure".to_string());
+        engine
+            .set_lan_inbound_suppressed(true, Some(LanGuardReason::PublicNetwork))
+            .await
+            .unwrap();
+        assert_eq!(remove_calls.load(Ordering::Relaxed), 0);
+        assert!(engine.mihomo.needs_lan_firewall_resync(&[]));
+
+        // 2. Second evaluation on the exact same clamped state retries removal and succeeds.
+        engine
+            .set_lan_inbound_suppressed(true, Some(LanGuardReason::PublicNetwork))
+            .await
+            .unwrap();
+        assert_eq!(remove_calls.load(Ordering::Relaxed), 1);
+        assert!(!engine.mihomo.needs_lan_firewall_resync(&[]));
+
+        // 3. Third no-op evaluation skips remove_lan_rules completely.
+        engine
+            .set_lan_inbound_suppressed(true, Some(LanGuardReason::PublicNetwork))
+            .await
+            .unwrap();
+        assert_eq!(remove_calls.load(Ordering::Relaxed), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_guard_retries_connection_cleanup_until_success_then_skips_noop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-lan-guard-conn-retry-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        save_automation_config_file(
+            &cfg_path,
+            &AutomationConfig {
+                enabled: false,
+                lan_guard: antlane_common::LanGuardConfig {
+                    enabled: true,
+                    mode: antlane_common::LanGuardMode::PublicNetworkOnly,
+                },
+                ..AutomationConfig::default()
+            },
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let phase = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+        let phase_srv = Arc::clone(&phase);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let req_count_conn = Arc::clone(&req_count_srv);
+                let phase_conn = Arc::clone(&phase_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    req_count_conn.fetch_add(1, Ordering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let cur_phase = phase_conn.load(Ordering::SeqCst);
+                    let resp = if first_line.starts_with("GET /connections ") {
+                        if cur_phase == 0 {
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        } else {
+                            let body = serde_json::json!({
+                                "connections": [
+                                    {"id": "c-lan", "metadata": {"inboundName": "antlane-mixed", "sourceIP": "192.168.1.9"}},
+                                    {"id": "c-404", "metadata": {"inboundName": "antlane-mixed", "sourceIP": "10.0.0.5"}}
+                                ]
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                    } else if first_line.starts_with("DELETE /connections/c-404 ") {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if first_line.starts_with("DELETE /connections/c-lan ") {
+                        if cur_phase == 1 {
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        } else {
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        }
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        // Mark firewall already removed so we isolate connection cleanup behavior cleanly.
+        engine.mihomo.set_lan_firewall_rules_installed(false);
+        engine
+            .mihomo
+            .set_published_controller_for_test(Some((port, "secret".to_string())));
+
+        // Phase 0: GET /connections returns 500 -> pending stays true.
+        // Force initial cleanup via direct call first (already-clamped boot state).
+        assert!(!engine.mihomo.close_non_loopback_lan_inbound_connections().await);
+        assert!(engine.mihomo.is_lan_connection_cleanup_pending());
+        let after_p0 = req_count.load(Ordering::SeqCst);
+        assert_eq!(after_p0, 1);
+
+        // Phase 1: Same clamped state (no LAN listener, no state change) retries via engine;
+        // c-404 returns 404 (counted as closed), c-lan returns 500 -> pending stays true.
+        phase.store(1, Ordering::SeqCst);
+        engine
+            .set_lan_inbound_suppressed(true, Some(LanGuardReason::PublicNetwork))
+            .await
+            .unwrap();
+        assert!(engine.mihomo.is_lan_connection_cleanup_pending());
+        let after_p1 = req_count.load(Ordering::SeqCst);
+        assert!(after_p1 >= after_p0 + 3);
+
+        // Phase 2: Same clamped state retries again; both 404 and 204 succeed -> pending clears.
+        phase.store(2, Ordering::SeqCst);
+        engine
+            .set_lan_inbound_suppressed(true, Some(LanGuardReason::PublicNetwork))
+            .await
+            .unwrap();
+        assert!(!engine.mihomo.is_lan_connection_cleanup_pending());
+        let after_p2 = req_count.load(Ordering::SeqCst);
+        assert!(after_p2 >= after_p1 + 3);
+
+        // Phase 3: Same clamped state with pending == false sends ZERO controller requests.
+        engine
+            .set_lan_inbound_suppressed(true, Some(LanGuardReason::PublicNetwork))
+            .await
+            .unwrap();
+        assert_eq!(req_count.load(Ordering::SeqCst), after_p2);
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

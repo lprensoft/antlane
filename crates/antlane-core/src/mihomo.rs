@@ -12540,6 +12540,10 @@ fn normalize_lan_firewall_ports(mut ports: Vec<u16>) -> Vec<u16> {
     ports
 }
 
+const LAN_FW_STATE_UNKNOWN: u8 = 0;
+const LAN_FW_STATE_REMOVED: u8 = 1;
+const LAN_FW_STATE_INSTALLED: u8 = 2;
+
 pub struct MihomoManager {
     config_file_path: PathBuf,
     home_dir: PathBuf,
@@ -12586,8 +12590,9 @@ pub struct MihomoManager {
     published_mixed_listen_addr: RwLock<Option<String>>,
     published_mixed_firewall_synced: AtomicBool,
     published_mixed_firewall_error: RwLock<Option<String>>,
-    lan_firewall_rules_installed: AtomicBool,
+    lan_firewall_rules_state: AtomicU8,
     lan_firewall_sync_lock: Arc<AsyncMutex<()>>,
+    lan_connection_cleanup_pending: AtomicBool,
     desired_lan_inbound_suppressed: AtomicBool,
     desired_lan_guard_reason: RwLock<Option<LanGuardReason>>,
     applied_lan_inbound_suppressed: AtomicBool,
@@ -13070,8 +13075,9 @@ impl MihomoManager {
             published_mixed_listen_addr: RwLock::new(None),
             published_mixed_firewall_synced: AtomicBool::new(false),
             published_mixed_firewall_error: RwLock::new(None),
-            lan_firewall_rules_installed: AtomicBool::new(false),
+            lan_firewall_rules_state: AtomicU8::new(LAN_FW_STATE_UNKNOWN),
             lan_firewall_sync_lock: Arc::new(AsyncMutex::new(())),
+            lan_connection_cleanup_pending: AtomicBool::new(false),
             desired_lan_inbound_suppressed: AtomicBool::new(false),
             desired_lan_guard_reason: RwLock::new(None),
             applied_lan_inbound_suppressed: AtomicBool::new(false),
@@ -14385,19 +14391,30 @@ impl MihomoManager {
             .any(|st| st.listening && lan_ids.contains(&st.id) && !st.firewall_rule_synced)
     }
 
+    pub fn is_lan_connection_cleanup_pending(&self) -> bool {
+        self.lan_connection_cleanup_pending.load(Ordering::Acquire)
+    }
+
+    pub fn clear_lan_connection_cleanup_pending(&self) {
+        self.lan_connection_cleanup_pending
+            .store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_published_controller_for_test(&self, ctrl: Option<(u16, String)>) {
+        *self.published_controller.write().unwrap() = ctrl;
+    }
+
     pub fn needs_lan_firewall_resync(&self, custom_listeners: &[CustomListenerConfig]) -> bool {
-        let rules_installed = self.has_installed_lan_firewall_rules();
-        if self.is_lan_inbound_desired_suppressed() {
-            return rules_installed;
+        let state = self.lan_firewall_rules_state.load(Ordering::Acquire);
+        if self.is_lan_inbound_desired_suppressed()
+            || self.runtime_pid() == 0
+            || !self.has_any_lan_listener_configured(custom_listeners)
+        {
+            return state != LAN_FW_STATE_REMOVED;
         }
-        if self.runtime_pid() == 0 {
-            return rules_installed;
-        }
-        if self.has_any_lan_listener_configured(custom_listeners) {
-            !rules_installed || self.has_any_unsynced_lan_firewall_status(custom_listeners)
-        } else {
-            rules_installed
-        }
+        state != LAN_FW_STATE_INSTALLED
+            || self.has_any_unsynced_lan_firewall_status(custom_listeners)
     }
 
     /// Serializes LAN Guard state transitions against `start`/`reload`/`backup restore`
@@ -14467,9 +14484,14 @@ impl MihomoManager {
             .any(|l| l.enabled && l.listen_scope == InboundListenScope::Lan)
     }
 
-    pub async fn close_non_loopback_lan_inbound_connections(&self) {
+    /// Attempts best-effort closure of non-loopback LAN inbound connections with a 2s timeout.
+    /// Returns `true` when all matching connections are closed (or none/no controller exist);
+    /// sets `lan_connection_cleanup_pending = true` and returns `false` if any step fails so
+    /// subsequent evaluations retry even when the LAN Guard state itself did not change.
+    pub async fn close_non_loopback_lan_inbound_connections(&self) -> bool {
         let Some((port, secret)) = self.runtime_controller() else {
-            return;
+            self.clear_lan_connection_cleanup_pending();
+            return true;
         };
         let timeout = Duration::from_secs(2);
         let result = tokio::time::timeout(timeout, async {
@@ -14487,7 +14509,7 @@ impl MihomoManager {
                 Ok(resp) => resp,
                 Err(e) => {
                     tracing::debug!("LAN Guard GET /connections failed: {}", e);
-                    return;
+                    return false;
                 }
             };
             if !(200..300).contains(&status) {
@@ -14495,15 +14517,16 @@ impl MihomoManager {
                     "LAN Guard GET /connections returned HTTP {}",
                     status
                 );
-                return;
+                return false;
             }
             let ids = match collect_non_loopback_lan_inbound_connection_ids(&body) {
                 Ok(ids) => ids,
                 Err(e) => {
                     tracing::debug!("LAN Guard failed parsing /connections: {}", e);
-                    return;
+                    return false;
                 }
             };
+            let mut all_closed = true;
             for id in ids {
                 let path = format!("/connections/{id}");
                 match controller_http_request_with_timeout(
@@ -14516,10 +14539,15 @@ impl MihomoManager {
                 )
                 .await
                 {
-                    Ok((del_status, _)) if (200..300).contains(&del_status) => {
-                        tracing::debug!("LAN Guard closed non-loopback connection {}", id);
+                    Ok((del_status, _)) if (200..300).contains(&del_status) || del_status == 404 => {
+                        tracing::debug!(
+                            "LAN Guard closed non-loopback connection {} (HTTP {})",
+                            id,
+                            del_status
+                        );
                     }
                     Ok((del_status, _)) => {
+                        all_closed = false;
                         tracing::debug!(
                             "LAN Guard DELETE {} returned HTTP {}",
                             path,
@@ -14527,15 +14555,24 @@ impl MihomoManager {
                         );
                     }
                     Err(e) => {
+                        all_closed = false;
                         tracing::debug!("LAN Guard DELETE {} failed: {}", path, e);
                     }
                 }
             }
+            all_closed
         })
         .await;
-        if result.is_err() {
-            warn!("LAN Guard timed out closing non-loopback LAN inbound connections");
-        }
+        let all_closed = match result {
+            Ok(done) => done,
+            Err(_) => {
+                warn!("LAN Guard timed out closing non-loopback LAN inbound connections");
+                false
+            }
+        };
+        self.lan_connection_cleanup_pending
+            .store(!all_closed, Ordering::Release);
+        all_closed
     }
 
     pub fn set_custom_listeners_firewall_status(
@@ -14586,12 +14623,25 @@ impl MihomoManager {
     }
 
     pub fn has_installed_lan_firewall_rules(&self) -> bool {
-        self.lan_firewall_rules_installed.load(Ordering::Acquire)
+        self.lan_firewall_rules_state.load(Ordering::Acquire) == LAN_FW_STATE_INSTALLED
     }
 
     pub fn set_lan_firewall_rules_installed(&self, installed: bool) {
-        self.lan_firewall_rules_installed
-            .store(installed, Ordering::Release);
+        let next = if installed {
+            LAN_FW_STATE_INSTALLED
+        } else {
+            LAN_FW_STATE_REMOVED
+        };
+        self.lan_firewall_rules_state.store(next, Ordering::Release);
+    }
+
+    pub fn mark_lan_firewall_remove_failed(&self) {
+        let _ = self.lan_firewall_rules_state.compare_exchange(
+            LAN_FW_STATE_REMOVED,
+            LAN_FW_STATE_UNKNOWN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     pub async fn lock_lan_firewall_sync_owned(&self) -> tokio::sync::OwnedMutexGuard<()> {
@@ -15447,6 +15497,7 @@ impl MihomoManager {
         self.published_mixed_firewall_synced
             .store(false, Ordering::Release);
         *self.published_mixed_firewall_error.write().unwrap() = None;
+        self.clear_lan_connection_cleanup_pending();
         *self.published_telemetry.write().unwrap() = MihomoTelemetry::default();
         self.invalidate_socks_health_probe_cache();
         self.invalidate_cached_proxies_snapshot();
