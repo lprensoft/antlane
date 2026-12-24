@@ -663,14 +663,14 @@ export function SystemLogsPage({
         ]}
         extra={
           activeSubTab === "mihomo" ? (
-            <div className="syslog-subtab-meta">
-              <Badge tone="neutral" mono>
-                log-level: {mihomoLogLevel}
-              </Badge>
-              <Button size="sm" onClick={onOpenSettings}>
-                <span>{t("logs.openSettingsBtn")}</span>
-              </Button>
-            </div>
+            <Badge
+              tone="neutral"
+              mono
+              title={t("logs.logLevelSettingsHint")}
+              onClick={onOpenSettings}
+            >
+              log-level: {mihomoLogLevel}
+            </Badge>
           ) : undefined
         }
       />

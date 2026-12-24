@@ -5059,22 +5059,6 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 /* System Logs Page */
-.syslog-subtab-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
-  flex-shrink: 0;
-}
-
-.syslog-subtab-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .syslog-notice {
   display: flex;
   align-items: center;
