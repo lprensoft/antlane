@@ -2687,6 +2687,9 @@ describe("AutomationPage rules table CSS layout", () => {
       /\.automation-rules-table\s+th\.col-actions,\s*\.automation-rules-table\s+td\.col-actions\s*\{([^}]*)\}/,
     );
 
+    // MIN_WINDOW_WIDTH (900px) - sidebar (232px) - workspace border (1px) - scrollbar gutter (7px)
+    // - @media (max-width: 960px) .workspace-inner horizontal padding (40px) - .table-card border (2px)
+    const minWrapWidth = 900 - 232 - 1 - 7 - 40 - 2;
     const minTableWidth = parsePx(tableBody, "min-width");
     const fixedColsWidth =
       parsePx(colPresetBody, "width") +
@@ -2694,16 +2697,16 @@ describe("AutomationPage rules table CSS layout", () => {
       parsePx(colActionsBody, "width");
 
     assert.ok(
-      minTableWidth <= 594,
-      `min-width ${minTableWidth}px exceeds 594px table-wrap width at MIN_WINDOW_WIDTH`,
+      minTableWidth <= minWrapWidth,
+      `min-width ${minTableWidth}px exceeds ${minWrapWidth}px table-wrap width at MIN_WINDOW_WIDTH`,
     );
     assert.ok(
       minTableWidth - fixedColsWidth >= 100,
       `col-ssid gets only ${minTableWidth - fixedColsWidth}px at min-width`,
     );
     assert.ok(
-      594 - fixedColsWidth >= 160,
-      `col-ssid gets only ${594 - fixedColsWidth}px at 594px wrap width`,
+      minWrapWidth - fixedColsWidth >= 180,
+      `col-ssid gets only ${minWrapWidth - fixedColsWidth}px at ${minWrapWidth}px wrap width`,
     );
 
     const ssidNameBody = extractRuleBody(/\.automation-ssid-name\s*\{([^}]*)\}/);
