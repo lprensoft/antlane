@@ -1831,12 +1831,14 @@ impl SharedInterceptorState {
             DualStackCachedSocketMatch::Exact(p) | DualStackCachedSocketMatch::Wildcard(p)
                 if p == cached_pid =>
             {
-                if let Some(mut entry) = self.ipv6_udp_bypass.get_mut(&key) {
-                    if entry.0 == cached_pid && entry.1 == roots_epoch {
-                        entry.2 = monotonic_now_ms();
-                    }
-                }
-                true
+                self.confirm_ipv6_udp_bypass_for_pid(
+                    src_ip,
+                    src_port,
+                    dst_ip,
+                    dst_port,
+                    cached_pid,
+                    roots_epoch,
+                )
             }
             DualStackCachedSocketMatch::NotFound => false,
             _ => {
@@ -5094,8 +5096,10 @@ fn handle_ipv4_tcp_packet(
     let Some(resolved) = resolved_opt else {
         match evaluate_unmatched_ipv4_tcp_decision(state, &cfg, pid, dst_ip, dst_port, is_syn) {
             UnmatchedTcpDecision::BypassAllow => {
-                if !is_syn {
+                if !is_syn && !state.process_tree.needs_package_family_recheck(pid) {
                     state.insert_tcp_bypass(bypass_key);
+                } else {
+                    state.tcp_bypass.remove(&bypass_key);
                 }
                 return false;
             }
@@ -6389,7 +6393,17 @@ fn handle_outbound_ipv6_packet(
     let Some(resolved) = resolved_opt else {
         match evaluate_unmatched_ipv6_decision(state, &cfg, pid, dst_ip, dst_port) {
             UnmatchedIpv6Decision::AllowDirect => {
-                cache_ipv6_direct(false, true);
+                if !state.process_tree.needs_package_family_recheck(pid) {
+                    cache_ipv6_direct(false, true);
+                } else if next_hdr == 6 {
+                    state
+                        .tcp_bypass
+                        .remove(&(IpAddr::V6(src_ip), src_port, IpAddr::V6(dst_ip), dst_port));
+                } else if next_hdr == 17 {
+                    state
+                        .ipv6_udp_bypass
+                        .remove(&(src_ip, src_port, dst_ip, dst_port));
+                }
                 return false;
             }
             UnmatchedIpv6Decision::DefaultBlock => {
@@ -6611,6 +6625,17 @@ fn should_drop_unknown_pid_ipv4_udp(
             has_strict_rules || (!flow_layer_active && has_explicit_protective_rules)
         }
     }
+}
+
+fn can_cache_unmatched_udp_direct(
+    state: &SharedInterceptorState,
+    pid: u32,
+    dst_port: u16,
+    fake_ip_hit: bool,
+) -> bool {
+    !fake_ip_hit
+        && !matches!(dst_port, 53 | 853)
+        && !state.process_tree.needs_package_family_recheck(pid)
 }
 
 fn try_fast_direct_udp_policy(
@@ -7086,7 +7111,7 @@ fn handle_outbound_ipv4_udp(
                             last_active_ms: now_ms,
                         }
                     } else {
-                        if !fake_ip_hit && !matches!(dst_port, 53 | 853) {
+                        if can_cache_unmatched_udp_direct(state, pid, dst_port, fake_ip_hit) {
                             insert_udp_policy_bounded(
                                 state,
                                 policy_key,
@@ -7135,7 +7160,7 @@ fn handle_outbound_ipv4_udp(
                                     Uuid::nil(),
                                     roots_epoch,
                                 );
-                                if !matches!(dst_port, 53 | 853) {
+                                if can_cache_unmatched_udp_direct(state, pid, dst_port, false) {
                                     insert_udp_policy_bounded(
                                         state,
                                         policy_key,
@@ -14501,7 +14526,7 @@ mod tests {
         };
 
         let roots_epoch = 7u64;
-        let old_ms = 0u64;
+        let old_ms = u64::MAX;
         insert_udp_policy_bounded(
             &state,
             key_direct,
@@ -14511,8 +14536,9 @@ mod tests {
             try_fast_direct_udp_policy(&state, key_direct, 4242, roots_epoch),
             Some((Uuid::nil(), false))
         );
-        assert!(
-            state.udp_policies.get(&key_direct).unwrap().last_active_ms >= old_ms,
+        assert_ne!(
+            state.udp_policies.get(&key_direct).unwrap().last_active_ms,
+            u64::MAX,
             "fast direct hit must refresh last_active_ms"
         );
         // PID mismatch and roots_epoch mismatch must miss
@@ -14524,6 +14550,52 @@ mod tests {
             try_fast_direct_udp_policy(&state, key_direct, 4242, roots_epoch + 1),
             None
         );
+
+        // DNS ports and Fake-IP must never be cached as unmatched direct UDP
+        assert!(!can_cache_unmatched_udp_direct(&state, 4242, 53, false));
+        assert!(!can_cache_unmatched_udp_direct(&state, 4242, 853, false));
+        assert!(!can_cache_unmatched_udp_direct(&state, 4242, 443, true));
+        assert!(can_cache_unmatched_udp_direct(&state, 4242, 443, false));
+
+        // When a PackageFamily rule is active, processes with unconfirmed PFN must NOT be cached
+        state.process_tree.update_rules(&[AppRule {
+            id: Uuid::new_v4(),
+            name: "MSIX Proxy".into(),
+            enabled: true,
+            match_mode: MatchMode::PackageFamily,
+            pattern: "claude_pzs8sxrjxfjjc".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+        }]);
+        state.process_tree.seed_process_for_test(crate::process_tree::ProcessRecord {
+            pid: 4242,
+            creation_time: 555_666,
+            parent_pid: 4,
+            exe_path: r"c:\tools\desktop.exe".into(),
+            exe_name: "desktop.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            strict_conflict_blocked: false,
+            exited: false,
+        });
+        assert!(!can_cache_unmatched_udp_direct(&state, 4242, 443, false));
+        state
+            .process_tree
+            .mark_confirmed_unpackaged_for_test(4242, 555_666);
+        assert!(can_cache_unmatched_udp_direct(&state, 4242, 443, false));
 
         // Proxy and Block policies must never take the direct fast-bypass path
         let mut proxy_policy = make_direct_udp_bypass_policy(4242, roots_epoch, old_ms, false);
@@ -14939,7 +15011,7 @@ mod tests {
             .ipv6_udp_bypass
             .get_mut(&(src_v6, 41641, dst_v6, 41641))
             .unwrap()
-            .2 = 123;
+            .2 = u64::MAX;
         assert!(!state.check_ipv6_udp_bypass(src_v6, 41641, dst_v6, 41641, roots_epoch));
         assert_eq!(
             state
@@ -14947,10 +15019,10 @@ mod tests {
                 .get(&(src_v6, 41641, dst_v6, 41641))
                 .unwrap()
                 .2,
-            123
+            u64::MAX
         );
 
-        // Authoritative PID confirmation hits for matching PID and evicts on PID mismatch
+        // Authoritative PID confirmation hits for matching PID, refreshes timestamp, and evicts on PID mismatch
         assert!(state.confirm_ipv6_udp_bypass_for_pid(
             src_v6,
             41641,
@@ -14959,13 +15031,13 @@ mod tests {
             5000,
             roots_epoch
         ));
-        assert!(
+        assert_ne!(
             state
                 .ipv6_udp_bypass
                 .get(&(src_v6, 41641, dst_v6, 41641))
                 .unwrap()
-                .2
-                > 123
+                .2,
+            u64::MAX
         );
         assert!(!state.confirm_ipv6_udp_bypass_for_pid(
             src_v6,
@@ -14976,6 +15048,15 @@ mod tests {
             roots_epoch
         ));
         assert!(state.ipv6_udp_bypass.is_empty());
+        // Absent entry (e.g. concurrently cleared) MUST return false
+        assert!(!state.confirm_ipv6_udp_bypass_for_pid(
+            src_v6,
+            41641,
+            dst_v6,
+            41641,
+            5000,
+            roots_epoch
+        ));
 
         // Matching socket cache PID keeps fast bypass active
         state.insert_ipv6_udp_bypass(src_v6, 41641, dst_v6, 41641, 5000, roots_epoch);

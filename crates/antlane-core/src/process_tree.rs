@@ -45,6 +45,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const STILL_ACTIVE: u32 = 259;
+const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700;
 
 #[repr(C)]
 #[allow(non_snake_case)]
@@ -135,20 +136,40 @@ fn get_package_path_by_full_name_fn() -> Option<FnGetPackagePathByFullName> {
     *FN_PTR.get_or_init(|| get_kernel32_proc("GetPackagePathByFullName"))
 }
 
-pub fn query_process_package_family_name(handle: HANDLE) -> Option<String> {
-    let f = get_package_family_name_fn()?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PackageFamilyQuery {
+    Packaged(String),
+    ConfirmedUnpackaged,
+    Unknown,
+}
+
+fn query_process_package_family_name_status(handle: HANDLE) -> PackageFamilyQuery {
+    let Some(f) = get_package_family_name_fn() else {
+        return PackageFamilyQuery::Unknown;
+    };
     let mut buf = [0u16; 128];
     let mut len = buf.len() as u32;
-    let rc = unsafe { f(handle, &mut len, buf.as_mut_ptr()) };
-    if rc as u32 == ERROR_SUCCESS && len > 1 {
+    let rc = unsafe { f(handle, &mut len, buf.as_mut_ptr()) } as u32;
+    if rc == ERROR_SUCCESS && len > 1 {
         let s = String::from_utf16_lossy(&buf[..(len as usize - 1)])
             .trim_end_matches('\0')
             .to_ascii_lowercase();
         if !s.is_empty() {
-            return Some(s);
+            return PackageFamilyQuery::Packaged(s);
         }
+        return PackageFamilyQuery::Unknown;
     }
-    None
+    if rc == APPMODEL_ERROR_NO_PACKAGE {
+        return PackageFamilyQuery::ConfirmedUnpackaged;
+    }
+    PackageFamilyQuery::Unknown
+}
+
+pub fn query_process_package_family_name(handle: HANDLE) -> Option<String> {
+    match query_process_package_family_name_status(handle) {
+        PackageFamilyQuery::Packaged(s) => Some(s),
+        PackageFamilyQuery::ConfirmedUnpackaged | PackageFamilyQuery::Unknown => None,
+    }
 }
 
 fn read_reg_sz_value(hkey: HKEY, name: &str) -> Option<String> {
@@ -586,6 +607,7 @@ pub struct ProcessTreeTracker {
     strict_session_guard_jobs: DashMap<Uuid, Arc<OwnedJobHandle>>,
     block_ipv6_on_proxy: AtomicBool,
     has_package_family_rules: AtomicBool,
+    pfn_confirmed_unpackaged: DashMap<u32, u64>,
     job_assign_unassignable: DashSet<(u32, u64, Uuid)>,
     job_assign_cap_deferred: DashSet<(u32, u64, Uuid)>,
     job_assign_warned: DashSet<(u32, u64, Uuid)>,
@@ -641,6 +663,7 @@ impl ProcessTreeTracker {
             strict_session_guard_jobs: DashMap::new(),
             block_ipv6_on_proxy: AtomicBool::new(true),
             has_package_family_rules: AtomicBool::new(false),
+            pfn_confirmed_unpackaged: DashMap::new(),
             job_assign_unassignable: DashSet::new(),
             job_assign_cap_deferred: DashSet::new(),
             job_assign_warned: DashSet::new(),
@@ -1723,6 +1746,7 @@ impl ProcessTreeTracker {
             .collect();
         for pid in dead_pids {
             self.system_process_cache.remove(&pid);
+            self.pfn_confirmed_unpackaged.remove(&pid);
             if let Some((_, mut rec)) = self.records.remove(&pid) {
                 rec.exited = true;
                 rec.last_seen = now;
@@ -1773,12 +1797,16 @@ impl ProcessTreeTracker {
                 }
                 continue;
             }
-            if let Some(mut info) = query_live_process(pid) {
+            if let Some((mut info, confirmed_unpackaged)) = query_live_process_with_pfn_status(pid) {
                 if info.parent_pid == 0 {
                     info.parent_pid = ppid;
                 }
                 if info.exe_name.is_empty() {
                     info.exe_name = name_from_snap;
+                }
+                if confirmed_unpackaged {
+                    self.pfn_confirmed_unpackaged
+                        .insert(info.pid, info.creation_time);
                 }
                 self.insert_record(info);
             }
@@ -1857,12 +1885,41 @@ impl ProcessTreeTracker {
     /// 2) Kernel Nested Job Object membership (`IsProcessInJob`)
     /// 3) Direct path/name rule match
     /// 4) Ancestor chain walk with `parent.creation_time <= child.creation_time` validation + tombstone cache
+    pub fn needs_package_family_recheck(&self, pid: u32) -> bool {
+        if !self.has_package_family_rules.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(rec) = self.records.get(&pid) else {
+            return true;
+        };
+        if rec.package_family_name.is_some() || rec.kernel_package_family {
+            return false;
+        }
+        if rec.creation_time != 0
+            && self
+                .pfn_confirmed_unpackaged
+                .get(&pid)
+                .is_some_and(|ct| *ct == rec.creation_time)
+        {
+            return false;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_confirmed_unpackaged_for_test(&self, pid: u32, creation_time: u64) {
+        self.pfn_confirmed_unpackaged.insert(pid, creation_time);
+    }
+
     pub fn resolve_pid(&self, pid: u32) -> Option<ResolvedProcess> {
-        self.resolve_pid_with_identity_query(
-            pid,
-            query_live_process_ct_and_pfn,
-            query_live_process,
-        )
+        self.resolve_pid_with_identity_query(pid, query_live_process_ct_and_pfn, |target_pid| {
+            let (rec, confirmed_unpackaged) = query_live_process_with_pfn_status(target_pid)?;
+            if confirmed_unpackaged {
+                self.pfn_confirmed_unpackaged
+                    .insert(rec.pid, rec.creation_time);
+            }
+            Some(rec)
+        })
     }
 
     pub(crate) fn lookup_cached_rule_for_record(
@@ -1939,7 +1996,7 @@ impl ProcessTreeTracker {
         query_live: FLive,
     ) -> Option<ResolvedProcess>
     where
-        FId: FnOnce(u32, bool) -> Option<(u64, Option<String>)>,
+        FId: FnOnce(u32, bool) -> Option<(u64, PackageFamilyQuery)>,
         FLive: FnOnce(u32) -> Option<ProcessRecord>,
     {
         if pid <= 4 {
@@ -1954,9 +2011,14 @@ impl ProcessTreeTracker {
                 && cached.evaluated_epoch == epoch
                 && cached.evaluated_roots_epoch == roots_epoch
             {
+                let confirmed_unpackaged = self
+                    .pfn_confirmed_unpackaged
+                    .get(&pid)
+                    .is_some_and(|ct| *ct == cached.creation_time);
                 let needs_pfn_recheck = has_pfn_rules
                     && cached.package_family_name.is_none()
-                    && !cached.kernel_package_family;
+                    && !cached.kernel_package_family
+                    && !confirmed_unpackaged;
                 let (exe_path, exe_name, root_process_name) = if cached.matched_rule_id.is_some() {
                     (
                         cached.exe_path.clone(),
@@ -1992,9 +2054,14 @@ impl ProcessTreeTracker {
         {
             match query_identity(pid, needs_pfn_recheck) {
                 None => return None,
-                Some((live_ct, live_pfn))
-                    if live_ct == cached_ct && (!needs_pfn_recheck || live_pfn.is_none()) =>
+                Some((live_ct, pfn_status))
+                    if live_ct == cached_ct
+                        && (!needs_pfn_recheck
+                            || !matches!(pfn_status, PackageFamilyQuery::Packaged(_))) =>
                 {
+                    if needs_pfn_recheck && pfn_status == PackageFamilyQuery::ConfirmedUnpackaged {
+                        self.pfn_confirmed_unpackaged.insert(pid, live_ct);
+                    }
                     if let Some(res) = self.lookup_cached_rule_for_record(
                         pid,
                         exe_path,
@@ -3679,7 +3746,10 @@ pub fn is_process_alive_with_creation_time(pid: u32, expected_creation_time: u64
     probe_process_exit_status(pid, expected_creation_time) == ProcessExitStatus::Alive
 }
 
-fn query_live_process_ct_and_pfn(pid: u32, check_pfn: bool) -> Option<(u64, Option<String>)> {
+fn query_live_process_ct_and_pfn(
+    pid: u32,
+    check_pfn: bool,
+) -> Option<(u64, PackageFamilyQuery)> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
@@ -3687,16 +3757,16 @@ fn query_live_process_ct_and_pfn(pid: u32, check_pfn: bool) -> Option<(u64, Opti
         }
         let ct = query_process_creation_time(handle);
         let pfn = if check_pfn {
-            query_process_package_family_name(handle)
+            query_process_package_family_name_status(handle)
         } else {
-            None
+            PackageFamilyQuery::Unknown
         };
         CloseHandle(handle);
         Some((ct, pfn))
     }
 }
 
-pub fn query_live_process(pid: u32) -> Option<ProcessRecord> {
+fn query_live_process_with_pfn_status(pid: u32) -> Option<(ProcessRecord, bool)> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
@@ -3732,13 +3802,19 @@ pub fn query_live_process(pid: u32) -> Option<ProcessRecord> {
             }
         }
 
-        let pfn_from_handle = query_process_package_family_name(handle);
+        let pfn_status = query_process_package_family_name_status(handle);
 
         CloseHandle(handle);
 
         if exe_path.is_empty() && creation_time == 0 {
             return None;
         }
+        let confirmed_unpackaged =
+            creation_time != 0 && pfn_status == PackageFamilyQuery::ConfirmedUnpackaged;
+        let pfn_from_handle = match pfn_status {
+            PackageFamilyQuery::Packaged(s) => Some(s),
+            PackageFamilyQuery::ConfirmedUnpackaged | PackageFamilyQuery::Unknown => None,
+        };
         let kernel_package_family = pfn_from_handle.is_some();
         let package_family_name =
             pfn_from_handle.or_else(|| extract_registered_package_family_from_path(&exe_path));
@@ -3748,23 +3824,30 @@ pub fn query_live_process(pid: u32) -> Option<ProcessRecord> {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        Some(ProcessRecord {
-            pid,
-            creation_time,
-            parent_pid,
-            exe_path,
-            exe_name,
-            package_family_name,
-            kernel_package_family,
-            matched_rule_id: None,
-            root_process_name: None,
-            evaluated_epoch: 0,
-            evaluated_roots_epoch: 0,
-            last_seen: Instant::now(),
-            strict_conflict_blocked: false,
-            exited: false,
-        })
+        Some((
+            ProcessRecord {
+                pid,
+                creation_time,
+                parent_pid,
+                exe_path,
+                exe_name,
+                package_family_name,
+                kernel_package_family,
+                matched_rule_id: None,
+                root_process_name: None,
+                evaluated_epoch: 0,
+                evaluated_roots_epoch: 0,
+                last_seen: Instant::now(),
+                strict_conflict_blocked: false,
+                exited: false,
+            },
+            confirmed_unpackaged,
+        ))
     }
+}
+
+pub fn query_live_process(pid: u32) -> Option<ProcessRecord> {
+    query_live_process_with_pfn_status(pid).map(|(rec, _)| rec)
 }
 
 fn normalize_dir_prefix(path: &Path) -> Option<String> {
@@ -4558,7 +4641,7 @@ mod tests {
                 matched_pid,
                 |_, check_pfn| {
                     assert!(!check_pfn);
-                    Some((123_456, None))
+                    Some((123_456, PackageFamilyQuery::Unknown))
                 },
                 |_| panic!("slow path must not run on cache hit"),
             )
@@ -4599,7 +4682,7 @@ mod tests {
                 |_, check_pfn| {
                     assert!(!check_pfn);
                     queried = true;
-                    Some((654_321, None))
+                    Some((654_321, PackageFamilyQuery::Unknown))
                 },
                 |_| panic!("slow path must not run on unmatched cache hit"),
             )
@@ -4630,7 +4713,7 @@ mod tests {
                 zero_ct_pid,
                 |_, _| {
                     zero_ct_queried = true;
-                    Some((0, None))
+                    Some((0, PackageFamilyQuery::Unknown))
                 },
                 |_| None,
             )
@@ -4648,7 +4731,7 @@ mod tests {
                 matched_pid,
                 |_, _| {
                     reuse_queried = true;
-                    Some((999_999, None))
+                    Some((999_999, PackageFamilyQuery::Unknown))
                 },
                 |_| {
                     reuse_slow_called = true;
@@ -4681,7 +4764,7 @@ mod tests {
                 matched_pid,
                 |_, _| {
                     after_epoch_queried = true;
-                    Some((123_456, None))
+                    Some((123_456, PackageFamilyQuery::Unknown))
                 },
                 |_| None,
             )
@@ -4717,7 +4800,7 @@ mod tests {
                 matched_pid,
                 |_, _| {
                     after_roots_queried = true;
-                    Some((123_456, None))
+                    Some((123_456, PackageFamilyQuery::Unknown))
                 },
                 |_| None,
             )
@@ -4768,23 +4851,25 @@ mod tests {
             exited: false,
         };
         assert!(tracker.resolve_record(base_rec.clone()).is_none());
+        assert!(tracker.needs_package_family_recheck(pid));
 
-        // While kernel PFN is still None, check_pfn is requested and fast cache stays unmatched.
+        // While kernel PFN query is Unknown, check_pfn is requested and fast cache stays unmatched.
         let mut saw_check_pfn = false;
         assert!(tracker
             .resolve_pid_with_identity_query(
                 pid,
                 |_, check_pfn| {
                     saw_check_pfn = check_pfn;
-                    Some((777_888, None))
+                    Some((777_888, PackageFamilyQuery::Unknown))
                 },
-                |_| panic!("slow path must not run while PFN remains None"),
+                |_| panic!("slow path must not run while PFN remains Unknown"),
             )
             .is_none());
         assert!(
             saw_check_pfn,
-            "PackageFamily rule must request PFN re-check when cached PFN is None"
+            "PackageFamily rule must request PFN re-check when cached PFN is unconfirmed"
         );
+        assert!(tracker.needs_package_family_recheck(pid));
 
         // Once kernel PFN appears (without changing creation_time or roots_epoch), fast cache
         // MUST fall through to resolve_record and match the PackageFamily rule.
@@ -4797,7 +4882,10 @@ mod tests {
                 pid,
                 |_, check_pfn| {
                     assert!(check_pfn);
-                    Some((777_888, Some("claude_pzs8sxrjxfjjc".into())))
+                    Some((
+                        777_888,
+                        PackageFamilyQuery::Packaged("claude_pzs8sxrjxfjjc".into()),
+                    ))
                 },
                 |_| {
                     slow_called = true;
@@ -4807,6 +4895,50 @@ mod tests {
             .expect("must fall through and match PackageFamily rule when PFN appears");
         assert!(slow_called);
         assert_eq!(resolved.rule.id, rule_id);
+        assert!(!tracker.needs_package_family_recheck(pid));
+
+        // ConfirmedUnpackaged (APPMODEL_ERROR_NO_PACKAGE) permanently clears needs_package_family_recheck
+        // for the same (pid, creation_time) so normal desktop apps can cache direct UDP bypasses.
+        let desktop_pid = 888_202;
+        let desktop_rec = ProcessRecord {
+            pid: desktop_pid,
+            creation_time: 111_222,
+            parent_pid: 4,
+            exe_path: r"c:\tools\tailscaled.exe".into(),
+            exe_name: "tailscaled.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            strict_conflict_blocked: false,
+            exited: false,
+        };
+        assert!(tracker.resolve_record(desktop_rec).is_none());
+        assert!(tracker.needs_package_family_recheck(desktop_pid));
+        assert!(tracker
+            .resolve_pid_with_identity_query(
+                desktop_pid,
+                |_, check_pfn| {
+                    assert!(check_pfn);
+                    Some((111_222, PackageFamilyQuery::ConfirmedUnpackaged))
+                },
+                |_| panic!("slow path must not run on ConfirmedUnpackaged"),
+            )
+            .is_none());
+        assert!(!tracker.needs_package_family_recheck(desktop_pid));
+        assert!(tracker
+            .resolve_pid_with_identity_query(
+                desktop_pid,
+                |_, check_pfn| {
+                    assert!(!check_pfn, "ConfirmedUnpackaged process must skip PFN recheck");
+                    Some((111_222, PackageFamilyQuery::Unknown))
+                },
+                |_| panic!("slow path must not run after ConfirmedUnpackaged"),
+            )
+            .is_none());
     }
 
     #[test]
