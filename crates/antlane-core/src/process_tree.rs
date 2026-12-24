@@ -2011,14 +2011,13 @@ impl ProcessTreeTracker {
                 && cached.evaluated_epoch == epoch
                 && cached.evaluated_roots_epoch == roots_epoch
             {
-                let confirmed_unpackaged = self
-                    .pfn_confirmed_unpackaged
-                    .get(&pid)
-                    .is_some_and(|ct| *ct == cached.creation_time);
                 let needs_pfn_recheck = has_pfn_rules
                     && cached.package_family_name.is_none()
                     && !cached.kernel_package_family
-                    && !confirmed_unpackaged;
+                    && !self
+                        .pfn_confirmed_unpackaged
+                        .get(&pid)
+                        .is_some_and(|ct| *ct == cached.creation_time);
                 let (exe_path, exe_name, root_process_name) = if cached.matched_rule_id.is_some() {
                     (
                         cached.exe_path.clone(),
@@ -4939,6 +4938,108 @@ mod tests {
                 |_| panic!("slow path must not run after ConfirmedUnpackaged"),
             )
             .is_none());
+    }
+
+    #[test]
+    fn resolve_pid_fast_cache_re_evaluates_lower_priority_direct_when_higher_priority_package_family_block_appears() {
+        let tracker = ProcessTreeTracker::new();
+        let block_rule_id = Uuid::new_v4();
+        let direct_rule_id = Uuid::new_v4();
+        tracker.update_rules(&[
+            AppRule {
+                id: block_rule_id,
+                name: "PackageFamily Block".into(),
+                enabled: true,
+                match_mode: MatchMode::PackageFamily,
+                pattern: "claude_pzs8sxrjxfjjc".into(),
+                include_children: true,
+                kill_switch: false,
+                action: RuleAction::Block,
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+                split_lanes: Vec::new(),
+            },
+            AppRule {
+                id: direct_rule_id,
+                name: "ProcessName Direct".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "claude.exe".into(),
+                include_children: false,
+                kill_switch: false,
+                action: RuleAction::Direct,
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+                split_lanes: Vec::new(),
+            },
+        ]);
+
+        let pid = 888_205;
+        let base_rec = ProcessRecord {
+            pid,
+            creation_time: 999_111,
+            parent_pid: 4,
+            exe_path: r"c:\custom\claude.exe".into(),
+            exe_name: "claude.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            strict_conflict_blocked: false,
+            exited: false,
+        };
+
+        let first = tracker
+            .resolve_record(base_rec.clone())
+            .expect("must match lower-priority Direct rule while PFN is None");
+        assert_eq!(first.rule.id, direct_rule_id);
+        assert!(tracker.needs_package_family_recheck(pid));
+
+        let mut saw_check_pfn = false;
+        let second = tracker
+            .resolve_pid_with_identity_query(
+                pid,
+                |_, check_pfn| {
+                    saw_check_pfn = check_pfn;
+                    Some((999_111, PackageFamilyQuery::Unknown))
+                },
+                |_| panic!("slow path must not run while PFN remains Unknown"),
+            )
+            .expect("keeps lower-priority Direct while PFN remains Unknown");
+        assert!(saw_check_pfn);
+        assert_eq!(second.rule.id, direct_rule_id);
+        assert!(tracker.needs_package_family_recheck(pid));
+
+        let mut updated = base_rec;
+        updated.package_family_name = Some("claude_pzs8sxrjxfjjc".into());
+        updated.kernel_package_family = true;
+        let mut slow_called = false;
+        let third = tracker
+            .resolve_pid_with_identity_query(
+                pid,
+                |_, check_pfn| {
+                    assert!(check_pfn);
+                    Some((
+                        999_111,
+                        PackageFamilyQuery::Packaged("claude_pzs8sxrjxfjjc".into()),
+                    ))
+                },
+                |_| {
+                    slow_called = true;
+                    Some(updated)
+                },
+            )
+            .expect("must re-evaluate and match higher-priority PackageFamily Block");
+        assert!(slow_called);
+        assert_eq!(third.rule.id, block_rule_id);
+        assert!(!tracker.needs_package_family_recheck(pid));
     }
 
     #[test]
