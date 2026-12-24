@@ -20705,6 +20705,10 @@ mod tests {
             dns_ech_cache: DnsEchCache::default(),
         };
 
+        let pid_a = u32::MAX - 1;
+        let pid_b = u32::MAX - 5;
+        let pid_non_ks = u32::MAX - 9;
+
         // Pre-populate bypass caches to verify set_exit_guard_effects invalidates them
         state.tcp_bypass.insert(
             (
@@ -20717,7 +20721,7 @@ mod tests {
         );
         state.ipv6_udp_bypass.insert(
             (Ipv6Addr::LOCALHOST, 10001, Ipv6Addr::LOCALHOST, 443),
-            (4242, 0, 1000),
+            (pid_a, 0, 1000),
         );
 
         // 1. Allow -> primary resolves to US-Primary KS port 30101
@@ -20805,13 +20809,13 @@ mod tests {
         assert!(matches!(split_during_block, SplitLaneResolution::Blocked { .. }));
 
         let resolved_proc = ResolvedProcess {
-            pid: 9999,
+            pid: pid_a,
             exe_path: r"C:\Apps\cursor.exe".into(),
             exe_name: "cursor.exe".into(),
             rule: rule.clone(),
             root_process_name: None,
         };
-        let dns_pol = evaluate_effective_dns_policy(&state, &cfg, 9999, Some(&resolved_proc));
+        let dns_pol = evaluate_effective_dns_policy(&state, &cfg, pid_a, Some(&resolved_proc));
         assert!(dns_pol.rule_direct_blocked);
         assert!(dns_pol.kill_switch);
 
@@ -20819,13 +20823,14 @@ mod tests {
         let mut non_ks_rule = rule.clone();
         non_ks_rule.kill_switch = false;
         let non_ks_proc = ResolvedProcess {
-            pid: 9998,
+            pid: pid_non_ks,
             exe_path: r"C:\Apps\cursor.exe".into(),
             exe_name: "cursor.exe".into(),
             rule: non_ks_rule,
             root_process_name: None,
         };
-        let non_ks_dns_pol = evaluate_effective_dns_policy(&state, &cfg, 9998, Some(&non_ks_proc));
+        let non_ks_dns_pol =
+            evaluate_effective_dns_policy(&state, &cfg, pid_non_ks, Some(&non_ks_proc));
         assert!(non_ks_dns_pol.rule_direct_blocked);
         assert!(non_ks_dns_pol.kill_switch);
         let healthy_dns_state = RuntimeDnsState {
@@ -20930,7 +20935,7 @@ mod tests {
             upstream_fingerprint: None,
             rule_match_mode: MatchMode::ProcessName,
             rule_pattern: "cursor.exe".into(),
-            pid: 9999,
+            pid: pid_a,
             process_name: "cursor.exe".into(),
             process_path: r"C:\Apps\cursor.exe".into(),
             root_process_name: None,
@@ -20953,7 +20958,7 @@ mod tests {
             upstream_fingerprint: None,
             rule_match_mode: MatchMode::ProcessName,
             rule_pattern: "other.exe".into(),
-            pid: 8888,
+            pid: pid_b,
             process_name: "other.exe".into(),
             process_path: r"C:\Apps\other.exe".into(),
             root_process_name: None,
@@ -21001,21 +21006,21 @@ mod tests {
         };
         state
             .udp_policies
-            .insert(udp_key_a, make_udp_pol(rule_id, 9999, "cursor.exe"));
+            .insert(udp_key_a, make_udp_pol(rule_id, pid_a, "cursor.exe"));
         state
             .udp_policies
-            .insert(udp_key_b, make_udp_pol(rule_b_id, 8888, "other.exe"));
+            .insert(udp_key_b, make_udp_pol(rule_b_id, pid_b, "other.exe"));
         let (tx_a, _rx_a) = mpsc::channel(1);
         let (tx_b, _rx_b) = mpsc::channel(1);
         let sock_a = UdpSocketKey {
             client_ip: Ipv4Addr::LOCALHOST,
             client_port: 51001,
-            pid: 9999,
+            pid: pid_a,
         };
         let sock_b = UdpSocketKey {
             client_ip: Ipv4Addr::LOCALHOST,
             client_port: 51002,
-            pid: 8888,
+            pid: pid_b,
         };
         let lane_key = UdpOutboundLaneKey {
             proxy_id: BUILTIN_MIHOMO_PROXY_ID,
@@ -21042,11 +21047,11 @@ mod tests {
         };
         state.udp_relays.insert(
             sock_a,
-            std::collections::HashMap::from([(lane_key, make_relay(rule_id, 9999, tx_a))]),
+            std::collections::HashMap::from([(lane_key, make_relay(rule_id, pid_a, tx_a))]),
         );
         state.udp_relays.insert(
             sock_b,
-            std::collections::HashMap::from([(lane_key, make_relay(rule_b_id, 8888, tx_b))]),
+            std::collections::HashMap::from([(lane_key, make_relay(rule_b_id, pid_b, tx_b))]),
         );
 
         // Insert per-rule dns_inflight entries + global dns_ech_cache entry to verify selective eviction
@@ -21132,7 +21137,7 @@ mod tests {
         let (channel, mut cancel_rx) = UdpRelayChannel::new(
             77,
             UdpRelayRouteKey {
-                pid: 4242,
+                pid: u32::MAX - 13,
                 is_fake_ip: false,
                 rule_id,
                 roots_epoch: 0,
@@ -21199,7 +21204,7 @@ mod tests {
         let (channel, mut cancel_rx) = UdpRelayChannel::new(
             78,
             UdpRelayRouteKey {
-                pid: 4243,
+                pid: u32::MAX - 17,
                 is_fake_ip: false,
                 rule_id,
                 roots_epoch: 0,
@@ -21331,7 +21336,7 @@ mod tests {
         {
             let client_ip = Ipv4Addr::LOCALHOST;
             let client_port = 52001;
-            let pid = 7001;
+            let pid = u32::MAX - 21;
             let key = UdpSessionKey {
                 socket: UdpSocketKey {
                     client_ip,
@@ -21399,7 +21404,7 @@ mod tests {
         {
             let client_ip = Ipv4Addr::LOCALHOST;
             let client_port = 52002;
-            let pid = 7002;
+            let pid = u32::MAX - 25;
             let key = UdpSessionKey {
                 socket: UdpSocketKey {
                     client_ip,
@@ -21483,7 +21488,7 @@ mod tests {
             tx1.try_send((Ipv4Addr::new(8, 8, 8, 8), 443, vec![9]))
                 .unwrap();
             let (ch1, mut cancel_rx1) =
-                UdpRelayChannel::new(503, make_route(other_rule, 7003), tx1);
+                UdpRelayChannel::new(503, make_route(other_rule, u32::MAX - 29), tx1);
             let reg_guard1 = state
                 .register_udp_relay_task(503, other_rule, ch1.cancel_sender(), pre_clear_epochs)
                 .expect("registration before clear should succeed");
@@ -21508,7 +21513,7 @@ mod tests {
             tx2.try_send((Ipv4Addr::new(8, 8, 8, 8), 443, vec![7]))
                 .unwrap();
             let (ch2, cancel_rx2) =
-                UdpRelayChannel::new(504, make_route(other_rule, 7004), tx2);
+                UdpRelayChannel::new(504, make_route(other_rule, u32::MAX - 33), tx2);
             let reg_res2 = state.register_udp_relay_task(
                 504,
                 other_rule,
@@ -21534,7 +21539,7 @@ mod tests {
             )]));
             let (tx3, _rx3) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
             let (ch3, cancel_rx3) =
-                UdpRelayChannel::new(505, make_route(other_rule, 7005), tx3);
+                UdpRelayChannel::new(505, make_route(other_rule, u32::MAX - 37), tx3);
             let reg_res3 = state.register_udp_relay_task(
                 505,
                 other_rule,
@@ -21554,12 +21559,13 @@ mod tests {
         // 4. try_reuse_udp_relay rejects cancelled and closed relays (evicting them) and handles Full cleanly
         {
             let reuse_rule = Uuid::new_v4();
-            let route = make_route(reuse_rule, 7010);
+            let reuse_pid = u32::MAX - 41;
+            let route = make_route(reuse_rule, reuse_pid);
             let key = UdpSessionKey {
                 socket: UdpSocketKey {
                     client_ip: Ipv4Addr::LOCALHOST,
                     client_port: 52010,
-                    pid: 7010,
+                    pid: reuse_pid,
                 },
                 lane: UdpOutboundLaneKey {
                     proxy_id: BUILTIN_MIHOMO_PROXY_ID,
