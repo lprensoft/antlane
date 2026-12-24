@@ -14,6 +14,7 @@ const esbuild = require("esbuild");
 
 let tmpDir;
 let compactConnectionEvents;
+let resolveConnectionLogMetaDisplay;
 let resolveSelectedConnectionDetail;
 
 before(async () => {
@@ -24,6 +25,7 @@ before(async () => {
       contents: `
         export {
           compactConnectionEvents,
+          resolveConnectionLogMetaDisplay,
           resolveSelectedConnectionDetail,
         } from "./src/connectionLogHelpers.ts";
       `,
@@ -37,6 +39,7 @@ before(async () => {
   });
   const mod = require(outFile);
   compactConnectionEvents = mod.compactConnectionEvents;
+  resolveConnectionLogMetaDisplay = mod.resolveConnectionLogMetaDisplay;
   resolveSelectedConnectionDetail = mod.resolveSelectedConnectionDetail;
 });
 
@@ -122,5 +125,55 @@ describe("connectionLogHelpers", () => {
 
   it("returns null when no event is selected", () => {
     assert.equal(resolveSelectedConnectionDetail(null, [], []), null);
+  });
+
+  it("shows both rule text and outbound badge for App Rule rows with distinct proxy node", () => {
+    const ev = makeEvent({
+      rule_name: "Antigravity",
+      mihomo_outbound: "TW 01",
+      mihomo_chains: ["TW 01", "Proxy"],
+      mihomo_rule: "MATCH",
+    });
+    const meta = resolveConnectionLogMetaDisplay(ev);
+    assert.equal(meta.showRuleText, true);
+    assert.equal(meta.showOutboundBadge, true);
+    assert.equal(meta.outboundTooltip, "Proxy → TW 01\nMATCH");
+  });
+
+  it("hides duplicate rule text and shows outbound badge with tooltip for Mixed Port rows", () => {
+    const ev = makeEvent({
+      rule_name: "TW 01",
+      mihomo_outbound: "TW 01",
+      mihomo_chains: ["TW 01", "Proxy"],
+      mihomo_rule: "DomainSuffix, google.com",
+    });
+    const meta = resolveConnectionLogMetaDisplay(ev);
+    assert.equal(meta.showRuleText, false);
+    assert.equal(meta.showOutboundBadge, true);
+    assert.equal(meta.outboundTooltip, "Proxy → TW 01\nDomainSuffix, google.com");
+  });
+
+  it("hides outbound badge for DIRECT, REJECT, and REJECT-DROP rows", () => {
+    for (const outbound of ["DIRECT", "direct", "REJECT", "REJECT-DROP"]) {
+      const ev = makeEvent({
+        rule_name: "Antigravity",
+        mihomo_outbound: outbound,
+        mihomo_chains: [outbound],
+        mihomo_rule: "MATCH",
+      });
+      const meta = resolveConnectionLogMetaDisplay(ev);
+      assert.equal(meta.showOutboundBadge, false, `Expected badge hidden for ${outbound}`);
+      assert.equal(meta.showRuleText, true, `Expected rule text preserved for ${outbound}`);
+      assert.equal(meta.outboundTooltip, "");
+    }
+  });
+
+  it("styles .conn-outbound-text with rounded-rect border-radius instead of pill 999px", () => {
+    const css = fs.readFileSync(path.join(uiRoot, "src", "styles.css"), "utf8");
+    const match = css.match(/\.conn-outbound-text\s*\{([^}]*)\}/);
+    assert.ok(match, "Expected .conn-outbound-text CSS rule in styles.css");
+    const block = match[1];
+    assert.match(block, /border-radius:\s*6px;/);
+    assert.doesNotMatch(block, /border-radius:\s*999px;/);
   });
 });
