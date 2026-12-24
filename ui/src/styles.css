@@ -6530,20 +6530,23 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 
 .automation-rules-table th.col-preset,
 .automation-rules-table td.col-preset {
-  width: 240px;
+  width: 200px;
   text-align: left;
 }
 
 .automation-rules-table th.col-enabled,
 .automation-rules-table td.col-enabled {
-  width: 70px;
+  width: 74px;
   text-align: center;
+  padding-left: 8px;
+  padding-right: 8px;
 }
 
 .automation-rules-table th.col-actions,
 .automation-rules-table td.col-actions {
-  width: 128px;
+  width: 144px;
   text-align: right;
+  padding-left: 8px;
   padding-right: 14px;
 }
 
@@ -6778,6 +6781,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  max-width: 100%;
   font-weight: 500;
   color: var(--text);
 }
@@ -6788,6 +6792,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  max-width: 100%;
 }
 
 .automation-preset-cell {
@@ -6795,6 +6800,12 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
+}
+
+.automation-preset-cell .badge {
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .automation-context-grid {

@@ -2638,3 +2638,83 @@ describe("computeLaneCardPosition", () => {
     assert.equal(twoApps.top, 294);
   });
 });
+
+describe("AutomationPage rules table CSS layout", () => {
+  const css = fs.readFileSync(path.join(uiRoot, "src/styles.css"), "utf8");
+
+  function extractRuleBody(selectorPattern) {
+    const match = selectorPattern.exec(css);
+    assert.ok(match, `Missing CSS rule matching ${selectorPattern}`);
+    return match[1];
+  }
+
+  function parsePx(body, prop) {
+    const match = new RegExp(`${prop}:\\s*(\\d+(?:\\.\\d+)?)px`).exec(body);
+    assert.ok(match, `Missing px value for ${prop} in:\n${body}`);
+    return Number(match[1]);
+  }
+
+  it("fits all four action buttons inside col-actions without horizontal overflow", () => {
+    const iconBtnBody = extractRuleBody(/\.rule-icon-btn\s*\{([^}]*)\}/);
+    const actionsCellBody = extractRuleBody(/\.rule-actions-cell\s*\{([^}]*)\}/);
+    const colActionsBody = extractRuleBody(
+      /\.automation-rules-table\s+th\.col-actions,\s*\.automation-rules-table\s+td\.col-actions\s*\{([^}]*)\}/,
+    );
+
+    const btnWidth = parsePx(iconBtnBody, "width");
+    const gap = parsePx(actionsCellBody, "gap");
+    const colActionsWidth = parsePx(colActionsBody, "width");
+    const paddingLeft = parsePx(colActionsBody, "padding-left");
+    const paddingRight = parsePx(colActionsBody, "padding-right");
+
+    const requiredContentWidth = 4 * btnWidth + 3 * gap;
+    const availableContentWidth = colActionsWidth - paddingLeft - paddingRight;
+    assert.ok(
+      availableContentWidth >= requiredContentWidth,
+      `col-actions content width ${availableContentWidth}px < 4 buttons width ${requiredContentWidth}px`,
+    );
+  });
+
+  it("fits within minimum window width and guards long cell text", () => {
+    const tableBody = extractRuleBody(/\.automation-rules-table\s*\{([^}]*)\}/);
+    const colPresetBody = extractRuleBody(
+      /\.automation-rules-table\s+th\.col-preset,\s*\.automation-rules-table\s+td\.col-preset\s*\{([^}]*)\}/,
+    );
+    const colEnabledBody = extractRuleBody(
+      /\.automation-rules-table\s+th\.col-enabled,\s*\.automation-rules-table\s+td\.col-enabled\s*\{([^}]*)\}/,
+    );
+    const colActionsBody = extractRuleBody(
+      /\.automation-rules-table\s+th\.col-actions,\s*\.automation-rules-table\s+td\.col-actions\s*\{([^}]*)\}/,
+    );
+
+    const minTableWidth = parsePx(tableBody, "min-width");
+    const fixedColsWidth =
+      parsePx(colPresetBody, "width") +
+      parsePx(colEnabledBody, "width") +
+      parsePx(colActionsBody, "width");
+
+    assert.ok(
+      minTableWidth <= 594,
+      `min-width ${minTableWidth}px exceeds 594px table-wrap width at MIN_WINDOW_WIDTH`,
+    );
+    assert.ok(
+      minTableWidth - fixedColsWidth >= 100,
+      `col-ssid gets only ${minTableWidth - fixedColsWidth}px at min-width`,
+    );
+    assert.ok(
+      594 - fixedColsWidth >= 160,
+      `col-ssid gets only ${594 - fixedColsWidth}px at 594px wrap width`,
+    );
+
+    const ssidNameBody = extractRuleBody(/\.automation-ssid-name\s*\{([^}]*)\}/);
+    const ruleNameBody = extractRuleBody(/\.automation-rule-name\s*\{([^}]*)\}/);
+    const presetCellBody = extractRuleBody(/\.automation-preset-cell\s*\{([^}]*)\}/);
+    const presetBadgeBody = extractRuleBody(/\.automation-preset-cell\s+\.badge\s*\{([^}]*)\}/);
+
+    assert.match(ssidNameBody, /max-width:\s*100%\s*;/);
+    assert.match(ruleNameBody, /max-width:\s*100%\s*;/);
+    assert.match(presetCellBody, /min-width:\s*0\s*;/);
+    assert.match(presetBadgeBody, /max-width:\s*100%\s*;/);
+    assert.match(presetBadgeBody, /overflow-wrap:\s*anywhere\s*;/);
+  });
+});
