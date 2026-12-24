@@ -24,6 +24,20 @@ pub enum RuleExitGuardRuntimeEffect {
     },
 }
 
+impl RuleExitGuardRuntimeEffect {
+    /// Returns `true` when two runtime effects enforce the exact same dataplane policy,
+    /// ignoring `Block.reason` display text so repeated failure reason updates do not trigger
+    /// redundant `policy_tx` bumps, cache invalidations, or flow teardown.
+    pub fn same_enforcement(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Allow, Self::Allow) => true,
+            (Self::Failover { target: a }, Self::Failover { target: b }) => a == b,
+            (Self::Block { .. }, Self::Block { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Deduplication key shared across rules that traverse the exact same upstream exit path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ExitTargetKey {
@@ -194,19 +208,20 @@ fn evaluate_probe_inner(
         match cfg.drift_mode {
             ExitDriftMode::Off => {}
             ExitDriftMode::Country => {
-                if let Some(pinned_cc) = cfg
-                    .pinned_country_code
+                let cur_cc = info
+                    .country_code
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    match info
-                        .country_code
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        Some(cur_cc) => {
+                    .filter(|s| !s.is_empty());
+                match cur_cc {
+                    None => record_transient("漂移检测未能识别出口国家/地区".to_string()),
+                    Some(cur_cc) => {
+                        if let Some(pinned_cc) = cfg
+                            .pinned_country_code
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
                             if !cur_cc.eq_ignore_ascii_case(pinned_cc) {
                                 return PolicyEvalResult::ConfirmedViolation(format!(
                                     "出口国家/地区发生漂移：{} -> {}",
@@ -215,21 +230,20 @@ fn evaluate_probe_inner(
                                 ));
                             }
                         }
-                        None => record_transient("漂移检测未能识别出口国家/地区".to_string()),
                     }
                 }
             }
             ExitDriftMode::ExactIp => {
-                if let Some(pinned_ip) = cfg
+                let cur_ip = info.ip.trim();
+                if cur_ip.is_empty() {
+                    record_transient("漂移检测未能获取出口 IP".to_string());
+                } else if let Some(pinned_ip) = cfg
                     .pinned_ip
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let cur_ip = info.ip.trim();
-                    if cur_ip.is_empty() {
-                        record_transient("漂移检测未能获取出口 IP".to_string());
-                    } else if cur_ip != pinned_ip {
+                    if cur_ip != pinned_ip {
                         return PolicyEvalResult::ConfirmedViolation(format!(
                             "出口 IP 发生漂移：{} -> {}",
                             pinned_ip, cur_ip
@@ -278,7 +292,14 @@ pub(crate) fn rule_guard_fingerprint(rule: &AppRule) -> u64 {
         feed(h, s.as_bytes());
     }
     let mut h = OFFSET;
-    feed(&mut h, &[u8::from(rule.enabled)]);
+    feed(
+        &mut h,
+        &[
+            u8::from(rule.enabled),
+            u8::from(rule.kill_switch),
+            u8::from(rule.allow_quic),
+        ],
+    );
     match rule.action {
         RuleAction::Proxy { proxy_id } => {
             feed(&mut h, &[1]);
@@ -368,6 +389,7 @@ struct RuleGuardRuntime {
     consecutive_primary_healthy_for_failback: u8,
     verified_once: bool,
     paused_until_ms: Option<u64>,
+    recheck_due_after_pause: bool,
     last_probe: Option<ExitIpInfo>,
     checked_at_ms: Option<u64>,
     config_fingerprint: u64,
@@ -384,6 +406,7 @@ impl Default for RuleGuardRuntime {
             consecutive_primary_healthy_for_failback: 0,
             verified_once: false,
             paused_until_ms: None,
+            recheck_due_after_pause: false,
             last_probe: None,
             checked_at_ms: None,
             config_fingerprint: 0,
@@ -457,6 +480,10 @@ impl ExitGuardStateMachine {
             if !eg_enabled {
                 if let Some(entry) = self.entries.get_mut(&rule_id) {
                     let prev_effect = entry.effect.clone();
+                    if entry.config_fingerprint != fp {
+                        entry.last_probe = None;
+                        entry.checked_at_ms = None;
+                    }
                     entry.phase = RuleExitGuardPhase::Idle;
                     entry.effect = RuleExitGuardRuntimeEffect::Allow;
                     entry.active_target = rule.mihomo_target.clone();
@@ -465,8 +492,9 @@ impl ExitGuardStateMachine {
                     entry.consecutive_primary_healthy_for_failback = 0;
                     entry.verified_once = false;
                     entry.paused_until_ms = None;
+                    entry.recheck_due_after_pause = false;
                     entry.config_fingerprint = fp;
-                    if prev_effect != entry.effect {
+                    if !prev_effect.same_enforcement(&entry.effect) {
                         changed_ids.push(rule_id);
                     }
                 }
@@ -483,6 +511,8 @@ impl ExitGuardStateMachine {
                 entry.consecutive_errors = 0;
                 entry.consecutive_primary_healthy_for_failback = 0;
                 entry.paused_until_ms = None;
+                entry.recheck_due_after_pause = false;
+                entry.last_probe = None;
                 entry.checked_at_ms = None;
                 entry.phase = RuleExitGuardPhase::Idle;
                 entry.effect = RuleExitGuardRuntimeEffect::Allow;
@@ -494,6 +524,7 @@ impl ExitGuardStateMachine {
             if let Some(until) = entry.paused_until_ms {
                 if now_ms >= until {
                     entry.paused_until_ms = None;
+                    entry.recheck_due_after_pause = true;
                     if entry.phase == RuleExitGuardPhase::Paused {
                         entry.phase = RuleExitGuardPhase::Idle;
                     }
@@ -518,7 +549,7 @@ impl ExitGuardStateMachine {
                 entry.reason = Some("等待首次出口合规校验完成".to_string());
             }
 
-            if prev_effect != entry.effect {
+            if !prev_effect.same_enforcement(&entry.effect) {
                 changed_ids.push(rule_id);
             }
         }
@@ -580,6 +611,10 @@ impl ExitGuardStateMachine {
                             continue;
                         }
                         // Pause expired -> immediately due!
+                        due.push(rule.id);
+                        continue;
+                    }
+                    if entry.recheck_due_after_pause {
                         due.push(rule.id);
                         continue;
                     }
@@ -690,8 +725,9 @@ impl ExitGuardStateMachine {
             entry.effect = RuleExitGuardRuntimeEffect::Allow;
             entry.active_target = rule.mihomo_target.clone();
             entry.reason = None;
+            entry.recheck_due_after_pause = false;
             return PrimaryProbeApplyOutcome {
-                effect_changed: prev != entry.effect,
+                effect_changed: !prev.same_enforcement(&entry.effect),
                 ..Default::default()
             };
         };
@@ -702,26 +738,28 @@ impl ExitGuardStateMachine {
             entry.effect = RuleExitGuardRuntimeEffect::Allow;
             entry.active_target = rule.mihomo_target.clone();
             entry.reason = None;
+            entry.recheck_due_after_pause = false;
             return PrimaryProbeApplyOutcome {
-                effect_changed: prev != entry.effect,
+                effect_changed: !prev.same_enforcement(&entry.effect),
                 ..Default::default()
             };
         }
 
-        // Respect active pause window
+        // Respect active pause window (manual probes during pause do NOT consume post-pause recheck)
         if let Some(until) = entry.paused_until_ms {
             if now_ms < until {
                 let prev = entry.effect.clone();
                 entry.phase = RuleExitGuardPhase::Paused;
                 entry.effect = RuleExitGuardRuntimeEffect::Allow;
                 return PrimaryProbeApplyOutcome {
-                    effect_changed: prev != entry.effect,
+                    effect_changed: !prev.same_enforcement(&entry.effect),
                     ..Default::default()
                 };
             } else {
                 entry.paused_until_ms = None;
             }
         }
+        entry.recheck_due_after_pause = false;
 
         let prev_phase = entry.phase;
         let prev_effect = entry.effect.clone();
@@ -781,7 +819,7 @@ impl ExitGuardStateMachine {
                     entry.effect = RuleExitGuardRuntimeEffect::Allow;
                     entry.active_target = rule.mihomo_target.clone();
                     entry.reason = None;
-                    let effect_changed = prev_effect != entry.effect;
+                    let effect_changed = !prev_effect.same_enforcement(&entry.effect);
                     self.push_alert(
                         rule.id,
                         &rule.name,
@@ -802,7 +840,7 @@ impl ExitGuardStateMachine {
                 entry.effect = RuleExitGuardRuntimeEffect::Allow;
                 entry.active_target = rule.mihomo_target.clone();
                 entry.reason = None;
-                let effect_changed = prev_effect != entry.effect;
+                let effect_changed = !prev_effect.same_enforcement(&entry.effect);
 
                 if matches!(prev_phase, RuleExitGuardPhase::TrippedBlock) {
                     self.push_alert(
@@ -865,7 +903,7 @@ impl ExitGuardStateMachine {
                 entry.effect = RuleExitGuardRuntimeEffect::Allow;
                 entry.active_target = rule.mihomo_target.clone();
                 entry.reason = Some(reason.clone());
-                let effect_changed = prev_effect != entry.effect;
+                let effect_changed = !prev_effect.same_enforcement(&entry.effect);
                 if prev_phase != RuleExitGuardPhase::Alert {
                     self.push_alert(
                         rule.id,
@@ -890,7 +928,7 @@ impl ExitGuardStateMachine {
                 };
                 entry.active_target = None;
                 entry.reason = Some(reason.clone());
-                let effect_changed = prev_effect != entry.effect;
+                let effect_changed = !prev_effect.same_enforcement(&entry.effect);
                 if prev_phase != RuleExitGuardPhase::TrippedBlock {
                     self.push_alert(
                         rule.id,
@@ -922,7 +960,7 @@ impl ExitGuardStateMachine {
                         };
                         entry.active_target = None;
                         entry.reason = Some(combined.clone());
-                        let effect_changed = prev_effect != entry.effect;
+                        let effect_changed = !prev_effect.same_enforcement(&entry.effect);
                         if prev_phase != RuleExitGuardPhase::TrippedBlock {
                             self.push_alert(
                                 rule.id,
@@ -943,7 +981,7 @@ impl ExitGuardStateMachine {
                         entry.effect = RuleExitGuardRuntimeEffect::Allow;
                         entry.active_target = rule.mihomo_target.clone();
                         entry.reason = Some(combined.clone());
-                        let effect_changed = prev_effect != entry.effect;
+                        let effect_changed = !prev_effect.same_enforcement(&entry.effect);
                         if prev_phase != RuleExitGuardPhase::Alert {
                             self.push_alert(
                                 rule.id,
@@ -1007,7 +1045,7 @@ impl ExitGuardStateMachine {
                 entry.active_target = Some(req.fallback_target.clone());
                 entry.reason = Some(req.primary_reason.clone());
                 entry.consecutive_primary_healthy_for_failback = 0;
-                let changed = prev_effect != entry.effect;
+                let changed = !prev_effect.same_enforcement(&entry.effect);
                 if prev_phase != RuleExitGuardPhase::FailoverActive {
                     self.push_alert(
                         rule.id,
@@ -1033,7 +1071,7 @@ impl ExitGuardStateMachine {
                     };
                     entry.active_target = None;
                     entry.reason = Some(combined.clone());
-                    let changed = prev_effect != entry.effect;
+                    let changed = !prev_effect.same_enforcement(&entry.effect);
                     if prev_phase != RuleExitGuardPhase::TrippedBlock {
                         self.push_alert(
                             rule.id,
@@ -1050,7 +1088,7 @@ impl ExitGuardStateMachine {
                     entry.effect = RuleExitGuardRuntimeEffect::Allow;
                     entry.active_target = rule.mihomo_target.clone();
                     entry.reason = Some(combined.clone());
-                    let changed = prev_effect != entry.effect;
+                    let changed = !prev_effect.same_enforcement(&entry.effect);
                     if prev_phase != RuleExitGuardPhase::Alert {
                         self.push_alert(
                             rule.id,
@@ -1075,6 +1113,7 @@ impl ExitGuardStateMachine {
         if duration_minutes > 0 {
             let until = now_ms.saturating_add(u64::from(duration_minutes) * 60_000);
             entry.paused_until_ms = Some(until);
+            entry.recheck_due_after_pause = false;
             entry.phase = RuleExitGuardPhase::Paused;
             entry.effect = RuleExitGuardRuntimeEffect::Allow;
             entry.active_target = rule.mihomo_target.clone();
@@ -1083,6 +1122,7 @@ impl ExitGuardStateMachine {
             entry.consecutive_primary_healthy_for_failback = 0;
         } else {
             entry.paused_until_ms = None;
+            entry.recheck_due_after_pause = true;
             entry.phase = RuleExitGuardPhase::Checking;
             entry.reason = None;
             entry.consecutive_errors = 0;
@@ -1099,7 +1139,7 @@ impl ExitGuardStateMachine {
                 }
             }
         }
-        prev_effect != entry.effect
+        !prev_effect.same_enforcement(&entry.effect)
     }
 
     /// Reads the latest successful probe for `rule_id` to update pinned baseline.
@@ -1730,5 +1770,196 @@ mod tests {
         assert!(groups[0].needs_ai_probe);
         assert_eq!(groups[1].rule_ids, vec![r3.id]);
         assert!(!groups[1].needs_ai_probe);
+    }
+
+    #[test]
+    fn block_reason_churn_does_not_mark_enforcement_changed() {
+        let mut sm = ExitGuardStateMachine::new();
+        let rid = Uuid::new_v4();
+        let rule = sample_rule(
+            rid,
+            Some("US-Primary"),
+            Some(RuleExitGuardConfig {
+                enabled: true,
+                probe_error_threshold: 2,
+                action: ExitGuardAction::Block,
+                ..Default::default()
+            }),
+        );
+        sm.sync_rules(&[rule.clone()], 1_000);
+
+        // 1st transient error -> below threshold, still Allow
+        let r1 = sm.apply_primary_probe_result(
+            &rule,
+            &ProbeOutcome::TransientError("timeout".into()),
+            2_000,
+        );
+        assert!(!r1.effect_changed);
+
+        // 2nd transient error -> trips into Block (enforcement changed!)
+        let r2 = sm.apply_primary_probe_result(
+            &rule,
+            &ProbeOutcome::TransientError("timeout".into()),
+            3_000,
+        );
+        assert!(r2.effect_changed);
+        assert_eq!(sm.status_for_rule(rid).phase, RuleExitGuardPhase::TrippedBlock);
+        let first_reason = sm.status_for_rule(rid).reason.unwrap();
+        assert!(first_reason.contains("连续 2 次"));
+
+        // 3rd transient error -> reason changes ("连续 3 次"), but enforcement stays Block -> effect_changed MUST be false!
+        let r3 = sm.apply_primary_probe_result(
+            &rule,
+            &ProbeOutcome::TransientError("timeout again".into()),
+            4_000,
+        );
+        assert!(!r3.effect_changed);
+        assert_eq!(sm.status_for_rule(rid).phase, RuleExitGuardPhase::TrippedBlock);
+        let second_reason = sm.status_for_rule(rid).reason.unwrap();
+        assert!(second_reason.contains("连续 3 次"));
+        assert_ne!(first_reason, second_reason);
+    }
+
+    #[test]
+    fn kill_switch_allow_quic_and_target_changes_rearm_verification_and_clear_last_probe() {
+        let mut sm = ExitGuardStateMachine::new();
+        let rid = Uuid::new_v4();
+        let mut rule = sample_rule(
+            rid,
+            Some("US-Primary"),
+            Some(RuleExitGuardConfig {
+                enabled: true,
+                block_until_verified: true,
+                drift_mode: ExitDriftMode::ExactIp,
+                action: ExitGuardAction::Block,
+                ..Default::default()
+            }),
+        );
+        rule.kill_switch = false;
+        rule.allow_quic = false;
+
+        let initial_changed = sm.sync_rules(&[rule.clone()], 1_000);
+        assert_eq!(initial_changed, vec![rid]);
+        let ok = sample_probe("203.0.113.10", Some("US"), None, None, vec![]);
+        assert!(sm
+            .apply_primary_probe_result(&rule, &ProbeOutcome::Success(ok), 2_000)
+            .effect_changed);
+        assert_eq!(sm.status_for_rule(rid).phase, RuleExitGuardPhase::Healthy);
+        assert_eq!(
+            sm.latest_probe_baseline(rid),
+            Some(("203.0.113.10".into(), Some("US".into())))
+        );
+
+        // Toggle kill_switch: false -> true MUST change fingerprint, clear last_probe & checked_at_ms, and re-arm Checking+Block
+        let fp_before = rule_guard_fingerprint(&rule);
+        rule.kill_switch = true;
+        assert_ne!(rule_guard_fingerprint(&rule), fp_before);
+        let ks_changed = sm.sync_rules(&[rule.clone()], 3_000);
+        assert_eq!(ks_changed, vec![rid]);
+        assert_eq!(sm.status_for_rule(rid).phase, RuleExitGuardPhase::Checking);
+        assert_eq!(sm.status_for_rule(rid).checked_at_ms, None);
+        assert_eq!(sm.status_for_rule(rid).last_probe, None);
+        assert_eq!(sm.latest_probe_baseline(rid), None);
+
+        // Verify healthy again, then toggle allow_quic: false -> true
+        let ok2 = sample_probe("203.0.113.11", Some("US"), None, None, vec![]);
+        let _ = sm.apply_primary_probe_result(&rule, &ProbeOutcome::Success(ok2), 4_000);
+        assert_eq!(sm.status_for_rule(rid).phase, RuleExitGuardPhase::Healthy);
+        let fp_before_quic = rule_guard_fingerprint(&rule);
+        rule.allow_quic = true;
+        assert_ne!(rule_guard_fingerprint(&rule), fp_before_quic);
+        let quic_changed = sm.sync_rules(&[rule.clone()], 5_000);
+        assert_eq!(quic_changed, vec![rid]);
+        assert_eq!(sm.status_for_rule(rid).phase, RuleExitGuardPhase::Checking);
+        assert_eq!(sm.status_for_rule(rid).last_probe, None);
+
+        // Failed probe on a newly switched target must NOT leave old target's baseline acceptable
+        let ok3 = sample_probe("198.51.100.5", Some("JP"), None, None, vec![]);
+        let _ = sm.apply_primary_probe_result(&rule, &ProbeOutcome::Success(ok3), 6_000);
+        assert_eq!(
+            sm.latest_probe_baseline(rid),
+            Some(("198.51.100.5".into(), Some("JP".into())))
+        );
+        rule.mihomo_target = Some("SG-New".into());
+        let _ = sm.sync_rules(&[rule.clone()], 7_000);
+        assert_eq!(sm.latest_probe_baseline(rid), None);
+        let _ = sm.apply_primary_probe_result(
+            &rule,
+            &ProbeOutcome::TransientError("dial failed".into()),
+            8_000,
+        );
+        assert_eq!(sm.latest_probe_baseline(rid), None);
+    }
+
+    #[test]
+    fn pause_expiry_triggers_immediate_recheck_even_after_mid_pause_manual_probe() {
+        let mut sm = ExitGuardStateMachine::new();
+        let rid = Uuid::new_v4();
+        let rule = sample_rule(
+            rid,
+            Some("US-Primary"),
+            Some(RuleExitGuardConfig {
+                enabled: true,
+                check_interval_minutes: 30,
+                action: ExitGuardAction::Block,
+                ..Default::default()
+            }),
+        );
+        let minute = 60_000u64;
+        sm.sync_rules(&[rule.clone()], 0);
+
+        // Pause for 30 minutes at t=0
+        sm.pause_rule(&rule, 30, 0);
+        assert_eq!(sm.status_for_rule(rid).phase, RuleExitGuardPhase::Paused);
+        assert!(sm.due_rule_ids(&[rule.clone()], 15 * minute).is_empty());
+
+        // Manual probe at minute 29 updates checked_at_ms while still paused
+        let ok = sample_probe("203.0.113.10", Some("US"), None, None, vec![]);
+        let _ = sm.apply_primary_probe_result(&rule, &ProbeOutcome::Success(ok.clone()), 29 * minute);
+        assert_eq!(sm.status_for_rule(rid).phase, RuleExitGuardPhase::Paused);
+        assert_eq!(sm.status_for_rule(rid).checked_at_ms, Some(29 * minute));
+        assert!(sm.due_rule_ids(&[rule.clone()], 29 * minute + 30_000).is_empty());
+
+        // At minute 30 pause expires: sync_rules clears paused_until_ms, and due_rule_ids MUST return rid immediately!
+        sm.sync_rules(&[rule.clone()], 30 * minute);
+        assert_eq!(sm.status_for_rule(rid).paused_until_ms, None);
+        assert_eq!(sm.due_rule_ids(&[rule.clone()], 30 * minute), vec![rid]);
+
+        // Once post-pause evaluation runs at minute 30, normal 30-min schedule resumes
+        let _ = sm.apply_primary_probe_result(&rule, &ProbeOutcome::Success(ok), 30 * minute);
+        assert!(sm.due_rule_ids(&[rule.clone()], 31 * minute).is_empty());
+        assert_eq!(sm.due_rule_ids(&[rule.clone()], 60 * minute), vec![rid]);
+    }
+
+    #[test]
+    fn drift_country_and_exact_ip_missing_fields_without_baseline_return_transient_error() {
+        let country_cfg = RuleExitGuardConfig {
+            enabled: true,
+            drift_mode: ExitDriftMode::Country,
+            pinned_country_code: None,
+            ..Default::default()
+        };
+        let missing_cc = sample_probe("1.2.3.4", None, None, None, vec![]);
+        assert!(matches!(
+            evaluate_probe_against_policy(&country_cfg, &ProbeOutcome::Success(missing_cc)),
+            PolicyEvalResult::TransientError(_)
+        ));
+        let blank_cc = sample_probe("1.2.3.4", Some("   "), None, None, vec![]);
+        assert!(matches!(
+            evaluate_probe_against_policy(&country_cfg, &ProbeOutcome::Success(blank_cc)),
+            PolicyEvalResult::TransientError(_)
+        ));
+
+        let ip_cfg = RuleExitGuardConfig {
+            enabled: true,
+            drift_mode: ExitDriftMode::ExactIp,
+            pinned_ip: None,
+            ..Default::default()
+        };
+        let blank_ip = sample_probe("   ", Some("US"), None, None, vec![]);
+        assert!(matches!(
+            evaluate_probe_against_policy(&ip_cfg, &ProbeOutcome::Success(blank_ip)),
+            PolicyEvalResult::TransientError(_)
+        ));
     }
 }

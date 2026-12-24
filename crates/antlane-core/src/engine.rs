@@ -4346,19 +4346,51 @@ impl AntlaneEngine {
         }
     }
 
-    async fn apply_exit_guard_effects_and_close_stale(&self, reason: &str) {
+    fn sync_exit_guard_effects_to_interceptor(&self) -> Vec<Uuid> {
         let next_effects = {
             let eg = self.exit_guard.lock().unwrap();
             eg.runtime_effects_map()
         };
-        let changed = self.state.set_exit_guard_effects(next_effects);
-        if !changed.is_empty() {
-            self.close_stale_mihomo_connections_best_effort(reason)
-                .await;
-        }
+        // Per-rule enforcement via SharedInterceptorState::set_exit_guard_effects:
+        // bumps policy_tx (revoking ONLY affected rules' TCP flows), drops ONLY affected
+        // rules' UDP policies/relays, and clears bypass caches WITHOUT calling
+        // close_all_controller_connections() (which would disconnect unrelated apps).
+        self.state.set_exit_guard_effects(next_effects)
     }
 
     pub async fn run_exit_guard_evaluation_pass(self: &Arc<Self>, force_all_enabled: bool) {
+        let proxies_snap = self.mihomo.get_proxies().await.ok();
+        let eng = Arc::clone(self);
+        self.run_exit_guard_evaluation_pass_with_prober(
+            force_all_enabled,
+            proxies_snap,
+            move |proxy_id, binding_id, target, needs_ai, ks, quic| {
+                let eng = Arc::clone(&eng);
+                async move {
+                    eng.execute_exit_probe_for_target(
+                        proxy_id,
+                        binding_id,
+                        target.as_deref(),
+                        needs_ai,
+                        ks,
+                        quic,
+                    )
+                    .await
+                }
+            },
+        )
+        .await;
+    }
+
+    async fn run_exit_guard_evaluation_pass_with_prober<F, Fut>(
+        self: &Arc<Self>,
+        force_all_enabled: bool,
+        proxies_snap: Option<MihomoProxiesSnapshot>,
+        probe_fn: F,
+    ) where
+        F: Fn(Uuid, Uuid, Option<String>, bool, bool, bool) -> Fut + Send + Sync + Clone + 'static,
+        Fut: std::future::Future<Output = ProbeOutcome> + Send + 'static,
+    {
         let cfg = self.state.config.read().unwrap().clone();
         if !cfg.engine_enabled {
             return;
@@ -4386,13 +4418,11 @@ impl AntlaneEngine {
                 eg.due_rule_ids(&cfg.rules, now_ms)
             }
         };
-        self.apply_exit_guard_effects_and_close_stale("exit guard rule sync")
-            .await;
+        let _ = self.sync_exit_guard_effects_to_interceptor();
         if target_rule_ids.is_empty() {
             return;
         }
 
-        let proxies_snap = self.mihomo.get_proxies().await.ok();
         let target_set: HashSet<Uuid> = target_rule_ids.into_iter().collect();
         let rule_refs: Vec<&AppRule> = cfg
             .rules
@@ -4404,21 +4434,24 @@ impl AntlaneEngine {
             .map(|r| (r.id, rule_guard_fingerprint(r)))
             .collect();
 
-        // Separate Kill Switch vs non-Kill Switch groups so KS rules NEVER share a non-KS probe,
-        // while rules sharing the same (ExitTargetKey, kill_switch) still deduplicate to 1 probe.
-        let ks_refs: Vec<&AppRule> = rule_refs.iter().copied().filter(|r| r.kill_switch).collect();
-        let non_ks_refs: Vec<&AppRule> =
-            rule_refs.iter().copied().filter(|r| !r.kill_switch).collect();
-        let mut groups: Vec<(crate::exit_guard::DeduplicatedProbeGroup, bool)> = Vec::new();
-        for g in ExitGuardStateMachine::group_rules_by_target_key(&ks_refs, false, |r| {
-            compute_rule_exit_target_key(r, proxies_snap.as_ref())
-        }) {
-            groups.push((g, true));
-        }
-        for g in ExitGuardStateMachine::group_rules_by_target_key(&non_ks_refs, false, |r| {
-            compute_rule_exit_target_key(r, proxies_snap.as_ref())
-        }) {
-            groups.push((g, false));
+        // Partition by (kill_switch, allow_quic) so probes NEVER cross-share between different
+        // KS or QUIC listener ports while rules with identical (ExitTargetKey, kill_switch, allow_quic)
+        // still deduplicate to 1 probe.
+        let mut groups: Vec<(crate::exit_guard::DeduplicatedProbeGroup, bool, bool)> = Vec::new();
+        for (ks, quic) in [(true, true), (true, false), (false, true), (false, false)] {
+            let bucket: Vec<&AppRule> = rule_refs
+                .iter()
+                .copied()
+                .filter(|r| r.kill_switch == ks && r.allow_quic == quic)
+                .collect();
+            if bucket.is_empty() {
+                continue;
+            }
+            for g in ExitGuardStateMachine::group_rules_by_target_key(&bucket, false, |r| {
+                compute_rule_exit_target_key(r, proxies_snap.as_ref())
+            }) {
+                groups.push((g, ks, quic));
+            }
         }
         if groups.is_empty() {
             return;
@@ -4427,44 +4460,31 @@ impl AntlaneEngine {
         // Mark checking before network I/O
         {
             let mut eg = self.exit_guard.lock().unwrap();
-            for (grp, _) in &groups {
+            for (grp, _, _) in &groups {
                 for &rid in &grp.rule_ids {
                     eg.mark_checking(rid);
                 }
             }
         }
 
-        // Execute deduplicated primary probes in bounded batches of 4
-        let mut fallback_reqs: Vec<(FallbackProbeRequest, u64, bool)> = Vec::new();
-        let mut baseline_captures: Vec<BaselineCapture> = Vec::new();
-        let mut any_effect_changed = false;
+        // Execute deduplicated primary probes in bounded batches of 4, enforcing confirmed
+        // violations/recoveries and per-batch failovers IMMEDIATELY after each batch finishes
+        // (before later batches start and before disk baseline persistence runs).
+        let mut all_baseline_captures: Vec<BaselineCapture> = Vec::new();
 
         for chunk in groups.chunks(4) {
             let mut set = tokio::task::JoinSet::new();
-            for (grp, is_ks) in chunk {
-                let rep_rule = grp
-                    .rule_ids
-                    .first()
-                    .and_then(|id| cfg.rules.iter().find(|r| r.id == *id));
-                let rep_id = rep_rule.map(|r| r.id).unwrap_or_else(Uuid::nil);
-                let quic = rep_rule.map(|r| r.allow_quic).unwrap_or(false);
+            for (grp, is_ks, is_quic) in chunk {
+                let rep_id = grp.rule_ids.first().copied().unwrap_or_else(Uuid::nil);
                 let proxy_id = grp.key.proxy_id;
                 let target = grp.key.effective_mihomo_target.clone();
                 let needs_ai = grp.needs_ai_probe;
                 let rule_ids = grp.rule_ids.clone();
                 let ks = *is_ks;
-                let eng = Arc::clone(self);
+                let quic = *is_quic;
+                let prober = probe_fn.clone();
                 set.spawn(async move {
-                    let outcome = eng
-                        .execute_exit_probe_for_target(
-                            proxy_id,
-                            rep_id,
-                            target.as_deref(),
-                            needs_ai,
-                            ks,
-                            quic,
-                        )
-                        .await;
+                    let outcome = prober(proxy_id, rep_id, target, needs_ai, ks, quic).await;
                     (rule_ids, outcome)
                 });
             }
@@ -4477,125 +4497,30 @@ impl AntlaneEngine {
             let eval_now = now_unix_ms();
             // Re-read LIVE config after async network I/O to avoid stale-snapshot race
             let live_rules = self.state.config.read().unwrap().rules.clone();
-            let mut eg = self.exit_guard.lock().unwrap();
-            let sync_changed = eg.sync_rules(&live_rules, eval_now);
-            any_effect_changed |= !sync_changed.is_empty();
-            for (rule_ids, outcome) in results {
-                for rid in rule_ids {
-                    let Some(&expected_fp) = probed_fps.get(&rid) else {
-                        continue;
-                    };
-                    let Some(live_rule) = live_rules.iter().find(|r| {
-                        r.id == rid
-                            && r.enabled
-                            && matches!(r.action, RuleAction::Proxy { .. })
-                            && rule_guard_fingerprint(r) == expected_fp
-                    }) else {
-                        continue;
-                    };
-                    // Per-rule KS direct-block guard (in case another rule in same group wasn't blocked)
-                    let effective_outcome = if live_rule.kill_switch {
-                        if let Some(reason) = self.state.direct_block_reason(live_rule.id) {
-                            ProbeOutcome::TransientError(format!(
-                                "防泄露严格策略已阻断该出口：{reason}"
-                            ))
-                        } else {
-                            outcome.clone()
-                        }
-                    } else {
-                        outcome.clone()
-                    };
-                    let res = eg.apply_primary_probe_result(live_rule, &effective_outcome, eval_now);
-                    any_effect_changed |= res.effect_changed;
-                    if let Some(fb) = res.needs_fallback_probe {
-                        fallback_reqs.push((fb, expected_fp, live_rule.kill_switch));
-                    }
-                    if let Some(cap) = res.auto_pin_baseline {
-                        baseline_captures.push(cap);
-                    }
-                }
-            }
-        }
-
-        // Execute deduplicated failover target probes if any rule tripped with Failover
-        if !fallback_reqs.is_empty() {
-            let live_rules_fb = self.state.config.read().unwrap().rules.clone();
-            let mut fb_groups: HashMap<
-                (String, bool),
-                (bool, bool, Uuid, Vec<(FallbackProbeRequest, u64)>),
-            > = HashMap::new();
-            for (req, expected_fp, ks) in fallback_reqs {
-                let rule = live_rules_fb.iter().find(|r| r.id == req.rule_id);
-                let needs_ai = rule
-                    .and_then(|r| r.exit_guard.as_ref())
-                    .is_some_and(|g| !g.required_ai_services.is_empty());
-                let quic = rule.map(|r| r.allow_quic).unwrap_or(false);
-                let fb_binding_id = exit_guard_failover_binding_id(req.rule_id);
-                let entry = fb_groups
-                    .entry((req.fallback_target.clone(), ks))
-                    .or_insert_with(|| (needs_ai, quic, fb_binding_id, Vec::new()));
-                entry.0 |= needs_ai;
-                entry.1 |= quic;
-                entry.3.push((req, expected_fp));
-            }
-
-            let fb_items: Vec<(String, bool, bool, bool, Uuid, Vec<(FallbackProbeRequest, u64)>)> =
-                fb_groups
-                    .into_iter()
-                    .map(|((t, ks), (ai, q, bid, reqs))| (t, ks, ai, q, bid, reqs))
-                    .collect();
-            for chunk in fb_items.chunks(4) {
-                let mut set = tokio::task::JoinSet::new();
-                for (fb_target, ks, needs_ai, quic, binding_id, reqs) in chunk {
-                    let t = fb_target.clone();
-                    let ai = *needs_ai;
-                    let k = *ks;
-                    let q = *quic;
-                    let bid = *binding_id;
-                    let reqs_owned = reqs.clone();
-                    let eng = Arc::clone(self);
-                    set.spawn(async move {
-                        let outcome = eng
-                            .execute_exit_probe_for_target(
-                                BUILTIN_MIHOMO_PROXY_ID,
-                                bid,
-                                Some(&t),
-                                ai,
-                                k,
-                                q,
-                            )
-                            .await;
-                        (reqs_owned, outcome)
-                    });
-                }
-                let mut results = Vec::with_capacity(chunk.len());
-                while let Some(res) = set.join_next().await {
-                    if let Ok(item) = res {
-                        results.push(item);
-                    }
-                }
-                let eval_now = now_unix_ms();
-                let live_rules = self.state.config.read().unwrap().rules.clone();
+            let mut batch_effect_changed = false;
+            let mut batch_fallback_reqs: Vec<(FallbackProbeRequest, u64, bool, bool)> = Vec::new();
+            {
                 let mut eg = self.exit_guard.lock().unwrap();
                 let sync_changed = eg.sync_rules(&live_rules, eval_now);
-                any_effect_changed |= !sync_changed.is_empty();
-                for (reqs, outcome) in results {
-                    for (req, expected_fp) in reqs {
+                batch_effect_changed |= !sync_changed.is_empty();
+                for (rule_ids, outcome) in results {
+                    for rid in rule_ids {
+                        let Some(&expected_fp) = probed_fps.get(&rid) else {
+                            continue;
+                        };
                         let Some(live_rule) = live_rules.iter().find(|r| {
-                            r.id == req.rule_id
+                            r.id == rid
                                 && r.enabled
                                 && matches!(r.action, RuleAction::Proxy { .. })
                                 && rule_guard_fingerprint(r) == expected_fp
                         }) else {
                             continue;
                         };
+                        // Per-rule KS direct-block guard (in case another rule in same group wasn't blocked)
                         let effective_outcome = if live_rule.kill_switch {
-                            if let Some(reason) = self
-                                .state
-                                .direct_block_reason(exit_guard_failover_binding_id(live_rule.id))
-                            {
+                            if let Some(reason) = self.state.direct_block_reason(live_rule.id) {
                                 ProbeOutcome::TransientError(format!(
-                                    "防泄露严格策略已阻断备用出口：{reason}"
+                                    "防泄露严格策略已阻断该出口：{reason}"
                                 ))
                             } else {
                                 outcome.clone()
@@ -4603,22 +4528,130 @@ impl AntlaneEngine {
                         } else {
                             outcome.clone()
                         };
-                        any_effect_changed |= eg.apply_fallback_probe_result(
-                            live_rule,
-                            &req,
-                            &effective_outcome,
-                            eval_now,
-                        );
+                        let res =
+                            eg.apply_primary_probe_result(live_rule, &effective_outcome, eval_now);
+                        batch_effect_changed |= res.effect_changed;
+                        if let Some(fb) = res.needs_fallback_probe {
+                            batch_fallback_reqs.push((
+                                fb,
+                                expected_fp,
+                                live_rule.kill_switch,
+                                live_rule.allow_quic,
+                            ));
+                        }
+                        if let Some(cap) = res.auto_pin_baseline {
+                            all_baseline_captures.push(cap);
+                        }
+                    }
+                }
+            }
+            if batch_effect_changed {
+                let _ = self.sync_exit_guard_effects_to_interceptor();
+            }
+
+            // Immediately probe & enforce needed failovers for THIS batch before moving to next batch
+            if !batch_fallback_reqs.is_empty() {
+                let live_rules_fb = self.state.config.read().unwrap().rules.clone();
+                let mut fb_groups: HashMap<
+                    (String, bool, bool),
+                    (bool, Uuid, Vec<(FallbackProbeRequest, u64)>),
+                > = HashMap::new();
+                for (req, expected_fp, ks, quic) in batch_fallback_reqs {
+                    let rule = live_rules_fb.iter().find(|r| r.id == req.rule_id);
+                    let needs_ai = rule
+                        .and_then(|r| r.exit_guard.as_ref())
+                        .is_some_and(|g| !g.required_ai_services.is_empty());
+                    let fb_binding_id = exit_guard_failover_binding_id(req.rule_id);
+                    let entry = fb_groups
+                        .entry((req.fallback_target.clone(), ks, quic))
+                        .or_insert_with(|| (needs_ai, fb_binding_id, Vec::new()));
+                    entry.0 |= needs_ai;
+                    entry.2.push((req, expected_fp));
+                }
+
+                let fb_items: Vec<(String, bool, bool, bool, Uuid, Vec<(FallbackProbeRequest, u64)>)> =
+                    fb_groups
+                        .into_iter()
+                        .map(|((t, ks, q), (ai, bid, reqs))| (t, ks, q, ai, bid, reqs))
+                        .collect();
+                for fb_chunk in fb_items.chunks(4) {
+                    let mut fb_set = tokio::task::JoinSet::new();
+                    for (fb_target, ks, quic, needs_ai, binding_id, reqs) in fb_chunk {
+                        let t = fb_target.clone();
+                        let ai = *needs_ai;
+                        let k = *ks;
+                        let q = *quic;
+                        let bid = *binding_id;
+                        let reqs_owned = reqs.clone();
+                        let prober = probe_fn.clone();
+                        fb_set.spawn(async move {
+                            let outcome = prober(
+                                BUILTIN_MIHOMO_PROXY_ID,
+                                bid,
+                                Some(t),
+                                ai,
+                                k,
+                                q,
+                            )
+                            .await;
+                            (reqs_owned, outcome)
+                        });
+                    }
+                    let mut fb_results = Vec::with_capacity(fb_chunk.len());
+                    while let Some(res) = fb_set.join_next().await {
+                        if let Ok(item) = res {
+                            fb_results.push(item);
+                        }
+                    }
+                    let fb_now = now_unix_ms();
+                    let live_rules = self.state.config.read().unwrap().rules.clone();
+                    let mut fb_effect_changed = false;
+                    {
+                        let mut eg = self.exit_guard.lock().unwrap();
+                        let sync_changed = eg.sync_rules(&live_rules, fb_now);
+                        fb_effect_changed |= !sync_changed.is_empty();
+                        for (reqs, outcome) in fb_results {
+                            for (req, expected_fp) in reqs {
+                                let Some(live_rule) = live_rules.iter().find(|r| {
+                                    r.id == req.rule_id
+                                        && r.enabled
+                                        && matches!(r.action, RuleAction::Proxy { .. })
+                                        && rule_guard_fingerprint(r) == expected_fp
+                                }) else {
+                                    continue;
+                                };
+                                let effective_outcome = if live_rule.kill_switch {
+                                    if let Some(reason) = self.state.direct_block_reason(
+                                        exit_guard_failover_binding_id(live_rule.id),
+                                    ) {
+                                        ProbeOutcome::TransientError(format!(
+                                            "防泄露严格策略已阻断备用出口：{reason}"
+                                        ))
+                                    } else {
+                                        outcome.clone()
+                                    }
+                                } else {
+                                    outcome.clone()
+                                };
+                                fb_effect_changed |= eg.apply_fallback_probe_result(
+                                    live_rule,
+                                    &req,
+                                    &effective_outcome,
+                                    fb_now,
+                                );
+                            }
+                        }
+                    }
+                    if fb_effect_changed {
+                        let _ = self.sync_exit_guard_effects_to_interceptor();
                     }
                 }
             }
         }
 
-        if !baseline_captures.is_empty() {
-            self.persist_exit_guard_baselines(baseline_captures).await;
-        }
-        if any_effect_changed {
-            self.apply_exit_guard_effects_and_close_stale("exit guard state transition")
+        // Persist auto-captured baselines independently AFTER all enforcement is already live
+        if !all_baseline_captures.is_empty() {
+            self.persist_exit_guard_baselines(all_baseline_captures)
                 .await;
         }
     }
@@ -4679,6 +4712,7 @@ impl AntlaneEngine {
             };
             eg.apply_primary_probe_result(live_rule, &outcome, eval_now)
         };
+        let _ = self.sync_exit_guard_effects_to_interceptor();
         if let Some(fb_req) = apply_res.needs_fallback_probe {
             let needs_ai = rule
                 .exit_guard
@@ -4696,22 +4730,23 @@ impl AntlaneEngine {
                 .await;
             let fb_now = now_unix_ms();
             let live_rules_fb = self.state.config.read().unwrap().rules.clone();
-            let mut eg = self.exit_guard.lock().unwrap();
-            let _ = eg.sync_rules(&live_rules_fb, fb_now);
-            if let Some(live_rule) = live_rules_fb.iter().find(|r| {
-                r.id == rule_id
-                    && r.enabled
-                    && matches!(r.action, RuleAction::Proxy { .. })
-                    && rule_guard_fingerprint(r) == probed_fp
-            }) {
-                let _ = eg.apply_fallback_probe_result(live_rule, &fb_req, &fb_outcome, fb_now);
+            {
+                let mut eg = self.exit_guard.lock().unwrap();
+                let _ = eg.sync_rules(&live_rules_fb, fb_now);
+                if let Some(live_rule) = live_rules_fb.iter().find(|r| {
+                    r.id == rule_id
+                        && r.enabled
+                        && matches!(r.action, RuleAction::Proxy { .. })
+                        && rule_guard_fingerprint(r) == probed_fp
+                }) {
+                    let _ = eg.apply_fallback_probe_result(live_rule, &fb_req, &fb_outcome, fb_now);
+                }
             }
+            let _ = self.sync_exit_guard_effects_to_interceptor();
         }
         if let Some(cap) = apply_res.auto_pin_baseline {
             self.persist_exit_guard_baselines(vec![cap]).await;
         }
-        self.apply_exit_guard_effects_and_close_stale("manual exit probe")
-            .await;
 
         let status = self.exit_guard.lock().unwrap().status_for_rule(rule_id);
         if let ProbeOutcome::TransientError(err) = outcome {
@@ -4802,8 +4837,7 @@ impl AntlaneEngine {
             let _ = eg.accept_baseline_applied(&updated_rule, now_ms);
             eg.status_for_rule(rule_id)
         };
-        self.apply_exit_guard_effects_and_close_stale("accept exit guard baseline")
-            .await;
+        let _ = self.sync_exit_guard_effects_to_interceptor();
         Ok(status)
     }
 
@@ -4834,8 +4868,7 @@ impl AntlaneEngine {
             let _ = eg.pause_rule(&rule, duration_minutes, now_ms);
             eg.status_for_rule(rule_id)
         };
-        self.apply_exit_guard_effects_and_close_stale("pause/resume exit guard")
-            .await;
+        let _ = self.sync_exit_guard_effects_to_interceptor();
         if duration_minutes == 0 {
             self.exit_guard_recheck_notify.notify_one();
         }
@@ -32564,6 +32597,170 @@ rules:
                 .unwrap(),
             Some(32222)
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn exit_guard_per_batch_enforcement_and_allow_quic_dedup_key() {
+        use antlane_common::{ExitDriftMode, RuleExitGuardConfig};
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "antlane-eg-batch-test-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.json");
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(cfg_path));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        // Create 5 distinct rules (all non-KS, allow_quic=false except one pair testing allow_quic dedup):
+        // Batch 1 (chunk 0, 4 groups):
+        //   - Rule 0 (target T1, Block): confirmed violation (CN not in [US])
+        //   - Rule 1 (target T2, Failover -> T2-FB): primary fails (CN), fallback succeeds (US)
+        //   - Rule 2 (target T3, allow_quic=false): healthy (US)
+        //   - Rule 3 (target T4, allow_quic=false): healthy (US)
+        // Batch 2 (chunk 1):
+        //   - Rule 4 (target T5, allow_quic=false): when its probe callback runs, Batch 1's Block & Failover
+        //     MUST ALREADY be live in engine.state.exit_guard_states!
+        // Plus Rule 5 (target T3, allow_quic=true): shares target T3 with Rule 2, MUST NOT dedup with Rule 2!
+        let make_rule = |name: &str, target: &str, allow_quic: bool, action: ExitGuardAction| AppRule {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: format!("{name}.exe"),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some(target.into()),
+            allow_quic,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: Some(RuleExitGuardConfig {
+                enabled: true,
+                allowed_countries: vec!["US".into()],
+                drift_mode: ExitDriftMode::Country,
+                action,
+                ..Default::default()
+            }),
+        };
+
+        let r_block = make_rule("rblock", "T1", false, ExitGuardAction::Block);
+        let r_failover = make_rule(
+            "rfailover",
+            "T2",
+            false,
+            ExitGuardAction::Failover {
+                fallback_target: "T2-FB".into(),
+                block_if_fallback_fails: true,
+            },
+        );
+        let r_t3_noquic = make_rule("rt3a", "T3", false, ExitGuardAction::Block);
+        let r_t4 = make_rule("rt4", "T4", false, ExitGuardAction::Block);
+        let r_batch2 = make_rule("rbatch2", "T5", false, ExitGuardAction::Block);
+        let r_t3_quic = make_rule("rt3b", "T3", true, ExitGuardAction::Block);
+
+        for r in [
+            r_t3_quic.clone(),
+            r_block.clone(),
+            r_failover.clone(),
+            r_t3_noquic.clone(),
+            r_t4.clone(),
+            r_batch2.clone(),
+        ] {
+            engine.save_rule(r).await.unwrap();
+        }
+        {
+            let mut w = engine.state.config.write().unwrap();
+            w.engine_enabled = true;
+        }
+
+        let probe_calls = Arc::new(std::sync::Mutex::new(Vec::<(Option<String>, bool)>::new()));
+        let batch2_observed_effects = Arc::new(std::sync::Mutex::new(None::<(
+            crate::exit_guard::RuleExitGuardRuntimeEffect,
+            crate::exit_guard::RuleExitGuardRuntimeEffect,
+        )>));
+
+        let eng_obs = Arc::clone(&engine);
+        let calls_obs = Arc::clone(&probe_calls);
+        let observed_obs = Arc::clone(&batch2_observed_effects);
+        let r_block_id = r_block.id;
+        let r_failover_id = r_failover.id;
+
+        engine
+            .run_exit_guard_evaluation_pass_with_prober(
+                true,
+                None,
+                move |_proxy_id, _binding_id, target, _needs_ai, _ks, quic| {
+                    let eng = Arc::clone(&eng_obs);
+                    let calls = Arc::clone(&calls_obs);
+                    let obs = Arc::clone(&observed_obs);
+                    async move {
+                        calls.lock().unwrap().push((target.clone(), quic));
+                        if target.as_deref() == Some("T5") {
+                            let eff_block = eng.state.exit_guard_effect(r_block_id);
+                            let eff_failover = eng.state.exit_guard_effect(r_failover_id);
+                            *obs.lock().unwrap() = Some((eff_block, eff_failover));
+                        }
+                        let (ip, cc) = match target.as_deref() {
+                            Some("T1") | Some("T2") => ("198.51.100.1", "CN"),
+                            Some("T2-FB") => ("203.0.113.99", "US"),
+                            _ => ("203.0.113.10", "US"),
+                        };
+                        ProbeOutcome::Success(ExitIpInfo {
+                            ip: ip.into(),
+                            country: Some(cc.into()),
+                            country_code: Some(cc.into()),
+                            region: None,
+                            city: None,
+                            isp: None,
+                            asn: None,
+                            organization: None,
+                            via_kind: "mihomo".into(),
+                            via_label: target.unwrap_or_default(),
+                            mihomo_mode: None,
+                            provider: "test".into(),
+                            latency_ms: 10,
+                            checked_at_ms: 1_000,
+                            risk_score: None,
+                            risk_provider: None,
+                            network_type: None,
+                            is_native: None,
+                            ai_probes: Vec::new(),
+                        })
+                    }
+                },
+            )
+            .await;
+
+        // 1. Verify Batch 2 saw Batch 1's Block AND Failover ALREADY active in SharedInterceptorState!
+        let (seen_block, seen_failover) = batch2_observed_effects
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("Batch 2 probe for T5 should have executed");
+        assert!(
+            matches!(
+                seen_block,
+                crate::exit_guard::RuleExitGuardRuntimeEffect::Block { .. }
+            ),
+            "expected Batch 1 Block to already be enforced before Batch 2 started, got {seen_block:?}"
+        );
+        assert!(
+            matches!(
+                seen_failover,
+                crate::exit_guard::RuleExitGuardRuntimeEffect::Failover { ref target } if target == "T2-FB"
+            ),
+            "expected Batch 1 Failover to already be enforced before Batch 2 started, got {seen_failover:?}"
+        );
+
+        // 2. Verify T3 with allow_quic=true and T3 with allow_quic=false were probed SEPARATELY!
+        let calls = probe_calls.lock().unwrap();
+        assert!(calls.contains(&(Some("T3".into()), true)));
+        assert!(calls.contains(&(Some("T3".into()), false)));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

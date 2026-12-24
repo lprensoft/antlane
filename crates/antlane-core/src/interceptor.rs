@@ -2571,35 +2571,50 @@ impl SharedInterceptorState {
     }
 
     /// Atomically replaces the active Exit Guard runtime effects map.
-    /// Returns the list of rule IDs whose effect changed, and invalidates all interceptor
-    /// bypass/policy caches + wakes active relays whenever any rule changed.
+    /// Returns the list of rule IDs whose dataplane enforcement effect changed (ignoring
+    /// `Block.reason` text churn), and selectively invalidates caches + affected rules' UDP
+    /// relays + wakes active TCP relays via `policy_tx` ONLY when enforcement actually changed.
     pub fn set_exit_guard_effects(
         &self,
         next: std::collections::HashMap<Uuid, RuleExitGuardRuntimeEffect>,
     ) -> Vec<Uuid> {
-        let changed = {
+        let enforcement_changed = {
             let mut guard = self.exit_guard_states.write().unwrap();
             let mut diff = Vec::new();
             for (id, prev_eff) in guard.iter() {
                 let next_eff = next.get(id).unwrap_or(&RuleExitGuardRuntimeEffect::Allow);
-                if prev_eff != next_eff {
+                if !prev_eff.same_enforcement(next_eff) {
                     diff.push(*id);
                 }
             }
             for (id, next_eff) in next.iter() {
-                if !guard.contains_key(id) && *next_eff != RuleExitGuardRuntimeEffect::Allow {
+                if !guard.contains_key(id)
+                    && !next_eff.same_enforcement(&RuleExitGuardRuntimeEffect::Allow)
+                {
                     diff.push(*id);
                 }
             }
-            if !diff.is_empty() {
+            if *guard != next {
                 *guard = next;
             }
             diff
         };
-        if !changed.is_empty() {
-            self.clear_caches();
+        if !enforcement_changed.is_empty() {
+            let changed_set: std::collections::HashSet<Uuid> =
+                enforcement_changed.iter().copied().collect();
+            self.tcp_bypass.clear();
+            self.ipv6_udp_bypass.clear();
+            self.dns_inflight.clear();
+            self.dns_ech_cache.clear();
+            self.udp_policies
+                .retain(|_, policy| !changed_set.contains(&policy.rule_id));
+            self.udp_relays.retain(|_, lanes| {
+                lanes.retain(|_, chan| !changed_set.contains(&chan.route.rule_id));
+                !lanes.is_empty()
+            });
+            self.policy_tx.send_modify(|v| *v = v.wrapping_add(1));
         }
-        changed
+        enforcement_changed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10775,7 +10790,10 @@ fn is_tcp_flow_still_authorized_inner(
         let is_blocked_now = state
             .process_tree
             .resolve_pid(flow.pid)
-            .map(|r| matches!(r.rule.action, RuleAction::Block))
+            .map(|r| {
+                matches!(r.rule.action, RuleAction::Block)
+                    || state.exit_guard_block_reason(r.rule.id).is_some()
+            })
             .unwrap_or_else(|| {
                 matches!(cfg.default_app_policy, DefaultAppPolicy::Block)
                     && !state.process_tree.is_windows_system_process(flow.pid)
@@ -20584,5 +20602,230 @@ mod tests {
             ),
             Some("KILL_SWITCH_DROP")
         );
+
+        // 5. Block.reason churn MUST update stored reason in place WITHOUT bumping policy_tx or clearing caches!
+        state.tcp_bypass.insert(
+            (
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                20000,
+                IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                443,
+            ),
+            Instant::now(),
+        );
+        let policy_epoch_before_churn = *policy_rx.borrow();
+        let churn_changed = state.set_exit_guard_effects(std::collections::HashMap::from([(
+            rule_id,
+            RuleExitGuardRuntimeEffect::Block {
+                reason: "IP risk too high (attempt 3)".into(),
+            },
+        )]));
+        assert!(churn_changed.is_empty());
+        assert_eq!(*policy_rx.borrow(), policy_epoch_before_churn);
+        assert!(!state.tcp_bypass.is_empty());
+        assert_eq!(
+            state.exit_guard_block_reason(rule_id).as_deref(),
+            Some("IP risk too high (attempt 3)")
+        );
+
+        // 6. Per-rule revocation isolation: Rule A Allow -> Failover / Block revokes ONLY Rule A's TCP & UDP
+        //    flows while Rule B's active TCP & UDP flows stay authorized and untouched!
+        let rule_b_id = Uuid::new_v4();
+        let rule_b = AppRule {
+            id: rule_b_id,
+            name: "OtherApp".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "other.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("US-Primary".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+        };
+        {
+            let mut w = state.config.write().unwrap();
+            w.rules.push(rule_b.clone());
+        }
+        state.set_exit_guard_effects(std::collections::HashMap::new());
+
+        let dst_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let flow_a = NatFlowEntry {
+            flow_id: 101,
+            orig_dst_port: 443,
+            if_idx: 1,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id,
+            rule_name: rule.name.clone(),
+            mihomo_target: Some("US-Primary".into()),
+            upstream_fingerprint: None,
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: "cursor.exe".into(),
+            pid: 9999,
+            process_name: "cursor.exe".into(),
+            process_path: r"C:\Apps\cursor.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            kill_switch: true,
+            ks_strict_epoch: 1,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+        let flow_b = NatFlowEntry {
+            flow_id: 102,
+            orig_dst_port: 443,
+            if_idx: 1,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id: rule_b_id,
+            rule_name: rule_b.name.clone(),
+            mihomo_target: Some("US-Primary".into()),
+            upstream_fingerprint: None,
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: "other.exe".into(),
+            pid: 8888,
+            process_name: "other.exe".into(),
+            process_path: r"C:\Apps\other.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            kill_switch: false,
+            ks_strict_epoch: 1,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+
+        // Insert UDP policies & relays for both Rule A and Rule B
+        let udp_key_a = UdpPolicyKey {
+            local_ip: Ipv4Addr::LOCALHOST,
+            local_port: 51001,
+            remote_ip: dst_ip,
+            remote_port: 443,
+        };
+        let udp_key_b = UdpPolicyKey {
+            local_ip: Ipv4Addr::LOCALHOST,
+            local_port: 51002,
+            remote_ip: dst_ip,
+            remote_port: 443,
+        };
+        let make_udp_pol = |rid: Uuid, pid: u32, name: &str| UdpBindPolicy {
+            pid,
+            process_name: name.into(),
+            process_path: format!(r"C:\Apps\{name}"),
+            root_process_name: None,
+            rule_id: rid,
+            rule_name: name.into(),
+            mihomo_target: Some("US-Primary".into()),
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            kill_switch: false,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            target_exempt_direct: false,
+            event_logged: false,
+            roots_epoch: 0,
+            created_at: Instant::now(),
+            last_active_ms: 0,
+        };
+        state
+            .udp_policies
+            .insert(udp_key_a, make_udp_pol(rule_id, 9999, "cursor.exe"));
+        state
+            .udp_policies
+            .insert(udp_key_b, make_udp_pol(rule_b_id, 8888, "other.exe"));
+        let (tx_a, _rx_a) = mpsc::channel(1);
+        let (tx_b, _rx_b) = mpsc::channel(1);
+        let sock_a = UdpSocketKey {
+            client_ip: Ipv4Addr::LOCALHOST,
+            client_port: 51001,
+            pid: 9999,
+        };
+        let sock_b = UdpSocketKey {
+            client_ip: Ipv4Addr::LOCALHOST,
+            client_port: 51002,
+            pid: 8888,
+        };
+        let lane_key = UdpOutboundLaneKey {
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_port: 30001,
+        };
+        let make_relay = |rid: Uuid, pid: u32, tx| UdpRelayChannel {
+            relay_id: pid as u64,
+            route: UdpRelayRouteKey {
+                pid,
+                is_fake_ip: false,
+                rule_id: rid,
+                roots_epoch: 0,
+                ks_strict_epoch: 1,
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_host: "127.0.0.1".into(),
+                proxy_port: 30001,
+                proxy_username: None,
+                proxy_password: None,
+            },
+            tx,
+            last_active: Instant::now(),
+        };
+        state.udp_relays.insert(
+            sock_a,
+            std::collections::HashMap::from([(lane_key, make_relay(rule_id, 9999, tx_a))]),
+        );
+        state.udp_relays.insert(
+            sock_b,
+            std::collections::HashMap::from([(lane_key, make_relay(rule_b_id, 8888, tx_b))]),
+        );
+
+        assert!(is_tcp_flow_still_authorized(&state, &flow_a, dst_ip));
+        assert!(is_tcp_flow_still_authorized(&state, &flow_b, dst_ip));
+
+        // Rule A Allow -> Failover: ONLY Rule A's TCP flow & UDP relay/policy are revoked; Rule B stays untouched!
+        let fail_changed = state.set_exit_guard_effects(std::collections::HashMap::from([(
+            rule_id,
+            RuleExitGuardRuntimeEffect::Failover {
+                target: "JP-Backup".into(),
+            },
+        )]));
+        assert_eq!(fail_changed, vec![rule_id]);
+        assert!(!is_tcp_flow_still_authorized(&state, &flow_a, dst_ip));
+        assert!(!is_relayed_tcp_flow_still_authorized(
+            &state, &flow_a, dst_ip, None, None
+        ));
+        assert!(is_tcp_flow_still_authorized(&state, &flow_b, dst_ip));
+        assert!(is_relayed_tcp_flow_still_authorized(
+            &state, &flow_b, dst_ip, None, None
+        ));
+        assert!(!state.udp_policies.contains_key(&udp_key_a));
+        assert!(state.udp_policies.contains_key(&udp_key_b));
+        assert!(!state.udp_relays.contains_key(&sock_a));
+        assert!(state.udp_relays.contains_key(&sock_b));
+
+        // Rule A Failover -> Block: Rule A stays revoked while Rule B STILL stays authorized & untouched!
+        let blk_changed = state.set_exit_guard_effects(std::collections::HashMap::from([(
+            rule_id,
+            RuleExitGuardRuntimeEffect::Block {
+                reason: "tripped".into(),
+            },
+        )]));
+        assert_eq!(blk_changed, vec![rule_id]);
+        assert!(!is_tcp_flow_still_authorized(&state, &flow_a, dst_ip));
+        assert!(!is_relayed_tcp_flow_still_authorized(
+            &state, &flow_a, dst_ip, None, None
+        ));
+        assert!(is_tcp_flow_still_authorized(&state, &flow_b, dst_ip));
+        assert!(is_relayed_tcp_flow_still_authorized(
+            &state, &flow_b, dst_ip, None, None
+        ));
+        assert!(state.udp_policies.contains_key(&udp_key_b));
+        assert!(state.udp_relays.contains_key(&sock_b));
     }
 }
