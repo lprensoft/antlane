@@ -3,6 +3,7 @@ mod app_picker;
 mod autostart;
 mod exe_icon;
 mod ipc_client;
+mod notifications;
 mod process_picker;
 mod rule_file_resolver;
 mod service_bootstrap;
@@ -23,7 +24,8 @@ use antlane_common::{
     MihomoRuleProviderInfo, MinimalEngineStatus, PresetRegistrySnapshot, PresetSaveResult,
     PresetSwitchResult, ProfileBindableNodesEntry, ProxyHealthStatus, ProxyServerConfig,
     RoutingTemplate,
-    RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleSaveResult, RunningProcessInfo,
+    RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleExitGuardStatus, RuleSaveResult,
+    RunningProcessInfo,
     SubscriptionRoutingSummary, SystemUpdaterProxyConfig, TrafficBucketWindow,
     TrafficStatsSnapshot, UserMihomoConfigPatch, WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID,
 };
@@ -304,6 +306,51 @@ async fn check_ai_exit_probes() -> Result<Option<Vec<AiServiceProbeResult>>, Str
             Ok(None)
         }
         IpcResponse::Error { message } => Err(map_err(anyhow::anyhow!(message))),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn probe_rule_exit(rule_id: Uuid) -> Result<RuleExitGuardStatus, String> {
+    match ipc_client::request_with_timeout(
+        IpcRequest::ProbeRuleExit { rule_id },
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::RuleExitGuardStatus { data } => Ok(*data),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn accept_rule_exit_baseline(rule_id: Uuid) -> Result<RuleExitGuardStatus, String> {
+    match ipc_client::request(IpcRequest::AcceptRuleExitBaseline { rule_id })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::RuleExitGuardStatus { data } => Ok(*data),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn pause_rule_exit_guard(
+    rule_id: Uuid,
+    duration_minutes: u16,
+) -> Result<RuleExitGuardStatus, String> {
+    match ipc_client::request(IpcRequest::PauseRuleExitGuard {
+        rule_id,
+        duration_minutes,
+    })
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::RuleExitGuardStatus { data } => Ok(*data),
+        IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
     }
 }
@@ -2196,6 +2243,49 @@ fn set_lightweight_mode(app: tauri::AppHandle, enabled: bool) -> Result<bool, St
     tray::set_lightweight_mode(&app, enabled)
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct UiPrefsSummary {
+    desktop_notifications_enabled: bool,
+    lightweight_mode: bool,
+    locale: String,
+    theme_mode: String,
+}
+
+#[tauri::command]
+fn get_ui_prefs(app: tauri::AppHandle) -> UiPrefsSummary {
+    let lifecycle = app.state::<tray::AppLifecycleState>();
+    UiPrefsSummary {
+        desktop_notifications_enabled: lifecycle.desktop_notifications_enabled(),
+        lightweight_mode: lifecycle.lightweight_mode(),
+        locale: lifecycle.locale().as_tag().to_string(),
+        theme_mode: lifecycle.theme_mode(),
+    }
+}
+
+#[tauri::command]
+fn set_ui_prefs(
+    app: tauri::AppHandle,
+    desktop_notifications_enabled: Option<bool>,
+    lightweight_mode: Option<bool>,
+) -> Result<UiPrefsSummary, String> {
+    if let Some(enabled) = desktop_notifications_enabled {
+        tray::set_desktop_notifications_enabled(&app, enabled)?;
+    }
+    if let Some(lw) = lightweight_mode {
+        tray::set_lightweight_mode(&app, lw)?;
+    }
+    Ok(get_ui_prefs(app))
+}
+
+#[tauri::command]
+async fn send_test_notification(app: tauri::AppHandle) -> Result<(), String> {
+    let locale = app.state::<tray::AppLifecycleState>().locale();
+    let (title, body) = notifications::format_test_notification_toast(locale);
+    tokio::task::spawn_blocking(move || notifications::show_toast(&title, &body))
+        .await
+        .map_err(map_err)?
+}
+
 #[tauri::command]
 async fn check_for_updates(
     app: tauri::AppHandle,
@@ -2549,6 +2639,7 @@ pub fn run() {
         .manage(updater::UpdaterState::new())
         .manage(ProfilesRefreshState::new())
         .setup(move |app| {
+            notifications::ensure_aumid_registered();
             let prefs = ui_prefs::load_prefs(app.handle());
             app.state::<tray::AppLifecycleState>()
                 .init_from_prefs(&prefs);
@@ -2610,6 +2701,9 @@ pub fn run() {
             clear_traffic_stats,
             check_exit_ip,
             check_ai_exit_probes,
+            probe_rule_exit,
+            accept_rule_exit_baseline,
+            pause_rule_exit_guard,
             set_engine_enabled,
             set_block_ipv6_on_proxy,
             save_system_updater_config,
@@ -2709,6 +2803,9 @@ pub fn run() {
             set_autostart_enabled,
             get_lightweight_mode,
             set_lightweight_mode,
+            get_ui_prefs,
+            set_ui_prefs,
+            send_test_notification,
             check_for_updates,
             download_and_install_update,
             repair_bundled_mihomo,
@@ -2893,6 +2990,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let persisted_same = req_ks_on.clone();
         let wfp_msg = "规则已保存，但 WFP 内核网络锁应用失败: mock".to_string();
@@ -2934,6 +3032,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let persisted_custom = AppRule {
             name: "tool.exe".into(),
@@ -2966,6 +3065,7 @@ mod tests {
             bypass_tailscale: true,
             bypass_lan_direct: true,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let persisted_direct = AppRule {
             mihomo_target: None,
@@ -3018,6 +3118,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let wfp_msg = "规则已删除，但 WFP 内核同步失败: mock".to_string();
 

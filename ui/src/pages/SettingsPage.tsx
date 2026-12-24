@@ -261,6 +261,8 @@ interface SettingsPageProps {
   autostartPending: boolean;
   lightweightMode: boolean;
   lightweightPending: boolean;
+  desktopNotificationsEnabled: boolean;
+  desktopNotificationsPending: boolean;
   appVersion: string;
   locale: Locale;
   setLocale: (loc: Locale) => void;
@@ -287,6 +289,8 @@ interface SettingsPageProps {
   onUninstallService: () => Promise<void>;
   onToggleAutostart: () => Promise<void>;
   onSetLightweightMode: (enabled: boolean) => Promise<void>;
+  onSetDesktopNotificationsEnabled: (enabled: boolean) => Promise<void>;
+  onSendTestNotification: () => Promise<void>;
   proxyGroupsDefaultCollapsed: boolean;
   onSetProxyGroupsDefaultCollapsed: (next: boolean) => void;
   onCheckForUpdates: (includePre: boolean, silent: boolean) => Promise<void>;
@@ -321,6 +325,8 @@ export function SettingsPage({
   autostartPending,
   lightweightMode,
   lightweightPending,
+  desktopNotificationsEnabled,
+  desktopNotificationsPending,
   appVersion,
   locale,
   setLocale,
@@ -347,6 +353,8 @@ export function SettingsPage({
   onUninstallService,
   onToggleAutostart,
   onSetLightweightMode,
+  onSetDesktopNotificationsEnabled,
+  onSendTestNotification,
   proxyGroupsDefaultCollapsed,
   onSetProxyGroupsDefaultCollapsed,
   onCheckForUpdates,
@@ -832,6 +840,7 @@ export function SettingsPage({
           update_use_proxy: updateUseProxy,
           lightweight_mode: lightweightMode,
           proxy_groups_default_collapsed: proxyGroupsDefaultCollapsed,
+          desktop_notifications_enabled: desktopNotificationsEnabled,
         },
         defaultName: buildBackupFilename(encrypted),
       });
@@ -1080,6 +1089,30 @@ export function SettingsPage({
               onChange={(next) => void onSetLightweightMode(next)}
               ariaLabel={t("settings.lightweightModeAria")}
             />
+          }
+        />
+        <SettingRow
+          icon={<InfoIcon />}
+          iconTone={desktopNotificationsEnabled ? "accent" : "neutral"}
+          title={t("settings.desktopNotificationsTitle")}
+          description={t("settings.desktopNotificationsDesc")}
+          control={
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={desktopNotificationsPending}
+                onClick={() => void onSendTestNotification()}
+              >
+                {t("settings.testNotificationBtn")}
+              </Button>
+              <ToggleSwitch
+                checked={desktopNotificationsEnabled}
+                disabled={desktopNotificationsPending}
+                onChange={(next) => void onSetDesktopNotificationsEnabled(next)}
+                ariaLabel={t("settings.desktopNotificationsAria")}
+              />
+            </div>
           }
         />
         <SettingRow

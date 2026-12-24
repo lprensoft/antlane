@@ -320,6 +320,13 @@ export default function App() {
   const [autostartPending, setAutostartPending] = useState(false);
   const [lightweightMode, setLightweightMode] = useState(true);
   const [lightweightPending, setLightweightPending] = useState(false);
+  const [desktopNotificationsEnabled, setDesktopNotificationsEnabled] = useState(true);
+  const [desktopNotificationsPending, setDesktopNotificationsPending] = useState(false);
+  const [pendingSplitLaneJump, setPendingSplitLaneJump] = useState<{
+    ruleId: string;
+    domain: string;
+    seq: number;
+  } | null>(null);
   const [windowsServiceState, setWindowsServiceState] =
     useState<WindowsServiceState | null>(null);
   const [serviceOpPending, setServiceOpPending] = useState<
@@ -1390,6 +1397,12 @@ export default function App() {
     api.getAutostartEnabled().then(setAutostartEnabled).catch(() => {});
     api.getLightweightMode().then(setLightweightMode).catch(() => {});
     api
+      .getUiPrefs()
+      .then((prefs) => {
+        setDesktopNotificationsEnabled(Boolean(prefs.desktop_notifications_enabled));
+      })
+      .catch(() => {});
+    api
       .takeLastUpdateError()
       .then((msg) => {
         if (msg) setLastUpdateError(msg);
@@ -1935,6 +1948,16 @@ export default function App() {
             .catch(() => {});
         }
       }
+      if (typeof prefs.desktop_notifications_enabled === "boolean") {
+        try {
+          const next = await api.setUiPrefs({
+            desktopNotificationsEnabled: prefs.desktop_notifications_enabled,
+          });
+          setDesktopNotificationsEnabled(next.desktop_notifications_enabled);
+        } catch (err) {
+          restoreWarn = restoreWarn ? `${restoreWarn}; ${String(err)}` : String(err);
+        }
+      }
       if (typeof prefs.proxy_groups_default_collapsed === "boolean") {
         handleSetProxyGroupsDefaultCollapsed(
           prefs.proxy_groups_default_collapsed,
@@ -2170,6 +2193,61 @@ export default function App() {
     } finally {
       setLightweightPending(false);
     }
+  };
+
+  const handleSetDesktopNotificationsEnabled = async (enabled: boolean) => {
+    if (desktopNotificationsPending) return;
+    setErrorMsg(null);
+    setDesktopNotificationsPending(true);
+    try {
+      const next = await api.setUiPrefs({ desktopNotificationsEnabled: enabled });
+      setDesktopNotificationsEnabled(next.desktop_notifications_enabled);
+    } catch (e) {
+      setErrorMsg(String(e));
+      await api
+        .getUiPrefs()
+        .then((p) => setDesktopNotificationsEnabled(Boolean(p.desktop_notifications_enabled)))
+        .catch(() => {});
+    } finally {
+      setDesktopNotificationsPending(false);
+    }
+  };
+
+  const handleSendTestNotification = async () => {
+    setErrorMsg(null);
+    try {
+      await api.sendTestNotification();
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleProbeRuleExit = async (targetRuleId: string) => {
+    await api.probeRuleExit(targetRuleId);
+    await refreshStatus(true);
+  };
+
+  const handleAcceptRuleExitBaseline = async (targetRuleId: string) => {
+    await api.acceptRuleExitBaseline(targetRuleId);
+    await refreshStatus(true);
+  };
+
+  const handlePauseRuleExitGuard = async (
+    targetRuleId: string,
+    durationMinutes: number,
+  ) => {
+    await api.pauseRuleExitGuard(targetRuleId, durationMinutes);
+    await refreshStatus(true);
+  };
+
+  const handleAddTrafficDomainToSplitLane = (targetRuleId: string, domain: string) => {
+    setPendingSplitLaneJump({
+      ruleId: targetRuleId,
+      domain,
+      seq: Date.now(),
+    });
+    setRulesSubTab("apps");
+    setPage("rules");
   };
 
   const handleOptimisticRulePatch = (updated: AppRule) => {
@@ -3200,6 +3278,7 @@ export default function App() {
                   void saveMihomoConfigPatch(patch)
                 }
                 onSetMihomoMode={(mode) => void handleSetMihomoMode(mode)}
+                onProbeRuleExit={handleProbeRuleExit}
                 onNavigate={(targetPage, opts) => {
                   setPage(targetPage);
                   if (opts?.openNewRule) {
@@ -3234,6 +3313,11 @@ export default function App() {
               profileBindableNodes={profileBindableNodes}
               openNewRuleSignal={openNewRuleSignal}
               onConsumeOpenNewRule={() => setOpenNewRuleSignal(0)}
+              pendingSplitLaneJump={pendingSplitLaneJump}
+              onConsumePendingSplitLaneJump={() => setPendingSplitLaneJump(null)}
+              onProbeRuleExit={handleProbeRuleExit}
+              onAcceptRuleExitBaseline={handleAcceptRuleExitBaseline}
+              onPauseRuleExitGuard={handlePauseRuleExitGuard}
               t={t}
               onRefreshStatus={refreshStatus}
               onSaveMihomoPatch={saveMihomoConfigPatch}
@@ -3414,6 +3498,7 @@ export default function App() {
               onRangeChange={setTrafficRange}
               activeTab={trafficTab}
               onTabChange={setTrafficTab}
+              onAddDomainToSplitLane={handleAddTrafficDomainToSplitLane}
               locale={locale}
               t={t}
               onError={setErrorMsg}
@@ -3463,6 +3548,8 @@ export default function App() {
               autostartPending={autostartPending}
               lightweightMode={lightweightMode}
               lightweightPending={lightweightPending}
+              desktopNotificationsEnabled={desktopNotificationsEnabled}
+              desktopNotificationsPending={desktopNotificationsPending}
               appVersion={appVersion}
               locale={locale}
               setLocale={setLocale}
@@ -3489,6 +3576,8 @@ export default function App() {
               onUninstallService={handleUninstallService}
               onToggleAutostart={handleToggleAutostart}
               onSetLightweightMode={handleSetLightweightMode}
+              onSetDesktopNotificationsEnabled={handleSetDesktopNotificationsEnabled}
+              onSendTestNotification={handleSendTestNotification}
               proxyGroupsDefaultCollapsed={proxyGroupsDefaultCollapsed}
               onSetProxyGroupsDefaultCollapsed={
                 handleSetProxyGroupsDefaultCollapsed

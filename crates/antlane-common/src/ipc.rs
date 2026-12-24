@@ -175,6 +175,59 @@ pub struct ExitIpInfo {
     pub ai_probes: Vec<AiServiceProbeResult>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleExitGuardPhase {
+    #[default]
+    Idle,
+    Checking,
+    Healthy,
+    Alert,
+    FailoverActive,
+    TrippedBlock,
+    Paused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleExitGuardStatus {
+    pub rule_id: Uuid,
+    #[serde(default)]
+    pub phase: RuleExitGuardPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub consecutive_errors: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_until_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe: Option<ExitIpInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitGuardAlertKind {
+    TrippedBlock,
+    FailoverActive,
+    Alert,
+    Recovered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitGuardAlertEvent {
+    pub id: u64,
+    pub rule_id: Uuid,
+    pub rule_name: String,
+    pub kind: ExitGuardAlertKind,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_target: Option<String>,
+    pub timestamp_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionEvent {
     pub id: u64,
@@ -686,6 +739,10 @@ pub struct EngineStatus {
     pub presets_count: usize,
     #[serde(default)]
     pub automation: AutomationRuntimeSummary,
+    #[serde(default)]
+    pub exit_guard_statuses: Vec<RuleExitGuardStatus>,
+    #[serde(default)]
+    pub exit_guard_alerts: Vec<ExitGuardAlertEvent>,
 }
 
 /// Standard-user partial patch for built-in Mihomo runtime preferences.
@@ -1054,6 +1111,8 @@ impl EngineStatus {
             active_default_policy: u.active_default_policy,
             presets_count: u.presets_count,
             automation: u.automation,
+            exit_guard_statuses: Vec::new(),
+            exit_guard_alerts: Vec::new(),
             mihomo: MihomoStatus {
                 enabled: mihomo.enabled,
                 running: mihomo.running,
@@ -1313,7 +1372,7 @@ pub struct AutomationStatusSnapshot {
     pub runtime: AutomationRuntimeStatus,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackupUiPrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
@@ -1329,6 +1388,23 @@ pub struct BackupUiPrefs {
     pub lightweight_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_groups_default_collapsed: Option<bool>,
+    #[serde(default = "default_true")]
+    pub desktop_notifications_enabled: bool,
+}
+
+impl Default for BackupUiPrefs {
+    fn default() -> Self {
+        Self {
+            locale: None,
+            theme_mode: None,
+            auto_check_update: None,
+            include_prerelease: None,
+            update_use_proxy: None,
+            lightweight_mode: None,
+            proxy_groups_default_collapsed: None,
+            desktop_notifications_enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1732,6 +1808,16 @@ pub enum IpcRequest {
     ClearTrafficStats,
     CheckExitIp,
     CheckAiExitProbes,
+    ProbeRuleExit {
+        rule_id: Uuid,
+    },
+    AcceptRuleExitBaseline {
+        rule_id: Uuid,
+    },
+    PauseRuleExitGuard {
+        rule_id: Uuid,
+        duration_minutes: u16,
+    },
     RegisterRunSession {
         pid: u32,
         creation_time: u64,
@@ -1887,7 +1973,10 @@ impl IpcRequest {
             | Self::InspectBackup { .. }
             | Self::PreviewBackup { .. }
             | Self::ImportBackup { .. }
-            | Self::OpenGitHubProxyBridge { .. } => false,
+            | Self::OpenGitHubProxyBridge { .. }
+            | Self::ProbeRuleExit { .. }
+            | Self::AcceptRuleExitBaseline { .. }
+            | Self::PauseRuleExitGuard { .. } => false,
         }
     }
 }
@@ -1977,6 +2066,9 @@ pub enum IpcResponse {
     },
     AiExitProbes {
         items: Vec<AiServiceProbeResult>,
+    },
+    RuleExitGuardStatus {
+        data: Box<RuleExitGuardStatus>,
     },
     RunSessionRegistered {
         session_id: Uuid,
@@ -2079,6 +2171,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let allowed = [
@@ -2338,6 +2431,12 @@ mod tests {
                 passphrase: None,
             },
             IpcRequest::OpenGitHubProxyBridge { proxy_id: dummy_id },
+            IpcRequest::ProbeRuleExit { rule_id: dummy_id },
+            IpcRequest::AcceptRuleExitBaseline { rule_id: dummy_id },
+            IpcRequest::PauseRuleExitGuard {
+                rule_id: dummy_id,
+                duration_minutes: 30,
+            },
         ];
 
         for req in &admin_only {

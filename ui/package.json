@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "test": "node --test tests/AdminTooltip.test.mjs tests/ChangelogMarkdown.test.mjs tests/ConnectionLogDetail.test.mjs tests/CrossProfileTarget.test.mjs tests/DnsPolicy.test.mjs tests/RuleMutationCoordinator.test.mjs tests/RuleFormUx.test.mjs tests/SegmentedControl.test.mjs tests/SubTabBar.test.mjs tests/GlobalTooltip.test.mjs tests/ProxyGroupCollapse.test.mjs tests/MihomoCoreUpdateModal.test.mjs tests/PresetsAutomation.test.mjs tests/RelaunchViewState.test.mjs tests/RuleAppIconTheme.test.mjs tests/ScrollRestore.test.mjs tests/TrafficStats.test.mjs tests/SplitLane.test.mjs"
+    "test": "node --test tests/AdminTooltip.test.mjs tests/ChangelogMarkdown.test.mjs tests/ConnectionLogDetail.test.mjs tests/CrossProfileTarget.test.mjs tests/DnsPolicy.test.mjs tests/RuleMutationCoordinator.test.mjs tests/RuleFormUx.test.mjs tests/SegmentedControl.test.mjs tests/SubTabBar.test.mjs tests/GlobalTooltip.test.mjs tests/ProxyGroupCollapse.test.mjs tests/MihomoCoreUpdateModal.test.mjs tests/PresetsAutomation.test.mjs tests/RelaunchViewState.test.mjs tests/RuleAppIconTheme.test.mjs tests/ScrollRestore.test.mjs tests/TrafficStats.test.mjs tests/SplitLane.test.mjs tests/ExitGuard.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.3.0",

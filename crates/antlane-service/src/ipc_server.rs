@@ -1215,6 +1215,66 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::ProbeRuleExit { rule_id } => {
+                    if !client_elevated {
+                        warn!(
+                            "Blocked non-elevated ProbeRuleExit IPC request from PID {}",
+                            client_pid
+                        );
+                        return IpcResponse::Error {
+                            message: "拒绝访问：探测应用规则出口需要管理员权限".into(),
+                        };
+                    }
+                    match self.probe_rule_exit(rule_id).await {
+                        Ok(data) => IpcResponse::RuleExitGuardStatus {
+                            data: Box::new(data),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::AcceptRuleExitBaseline { rule_id } => {
+                    if !client_elevated {
+                        warn!(
+                            "Blocked non-elevated AcceptRuleExitBaseline IPC request from PID {}",
+                            client_pid
+                        );
+                        return IpcResponse::Error {
+                            message: "拒绝访问：采纳规则出口基线需要管理员权限".into(),
+                        };
+                    }
+                    match self.accept_rule_exit_baseline(rule_id).await {
+                        Ok(data) => IpcResponse::RuleExitGuardStatus {
+                            data: Box::new(data),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::PauseRuleExitGuard {
+                    rule_id,
+                    duration_minutes,
+                } => {
+                    if !client_elevated {
+                        warn!(
+                            "Blocked non-elevated PauseRuleExitGuard IPC request from PID {}",
+                            client_pid
+                        );
+                        return IpcResponse::Error {
+                            message: "拒绝访问：暂停或恢复 Exit Guard 需要管理员权限".into(),
+                        };
+                    }
+                    match self.pause_rule_exit_guard(rule_id, duration_minutes).await {
+                        Ok(data) => IpcResponse::RuleExitGuardStatus {
+                            data: Box::new(data),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::RegisterRunSession {
                     pid,
                     creation_time,
@@ -2510,6 +2570,7 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 expected_preset_id: None,
                 expected_revision: None,
@@ -2987,6 +3048,7 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 expected_preset_id: None,
                 expected_revision: None,
@@ -3006,6 +3068,7 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 expected_preset_id: None,
                 expected_revision: None,
@@ -3715,6 +3778,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         match engine.save_rule(rule).await {
             Ok(()) => {}
@@ -3780,6 +3844,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         // Case 1: Mock WFP sync succeeds -> persisted = true, apply_error = None.

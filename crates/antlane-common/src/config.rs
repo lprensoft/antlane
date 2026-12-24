@@ -31,6 +31,30 @@ pub fn is_run_session_id(id: Uuid) -> bool {
     (id.as_u128() & RUN_SESSION_UUID_MASK) == RUN_SESSION_UUID_PREFIX
 }
 
+const EXIT_GUARD_FAILOVER_UUID_PREFIX: u128 = 0x616e_6567_6662_4000_8000_0000_0000_0000;
+const EXIT_GUARD_FAILOVER_UUID_MASK: u128 = 0xffff_ffff_ffff_f000_c000_0000_0000_0000;
+
+/// Derives a deterministic reserved-prefix UUID for a rule's Exit Guard failover target binding.
+/// Using a separate binding ID prevents a stale/blocked fallback target from poisoning the
+/// primary rule's `direct_blocked_rules` or `stale_rule_bindings`, while still enabling strict
+/// Kill Switch sanitization and zero-restart listener pre-mounting for the failover target.
+pub fn exit_guard_failover_binding_id(rule_id: Uuid) -> Uuid {
+    let raw = rule_id.as_u128();
+    let mixed = raw
+        ^ (raw >> 54)
+        ^ raw
+            .rotate_left(29)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    Uuid::from_u128(
+        EXIT_GUARD_FAILOVER_UUID_PREFIX | (mixed & !EXIT_GUARD_FAILOVER_UUID_MASK),
+    )
+}
+
+/// Returns whether `id` belongs to the reserved Exit Guard failover binding UUID namespace.
+pub fn is_exit_guard_failover_binding_id(id: Uuid) -> bool {
+    (id.as_u128() & EXIT_GUARD_FAILOVER_UUID_MASK) == EXIT_GUARD_FAILOVER_UUID_PREFIX
+}
+
 pub const SYSTEM_UPDATER_LISTENER_NAME: &str = "antlane-sys-updater";
 pub const MIXED_PORT_LISTENER_NAME: &str = "antlane-mixed";
 pub const WSL_PROXY_RULE_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_7773_6c70_7278);
@@ -61,6 +85,12 @@ pub const MAX_LAN_DIRECT_TARGETS: usize = 32;
 pub const SPLIT_DIRECT_LISTENER_NAME: &str = "antlane-split-direct";
 pub const MAX_SPLIT_LANES_PER_RULE: usize = 16;
 pub const MAX_SPLIT_LANE_PATTERNS: usize = 64;
+
+pub const MAX_EXIT_GUARD_COUNTRIES: usize = 64;
+pub const EXIT_GUARD_AI_SERVICES: &[&str] = &["chatgpt", "claude", "gemini"];
+pub const EXIT_GUARD_ALLOWED_INTERVALS_MINUTES: &[u16] = &[5, 10, 15, 30];
+pub const EXIT_GUARD_MIN_ERROR_THRESHOLD: u8 = 1;
+pub const EXIT_GUARD_MAX_ERROR_THRESHOLD: u8 = 5;
 
 pub const CUSTOM_PROXY_MIHOMO_PREFIX: &str = "antlane-custom-";
 pub const CROSS_PROFILE_NODE_PREFIX: &str = "antlane-xp-";
@@ -1552,6 +1582,225 @@ pub fn normalize_and_validate_split_lanes(
     Ok(normalized)
 }
 
+fn default_exit_guard_check_interval_minutes() -> u16 {
+    10
+}
+
+fn default_exit_guard_probe_error_threshold() -> u8 {
+    2
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitDriftMode {
+    #[default]
+    Off,
+    Country,
+    ExactIp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ExitGuardAction {
+    #[default]
+    AlertOnly,
+    Block,
+    Failover {
+        fallback_target: String,
+        #[serde(default = "default_true")]
+        block_if_fallback_fails: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleExitGuardConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_countries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_ai_services: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_risk_score: Option<u8>,
+    #[serde(default)]
+    pub reject_datacenter: bool,
+    #[serde(default)]
+    pub drift_mode: ExitDriftMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_country_code: Option<String>,
+    #[serde(default = "default_exit_guard_check_interval_minutes")]
+    pub check_interval_minutes: u16,
+    #[serde(default = "default_exit_guard_probe_error_threshold")]
+    pub probe_error_threshold: u8,
+    #[serde(default)]
+    pub block_until_verified: bool,
+    #[serde(default)]
+    pub action: ExitGuardAction,
+}
+
+impl Default for RuleExitGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_countries: Vec::new(),
+            required_ai_services: Vec::new(),
+            max_risk_score: None,
+            reject_datacenter: false,
+            drift_mode: ExitDriftMode::Off,
+            pinned_ip: None,
+            pinned_country_code: None,
+            check_interval_minutes: default_exit_guard_check_interval_minutes(),
+            probe_error_threshold: default_exit_guard_probe_error_threshold(),
+            block_until_verified: false,
+            action: ExitGuardAction::AlertOnly,
+        }
+    }
+}
+
+pub fn normalize_exit_guard_country_code(raw: &str) -> Result<String, String> {
+    let code = raw.trim().to_ascii_uppercase();
+    if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(format!(
+            "国家/地区代码「{}」格式无效，必须为两位 ISO-3166 代码（如 US、JP、SG）",
+            raw.trim()
+        ));
+    }
+    Ok(code)
+}
+
+pub fn normalize_and_validate_exit_guard(
+    cfg: &RuleExitGuardConfig,
+) -> Result<RuleExitGuardConfig, String> {
+    if cfg.allowed_countries.len() > MAX_EXIT_GUARD_COUNTRIES {
+        return Err(format!(
+            "允许的国家/地区列表最多配置 {MAX_EXIT_GUARD_COUNTRIES} 项"
+        ));
+    }
+    let mut allowed_countries = Vec::with_capacity(cfg.allowed_countries.len());
+    let mut seen_countries = std::collections::HashSet::with_capacity(cfg.allowed_countries.len());
+    for raw in &cfg.allowed_countries {
+        let norm = normalize_exit_guard_country_code(raw)?;
+        if seen_countries.insert(norm.clone()) {
+            allowed_countries.push(norm);
+        }
+    }
+    if allowed_countries.len() > MAX_EXIT_GUARD_COUNTRIES {
+        return Err(format!(
+            "允许的国家/地区列表最多配置 {MAX_EXIT_GUARD_COUNTRIES} 项"
+        ));
+    }
+
+    let mut required_ai_services = Vec::with_capacity(cfg.required_ai_services.len());
+    let mut seen_ai = std::collections::HashSet::with_capacity(cfg.required_ai_services.len());
+    for raw in &cfg.required_ai_services {
+        let norm = raw.trim().to_ascii_lowercase();
+        if !EXIT_GUARD_AI_SERVICES.contains(&norm.as_str()) {
+            return Err(format!(
+                "不支持的 AI 平台检测项「{}」（仅支持 chatgpt、claude、gemini）",
+                raw.trim()
+            ));
+        }
+        if seen_ai.insert(norm.clone()) {
+            required_ai_services.push(norm);
+        }
+    }
+
+    if let Some(score) = cfg.max_risk_score {
+        if score > 100 {
+            return Err(format!("风险分上限（{score}）必须在 0..=100 范围内"));
+        }
+    }
+
+    let pinned_ip = match cfg.pinned_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_ip) => {
+            let parsed: std::net::IpAddr = raw_ip
+                .parse()
+                .map_err(|_| format!("固定出口 IP 基线「{raw_ip}」不是有效的 IP 地址"))?;
+            Some(parsed.to_string())
+        }
+        None => None,
+    };
+
+    let pinned_country_code = match cfg
+        .pinned_country_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_cc) => Some(normalize_exit_guard_country_code(raw_cc)?),
+        None => None,
+    };
+
+    if !EXIT_GUARD_ALLOWED_INTERVALS_MINUTES.contains(&cfg.check_interval_minutes) {
+        return Err(format!(
+            "巡检间隔（{} 分钟）无效，仅支持 5 / 10 / 15 / 30 分钟",
+            cfg.check_interval_minutes
+        ));
+    }
+
+    if !(EXIT_GUARD_MIN_ERROR_THRESHOLD..=EXIT_GUARD_MAX_ERROR_THRESHOLD)
+        .contains(&cfg.probe_error_threshold)
+    {
+        return Err(format!(
+            "探测异常容错阈值（{}）必须在 {EXIT_GUARD_MIN_ERROR_THRESHOLD}..={EXIT_GUARD_MAX_ERROR_THRESHOLD} 范围内",
+            cfg.probe_error_threshold
+        ));
+    }
+
+    let action = match &cfg.action {
+        ExitGuardAction::AlertOnly => ExitGuardAction::AlertOnly,
+        ExitGuardAction::Block => ExitGuardAction::Block,
+        ExitGuardAction::Failover {
+            fallback_target,
+            block_if_fallback_fails,
+        } => {
+            let trimmed = fallback_target.trim();
+            if trimmed.is_empty() {
+                if cfg.enabled {
+                    return Err("已启用「自动切换备用出口」时必须指定备用策略组或节点".to_string());
+                }
+                ExitGuardAction::Failover {
+                    fallback_target: String::new(),
+                    block_if_fallback_fails: *block_if_fallback_fails,
+                }
+            } else {
+                if trimmed.chars().count() > 512
+                    || trimmed.contains(',')
+                    || trimmed.chars().any(|c| c.is_control())
+                {
+                    return Err("备用出口目标名称包含非法字符或超长".to_string());
+                }
+                if is_reserved_split_lane_target_name(trimmed) {
+                    return Err(format!(
+                        "不能将系统保留名称「{trimmed}」设为 Exit Guard 备用出口"
+                    ));
+                }
+                ExitGuardAction::Failover {
+                    fallback_target: trimmed.to_string(),
+                    block_if_fallback_fails: *block_if_fallback_fails,
+                }
+            }
+        }
+    };
+
+    Ok(RuleExitGuardConfig {
+        enabled: cfg.enabled,
+        allowed_countries,
+        required_ai_services,
+        max_risk_score: cfg.max_risk_score,
+        reject_datacenter: cfg.reject_datacenter,
+        drift_mode: cfg.drift_mode,
+        pinned_ip,
+        pinned_country_code,
+        check_interval_minutes: cfg.check_interval_minutes,
+        probe_error_threshold: cfg.probe_error_threshold,
+        block_until_verified: cfg.block_until_verified,
+        action,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppRule {
     pub id: Uuid,
@@ -1575,6 +1824,8 @@ pub struct AppRule {
     pub bypass_lan_direct: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub split_lanes: Vec<AppSplitLaneRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_guard: Option<RuleExitGuardConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -3325,5 +3576,84 @@ mod tests {
                 assert_eq!(normalize_split_lane_domain_pattern(pat).unwrap(), *pat);
             }
         }
+    }
+
+    #[test]
+    fn exit_guard_config_normalization_and_validation() {
+        let valid = RuleExitGuardConfig {
+            enabled: true,
+            allowed_countries: vec![" us ".into(), "jp".into(), "US".into()],
+            required_ai_services: vec!["ChatGPT".into(), "claude".into(), "chatgpt".into()],
+            max_risk_score: Some(60),
+            reject_datacenter: true,
+            drift_mode: ExitDriftMode::Country,
+            pinned_ip: Some(" 203.0.113.10 ".into()),
+            pinned_country_code: Some("us".into()),
+            check_interval_minutes: 15,
+            probe_error_threshold: 3,
+            block_until_verified: true,
+            action: ExitGuardAction::Failover {
+                fallback_target: " JP-Backup ".into(),
+                block_if_fallback_fails: true,
+            },
+        };
+        let norm = normalize_and_validate_exit_guard(&valid).unwrap();
+        assert_eq!(norm.allowed_countries, vec!["US", "JP"]);
+        assert_eq!(norm.required_ai_services, vec!["chatgpt", "claude"]);
+        assert_eq!(norm.pinned_ip.as_deref(), Some("203.0.113.10"));
+        assert_eq!(norm.pinned_country_code.as_deref(), Some("US"));
+        assert_eq!(
+            norm.action,
+            ExitGuardAction::Failover {
+                fallback_target: "JP-Backup".into(),
+                block_if_fallback_fails: true,
+            }
+        );
+
+        // Reject invalid country codes, AI service names, risk > 100, invalid interval/threshold, empty enabled failover
+        let mut bad_cc = valid.clone();
+        bad_cc.allowed_countries = vec!["USA".into()];
+        assert!(normalize_and_validate_exit_guard(&bad_cc).is_err());
+
+        let mut bad_ai = valid.clone();
+        bad_ai.required_ai_services = vec!["grok".into()];
+        assert!(normalize_and_validate_exit_guard(&bad_ai).is_err());
+
+        let mut bad_risk = valid.clone();
+        bad_risk.max_risk_score = Some(101);
+        assert!(normalize_and_validate_exit_guard(&bad_risk).is_err());
+
+        let mut bad_interval = valid.clone();
+        bad_interval.check_interval_minutes = 7;
+        assert!(normalize_and_validate_exit_guard(&bad_interval).is_err());
+
+        let mut bad_thresh = valid.clone();
+        bad_thresh.probe_error_threshold = 0;
+        assert!(normalize_and_validate_exit_guard(&bad_thresh).is_err());
+
+        let mut bad_ip = valid.clone();
+        bad_ip.pinned_ip = Some("not-an-ip".into());
+        assert!(normalize_and_validate_exit_guard(&bad_ip).is_err());
+
+        let mut bad_failover = valid.clone();
+        bad_failover.action = ExitGuardAction::Failover {
+            fallback_target: "   ".into(),
+            block_if_fallback_fails: true,
+        };
+        assert!(normalize_and_validate_exit_guard(&bad_failover).is_err());
+
+        let mut bad_reserved = valid.clone();
+        bad_reserved.action = ExitGuardAction::Failover {
+            fallback_target: SPLIT_DIRECT_LISTENER_NAME.into(),
+            block_if_fallback_fails: true,
+        };
+        assert!(normalize_and_validate_exit_guard(&bad_reserved).is_err());
+
+        // Failover binding ID determinism & namespace check
+        let rid = Uuid::new_v4();
+        let fid = exit_guard_failover_binding_id(rid);
+        assert!(is_exit_guard_failover_binding_id(fid));
+        assert!(!is_exit_guard_failover_binding_id(rid));
+        assert_eq!(fid, exit_guard_failover_binding_id(rid));
     }
 }

@@ -59,10 +59,16 @@ import {
 } from "../components/Icons";
 import {
   Badge,
+  Banner,
   Button,
   SegmentedControl,
   ToggleSwitch,
 } from "../components/ui";
+import {
+  collectDashboardExitGuardAlerts,
+  countryCodeToFlagEmoji,
+  getExitGuardPhaseBadgeMeta,
+} from "../exitGuardHelpers";
 
 export interface TrafficPoint {
   up: number;
@@ -94,6 +100,7 @@ interface DashboardPageProps {
   onStartDaemon: () => void;
   onSaveMihomoPatch: (patch: Partial<MihomoConfig>) => void;
   onSetMihomoMode: (mode: MihomoMode) => void;
+  onProbeRuleExit?: (ruleId: string) => Promise<void>;
   onNavigate: (
     page: "proxies" | "rules" | "profiles" | "presets" | "automation" | "settings",
     opts?: {
@@ -616,6 +623,7 @@ export function DashboardPage({
   onStartDaemon,
   onSaveMihomoPatch,
   onSetMihomoMode,
+  onProbeRuleExit,
   onNavigate,
 }: DashboardPageProps) {
   const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
@@ -623,6 +631,24 @@ export function DashboardPage({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [maskExitIp, setMaskExitIp] = useState(readStoredMaskExitIp);
   const [copiedExitIp, setCopiedExitIp] = useState(false);
+  const [recheckingGuard, setRecheckingGuard] = useState(false);
+
+  const exitGuardByRuleId = useMemo(() => {
+    const map = new Map<string, NonNullable<EngineStatus["exit_guard_statuses"]>[number]>();
+    for (const st of status?.exit_guard_statuses ?? []) {
+      map.set(st.rule_id, st);
+    }
+    return map;
+  }, [status?.exit_guard_statuses]);
+
+  const exitGuardBannerAlerts = useMemo(
+    () =>
+      collectDashboardExitGuardAlerts(
+        status?.exit_guard_statuses,
+        status?.config?.rules,
+      ),
+    [status?.exit_guard_statuses, status?.config?.rules],
+  );
   const [heldLanes, setHeldLanes] = useState<
     Array<{ lane: LiveAppLane; lastSeenAt: number; active: boolean }>
   >([]);
@@ -1149,6 +1175,26 @@ export function DashboardPage({
         label: t("dash.laneDetailTraffic"),
         value: `↑ ${formatCompactBytes(lane.upload_bytes)} · ↓ ${formatCompactBytes(lane.download_bytes)}`,
       });
+      const egStatus = exitGuardByRuleId.get(lane.rule_key);
+      if (egStatus?.last_probe?.ip) {
+        const flag = countryCodeToFlagEmoji(egStatus.last_probe.country_code);
+        const cc = egStatus.last_probe.country_code?.toUpperCase() || "";
+        const ipText = maskExitIp
+          ? maskIpAddress(egStatus.last_probe.ip)
+          : egStatus.last_probe.ip;
+        details.push({
+          label: t("exitGuard.liveLaneExitLabel"),
+          value: [flag, cc, ipText].filter(Boolean).join(" "),
+        });
+      }
+      if (egStatus && egStatus.phase !== "idle") {
+        const meta = getExitGuardPhaseBadgeMeta(egStatus.phase);
+        const phaseText = t(meta.labelKey as TranslationKey);
+        details.push({
+          label: t("exitGuard.liveLaneGuardLabel"),
+          value: egStatus.reason ? `${phaseText} · ${egStatus.reason}` : phaseText,
+        });
+      }
       if (matchedRule) {
         details.push({
           label: t("rules.colType"),
@@ -1296,6 +1342,61 @@ export function DashboardPage({
 
   return (
     <>
+      {!isStandardUserScope && exitGuardBannerAlerts.length > 0 && (() => {
+        const blockedItems = exitGuardBannerAlerts.filter((a) => a.phase === "tripped_block");
+        const failoverItems = exitGuardBannerAlerts.filter((a) => a.phase === "failover_active");
+        const isDanger = blockedItems.length > 0;
+        const primaryNames = exitGuardBannerAlerts
+          .slice(0, 3)
+          .map((a) => a.ruleName)
+          .join("、");
+        const headline = isDanger
+          ? t("exitGuard.dashboardBannerBlocked", { count: blockedItems.length })
+          : t("exitGuard.dashboardBannerFailover", { count: failoverItems.length });
+        const detail = exitGuardBannerAlerts[0]?.reason || "";
+        return (
+          <Banner
+            tone={isDanger ? "danger" : "warn"}
+            className="dash-exit-guard-banner"
+            icon={<ShieldIcon width={15} height={15} />}
+            title={headline}
+            description={`${primaryNames}${detail ? ` — ${detail}` : ""}`}
+            actions={
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                {onProbeRuleExit && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={recheckingGuard || adminUnavailable}
+                    title={adminTip}
+                    onClick={async () => {
+                      setRecheckingGuard(true);
+                      try {
+                        for (const item of exitGuardBannerAlerts.slice(0, 3)) {
+                          await onProbeRuleExit(item.ruleId);
+                        }
+                      } finally {
+                        setRecheckingGuard(false);
+                      }
+                    }}
+                  >
+                    <RefreshIcon
+                      width={13}
+                      height={13}
+                      className={recheckingGuard ? "dash-spin" : undefined}
+                    />
+                    <span>{t("exitGuard.recheckNow")}</span>
+                  </Button>
+                )}
+                <Button size="sm" variant="primary" onClick={() => onNavigate("rules")}>
+                  {t("exitGuard.dashboardBannerGoRules")}
+                </Button>
+              </div>
+            }
+          />
+        );
+      })()}
+
       {/* Hero: protection posture + primary controls */}
       <section className={`dash-hero is-${protectState}`}>
         <div className="dash-hero-copy">

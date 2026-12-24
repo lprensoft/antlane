@@ -2,6 +2,7 @@ pub mod automation;
 pub mod backup;
 pub(crate) mod dns_policy;
 pub mod engine;
+pub mod exit_guard;
 pub mod firewall;
 pub mod gateway;
 pub mod interceptor;

@@ -49744,6 +49744,7 @@ rules:
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             AppRule {
                 id: ks_id,
@@ -49761,6 +49762,7 @@ rules:
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             AppRule {
                 id: blank_id,
@@ -49778,6 +49780,7 @@ rules:
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
         ];
 
@@ -77143,6 +77146,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let warnings = mgr.preview_effective_yaml_warnings(
             Some("rules:\n  - MATCH,DIRECT\n"),

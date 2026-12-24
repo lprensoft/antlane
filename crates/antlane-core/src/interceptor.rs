@@ -1,3 +1,4 @@
+use crate::exit_guard::RuleExitGuardRuntimeEffect;
 use crate::mihomo::{is_direct_like_outbound, SystemUpdaterRuntimeRoute};
 use crate::nat_table::{
     rewrite_ipv4_tcp_packet, rewrite_wsl_forward_ipv4_tcp_to_relay, rewrite_wsl_relay_reply_ipv4_tcp,
@@ -28,14 +29,13 @@ use crate::windivert_ffi::{
     WINDIVERT_PARAM_QUEUE_LENGTH, WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
 };
 use antlane_common::{
-    custom_proxy_mihomo_name, is_run_session_id, is_tailscale_ipv4, is_tailscale_ipv6,
-    parse_cross_profile_node_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
-    ConnectionEvent, DefaultAppPolicy,
-    DnsEnhancedMode, DnsProxyScope, MatchMode, ParsedLanTarget, ProxyHealthStatus, ProxyProtocol,
-    ProxyServerConfig, RuleAction, SplitLaneTarget, WslRuntimeStatus, BUILTIN_MIHOMO_PROXY_ID,
-    DEFAULT_POLICY_RULE_ID, SYSTEM_UPDATER_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID,
-    TRAFFIC_DEFAULT_POLICY_KEY, TRAFFIC_RUN_SESSION_KEY, TRAFFIC_SYSTEM_UPDATER_KEY,
-    TRAFFIC_WSL_PROXY_KEY,
+    custom_proxy_mihomo_name, exit_guard_failover_binding_id, is_run_session_id, is_tailscale_ipv4,
+    is_tailscale_ipv6, parse_cross_profile_node_mihomo_name, parse_custom_proxy_mihomo_name,
+    AppConfig, AppRule, ConnectionEvent, DefaultAppPolicy, DnsEnhancedMode, DnsProxyScope,
+    MatchMode, ParsedLanTarget, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
+    SplitLaneTarget, WslRuntimeStatus, BUILTIN_MIHOMO_PROXY_ID, DEFAULT_POLICY_RULE_ID,
+    SYSTEM_UPDATER_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID, TRAFFIC_DEFAULT_POLICY_KEY,
+    TRAFFIC_RUN_SESSION_KEY, TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_WSL_PROXY_KEY,
 };
 use anyhow::{anyhow, Result};
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -235,12 +235,115 @@ pub struct UdpRelayChannel {
     relay_id: u64,
     route: UdpRelayRouteKey,
     tx: mpsc::Sender<(Ipv4Addr, u16, Vec<u8>)>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
     last_active: Instant,
 }
 
 impl UdpRelayChannel {
+    fn new(
+        relay_id: u64,
+        route: UdpRelayRouteKey,
+        tx: mpsc::Sender<(Ipv4Addr, u16, Vec<u8>)>,
+    ) -> (Self, tokio::sync::watch::Receiver<bool>) {
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        (
+            Self {
+                relay_id,
+                route,
+                tx,
+                cancel_tx,
+                last_active: Instant::now(),
+            },
+            cancel_rx,
+        )
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.cancel_tx.send(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancel_tx.borrow()
+    }
+
+    fn cancel_sender(&self) -> tokio::sync::watch::Sender<bool> {
+        self.cancel_tx.clone()
+    }
+
     pub fn is_recent(&self, now: Instant, max_idle: Duration) -> bool {
         now.duration_since(self.last_active) < max_idle
+    }
+}
+
+struct UdpRelayTaskRegistrationGuard {
+    state: Arc<SharedInterceptorState>,
+    relay_id: u64,
+}
+
+impl Drop for UdpRelayTaskRegistrationGuard {
+    fn drop(&mut self) {
+        self.state.active_udp_relay_tasks.remove(&self.relay_id);
+    }
+}
+
+async fn wait_udp_relay_cancelled(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    loop {
+        match cancel_rx.changed().await {
+            Ok(()) => {
+                if *cancel_rx.borrow() {
+                    return;
+                }
+            }
+            Err(_) => {
+                // Sender dropped without explicit `cancel()` (graceful socket close / idle prune):
+                // pend forever so `select!` lets `rx.recv()` drain all queued datagrams until `None`.
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
+enum UdpRelayStep<In> {
+    Cancelled,
+    ControlClosed,
+    Outbound(Option<(Ipv4Addr, u16, Vec<u8>)>),
+    Inbound(In),
+}
+
+async fn next_udp_relay_step<ControlFut, InFut>(
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    rx: &mut mpsc::Receiver<(Ipv4Addr, u16, Vec<u8>)>,
+    control_closed: ControlFut,
+    inbound_fut: InFut,
+) -> UdpRelayStep<InFut::Output>
+where
+    ControlFut: std::future::Future<Output = ()>,
+    InFut: std::future::Future,
+{
+    if *cancel_rx.borrow() {
+        return UdpRelayStep::Cancelled;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_udp_relay_cancelled(cancel_rx) => UdpRelayStep::Cancelled,
+        _ = control_closed => UdpRelayStep::ControlClosed,
+        maybe_pkt = rx.recv() => {
+            if *cancel_rx.borrow() {
+                UdpRelayStep::Cancelled
+            } else {
+                UdpRelayStep::Outbound(maybe_pkt)
+            }
+        }
+        inbound = inbound_fut => {
+            if *cancel_rx.borrow() {
+                UdpRelayStep::Cancelled
+            } else {
+                UdpRelayStep::Inbound(inbound)
+            }
+        }
     }
 }
 
@@ -686,6 +789,7 @@ pub struct DnsInflightEntry {
     pub if_idx: u32,
     pub sub_if_idx: u32,
     pub reply_outbound: bool,
+    pub rule_id: Option<Uuid>,
     pub created_at: Instant,
 }
 
@@ -928,6 +1032,10 @@ pub struct SharedInterceptorState {
     pub mihomo_ks_quic_rules_port: RwLock<Option<u16>>,
     pub mihomo_ks_target_ports: RwLock<std::collections::HashMap<String, u16>>,
     pub mihomo_split_direct_port: RwLock<Option<u16>>,
+    pub exit_guard_states: RwLock<std::collections::HashMap<Uuid, RuleExitGuardRuntimeEffect>>,
+    pub active_udp_relay_tasks: DashMap<u64, (Uuid, tokio::sync::watch::Sender<bool>)>,
+    pub udp_global_revoke_epoch: AtomicU64,
+    pub udp_rule_revoke_epochs: DashMap<Uuid, AtomicU64>,
     pub mihomo_direct_blocked_rules: RwLock<std::collections::HashMap<Uuid, String>>,
     pub mihomo_ks_strict_epoch: AtomicU64,
     pub mihomo_system_updater_port: RwLock<Option<u16>>,
@@ -2533,6 +2641,147 @@ impl SharedInterceptorState {
             .cloned()
     }
 
+    pub fn exit_guard_effect(&self, rule_id: Uuid) -> RuleExitGuardRuntimeEffect {
+        self.exit_guard_states
+            .read()
+            .unwrap()
+            .get(&rule_id)
+            .cloned()
+            .unwrap_or(RuleExitGuardRuntimeEffect::Allow)
+    }
+
+    pub fn exit_guard_block_reason(&self, rule_id: Uuid) -> Option<String> {
+        match self.exit_guard_effect(rule_id) {
+            RuleExitGuardRuntimeEffect::Block { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub fn exit_guard_failover_target(&self, rule_id: Uuid) -> Option<String> {
+        match self.exit_guard_effect(rule_id) {
+            RuleExitGuardRuntimeEffect::Failover { target } if !target.trim().is_empty() => {
+                Some(target)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the active Kill Switch direct-block reason for `rule_id`, taking Exit Guard
+    /// failover into account (when Failover is active, checks the failover binding ID instead of
+    /// the primary rule ID).
+    pub fn effective_direct_block_reason(&self, rule_id: Uuid) -> Option<String> {
+        if self.exit_guard_failover_target(rule_id).is_some() {
+            self.direct_block_reason(exit_guard_failover_binding_id(rule_id))
+        } else {
+            self.direct_block_reason(rule_id)
+        }
+    }
+
+    /// Atomically replaces the active Exit Guard runtime effects map.
+    /// Returns the list of rule IDs whose dataplane enforcement effect changed (ignoring
+    /// `Block.reason` text churn), and selectively invalidates caches + affected rules' UDP
+    /// relays + wakes active TCP relays via `policy_tx` ONLY when enforcement actually changed.
+    pub fn set_exit_guard_effects(
+        &self,
+        next: std::collections::HashMap<Uuid, RuleExitGuardRuntimeEffect>,
+    ) -> Vec<Uuid> {
+        let enforcement_changed = {
+            let mut guard = self.exit_guard_states.write().unwrap();
+            let mut diff = Vec::new();
+            for (id, prev_eff) in guard.iter() {
+                let next_eff = next.get(id).unwrap_or(&RuleExitGuardRuntimeEffect::Allow);
+                if !prev_eff.same_enforcement(next_eff) {
+                    diff.push(*id);
+                }
+            }
+            for (id, next_eff) in next.iter() {
+                if !guard.contains_key(id)
+                    && !next_eff.same_enforcement(&RuleExitGuardRuntimeEffect::Allow)
+                {
+                    diff.push(*id);
+                }
+            }
+            if *guard != next {
+                *guard = next;
+            }
+            diff
+        };
+        if !enforcement_changed.is_empty() {
+            let changed_set: std::collections::HashSet<Uuid> =
+                enforcement_changed.iter().copied().collect();
+            for &rid in &enforcement_changed {
+                self.bump_udp_rule_revoke_epoch(rid);
+            }
+            self.tcp_bypass.clear();
+            self.ipv6_udp_bypass.clear();
+            self.dns_inflight.retain(|_, entry| {
+                !entry.rule_id.is_some_and(|rid| changed_set.contains(&rid))
+            });
+            self.udp_policies
+                .retain(|_, policy| !changed_set.contains(&policy.rule_id));
+            self.udp_relays.retain(|_, lanes| {
+                lanes.retain(|_, chan| {
+                    if changed_set.contains(&chan.route.rule_id) {
+                        chan.cancel();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                !lanes.is_empty()
+            });
+            // Also cancel any live or already-detached draining UDP relay tasks for affected rules
+            for entry in self.active_udp_relay_tasks.iter() {
+                if changed_set.contains(&entry.value().0) {
+                    let _ = entry.value().1.send(true);
+                }
+            }
+            self.policy_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+        enforcement_changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_exit_guard_block_event_rate_limited(
+        &self,
+        pid: u32,
+        process_name: String,
+        process_path: String,
+        root_process_name: Option<String>,
+        protocol: &str,
+        dst_ip: String,
+        dst_port: u16,
+        domain_sni: Option<String>,
+        rule_name: Option<String>,
+        reason: String,
+    ) {
+        let key = (pid, format!("__exit_guard__:{protocol}:{dst_ip}:{dst_port}"));
+        let now = Instant::now();
+        if let Some(last) = self.direct_bypass_log_last.get(&key) {
+            if now.duration_since(*last) < Duration::from_secs(2) {
+                return;
+            }
+        }
+        if self.direct_bypass_log_last.len() >= 4096 {
+            self.direct_bypass_log_last
+                .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
+        }
+        self.direct_bypass_log_last.insert(key, now);
+        self.emit_event(
+            pid,
+            process_name,
+            process_path,
+            root_process_name,
+            protocol,
+            dst_ip,
+            dst_port,
+            domain_sni,
+            "EXIT_GUARD_BLOCK",
+            rule_name,
+            Some(reason),
+        );
+    }
+
     pub fn update_direct_bypass_runtime(
         &self,
         targets: Vec<ParsedLanTarget>,
@@ -2647,9 +2896,29 @@ impl SharedInterceptorState {
                 proxy.port = (*self.mihomo_system_updater_port.read().unwrap())?;
                 return Some(proxy);
             }
-            let explicit_target = mihomo_target.filter(|s| !s.trim().is_empty());
+            let failover_target = match self.exit_guard_effect(rule_id) {
+                RuleExitGuardRuntimeEffect::Block { .. } => return None,
+                RuleExitGuardRuntimeEffect::Failover { target } => {
+                    let trimmed = target.trim().to_string();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    Some(trimmed)
+                }
+                RuleExitGuardRuntimeEffect::Allow => None,
+            };
+            let explicit_target = failover_target
+                .as_deref()
+                .or_else(|| mihomo_target.filter(|s| !s.trim().is_empty()));
             if kill_switch {
                 if let Some(target) = explicit_target {
+                    if failover_target.is_some()
+                        && self
+                            .direct_block_reason(exit_guard_failover_binding_id(rule_id))
+                            .is_some()
+                    {
+                        return None;
+                    }
                     proxy.port = *self.mihomo_ks_target_ports.read().unwrap().get(target)?;
                     return Some(proxy);
                 }
@@ -2663,7 +2932,8 @@ impl SharedInterceptorState {
             if let Some(target) = explicit_target {
                 if let Some(&port) = self.mihomo_target_ports.read().unwrap().get(target) {
                     proxy.port = port;
-                } else if parse_custom_proxy_mihomo_name(target).is_some()
+                } else if failover_target.is_some()
+                    || parse_custom_proxy_mihomo_name(target).is_some()
                     || parse_cross_profile_node_mihomo_name(target).is_some()
                 {
                     return None;
@@ -2876,6 +3146,7 @@ impl SharedInterceptorState {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             root_process_name: Some(matched.service_label),
         })
@@ -2946,11 +3217,61 @@ impl SharedInterceptorState {
         Some(u64::from_le_bytes(first8))
     }
 
+    fn snapshot_udp_revoke_epochs(&self, rule_id: Uuid) -> (u64, u64) {
+        let global = self.udp_global_revoke_epoch.load(Ordering::SeqCst);
+        let rule = self
+            .udp_rule_revoke_epochs
+            .get(&rule_id)
+            .map(|e| e.load(Ordering::SeqCst))
+            .unwrap_or(0);
+        (global, rule)
+    }
+
+    fn bump_udp_rule_revoke_epoch(&self, rule_id: Uuid) {
+        self.udp_rule_revoke_epochs
+            .entry(rule_id)
+            .or_insert_with(|| AtomicU64::new(0))
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn register_udp_relay_task(
+        self: &Arc<Self>,
+        relay_id: u64,
+        rule_id: Uuid,
+        cancel_tx: tokio::sync::watch::Sender<bool>,
+        created_epochs: (u64, u64),
+    ) -> Option<UdpRelayTaskRegistrationGuard> {
+        self.active_udp_relay_tasks
+            .insert(relay_id, (rule_id, cancel_tx.clone()));
+        if self.snapshot_udp_revoke_epochs(rule_id) != created_epochs {
+            self.active_udp_relay_tasks.remove(&relay_id);
+            let _ = cancel_tx.send(true);
+            return None;
+        }
+        Some(UdpRelayTaskRegistrationGuard {
+            state: Arc::clone(self),
+            relay_id,
+        })
+    }
+
+    fn cancel_all_udp_relays_atomically(&self) {
+        self.udp_global_revoke_epoch.fetch_add(1, Ordering::SeqCst);
+        self.udp_relays.retain(|_, lanes| {
+            for chan in lanes.values() {
+                chan.cancel();
+            }
+            false
+        });
+        for entry in self.active_udp_relay_tasks.iter() {
+            let _ = entry.value().1.send(true);
+        }
+    }
+
     pub fn clear_caches(&self) {
         self.tcp_bypass.clear();
         self.ipv6_udp_bypass.clear();
         self.udp_policies.clear();
-        self.udp_relays.clear();
+        self.cancel_all_udp_relays_atomically();
         self.dns_inflight.clear();
         self.dns_log_last.clear();
         self.dns_ech_cache.clear();
@@ -2964,7 +3285,7 @@ impl SharedInterceptorState {
         self.udp_flow_pids.clear();
         self.ipv6_udp_bypass.clear();
         self.udp_policies.clear();
-        self.udp_relays.clear();
+        self.cancel_all_udp_relays_atomically();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4081,6 +4402,7 @@ fn inject_wsl_dns_query(
         if_idx,
         sub_if_idx: 0,
         reply_outbound: true,
+        rule_id: None,
         created_at: Instant::now(),
     };
     let mut allocated = None;
@@ -4431,11 +4753,13 @@ fn evaluate_effective_dns_policy(
     resolved_opt: Option<&ResolvedProcess>,
 ) -> EffectiveDnsPolicy {
     if let Some(r) = resolved_opt {
+        let eg_blocked = state.exit_guard_block_reason(r.rule.id).is_some();
         return EffectiveDnsPolicy {
             action: Some(r.rule.action.clone()),
-            kill_switch: r.rule.kill_switch,
-            rule_direct_blocked: r.rule.kill_switch
-                && state.direct_block_reason(r.rule.id).is_some(),
+            kill_switch: r.rule.kill_switch || eg_blocked,
+            rule_direct_blocked: eg_blocked
+                || (r.rule.kill_switch
+                    && state.effective_direct_block_reason(r.rule.id).is_some()),
             is_default_policy: false,
         };
     }
@@ -5259,8 +5583,25 @@ fn handle_ipv4_tcp_packet(
             }
             RuleAction::Block | RuleAction::Proxy { .. } => {
                 if let RuleAction::Proxy { proxy_id } = resolved.rule.action {
+                    if let Some(eg_reason) = state.exit_guard_block_reason(resolved.rule.id) {
+                        state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                        state.emit_exit_guard_block_event_rate_limited(
+                            pid,
+                            resolved.exe_name,
+                            resolved.exe_path,
+                            resolved.root_process_name,
+                            "TCP",
+                            dst_ip.to_string(),
+                            dst_port,
+                            None,
+                            Some(resolved.rule.name),
+                            eg_reason,
+                        );
+                        inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+                        return true;
+                    }
                     let rule_direct_blocked = resolved.rule.kill_switch
-                        && state.direct_block_reason(resolved.rule.id).is_some();
+                        && state.effective_direct_block_reason(resolved.rule.id).is_some();
                     if state
                         .check_direct_bypass(
                             &cfg,
@@ -5363,8 +5704,25 @@ fn handle_ipv4_tcp_packet(
             true
         }
         RuleAction::Proxy { proxy_id } => {
+            if let Some(eg_reason) = state.exit_guard_block_reason(resolved.rule.id) {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                state.emit_exit_guard_block_event_rate_limited(
+                    pid,
+                    resolved.exe_name,
+                    resolved.exe_path,
+                    resolved.root_process_name,
+                    "TCP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    None,
+                    Some(resolved.rule.name),
+                    eg_reason,
+                );
+                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+                return true;
+            }
             let direct_reason = if resolved.rule.kill_switch {
-                state.direct_block_reason(resolved.rule.id)
+                state.effective_direct_block_reason(resolved.rule.id)
             } else {
                 None
             };
@@ -5488,6 +5846,9 @@ fn handle_ipv4_tcp_packet(
                 return false;
             }
 
+            let effective_rule_target = state
+                .exit_guard_failover_target(resolved.rule.id)
+                .or_else(|| resolved.rule.mihomo_target.clone());
             let upstream_fingerprint = if resolved.rule.id == SYSTEM_UPDATER_RULE_ID {
                 SharedInterceptorState::system_updater_fingerprint(
                     &cfg,
@@ -5495,7 +5856,7 @@ fn handle_ipv4_tcp_packet(
                 )
             } else {
                 SharedInterceptorState::custom_proxy_fingerprint_for_target(
-                    resolved.rule.mihomo_target.as_deref(),
+                    effective_rule_target.as_deref(),
                     &cfg,
                 )
             };
@@ -5522,7 +5883,7 @@ fn handle_ipv4_tcp_packet(
                     proxy_id: proxy.id,
                     rule_id: resolved.rule.id,
                     rule_name: resolved.rule.name,
-                    mihomo_target: resolved.rule.mihomo_target.clone(),
+                    mihomo_target: effective_rule_target,
                     upstream_fingerprint,
                     rule_match_mode: resolved.rule.match_mode,
                     rule_pattern: AppConfig::normalize_pattern(
@@ -6497,8 +6858,27 @@ fn handle_outbound_ipv6_packet(
             true
         }
         RuleAction::Proxy { proxy_id } => {
+            if let Some(eg_reason) = state.exit_guard_block_reason(resolved.rule.id) {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                if next_hdr == 6 {
+                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
+                }
+                state.emit_exit_guard_block_event_rate_limited(
+                    pid,
+                    resolved.exe_name,
+                    resolved.exe_path,
+                    resolved.root_process_name,
+                    proto_label,
+                    dst_ip.to_string(),
+                    dst_port,
+                    None,
+                    Some(resolved.rule.name),
+                    eg_reason,
+                );
+                return true;
+            }
             let direct_reason = if resolved.rule.kill_switch {
-                state.direct_block_reason(resolved.rule.id)
+                state.effective_direct_block_reason(resolved.rule.id)
             } else {
                 None
             };
@@ -6826,11 +7206,14 @@ fn insert_udp_relay(
     key: UdpSessionKey,
     channel: UdpRelayChannel,
 ) {
-    state
+    if let Some(prev) = state
         .udp_relays
         .entry(key.socket)
         .or_default()
-        .insert(key.lane, channel);
+        .insert(key.lane, channel)
+    {
+        prev.cancel();
+    }
 }
 
 fn try_reuse_udp_relay(
@@ -6839,12 +7222,35 @@ fn try_reuse_udp_relay(
     expected_route: &UdpRelayRouteKey,
     pkt: (Ipv4Addr, u16, Vec<u8>),
 ) -> std::result::Result<(), (Ipv4Addr, u16, Vec<u8>)> {
-    if let Some(mut lanes) = state.udp_relays.get_mut(&key.socket) {
+    if let Entry::Occupied(mut entry) = state.udp_relays.entry(key.socket) {
+        let lanes = entry.get_mut();
         if let Some(existing) = lanes.get_mut(&key.lane) {
+            if existing.is_cancelled() {
+                lanes.remove(&key.lane);
+                if lanes.is_empty() {
+                    entry.remove();
+                }
+                return Err(pkt);
+            }
             if existing.route == *expected_route {
-                existing.last_active = Instant::now();
-                let _ = existing.tx.try_send(pkt);
-                return Ok(());
+                match existing.tx.try_send(pkt) {
+                    Ok(()) => {
+                        existing.last_active = Instant::now();
+                        return Ok(());
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        // Queue backpressure: drop this datagram cleanly without spawning a duplicate relay.
+                        existing.last_active = Instant::now();
+                        return Ok(());
+                    }
+                    Err(mpsc::error::TrySendError::Closed(returned_pkt)) => {
+                        lanes.remove(&key.lane);
+                        if lanes.is_empty() {
+                            entry.remove();
+                        }
+                        return Err(returned_pkt);
+                    }
+                }
             }
         }
     }
@@ -6874,7 +7280,11 @@ fn remove_udp_relays_for_socket(
     state: &SharedInterceptorState,
     socket_key: &UdpSocketKey,
 ) {
-    state.udp_relays.remove(socket_key);
+    if let Some((_, lanes)) = state.udp_relays.remove(socket_key) {
+        for chan in lanes.into_values() {
+            chan.cancel();
+        }
+    }
 }
 
 fn prune_udp_relay_for_direct_packet(
@@ -6889,9 +7299,13 @@ fn prune_udp_relay_for_direct_packet(
     if let Entry::Occupied(mut entry) = state.udp_relays.entry(*socket_key) {
         let lanes = entry.get_mut();
         lanes.retain(|_, ch| {
-            ch.route.is_fake_ip
+            let keep = ch.route.is_fake_ip
                 && ch.route.rule_id == rule_id
-                && ch.route.roots_epoch == roots_epoch
+                && ch.route.roots_epoch == roots_epoch;
+            if !keep {
+                ch.cancel();
+            }
+            keep
         });
         if lanes.is_empty() {
             entry.remove();
@@ -7379,6 +7793,9 @@ fn handle_outbound_ipv4_udp(
             true
         }
         RuleAction::Proxy { proxy_id } => {
+            // Snapshot revocation epochs BEFORE reading Exit Guard / Split-Lane / proxy route policy
+            // so any concurrent revocation during route resolution is fenced at registration time.
+            let created_udp_epochs = state.snapshot_udp_revoke_epochs(policy.rule_id);
             if policy.rule_id == SYSTEM_UPDATER_RULE_ID {
                 if is_non_global_ipv4(dst_ip) {
                     return false;
@@ -7414,8 +7831,24 @@ fn handle_outbound_ipv4_udp(
                 }
                 return false;
             }
+            if let Some(eg_reason) = state.exit_guard_block_reason(policy.rule_id) {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                state.emit_exit_guard_block_event_rate_limited(
+                    policy.pid,
+                    policy.process_name,
+                    policy.process_path,
+                    policy.root_process_name,
+                    "UDP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    None,
+                    Some(policy.rule_name),
+                    eg_reason,
+                );
+                return true;
+            }
             let direct_reason = if policy.kill_switch {
-                state.direct_block_reason(policy.rule_id)
+                state.effective_direct_block_reason(policy.rule_id)
             } else {
                 None
             };
@@ -7603,6 +8036,9 @@ fn handle_outbound_ipv4_udp(
                         return true;
                     }
                     SplitLaneResolution::Primary => {
+                        if let Some(fb) = state.exit_guard_failover_target(policy.rule_id) {
+                            effective_mihomo_target = Some(fb);
+                        }
                         let proxy_opt = state.resolve_proxy_for_rule(
                             *proxy_id,
                             policy.mihomo_target.as_deref(),
@@ -7682,6 +8118,10 @@ fn handle_outbound_ipv4_udp(
                 },
             };
 
+            if state.snapshot_udp_revoke_epochs(policy.rule_id) != created_udp_epochs {
+                return true;
+            }
+
             let payload = match try_reuse_udp_relay(
                 state,
                 &key,
@@ -7695,16 +8135,18 @@ fn handle_outbound_ipv4_udp(
             let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
             let _ = tx.try_send((dst_ip, dst_port, payload));
             let relay_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
-            insert_udp_relay(
-                state,
-                key,
-                UdpRelayChannel {
-                    relay_id,
-                    route: expected_route,
-                    tx,
-                    last_active: Instant::now(),
-                },
-            );
+            let (udp_channel, mut cancel_rx) = UdpRelayChannel::new(relay_id, expected_route, tx);
+            let Some(task_reg_guard) = state.register_udp_relay_task(
+                relay_id,
+                policy.rule_id,
+                udp_channel.cancel_sender(),
+                created_udp_epochs,
+            ) else {
+                // Policy/route changed concurrently since routing decision; drop stale packet
+                // without inserting into `udp_relays` or spawning a relay task.
+                return true;
+            };
+            insert_udp_relay(state, key, udp_channel);
 
             let handle_ref = Arc::clone(net_handle);
             let api_ref = Arc::clone(api);
@@ -7735,20 +8177,34 @@ fn handle_outbound_ipv4_udp(
             );
 
             rt.spawn(async move {
-                let relay = match Socks5UdpRelay::establish(&proxy, Duration::from_secs(4)).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
-                            state_ref
-                                .counters
-                                .mihomo_proxy_connect_errors
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        debug!("SOCKS5 UDP ASSOCIATE failed: {}", e);
+                let _task_reg_guard = task_reg_guard;
+                let relay = tokio::select! {
+                    biased;
+                    _ = wait_udp_relay_cancelled(&mut cancel_rx) => {
                         remove_udp_relay_if_matching(&state_ref, &key, relay_id);
                         return;
                     }
+                    res = Socks5UdpRelay::establish(&proxy, Duration::from_secs(4)) => {
+                        match res {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
+                                    state_ref
+                                        .counters
+                                        .mihomo_proxy_connect_errors
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                debug!("SOCKS5 UDP ASSOCIATE failed: {}", e);
+                                remove_udp_relay_if_matching(&state_ref, &key, relay_id);
+                                return;
+                            }
+                        }
+                    }
                 };
+                if *cancel_rx.borrow() {
+                    remove_udp_relay_if_matching(&state_ref, &key, relay_id);
+                    return;
+                }
                 if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
                     if let Some(udp_port) = relay.local_udp_port().filter(|&p| p > 0) {
                         state_ref.event_sink.register_mihomo_flow_event(
@@ -7784,70 +8240,76 @@ fn handle_outbound_ipv4_udp(
                 recent_targets.insert(dst_port, dst_ip);
                 let mut last_target_ip = Some(dst_ip);
                 loop {
-                    tokio::select! {
-                        biased;
-                        _ = relay.wait_control_closed() => {
-                            break;
-                        }
-                        maybe_pkt = rx.recv() => {
-                            match maybe_pkt {
-                                Some((d_ip, d_port, data)) => {
-                                    if recent_targets.len() >= 256 {
-                                        recent_targets.clear();
+                    match next_udp_relay_step(
+                        &mut cancel_rx,
+                        &mut rx,
+                        relay.wait_control_closed(),
+                        tokio::time::timeout(
+                            Duration::from_secs(60),
+                            relay.recv_from(&mut recv_buf),
+                        ),
+                    )
+                    .await
+                    {
+                        UdpRelayStep::Cancelled | UdpRelayStep::ControlClosed => break,
+                        UdpRelayStep::Outbound(maybe_pkt) => match maybe_pkt {
+                            Some((d_ip, d_port, data)) => {
+                                if *cancel_rx.borrow() {
+                                    break;
+                                }
+                                if recent_targets.len() >= 256 {
+                                    recent_targets.clear();
+                                }
+                                recent_targets.insert(d_port, d_ip);
+                                last_target_ip = Some(d_ip);
+                                if relay
+                                    .send_to(&TargetAddr::Ip(IpAddr::V4(d_ip), d_port), &data)
+                                    .await
+                                    .is_ok()
+                                {
+                                    traffic_guard.add_up(data.len() as u64);
+                                }
+                            }
+                            None => break,
+                        },
+                        UdpRelayStep::Inbound(res) => match res {
+                            Ok(Ok((target_addr, n))) => {
+                                traffic_guard.add_down(n as u64);
+                                let remote_pair = match target_addr {
+                                    TargetAddr::Ip(IpAddr::V4(remote_ip), remote_port) => {
+                                        Some((remote_ip, remote_port))
                                     }
-                                    recent_targets.insert(d_port, d_ip);
-                                    last_target_ip = Some(d_ip);
-                                    if relay
-                                        .send_to(&TargetAddr::Ip(IpAddr::V4(d_ip), d_port), &data)
-                                        .await
-                                        .is_ok()
-                                    {
-                                        traffic_guard.add_up(data.len() as u64);
+                                    TargetAddr::Domain(_, remote_port) => recent_targets
+                                        .get(&remote_port)
+                                        .copied()
+                                        .or(last_target_ip)
+                                        .map(|ip| (ip, remote_port)),
+                                    _ => None,
+                                };
+                                if let Some((remote_ip, remote_port)) = remote_pair {
+                                    let mut raw = build_ipv4_udp_packet(
+                                        remote_ip,
+                                        remote_port,
+                                        key.socket.client_ip,
+                                        key.socket.client_port,
+                                        &recv_buf[..n],
+                                    );
+                                    let mut inject_addr = base_addr;
+                                    inject_addr.set_outbound(false);
+                                    inject_addr.set_impostor(true);
+                                    inject_addr.network_mut().if_idx = if_idx;
+                                    inject_addr.network_mut().sub_if_idx = sub_if_idx;
+                                    api_ref.calc_checksums(&mut raw, Some(&mut inject_addr), 0);
+                                    if handle_ref.send(&raw, &inject_addr).is_err() {
+                                        state_ref
+                                            .counters
+                                            .network_send_errors
+                                            .fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
-                                None => break,
                             }
-                        }
-                        res = tokio::time::timeout(Duration::from_secs(60), relay.recv_from(&mut recv_buf)) => {
-                            match res {
-                                Ok(Ok((target_addr, n))) => {
-                                    traffic_guard.add_down(n as u64);
-                                    let remote_pair = match target_addr {
-                                        TargetAddr::Ip(IpAddr::V4(remote_ip), remote_port) => {
-                                            Some((remote_ip, remote_port))
-                                        }
-                                        TargetAddr::Domain(_, remote_port) => recent_targets
-                                            .get(&remote_port)
-                                            .copied()
-                                            .or(last_target_ip)
-                                            .map(|ip| (ip, remote_port)),
-                                        _ => None,
-                                    };
-                                    if let Some((remote_ip, remote_port)) = remote_pair {
-                                        let mut raw = build_ipv4_udp_packet(
-                                            remote_ip,
-                                            remote_port,
-                                            key.socket.client_ip,
-                                            key.socket.client_port,
-                                            &recv_buf[..n],
-                                        );
-                                        let mut inject_addr = base_addr;
-                                        inject_addr.set_outbound(false);
-                                        inject_addr.set_impostor(true);
-                                        inject_addr.network_mut().if_idx = if_idx;
-                                        inject_addr.network_mut().sub_if_idx = sub_if_idx;
-                                        api_ref.calc_checksums(&mut raw, Some(&mut inject_addr), 0);
-                                        if handle_ref.send(&raw, &inject_addr).is_err() {
-                                            state_ref
-                                                .counters
-                                                .network_send_errors
-                                                .fetch_add(1, Ordering::Relaxed);
-                                        }
-                                    }
-                                }
-                                Ok(Err(_)) | Err(_) => break,
-                            }
-                        }
+                            Ok(Err(_)) | Err(_) => break,
+                        },
                     }
                 }
                 remove_udp_relay_if_matching(&state_ref, &key, relay_id);
@@ -8063,6 +8525,7 @@ fn try_handle_ipv4_udp_dns(
         if_idx: net.if_idx,
         sub_if_idx: net.sub_if_idx,
         reply_outbound: false,
+        rule_id: resolved_opt.as_ref().map(|r| r.rule.id),
         created_at: Instant::now(),
     };
     let mut allocated_tx_id = None;
@@ -9893,8 +10356,12 @@ async fn handle_relayed_tcp(
         return Ok(());
     }
 
+    if let Some(eg_reason) = state.exit_guard_block_reason(flow.rule_id) {
+        return Err(anyhow!("Flow blocked by Exit Guard: {eg_reason}"));
+    }
+
     if flow.kill_switch
-        && (state.direct_block_reason(flow.rule_id).is_some()
+        && (state.effective_direct_block_reason(flow.rule_id).is_some()
             || flow.ks_strict_epoch != state.mihomo_ks_strict_epoch.load(Ordering::Acquire))
     {
         return Err(anyhow!("Flow blocked by strict Kill Switch policy"));
@@ -10203,6 +10670,14 @@ pub(crate) fn resolve_split_lane_for_flow(
     ) {
         return SplitLaneResolution::Primary;
     }
+    if let Some(eg_reason) = state.exit_guard_block_reason(rule.id) {
+        return SplitLaneResolution::Blocked {
+            lane_id: rule.id,
+            lane_name: "Exit Guard".to_string(),
+            reason: eg_reason,
+            is_kill_switch_drop: true,
+        };
+    }
     for lane in rule.split_lanes.iter().filter(|l| l.enabled) {
         if !lane
             .criteria
@@ -10367,7 +10842,7 @@ pub(crate) fn is_relayed_tcp_flow_still_authorized(
     display_domain: Option<&str>,
     active_split: Option<&ActiveSplitLaneState>,
 ) -> bool {
-    if !is_tcp_flow_still_authorized(state, flow, orig_dst_ip) {
+    if !is_tcp_flow_still_authorized_inner(state, flow, orig_dst_ip, active_split.is_none()) {
         return false;
     }
     if flow.direct_dns_port.is_some()
@@ -10427,22 +10902,30 @@ fn is_proxy_rule_flow_active(
     expected_upstream_fingerprint: Option<u64>,
     orig_dst_ip: Ipv4Addr,
     orig_dst_port: u16,
+    check_primary_target: bool,
 ) -> bool {
     if rule.kill_switch != expected_kill_switch {
         return false;
     }
+    if state.exit_guard_block_reason(expected_rule_id).is_some() {
+        return false;
+    }
     let rule_direct_blocked =
-        rule.kill_switch && state.direct_block_reason(expected_rule_id).is_some();
+        rule.kill_switch && state.effective_direct_block_reason(expected_rule_id).is_some();
     if rule.kill_switch
         && (rule_direct_blocked
             || expected_ks_strict_epoch != state.mihomo_ks_strict_epoch.load(Ordering::Acquire))
     {
         return false;
     }
-    let rule_mihomo_target = rule.mihomo_target.as_deref();
+    let effective_primary_target = state
+        .exit_guard_failover_target(expected_rule_id)
+        .or_else(|| rule.mihomo_target.clone());
     match &rule.action {
         RuleAction::Proxy { proxy_id }
-            if *proxy_id == expected_proxy_id && rule_mihomo_target == expected_mihomo_target =>
+            if *proxy_id == expected_proxy_id
+                && (!check_primary_target
+                    || effective_primary_target.as_deref() == expected_mihomo_target) =>
         {
             let healthy = state
                 .health
@@ -10469,23 +10952,27 @@ fn is_proxy_rule_flow_active(
             {
                 return false;
             }
-            if state
-                .resolve_proxy_for_rule(
-                    *proxy_id,
-                    rule_mihomo_target,
-                    expected_rule_id,
-                    rule.kill_switch,
-                    rule.allow_quic,
+            if check_primary_target {
+                if state
+                    .resolve_proxy_for_rule(
+                        *proxy_id,
+                        rule.mihomo_target.as_deref(),
+                        expected_rule_id,
+                        rule.kill_switch,
+                        rule.allow_quic,
+                        cfg,
+                    )
+                    .is_none()
+                {
+                    return false;
+                }
+                if SharedInterceptorState::custom_proxy_fingerprint_for_target(
+                    effective_primary_target.as_deref(),
                     cfg,
-                )
-                .is_none()
-            {
-                return false;
-            }
-            if SharedInterceptorState::custom_proxy_fingerprint_for_target(rule_mihomo_target, cfg)
-                != expected_upstream_fingerprint
-            {
-                return false;
+                ) != expected_upstream_fingerprint
+                {
+                    return false;
+                }
             }
             healthy || !rule.kill_switch
         }
@@ -10498,6 +10985,15 @@ fn is_tcp_flow_still_authorized(
     flow: &NatFlowEntry,
     orig_dst_ip: Ipv4Addr,
 ) -> bool {
+    is_tcp_flow_still_authorized_inner(state, flow, orig_dst_ip, true)
+}
+
+fn is_tcp_flow_still_authorized_inner(
+    state: &SharedInterceptorState,
+    flow: &NatFlowEntry,
+    orig_dst_ip: Ipv4Addr,
+    check_primary_target: bool,
+) -> bool {
     let cfg = state.config.read().unwrap().clone();
     if !cfg.engine_enabled {
         return false;
@@ -10505,7 +11001,8 @@ fn is_tcp_flow_still_authorized(
     if flow.direct_dns_port.is_some() {
         if !flow.rule_id.is_nil()
             && flow.rule_id != DEFAULT_POLICY_RULE_ID
-            && state.direct_block_reason(flow.rule_id).is_some()
+            && (state.effective_direct_block_reason(flow.rule_id).is_some()
+                || state.exit_guard_block_reason(flow.rule_id).is_some())
         {
             return false;
         }
@@ -10532,7 +11029,10 @@ fn is_tcp_flow_still_authorized(
         let is_blocked_now = state
             .process_tree
             .resolve_pid(flow.pid)
-            .map(|r| matches!(r.rule.action, RuleAction::Block))
+            .map(|r| {
+                matches!(r.rule.action, RuleAction::Block)
+                    || state.exit_guard_block_reason(r.rule.id).is_some()
+            })
             .unwrap_or_else(|| {
                 matches!(cfg.default_app_policy, DefaultAppPolicy::Block)
                     && !state.process_tree.is_windows_system_process(flow.pid)
@@ -10621,6 +11121,7 @@ fn is_tcp_flow_still_authorized(
             flow.upstream_fingerprint,
             orig_dst_ip,
             flow.orig_dst_port,
+            check_primary_target,
         );
     }
 
@@ -10649,6 +11150,7 @@ fn is_tcp_flow_still_authorized(
         flow.upstream_fingerprint,
         orig_dst_ip,
         flow.orig_dst_port,
+        check_primary_target,
     )
 }
 
@@ -10689,6 +11191,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11466,6 +11972,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11572,6 +12082,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let mut cfg = AppConfig::default();
         cfg.rules.push(rule.clone());
@@ -11617,6 +12128,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11735,6 +12250,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let mut cfg = AppConfig::default();
         cfg.proxies.push(custom_proxy);
@@ -11786,6 +12302,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(target_ports),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11954,6 +12474,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(Some(31020)),
@@ -12048,6 +12572,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         }]);
         assert!(!is_tcp_flow_still_authorized(&state, &self_flow, dst));
         state.process_tree.update_rules(&[]);
@@ -12213,6 +12738,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12315,6 +12844,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12360,12 +12893,7 @@ mod tests {
         insert_udp_relay(
             &state,
             key,
-            UdpRelayChannel {
-                relay_id: 10,
-                route: route_a.clone(),
-                tx: tx_a,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(10, route_a.clone(), tx_a).0,
         );
 
         // Matching route reuses relay A.
@@ -12401,12 +12929,7 @@ mod tests {
         insert_udp_relay(
             &state,
             key,
-            UdpRelayChannel {
-                relay_id: 11,
-                route: route_b,
-                tx: tx_b,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(11, route_b, tx_b).0,
         );
         remove_udp_relay_if_matching(&state, &key, 10);
         assert!(state
@@ -12452,6 +12975,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12500,12 +13027,7 @@ mod tests {
         insert_udp_relay(
             &state,
             key,
-            UdpRelayChannel {
-                relay_id: 1,
-                route: fake_ip_route.clone(),
-                tx: tx.clone(),
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(1, fake_ip_route.clone(), tx.clone()).0,
         );
 
         // Regular LAN/direct packet matching the exact same Direct rule at the same roots_epoch
@@ -12526,12 +13048,7 @@ mod tests {
         insert_udp_relay(
             &state,
             key,
-            UdpRelayChannel {
-                relay_id: 2,
-                route: normal_proxy_route,
-                tx,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(2, normal_proxy_route, tx).0,
         );
         prune_udp_relay_for_direct_packet(&state, &socket_key, direct_rule_id, 5);
         assert!(!state.udp_relays.contains_key(&socket_key));
@@ -12588,6 +13105,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12720,6 +13241,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let mut cfg = AppConfig::default();
         cfg.rules.push(rule.clone());
@@ -12777,6 +13299,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12870,6 +13396,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -13301,6 +13831,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         let dns_with_bootstrap = RuntimeDnsState {
             scope: DnsProxyScope::ControlledApps,
@@ -13392,22 +13923,12 @@ mod tests {
         insert_udp_relay(
             &state,
             key_6161,
-            UdpRelayChannel {
-                relay_id: 1,
-                route: dummy_route(6161),
-                tx: tx_6161,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(1, dummy_route(6161), tx_6161).0,
         );
         insert_udp_relay(
             &state,
             key_9999,
-            UdpRelayChannel {
-                relay_id: 2,
-                route: dummy_route(9999),
-                tx: tx_9999,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(2, dummy_route(9999), tx_9999).0,
         );
         state.remove_udp_flows_for_socket(61003, IpAddr::V4(loop_ip), 9999);
         assert_eq!(
@@ -13723,6 +14244,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -13884,6 +14409,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let mut cfg = AppConfig::default();
         cfg.rules.push(rule.clone());
@@ -13927,6 +14453,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(Some(31088)),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14220,6 +14750,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14293,6 +14827,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         let dns_with_bootstrap = RuntimeDnsState {
             scope: DnsProxyScope::ControlledApps,
@@ -14367,6 +14902,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14481,6 +15020,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14551,6 +15094,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14637,6 +15184,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         }]);
         state.process_tree.seed_process_for_test(crate::process_tree::ProcessRecord {
             pid: 4242,
@@ -14715,6 +15263,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14753,9 +15305,9 @@ mod tests {
         insert_udp_relay(
             &state,
             session_key,
-            UdpRelayChannel {
-                relay_id: 1,
-                route: UdpRelayRouteKey {
+            UdpRelayChannel::new(
+                1,
+                UdpRelayRouteKey {
                     pid,
                     is_fake_ip: false,
                     rule_id: DEFAULT_POLICY_RULE_ID,
@@ -14768,8 +15320,8 @@ mod tests {
                     proxy_password: None,
                 },
                 tx,
-                last_active: Instant::now(),
-            },
+            )
+            .0,
         );
 
         let lan_key = UdpPolicyKey {
@@ -14854,6 +15406,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15003,6 +15559,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15038,6 +15598,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             AppRule {
                 id: direct_rule_id,
@@ -15053,6 +15614,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
         ]);
 
@@ -15177,6 +15739,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15333,6 +15899,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15548,6 +16118,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16516,6 +17090,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16558,6 +17136,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
 
         // Ambiguous and TableQueryFailed must drop ordinary outbound TCP SYN when protective rules exist
@@ -16631,6 +17210,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         assert_eq!(
             classify_unresolved_ipv4_tcp_packet(
@@ -16737,6 +17317,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             owner_client_pid: 900_000,
             owner_client_creation_time: 50,
@@ -16816,6 +17397,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             owner_client_pid: 900_000,
             owner_client_creation_time: 50,
@@ -16915,6 +17497,7 @@ mod tests {
             bypass_tailscale: true,
             bypass_lan_direct: true,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         assert!(should_force_block_ipv6_for_proxy_rule(&cfg, &strict_rule));
         assert_eq!(
@@ -17009,6 +17592,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             owner_client_pid: 901_000,
             owner_client_creation_time: 50,
@@ -17078,6 +17662,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             owner_client_pid: 901_000,
             owner_client_creation_time: 50,
@@ -17420,6 +18005,10 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -17833,6 +18422,7 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 owner_client_pid: 1234,
                 owner_client_creation_time: 100,
@@ -19582,6 +20172,7 @@ mod tests {
                     target: SplitLaneTarget::BuiltinAuto,
                 },
             ],
+            exit_guard: None,
         };
         let cfg = AppConfig {
             rules: vec![rule.clone()],
@@ -19768,6 +20359,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: vec![],
+            exit_guard: None,
         };
         state.process_tree.register_run_session(
             crate::process_tree::EphemeralRunSession {
@@ -19915,32 +20507,17 @@ mod tests {
         insert_udp_relay(
             &state,
             primary_key,
-            UdpRelayChannel {
-                relay_id: 1,
-                route: make_route(pid, 31001),
-                tx: tx_primary,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(1, make_route(pid, 31001), tx_primary).0,
         );
         insert_udp_relay(
             &state,
             split_key,
-            UdpRelayChannel {
-                relay_id: 2,
-                route: make_route(pid, 31050),
-                tx: tx_split,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(2, make_route(pid, 31050), tx_split).0,
         );
         insert_udp_relay(
             &state,
             other_pid_key,
-            UdpRelayChannel {
-                relay_id: 3,
-                route: make_route(8888, 31001),
-                tx: tx_other,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(3, make_route(8888, 31001), tx_other).0,
         );
 
         // Two-level index stores both lanes under ONE outer socket bucket for PID 7777.
@@ -19986,22 +20563,12 @@ mod tests {
         insert_udp_relay(
             &state,
             primary_key,
-            UdpRelayChannel {
-                relay_id: 4,
-                route: make_route(pid, 31001),
-                tx: tx_p2,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(4, make_route(pid, 31001), tx_p2).0,
         );
         insert_udp_relay(
             &state,
             split_key,
-            UdpRelayChannel {
-                relay_id: 5,
-                route: make_route(pid, 31050),
-                tx: tx_s2,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(5, make_route(pid, 31050), tx_s2).0,
         );
         remove_udp_relays_for_socket(&state, &socket_7777);
         assert!(!state.udp_relays.contains_key(&socket_7777));
@@ -20014,5 +20581,1045 @@ mod tests {
         }
         state.prune_idle_udp_relays(Instant::now(), Duration::from_secs(65));
         assert!(state.udp_relays.is_empty());
+    }
+
+    #[test]
+    fn exit_guard_failover_block_split_lane_dns_and_cache_invalidation() {
+        use antlane_common::{
+            AppSplitLaneRule, SplitLaneCombineMode, SplitLaneMatchCriteria, SplitLaneTarget,
+        };
+        struct LocalNoopSink;
+        impl EventSink for LocalNoopSink {
+            fn emit(&self, _ev: ConnectionEvent) {}
+        }
+        let rule_id = Uuid::new_v4();
+        let lane_id = Uuid::new_v4();
+        let rule = AppRule {
+            id: rule_id,
+            name: "Cursor".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "cursor.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("US-Primary".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: vec![AppSplitLaneRule {
+                id: lane_id,
+                name: "Crates".into(),
+                enabled: true,
+                criteria: SplitLaneMatchCriteria {
+                    child_processes: vec![],
+                    domains: vec!["+.crates.io".into()],
+                    domain_presets: vec![],
+                    combine_mode: SplitLaneCombineMode::Any,
+                },
+                target: SplitLaneTarget::Direct,
+            }],
+            exit_guard: None,
+        };
+        let cfg = AppConfig {
+            engine_enabled: true,
+            rules: vec![rule.clone()],
+            ..AppConfig::default()
+        };
+        let (policy_tx, policy_rx) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(cfg.clone()),
+            health: RwLock::new(std::collections::HashMap::from([(
+                BUILTIN_MIHOMO_PROXY_ID,
+                ProxyHealthStatus {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    healthy: true,
+                    latency_ms: Some(10),
+                    last_checked_ms: 1,
+                    last_error: None,
+                },
+            )])),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
+            tcp_bypass: DashMap::new(),
+            ipv6_udp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(LocalNoopSink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(Some(ProxyServerConfig {
+                id: BUILTIN_MIHOMO_PROXY_ID,
+                name: "Mihomo".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "127.0.0.1".into(),
+                port: 30000,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+                tls: false,
+                tls_server_name: None,
+            })),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::from([
+                ("US-Primary".to_string(), 30001),
+                ("JP-Backup".to_string(), 30002),
+            ])),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(Some(30010)),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::from([
+                ("US-Primary".to_string(), 30101),
+                ("JP-Backup".to_string(), 30102),
+            ])),
+            mihomo_split_direct_port: RwLock::new(Some(30200)),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(1),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(None),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+            wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
+        };
+
+        let pid_a = u32::MAX - 1;
+        let pid_b = u32::MAX - 5;
+        let pid_non_ks = u32::MAX - 9;
+
+        // Pre-populate bypass caches to verify set_exit_guard_effects invalidates them
+        state.tcp_bypass.insert(
+            (
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                10000,
+                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                443,
+            ),
+            Instant::now(),
+        );
+        state.ipv6_udp_bypass.insert(
+            (Ipv6Addr::LOCALHOST, 10001, Ipv6Addr::LOCALHOST, 443),
+            (pid_a, 0, 1000),
+        );
+
+        // 1. Allow -> primary resolves to US-Primary KS port 30101
+        let p_allow = state
+            .resolve_proxy_for_rule(
+                BUILTIN_MIHOMO_PROXY_ID,
+                rule.mihomo_target.as_deref(),
+                rule_id,
+                true,
+                false,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(p_allow.port, 30101);
+
+        // 2. Transition to Failover { JP-Backup } -> clears bypass caches, bumps policy_tx, routes primary to 30102,
+        //    while Split-Lane continues using its own secondary lane (30200)!
+        let changed = state.set_exit_guard_effects(std::collections::HashMap::from([(
+            rule_id,
+            RuleExitGuardRuntimeEffect::Failover {
+                target: "JP-Backup".into(),
+            },
+        )]));
+        assert_eq!(changed, vec![rule_id]);
+        assert!(state.tcp_bypass.is_empty());
+        assert!(state.ipv6_udp_bypass.is_empty());
+        assert_eq!(*policy_rx.borrow(), 1);
+
+        let p_failover = state
+            .resolve_proxy_for_rule(
+                BUILTIN_MIHOMO_PROXY_ID,
+                rule.mihomo_target.as_deref(),
+                rule_id,
+                true,
+                false,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(p_failover.port, 30102);
+
+        let split_during_failover = resolve_split_lane_for_flow(
+            &state,
+            &cfg,
+            &rule,
+            "cargo.exe",
+            true,
+            Some("static.crates.io"),
+            443,
+        );
+        assert!(matches!(
+            split_during_failover,
+            SplitLaneResolution::Matched { proxy, .. } if proxy.port == 30200
+        ));
+
+        // 3. Transition to Block -> blocks primary proxy (None), blocks Split-Lane, AND forces DNS 53/853 rule_direct_blocked!
+        let changed_block = state.set_exit_guard_effects(std::collections::HashMap::from([(
+            rule_id,
+            RuleExitGuardRuntimeEffect::Block {
+                reason: "IP risk too high".into(),
+            },
+        )]));
+        assert_eq!(changed_block, vec![rule_id]);
+        assert_eq!(*policy_rx.borrow(), 2);
+
+        assert!(state
+            .resolve_proxy_for_rule(
+                BUILTIN_MIHOMO_PROXY_ID,
+                rule.mihomo_target.as_deref(),
+                rule_id,
+                true,
+                false,
+                &cfg,
+            )
+            .is_none());
+
+        let split_during_block = resolve_split_lane_for_flow(
+            &state,
+            &cfg,
+            &rule,
+            "cargo.exe",
+            true,
+            Some("static.crates.io"),
+            443,
+        );
+        assert!(matches!(split_during_block, SplitLaneResolution::Blocked { .. }));
+
+        let resolved_proc = ResolvedProcess {
+            pid: pid_a,
+            exe_path: r"C:\Apps\cursor.exe".into(),
+            exe_name: "cursor.exe".into(),
+            rule: rule.clone(),
+            root_process_name: None,
+        };
+        let dns_pol = evaluate_effective_dns_policy(&state, &cfg, pid_a, Some(&resolved_proc));
+        assert!(dns_pol.rule_direct_blocked);
+        assert!(dns_pol.kill_switch);
+
+        // 4. Non-KS rule with Exit Guard Block MUST ALSO hard-block DNS 53 (IPv4 & IPv6) and DoT 853!
+        let mut non_ks_rule = rule.clone();
+        non_ks_rule.kill_switch = false;
+        let non_ks_proc = ResolvedProcess {
+            pid: pid_non_ks,
+            exe_path: r"C:\Apps\cursor.exe".into(),
+            exe_name: "cursor.exe".into(),
+            rule: non_ks_rule,
+            root_process_name: None,
+        };
+        let non_ks_dns_pol =
+            evaluate_effective_dns_policy(&state, &cfg, pid_non_ks, Some(&non_ks_proc));
+        assert!(non_ks_dns_pol.rule_direct_blocked);
+        assert!(non_ks_dns_pol.kill_switch);
+        let healthy_dns_state = RuntimeDnsState {
+            scope: DnsProxyScope::ControlledApps,
+            enhanced_mode: DnsEnhancedMode::RedirHost,
+            block_dot_853: true,
+            fail_closed: false,
+            dns_port: Some(15353),
+            mihomo_healthy: true,
+            bootstrap_ips: Default::default(),
+        };
+        assert_eq!(
+            decide_ipv4_dns_53(
+                &healthy_dns_state,
+                non_ks_dns_pol.action.as_ref(),
+                non_ks_dns_pol.kill_switch,
+                non_ks_dns_pol.rule_direct_blocked,
+            ),
+            DnsPort53Decision::BlockKillSwitch
+        );
+        assert_eq!(
+            should_block_dot_853(
+                &healthy_dns_state,
+                non_ks_dns_pol.action.as_ref(),
+                non_ks_dns_pol.kill_switch,
+                non_ks_dns_pol.rule_direct_blocked,
+            ),
+            Some("KILL_SWITCH_DROP")
+        );
+        assert_eq!(
+            should_block_ipv6_dns_53_decision(
+                &healthy_dns_state,
+                non_ks_dns_pol.action.as_ref(),
+                non_ks_dns_pol.kill_switch,
+                non_ks_dns_pol.rule_direct_blocked,
+            ),
+            Some("KILL_SWITCH_DROP")
+        );
+
+        // 5. Block.reason churn MUST update stored reason in place WITHOUT bumping policy_tx or clearing caches!
+        state.tcp_bypass.insert(
+            (
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                20000,
+                IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                443,
+            ),
+            Instant::now(),
+        );
+        let policy_epoch_before_churn = *policy_rx.borrow();
+        let churn_changed = state.set_exit_guard_effects(std::collections::HashMap::from([(
+            rule_id,
+            RuleExitGuardRuntimeEffect::Block {
+                reason: "IP risk too high (attempt 3)".into(),
+            },
+        )]));
+        assert!(churn_changed.is_empty());
+        assert_eq!(*policy_rx.borrow(), policy_epoch_before_churn);
+        assert!(!state.tcp_bypass.is_empty());
+        assert_eq!(
+            state.exit_guard_block_reason(rule_id).as_deref(),
+            Some("IP risk too high (attempt 3)")
+        );
+
+        // 6. Per-rule revocation isolation: Rule A Allow -> Failover / Block revokes ONLY Rule A's TCP & UDP
+        //    flows while Rule B's active TCP & UDP flows stay authorized and untouched!
+        let rule_b_id = Uuid::new_v4();
+        let rule_b = AppRule {
+            id: rule_b_id,
+            name: "OtherApp".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "other.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("US-Primary".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+        };
+        {
+            let mut w = state.config.write().unwrap();
+            w.rules.push(rule_b.clone());
+        }
+        state.set_exit_guard_effects(std::collections::HashMap::new());
+
+        let dst_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let flow_a = NatFlowEntry {
+            flow_id: 101,
+            orig_dst_port: 443,
+            if_idx: 1,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id,
+            rule_name: rule.name.clone(),
+            mihomo_target: Some("US-Primary".into()),
+            upstream_fingerprint: None,
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: "cursor.exe".into(),
+            pid: pid_a,
+            process_name: "cursor.exe".into(),
+            process_path: r"C:\Apps\cursor.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            kill_switch: true,
+            ks_strict_epoch: 1,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+        let flow_b = NatFlowEntry {
+            flow_id: 102,
+            orig_dst_port: 443,
+            if_idx: 1,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id: rule_b_id,
+            rule_name: rule_b.name.clone(),
+            mihomo_target: Some("US-Primary".into()),
+            upstream_fingerprint: None,
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: "other.exe".into(),
+            pid: pid_b,
+            process_name: "other.exe".into(),
+            process_path: r"C:\Apps\other.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            kill_switch: false,
+            ks_strict_epoch: 1,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+
+        // Insert UDP policies & relays for both Rule A and Rule B
+        let udp_key_a = UdpPolicyKey {
+            local_ip: Ipv4Addr::LOCALHOST,
+            local_port: 51001,
+            remote_ip: dst_ip,
+            remote_port: 443,
+        };
+        let udp_key_b = UdpPolicyKey {
+            local_ip: Ipv4Addr::LOCALHOST,
+            local_port: 51002,
+            remote_ip: dst_ip,
+            remote_port: 443,
+        };
+        let make_udp_pol = |rid: Uuid, pid: u32, name: &str| UdpBindPolicy {
+            pid,
+            process_name: name.into(),
+            process_path: format!(r"C:\Apps\{name}"),
+            root_process_name: None,
+            rule_id: rid,
+            rule_name: name.into(),
+            mihomo_target: Some("US-Primary".into()),
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            kill_switch: false,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            target_exempt_direct: false,
+            event_logged: false,
+            roots_epoch: 0,
+            created_at: Instant::now(),
+            last_active_ms: 0,
+        };
+        state
+            .udp_policies
+            .insert(udp_key_a, make_udp_pol(rule_id, pid_a, "cursor.exe"));
+        state
+            .udp_policies
+            .insert(udp_key_b, make_udp_pol(rule_b_id, pid_b, "other.exe"));
+        let (tx_a, _rx_a) = mpsc::channel(1);
+        let (tx_b, _rx_b) = mpsc::channel(1);
+        let sock_a = UdpSocketKey {
+            client_ip: Ipv4Addr::LOCALHOST,
+            client_port: 51001,
+            pid: pid_a,
+        };
+        let sock_b = UdpSocketKey {
+            client_ip: Ipv4Addr::LOCALHOST,
+            client_port: 51002,
+            pid: pid_b,
+        };
+        let lane_key = UdpOutboundLaneKey {
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_port: 30001,
+        };
+        let make_relay = |rid: Uuid, pid: u32, tx| {
+            UdpRelayChannel::new(
+                pid as u64,
+                UdpRelayRouteKey {
+                    pid,
+                    is_fake_ip: false,
+                    rule_id: rid,
+                    roots_epoch: 0,
+                    ks_strict_epoch: 1,
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_host: "127.0.0.1".into(),
+                    proxy_port: 30001,
+                    proxy_username: None,
+                    proxy_password: None,
+                },
+                tx,
+            )
+            .0
+        };
+        state.udp_relays.insert(
+            sock_a,
+            std::collections::HashMap::from([(lane_key, make_relay(rule_id, pid_a, tx_a))]),
+        );
+        state.udp_relays.insert(
+            sock_b,
+            std::collections::HashMap::from([(lane_key, make_relay(rule_b_id, pid_b, tx_b))]),
+        );
+
+        // Insert per-rule dns_inflight entries + global dns_ech_cache entry to verify selective eviction
+        let make_dns_inflight = |rid: Option<Uuid>| DnsInflightEntry {
+            orig_tx_id: 42,
+            expected_dns_port: 15353,
+            client_ip: Ipv4Addr::LOCALHOST,
+            client_port: 53000,
+            orig_dns_ip: Ipv4Addr::new(8, 8, 8, 8),
+            orig_dns_port: 53,
+            if_idx: 1,
+            sub_if_idx: 0,
+            reply_outbound: false,
+            rule_id: rid,
+            created_at: Instant::now(),
+        };
+        state.dns_inflight.insert(1001, make_dns_inflight(Some(rule_id)));
+        state
+            .dns_inflight
+            .insert(1002, make_dns_inflight(Some(rule_b_id)));
+        state.dns_inflight.insert(1003, make_dns_inflight(None));
+        state.dns_ech_cache.ech_public_names.insert(
+            "cloudflare-ech.com".into(),
+            Instant::now() + Duration::from_secs(60),
+        );
+
+        assert!(is_tcp_flow_still_authorized(&state, &flow_a, dst_ip));
+        assert!(is_tcp_flow_still_authorized(&state, &flow_b, dst_ip));
+
+        // Rule A Allow -> Failover: ONLY Rule A's TCP flow, UDP relay/policy & dns_inflight are revoked;
+        // Rule B's TCP/UDP/dns_inflight, system dns_inflight, and global dns_ech_cache stay untouched!
+        let fail_changed = state.set_exit_guard_effects(std::collections::HashMap::from([(
+            rule_id,
+            RuleExitGuardRuntimeEffect::Failover {
+                target: "JP-Backup".into(),
+            },
+        )]));
+        assert_eq!(fail_changed, vec![rule_id]);
+        assert!(!is_tcp_flow_still_authorized(&state, &flow_a, dst_ip));
+        assert!(!is_relayed_tcp_flow_still_authorized(
+            &state, &flow_a, dst_ip, None, None
+        ));
+        assert!(is_tcp_flow_still_authorized(&state, &flow_b, dst_ip));
+        assert!(is_relayed_tcp_flow_still_authorized(
+            &state, &flow_b, dst_ip, None, None
+        ));
+        assert!(!state.udp_policies.contains_key(&udp_key_a));
+        assert!(state.udp_policies.contains_key(&udp_key_b));
+        assert!(!state.udp_relays.contains_key(&sock_a));
+        assert!(state.udp_relays.contains_key(&sock_b));
+        assert!(!state.dns_inflight.contains_key(&1001));
+        assert!(state.dns_inflight.contains_key(&1002));
+        assert!(state.dns_inflight.contains_key(&1003));
+        assert!(state.dns_ech_cache.is_ech_public_name("cloudflare-ech.com"));
+
+        // Rule A Failover -> Block: Rule A stays revoked while Rule B STILL stays authorized & untouched!
+        let blk_changed = state.set_exit_guard_effects(std::collections::HashMap::from([(
+            rule_id,
+            RuleExitGuardRuntimeEffect::Block {
+                reason: "tripped".into(),
+            },
+        )]));
+        assert_eq!(blk_changed, vec![rule_id]);
+        assert!(!is_tcp_flow_still_authorized(&state, &flow_a, dst_ip));
+        assert!(!is_relayed_tcp_flow_still_authorized(
+            &state, &flow_a, dst_ip, None, None
+        ));
+        assert!(is_tcp_flow_still_authorized(&state, &flow_b, dst_ip));
+        assert!(is_relayed_tcp_flow_still_authorized(
+            &state, &flow_b, dst_ip, None, None
+        ));
+        assert!(state.udp_policies.contains_key(&udp_key_b));
+        assert!(state.udp_relays.contains_key(&sock_b));
+        assert!(state.dns_inflight.contains_key(&1002));
+        assert!(state.dns_inflight.contains_key(&1003));
+        assert!(state.dns_ech_cache.is_ech_public_name("cloudflare-ech.com"));
+    }
+
+    #[tokio::test]
+    async fn udp_relay_cancellation_discards_queued_packets_immediately() {
+        let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+        let rule_id = Uuid::new_v4();
+        let (channel, mut cancel_rx) = UdpRelayChannel::new(
+            77,
+            UdpRelayRouteKey {
+                pid: u32::MAX - 13,
+                is_fake_ip: false,
+                rule_id,
+                roots_epoch: 0,
+                ks_strict_epoch: 1,
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_host: "127.0.0.1".into(),
+                proxy_port: 30101,
+                proxy_username: None,
+                proxy_password: None,
+            },
+            tx.clone(),
+        );
+
+        // Enqueue multiple datagrams into the bounded MPSC queue before cancellation
+        for i in 0..5u8 {
+            tx.try_send((Ipv4Addr::new(1, 1, 1, 1), 443, vec![i; 16]))
+                .unwrap();
+        }
+        // Keep a clone of `tx` alive to prove termination comes from explicit cancellation,
+        // NOT from `rx.recv()` returning `None` after draining!
+        let _keep_tx_alive = tx;
+
+        // Explicit policy revocation calls `cancel()` before dropping the channel
+        channel.cancel();
+        drop(channel);
+
+        let forwarded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let forwarded_task = Arc::clone(&forwarded);
+        let worker = tokio::spawn(async move {
+            loop {
+                match next_udp_relay_step(
+                    &mut cancel_rx,
+                    &mut rx,
+                    std::future::pending::<()>(),
+                    std::future::pending::<()>(),
+                )
+                .await
+                {
+                    UdpRelayStep::Cancelled | UdpRelayStep::ControlClosed => break,
+                    UdpRelayStep::Outbound(Some(_)) => {
+                        forwarded_task.fetch_add(1, Ordering::SeqCst);
+                    }
+                    UdpRelayStep::Outbound(None) => break,
+                    UdpRelayStep::Inbound(()) => {}
+                }
+            }
+        });
+
+        tokio::time::timeout(Duration::from_millis(500), worker)
+            .await
+            .expect("cancelled UDP relay worker must exit immediately")
+            .unwrap();
+        assert_eq!(
+            forwarded.load(Ordering::SeqCst),
+            0,
+            "queued MPSC packets must be discarded immediately on explicit policy revocation"
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_relay_graceful_close_drains_queued_packets_before_exit() {
+        let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+        let rule_id = Uuid::new_v4();
+        let (channel, mut cancel_rx) = UdpRelayChannel::new(
+            78,
+            UdpRelayRouteKey {
+                pid: u32::MAX - 17,
+                is_fake_ip: false,
+                rule_id,
+                roots_epoch: 0,
+                ks_strict_epoch: 1,
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_host: "127.0.0.1".into(),
+                proxy_port: 30101,
+                proxy_username: None,
+                proxy_password: None,
+            },
+            tx.clone(),
+        );
+
+        // Enqueue 5 datagrams before graceful socket close (e.g. remove_udp_flows_for_socket)
+        for i in 0..5u8 {
+            tx.try_send((Ipv4Addr::new(1, 1, 1, 1), 443, vec![i]))
+                .unwrap();
+        }
+        // Drop both `tx` and `channel` WITHOUT calling `channel.cancel()`
+        drop(tx);
+        drop(channel);
+
+        let forwarded = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let forwarded_task = Arc::clone(&forwarded);
+        let worker = tokio::spawn(async move {
+            loop {
+                match next_udp_relay_step(
+                    &mut cancel_rx,
+                    &mut rx,
+                    std::future::pending::<()>(),
+                    std::future::pending::<()>(),
+                )
+                .await
+                {
+                    UdpRelayStep::Cancelled | UdpRelayStep::ControlClosed => break,
+                    UdpRelayStep::Outbound(Some((_, _, data))) => {
+                        forwarded_task.lock().unwrap().push(data[0]);
+                    }
+                    UdpRelayStep::Outbound(None) => break,
+                    UdpRelayStep::Inbound(()) => {}
+                }
+            }
+        });
+
+        tokio::time::timeout(Duration::from_millis(500), worker)
+            .await
+            .expect("gracefully closed UDP relay worker must exit after draining queue")
+            .unwrap();
+        assert_eq!(
+            *forwarded.lock().unwrap(),
+            vec![0, 1, 2, 3, 4],
+            "graceful socket close must drain and forward all 5 queued datagrams before exiting"
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_relay_close_then_exit_guard_block_and_global_clear_cancel_draining_tasks() {
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+
+        let rule_id = Uuid::new_v4();
+        let cfg = AppConfig::default();
+        let (policy_tx, _policy_rx) = tokio::sync::watch::channel(0u64);
+        let state = Arc::new(SharedInterceptorState {
+            config: RwLock::new(cfg),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(true),
+            tcp_bypass: DashMap::new(),
+            ipv6_udp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(NoopSink),
+            next_event_id: AtomicU64::new(1),
+            next_flow_id: AtomicU64::new(1),
+            self_pid: 1,
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(1),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(None),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+            wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
+        });
+
+        let make_route = |rid: Uuid, pid: u32| UdpRelayRouteKey {
+            pid,
+            is_fake_ip: false,
+            rule_id: rid,
+            roots_epoch: 0,
+            ks_strict_epoch: 1,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_host: "127.0.0.1".into(),
+            proxy_port: 30101,
+            proxy_username: None,
+            proxy_password: None,
+        };
+
+        // 1. Graceful socket close WITHOUT revocation: drains all 5 packets and cleans up active_udp_relay_tasks (zero leak)
+        {
+            let client_ip = Ipv4Addr::LOCALHOST;
+            let client_port = 52001;
+            let pid = u32::MAX - 21;
+            let key = UdpSessionKey {
+                socket: UdpSocketKey {
+                    client_ip,
+                    client_port,
+                    pid,
+                },
+                lane: UdpOutboundLaneKey {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_port: 30101,
+                },
+            };
+            let created = state.snapshot_udp_revoke_epochs(rule_id);
+            let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+            for i in 0..5u8 {
+                tx.try_send((Ipv4Addr::new(1, 1, 1, 1), 443, vec![i]))
+                    .unwrap();
+            }
+            let (ch, mut cancel_rx) = UdpRelayChannel::new(501, make_route(rule_id, pid), tx);
+            let reg_guard = state
+                .register_udp_relay_task(501, rule_id, ch.cancel_sender(), created)
+                .expect("fresh registration should succeed");
+            insert_udp_relay(&state, key, ch);
+            assert!(state.active_udp_relay_tasks.contains_key(&501));
+
+            // Normal socket close removes from udp_relays without cancelling
+            state.remove_udp_flows_for_socket(client_port, IpAddr::V4(client_ip), pid);
+            assert!(!state.udp_relays.contains_key(&key.socket));
+            assert!(state.active_udp_relay_tasks.contains_key(&501));
+
+            let forwarded = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let forwarded_task = Arc::clone(&forwarded);
+            let worker = tokio::spawn(async move {
+                let _guard = reg_guard;
+                loop {
+                    match next_udp_relay_step(
+                        &mut cancel_rx,
+                        &mut rx,
+                        std::future::pending::<()>(),
+                        std::future::pending::<()>(),
+                    )
+                    .await
+                    {
+                        UdpRelayStep::Cancelled | UdpRelayStep::ControlClosed => break,
+                        UdpRelayStep::Outbound(Some((_, _, data))) => {
+                            forwarded_task.lock().unwrap().push(data[0]);
+                        }
+                        UdpRelayStep::Outbound(None) => break,
+                        UdpRelayStep::Inbound(()) => {}
+                    }
+                }
+            });
+            tokio::time::timeout(Duration::from_millis(500), worker)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(*forwarded.lock().unwrap(), vec![0, 1, 2, 3, 4]);
+            assert!(
+                state.active_udp_relay_tasks.is_empty(),
+                "RAII guard must remove task from active_udp_relay_tasks on exit"
+            );
+        }
+
+        // 2. Close-then-block: normal socket close detaches from udp_relays, then Exit Guard Block
+        //    revokes the draining task via active_udp_relay_tasks so 0 remaining packets are forwarded!
+        {
+            let client_ip = Ipv4Addr::LOCALHOST;
+            let client_port = 52002;
+            let pid = u32::MAX - 25;
+            let key = UdpSessionKey {
+                socket: UdpSocketKey {
+                    client_ip,
+                    client_port,
+                    pid,
+                },
+                lane: UdpOutboundLaneKey {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_port: 30101,
+                },
+            };
+            let created = state.snapshot_udp_revoke_epochs(rule_id);
+            let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+            for i in 0..5u8 {
+                tx.try_send((Ipv4Addr::new(1, 1, 1, 1), 443, vec![i]))
+                    .unwrap();
+            }
+            let (ch, mut cancel_rx) = UdpRelayChannel::new(502, make_route(rule_id, pid), tx);
+            let reg_guard = state
+                .register_udp_relay_task(502, rule_id, ch.cancel_sender(), created)
+                .expect("fresh registration should succeed");
+            insert_udp_relay(&state, key, ch);
+
+            // Step A: normal socket close removes channel from udp_relays (draining begins)
+            state.remove_udp_flows_for_socket(client_port, IpAddr::V4(client_ip), pid);
+            assert!(!state.udp_relays.contains_key(&key.socket));
+            assert!(state.active_udp_relay_tasks.contains_key(&502));
+
+            // Step B: Exit Guard trips Block BEFORE the draining task forwards queued packets!
+            let changed = state.set_exit_guard_effects(std::collections::HashMap::from([(
+                rule_id,
+                RuleExitGuardRuntimeEffect::Block {
+                    reason: "tripped while draining".into(),
+                },
+            )]));
+            assert_eq!(changed, vec![rule_id]);
+
+            let forwarded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let forwarded_task = Arc::clone(&forwarded);
+            let worker = tokio::spawn(async move {
+                let _guard = reg_guard;
+                loop {
+                    match next_udp_relay_step(
+                        &mut cancel_rx,
+                        &mut rx,
+                        std::future::pending::<()>(),
+                        std::future::pending::<()>(),
+                    )
+                    .await
+                    {
+                        UdpRelayStep::Cancelled | UdpRelayStep::ControlClosed => break,
+                        UdpRelayStep::Outbound(Some(_)) => {
+                            forwarded_task.fetch_add(1, Ordering::SeqCst);
+                        }
+                        UdpRelayStep::Outbound(None) => break,
+                        UdpRelayStep::Inbound(()) => {}
+                    }
+                }
+            });
+            tokio::time::timeout(Duration::from_millis(500), worker)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                forwarded.load(Ordering::SeqCst),
+                0,
+                "close-then-block must cancel draining task immediately with 0 queued packets forwarded"
+            );
+            assert!(state.active_udp_relay_tasks.is_empty());
+        }
+
+        // 3. Global clear_caches() / rule revocation between route snapshot and registration:
+        //    - cancels detached draining tasks atomically;
+        //    - register_udp_relay_task returns None (never inserted into udp_relays or active_udp_relay_tasks).
+        {
+            let other_rule = Uuid::new_v4();
+            let pre_clear_epochs = state.snapshot_udp_revoke_epochs(other_rule);
+
+            // Detached draining task
+            let (tx1, mut rx1) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+            tx1.try_send((Ipv4Addr::new(8, 8, 8, 8), 443, vec![9]))
+                .unwrap();
+            let (ch1, mut cancel_rx1) =
+                UdpRelayChannel::new(503, make_route(other_rule, u32::MAX - 29), tx1);
+            let reg_guard1 = state
+                .register_udp_relay_task(503, other_rule, ch1.cancel_sender(), pre_clear_epochs)
+                .expect("registration before clear should succeed");
+            drop(ch1); // detached from udp_relays, draining
+
+            state.clear_caches();
+            assert!(*cancel_rx1.borrow());
+            assert!(matches!(
+                next_udp_relay_step(
+                    &mut cancel_rx1,
+                    &mut rx1,
+                    std::future::pending::<()>(),
+                    std::future::pending::<()>(),
+                )
+                .await,
+                UdpRelayStep::Cancelled
+            ));
+            drop(reg_guard1);
+
+            // Task registering AFTER clear_caches() with stale pre_clear_epochs MUST be rejected (None)!
+            let (tx2, _rx2) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+            tx2.try_send((Ipv4Addr::new(8, 8, 8, 8), 443, vec![7]))
+                .unwrap();
+            let (ch2, cancel_rx2) =
+                UdpRelayChannel::new(504, make_route(other_rule, u32::MAX - 33), tx2);
+            let reg_res2 = state.register_udp_relay_task(
+                504,
+                other_rule,
+                ch2.cancel_sender(),
+                pre_clear_epochs,
+            );
+            assert!(
+                reg_res2.is_none(),
+                "stale registration after global clear must return None"
+            );
+            assert!(ch2.is_cancelled());
+            assert!(*cancel_rx2.borrow());
+            assert!(!state.active_udp_relay_tasks.contains_key(&504));
+            assert!(state.udp_relays.is_empty());
+
+            // Same when per-rule Exit Guard policy changes between route snapshot and registration!
+            let pre_rule_block_epochs = state.snapshot_udp_revoke_epochs(other_rule);
+            let _ = state.set_exit_guard_effects(std::collections::HashMap::from([(
+                other_rule,
+                RuleExitGuardRuntimeEffect::Block {
+                    reason: "blocked mid-route".into(),
+                },
+            )]));
+            let (tx3, _rx3) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+            let (ch3, cancel_rx3) =
+                UdpRelayChannel::new(505, make_route(other_rule, u32::MAX - 37), tx3);
+            let reg_res3 = state.register_udp_relay_task(
+                505,
+                other_rule,
+                ch3.cancel_sender(),
+                pre_rule_block_epochs,
+            );
+            assert!(
+                reg_res3.is_none(),
+                "stale registration after per-rule Exit Guard trip must return None"
+            );
+            assert!(ch3.is_cancelled());
+            assert!(*cancel_rx3.borrow());
+            assert!(!state.active_udp_relay_tasks.contains_key(&505));
+            assert!(state.udp_relays.is_empty());
+        }
+
+        // 4. try_reuse_udp_relay rejects cancelled and closed relays (evicting them) and handles Full cleanly
+        {
+            let reuse_rule = Uuid::new_v4();
+            let reuse_pid = u32::MAX - 41;
+            let route = make_route(reuse_rule, reuse_pid);
+            let key = UdpSessionKey {
+                socket: UdpSocketKey {
+                    client_ip: Ipv4Addr::LOCALHOST,
+                    client_port: 52010,
+                    pid: reuse_pid,
+                },
+                lane: UdpOutboundLaneKey {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_port: 30101,
+                },
+            };
+
+            // (a) Cancelled relay: rejected, evicted, and packet is NOT queued!
+            let (tx_c, mut rx_c) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(4);
+            let (ch_c, _cancel_rx_c) = UdpRelayChannel::new(601, route.clone(), tx_c);
+            ch_c.cancel();
+            insert_udp_relay(&state, key, ch_c);
+            let res_c = try_reuse_udp_relay(
+                &state,
+                &key,
+                &route,
+                (Ipv4Addr::new(1, 1, 1, 1), 443, b"no-reuse-cancelled".to_vec()),
+            );
+            assert_eq!(res_c.unwrap_err().2, b"no-reuse-cancelled".to_vec());
+            assert!(rx_c.try_recv().is_err());
+            assert!(!state.udp_relays.contains_key(&key.socket));
+
+            // (b) Closed relay (receiver dropped): rejected (NOT false Ok), evicted!
+            let (tx_closed, rx_closed) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(4);
+            let (ch_closed, _cancel_rx_closed) = UdpRelayChannel::new(602, route.clone(), tx_closed);
+            insert_udp_relay(&state, key, ch_closed);
+            drop(rx_closed);
+            let res_closed = try_reuse_udp_relay(
+                &state,
+                &key,
+                &route,
+                (Ipv4Addr::new(1, 1, 1, 1), 443, b"no-reuse-closed".to_vec()),
+            );
+            assert_eq!(res_closed.unwrap_err().2, b"no-reuse-closed".to_vec());
+            assert!(!state.udp_relays.contains_key(&key.socket));
+
+            // (c) Full relay (backpressure): returns Ok(()) without spawning duplicate relay, keeps lane intact!
+            let (tx_full, mut rx_full) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(1);
+            tx_full
+                .try_send((Ipv4Addr::new(1, 1, 1, 1), 443, b"first".to_vec()))
+                .unwrap();
+            let (ch_full, _cancel_rx_full) = UdpRelayChannel::new(603, route.clone(), tx_full);
+            insert_udp_relay(&state, key, ch_full);
+            assert!(try_reuse_udp_relay(
+                &state,
+                &key,
+                &route,
+                (Ipv4Addr::new(1, 1, 1, 1), 443, b"second-dropped".to_vec()),
+            )
+            .is_ok());
+            assert!(state.udp_relays.contains_key(&key.socket));
+            assert_eq!(rx_full.try_recv().unwrap().2, b"first".to_vec());
+            assert!(rx_full.try_recv().is_err());
+            assert!(state.active_udp_relay_tasks.is_empty());
+        }
     }
 }
