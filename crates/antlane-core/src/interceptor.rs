@@ -6747,6 +6747,80 @@ fn insert_udp_policy_bounded(
     insert_udp_policy_bounded_with_cap(state, key, policy, MAX_UDP_POLICIES);
 }
 
+fn cache_resolved_udp_policy(
+    state: &SharedInterceptorState,
+    policy_key: UdpPolicyKey,
+    pid: u32,
+    policy: &UdpBindPolicy,
+) {
+    if can_cache_resolved_udp_policy(state, pid, &policy.action) {
+        insert_udp_policy_bounded(state, policy_key, policy.clone());
+    } else {
+        state.udp_policies.remove(&policy_key);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_udp_policy_event_dedup(
+    state: &SharedInterceptorState,
+    policy_key: UdpPolicyKey,
+    policy: &UdpBindPolicy,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    domain_sni: Option<String>,
+    decision: &str,
+    rule_name: Option<String>,
+    error: Option<String>,
+) {
+    if policy.event_logged {
+        return;
+    }
+    let cached_matched = if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
+        if entry.pid == policy.pid && entry.roots_epoch == policy.roots_epoch {
+            if entry.event_logged {
+                return;
+            }
+            entry.event_logged = true;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !cached_matched {
+        let key = (
+            policy.pid,
+            format!("__udp_policy_event__:{decision}:{dst_ip}:{dst_port}"),
+        );
+        let now = Instant::now();
+        if let Some(last) = state.direct_bypass_log_last.get(&key) {
+            if now.duration_since(*last) < Duration::from_secs(2) {
+                return;
+            }
+        }
+        if !state.direct_bypass_log_last.contains_key(&key)
+            && state.direct_bypass_log_last.len() >= 4096
+        {
+            return;
+        }
+        state.direct_bypass_log_last.insert(key, now);
+    }
+    state.emit_event(
+        policy.pid,
+        policy.process_name.clone(),
+        policy.process_path.clone(),
+        policy.root_process_name.clone(),
+        "UDP",
+        dst_ip.to_string(),
+        dst_port,
+        domain_sni,
+        decision,
+        rule_name,
+        error,
+    );
+}
+
 fn insert_udp_relay(
     state: &SharedInterceptorState,
     key: UdpSessionKey,
@@ -7103,11 +7177,7 @@ fn handle_outbound_ipv4_udp(
                     created_at: Instant::now(),
                     last_active_ms: now_ms,
                 };
-                if can_cache_resolved_udp_policy(state, pid, &new_policy.action) {
-                    insert_udp_policy_bounded(state, policy_key, new_policy.clone());
-                } else {
-                    state.udp_policies.remove(&policy_key);
-                }
+                cache_resolved_udp_policy(state, policy_key, pid, &new_policy);
                 new_policy
             }
             None => {
@@ -7248,7 +7318,7 @@ fn handle_outbound_ipv4_udp(
                                 created_at: Instant::now(),
                                 last_active_ms: now_ms,
                             };
-                            insert_udp_policy_bounded(state, policy_key, new_policy.clone());
+                            cache_resolved_udp_policy(state, policy_key, pid, &new_policy);
                             new_policy
                         }
                     }
@@ -7286,9 +7356,6 @@ fn handle_outbound_ipv4_udp(
             remove_udp_relays_for_socket(state, &socket_key);
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
             if !policy.event_logged {
-                if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
-                    entry.event_logged = true;
-                }
                 let (decision, reason) = if policy.rule_id == DEFAULT_POLICY_RULE_ID {
                     (
                         "DEFAULT_BLOCK",
@@ -7297,17 +7364,15 @@ fn handle_outbound_ipv4_udp(
                 } else {
                     ("BLOCK", None)
                 };
-                state.emit_event(
-                    policy.pid,
-                    policy.process_name,
-                    policy.process_path,
-                    policy.root_process_name,
-                    "UDP",
-                    dst_ip.to_string(),
+                emit_udp_policy_event_dedup(
+                    state,
+                    policy_key,
+                    &policy,
+                    dst_ip,
                     dst_port,
                     None,
                     decision,
-                    Some(policy.rule_name),
+                    Some(policy.rule_name.clone()),
                     reason,
                 );
             }
@@ -7333,20 +7398,15 @@ fn handle_outbound_ipv4_udp(
                 if dst_port == 443 {
                     state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                     if !policy.event_logged {
-                        if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
-                            entry.event_logged = true;
-                        }
-                        state.emit_event(
-                            policy.pid,
-                            policy.process_name,
-                            policy.process_path,
-                            policy.root_process_name,
-                            "UDP",
-                            dst_ip.to_string(),
+                        emit_udp_policy_event_dedup(
+                            state,
+                            policy_key,
+                            &policy,
+                            dst_ip,
                             dst_port,
                             None,
                             "QUIC_FALLBACK_DROP",
-                            Some(policy.rule_name),
+                            Some(policy.rule_name.clone()),
                             Some("System updater QUIC blocked to enforce TCP SNI proxy fallback".into()),
                         );
                     }
@@ -7396,20 +7456,15 @@ fn handle_outbound_ipv4_udp(
             if let Some(direct_reason) = direct_reason {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if !policy.event_logged {
-                    if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
-                        entry.event_logged = true;
-                    }
-                    state.emit_event(
-                        policy.pid,
-                        policy.process_name,
-                        policy.process_path,
-                        policy.root_process_name,
-                        "UDP",
-                        dst_ip.to_string(),
+                    emit_udp_policy_event_dedup(
+                        state,
+                        policy_key,
+                        &policy,
+                        dst_ip,
                         dst_port,
                         None,
                         "KILL_SWITCH_DROP",
-                        Some(policy.rule_name),
+                        Some(policy.rule_name.clone()),
                         Some(direct_reason),
                     );
                 }
@@ -7418,20 +7473,15 @@ fn handle_outbound_ipv4_udp(
             if !healthy && policy.kill_switch {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if !policy.event_logged {
-                    if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
-                        entry.event_logged = true;
-                    }
-                    state.emit_event(
-                        policy.pid,
-                        policy.process_name,
-                        policy.process_path,
-                        policy.root_process_name,
-                        "UDP",
-                        dst_ip.to_string(),
+                    emit_udp_policy_event_dedup(
+                        state,
+                        policy_key,
+                        &policy,
+                        dst_ip,
                         dst_port,
                         None,
                         "KILL_SWITCH_DROP",
-                        Some(policy.rule_name),
+                        Some(policy.rule_name.clone()),
                         Some("Upstream proxy unhealthy with Kill Switch enabled".into()),
                     );
                 }
@@ -7533,21 +7583,16 @@ fn handle_outbound_ipv4_udp(
                     } => {
                         state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                         if !policy.event_logged {
-                            if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
-                                entry.event_logged = true;
-                            }
                             let decision = if is_kill_switch_drop {
                                 "KILL_SWITCH_DROP"
                             } else {
                                 "PROXY_ERROR"
                             };
-                            state.emit_event(
-                                policy.pid,
-                                policy.process_name,
-                                policy.process_path,
-                                policy.root_process_name,
-                                "UDP",
-                                dst_ip.to_string(),
+                            emit_udp_policy_event_dedup(
+                                state,
+                                policy_key,
+                                &policy,
+                                dst_ip,
                                 dst_port,
                                 udp_domain,
                                 decision,
@@ -7577,16 +7622,11 @@ fn handle_outbound_ipv4_udp(
             if dst_port == 443 && !policy.allow_quic {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if !policy.event_logged {
-                    if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
-                        entry.event_logged = true;
-                    }
-                    state.emit_event(
-                        policy.pid,
-                        policy.process_name,
-                        policy.process_path,
-                        policy.root_process_name,
-                        "UDP",
-                        dst_ip.to_string(),
+                    emit_udp_policy_event_dedup(
+                        state,
+                        policy_key,
+                        &policy,
+                        dst_ip,
                         dst_port,
                         udp_domain,
                         "QUIC_FALLBACK_DROP",
@@ -7606,16 +7646,11 @@ fn handle_outbound_ipv4_udp(
             {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if !policy.event_logged {
-                    if let Some(mut entry) = state.udp_policies.get_mut(&policy_key) {
-                        entry.event_logged = true;
-                    }
-                    state.emit_event(
-                        policy.pid,
-                        policy.process_name,
-                        policy.process_path,
-                        policy.root_process_name,
-                        "UDP",
-                        dst_ip.to_string(),
+                    emit_udp_policy_event_dedup(
+                        state,
+                        policy_key,
+                        &policy,
+                        dst_ip,
                         dst_port,
                         udp_domain,
                         "QUIC_FALLBACK_DROP",
@@ -15059,6 +15094,40 @@ mod tests {
         ));
         assert!(can_cache_resolved_udp_policy(&state, pid, &RuleAction::Block));
 
+        // DefaultAppPolicy::Proxy must also refuse caching (and evict stale entry) while PFN is unconfirmed.
+        let udp_key = UdpPolicyKey {
+            local_ip: Ipv4Addr::new(192, 168, 1, 20),
+            local_port: 55555,
+            remote_ip: Ipv4Addr::new(1, 1, 1, 1),
+            remote_port: 443,
+        };
+        let default_proxy_policy = UdpBindPolicy {
+            pid,
+            process_name: "claude.exe".into(),
+            process_path: r"c:\custom\claude.exe".into(),
+            root_process_name: None,
+            rule_id: DEFAULT_POLICY_RULE_ID,
+            rule_name: DEFAULT_POLICY_RULE_NAME.to_string(),
+            mihomo_target: None,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            kill_switch: false,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            target_exempt_direct: false,
+            event_logged: false,
+            roots_epoch: 0,
+            created_at: Instant::now(),
+            last_active_ms: 0,
+        };
+        state
+            .udp_policies
+            .insert(udp_key, default_proxy_policy.clone());
+        cache_resolved_udp_policy(&state, udp_key, pid, &default_proxy_policy);
+        assert!(!state.udp_policies.contains_key(&udp_key));
+
         // Once confirmed unpackaged, caching resumes normally.
         state
             .process_tree
@@ -15066,6 +15135,167 @@ mod tests {
         state.insert_tcp_bypass_for_pid(pid, tcp_key);
         assert!(state.tcp_bypass.contains_key(&tcp_key));
         assert!(can_cache_resolved_udp_policy(&state, pid, &RuleAction::Direct));
+        cache_resolved_udp_policy(&state, udp_key, pid, &default_proxy_policy);
+        assert!(state.udp_policies.contains_key(&udp_key));
+    }
+
+    #[test]
+    fn emit_udp_policy_event_dedup_rate_limits_uncached_and_dedups_cached() {
+        struct CountingSink(Arc<std::sync::atomic::AtomicUsize>);
+        impl EventSink for CountingSink {
+            fn emit(&self, _event: ConnectionEvent) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
+            tcp_bypass: DashMap::new(),
+            ipv6_udp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(CountingSink(Arc::clone(&count))),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(1),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        };
+
+        let dst_ip = Ipv4Addr::new(1, 1, 1, 1);
+        let key = UdpPolicyKey {
+            local_ip: Ipv4Addr::new(192, 168, 1, 20),
+            local_port: 50000,
+            remote_ip: dst_ip,
+            remote_port: 443,
+        };
+        let policy = UdpBindPolicy {
+            pid: 5151,
+            process_name: "app.exe".into(),
+            process_path: r"c:\app\app.exe".into(),
+            root_process_name: None,
+            rule_id: DEFAULT_POLICY_RULE_ID,
+            rule_name: DEFAULT_POLICY_RULE_NAME.to_string(),
+            mihomo_target: None,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            kill_switch: false,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            target_exempt_direct: false,
+            event_logged: false,
+            roots_epoch: 1,
+            created_at: Instant::now(),
+            last_active_ms: 0,
+        };
+
+        // Uncached policy (e.g. PFN unconfirmed): repeated calls within 2s emit only once.
+        for _ in 0..5 {
+            emit_udp_policy_event_dedup(
+                &state,
+                key,
+                &policy,
+                dst_ip,
+                443,
+                None,
+                "QUIC_FALLBACK_DROP",
+                Some(policy.rule_name.clone()),
+                Some("blocked".into()),
+            );
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        // Distinct decision emits independently.
+        emit_udp_policy_event_dedup(
+            &state,
+            key,
+            &policy,
+            dst_ip,
+            443,
+            None,
+            "KILL_SWITCH_DROP",
+            Some(policy.rule_name.clone()),
+            Some("blocked".into()),
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        // clear_caches resets the rate-limit map.
+        state.clear_caches();
+        emit_udp_policy_event_dedup(
+            &state,
+            key,
+            &policy,
+            dst_ip,
+            443,
+            None,
+            "QUIC_FALLBACK_DROP",
+            Some(policy.rule_name.clone()),
+            Some("blocked".into()),
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+
+        // Cached policy deduplicates via udp_policies.event_logged even with stale local copy.
+        state.clear_caches();
+        state.udp_policies.insert(key, policy.clone());
+        emit_udp_policy_event_dedup(
+            &state,
+            key,
+            &policy,
+            dst_ip,
+            443,
+            None,
+            "QUIC_FALLBACK_DROP",
+            Some(policy.rule_name.clone()),
+            Some("blocked".into()),
+        );
+        emit_udp_policy_event_dedup(
+            &state,
+            key,
+            &policy,
+            dst_ip,
+            443,
+            None,
+            "QUIC_FALLBACK_DROP",
+            Some(policy.rule_name.clone()),
+            Some("blocked".into()),
+        );
+        assert!(state.udp_policies.get(&key).unwrap().event_logged);
+        assert_eq!(count.load(Ordering::SeqCst), 4);
     }
 
     #[test]
