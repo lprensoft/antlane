@@ -585,6 +585,7 @@ pub struct ProcessTreeTracker {
     session_jobs: DashMap<Uuid, RuleJobGroup>,
     strict_session_guard_jobs: DashMap<Uuid, Arc<OwnedJobHandle>>,
     block_ipv6_on_proxy: AtomicBool,
+    has_package_family_rules: AtomicBool,
     job_assign_unassignable: DashSet<(u32, u64, Uuid)>,
     job_assign_cap_deferred: DashSet<(u32, u64, Uuid)>,
     job_assign_warned: DashSet<(u32, u64, Uuid)>,
@@ -639,6 +640,7 @@ impl ProcessTreeTracker {
             session_jobs: DashMap::new(),
             strict_session_guard_jobs: DashMap::new(),
             block_ipv6_on_proxy: AtomicBool::new(true),
+            has_package_family_rules: AtomicBool::new(false),
             job_assign_unassignable: DashSet::new(),
             job_assign_cap_deferred: DashSet::new(),
             job_assign_warned: DashSet::new(),
@@ -710,6 +712,11 @@ impl ProcessTreeTracker {
                 });
             }
 
+            let has_pfn_rules = next_entries
+                .iter()
+                .any(|e| e.rule.match_mode == MatchMode::PackageFamily);
+            self.has_package_family_rules
+                .store(has_pfn_rules, Ordering::Release);
             rules_guard.entries = next_entries;
             rules_guard.epoch = self
                 .policy_epoch
@@ -1851,7 +1858,11 @@ impl ProcessTreeTracker {
     /// 3) Direct path/name rule match
     /// 4) Ancestor chain walk with `parent.creation_time <= child.creation_time` validation + tombstone cache
     pub fn resolve_pid(&self, pid: u32) -> Option<ResolvedProcess> {
-        self.resolve_pid_with_ct_query(pid, query_live_process_creation_time)
+        self.resolve_pid_with_identity_query(
+            pid,
+            query_live_process_ct_and_pfn,
+            query_live_process,
+        )
     }
 
     pub(crate) fn lookup_cached_rule_for_record(
@@ -1921,21 +1932,31 @@ impl ProcessTreeTracker {
         }
     }
 
-    pub(crate) fn resolve_pid_with_ct_query<F>(&self, pid: u32, query_ct: F) -> Option<ResolvedProcess>
+    pub(crate) fn resolve_pid_with_identity_query<FId, FLive>(
+        &self,
+        pid: u32,
+        query_identity: FId,
+        query_live: FLive,
+    ) -> Option<ResolvedProcess>
     where
-        F: FnOnce(u32) -> Option<u64>,
+        FId: FnOnce(u32, bool) -> Option<(u64, Option<String>)>,
+        FLive: FnOnce(u32) -> Option<ProcessRecord>,
     {
         if pid <= 4 {
             return None;
         }
         let epoch = self.policy_epoch.load(Ordering::Acquire);
         let roots_epoch = registered_windowsapps_roots_epoch();
+        let has_pfn_rules = self.has_package_family_rules.load(Ordering::Acquire);
         let cached_hit = self.records.get(&pid).and_then(|cached| {
             if cached.creation_time != 0
                 && !cached.exited
                 && cached.evaluated_epoch == epoch
                 && cached.evaluated_roots_epoch == roots_epoch
             {
+                let needs_pfn_recheck = has_pfn_rules
+                    && cached.package_family_name.is_none()
+                    && !cached.kernel_package_family;
                 let (exe_path, exe_name, root_process_name) = if cached.matched_rule_id.is_some() {
                     (
                         cached.exe_path.clone(),
@@ -1949,6 +1970,7 @@ impl ProcessTreeTracker {
                     cached.creation_time,
                     cached.matched_rule_id,
                     cached.strict_conflict_blocked,
+                    needs_pfn_recheck,
                     exe_path,
                     exe_name,
                     root_process_name,
@@ -1962,14 +1984,17 @@ impl ProcessTreeTracker {
             cached_ct,
             matched_rule_id,
             strict_conflict_blocked,
+            needs_pfn_recheck,
             exe_path,
             exe_name,
             root_process_name,
         )) = cached_hit
         {
-            match query_ct(pid) {
+            match query_identity(pid, needs_pfn_recheck) {
                 None => return None,
-                Some(live_ct) if live_ct == cached_ct => {
+                Some((live_ct, live_pfn))
+                    if live_ct == cached_ct && (!needs_pfn_recheck || live_pfn.is_none()) =>
+                {
                     if let Some(res) = self.lookup_cached_rule_for_record(
                         pid,
                         exe_path,
@@ -1987,7 +2012,7 @@ impl ProcessTreeTracker {
             }
         }
 
-        let live = query_live_process(pid)?;
+        let live = query_live(pid)?;
         self.resolve_record(live)
     }
 
@@ -3654,15 +3679,20 @@ pub fn is_process_alive_with_creation_time(pid: u32, expected_creation_time: u64
     probe_process_exit_status(pid, expected_creation_time) == ProcessExitStatus::Alive
 }
 
-fn query_live_process_creation_time(pid: u32) -> Option<u64> {
+fn query_live_process_ct_and_pfn(pid: u32, check_pfn: bool) -> Option<(u64, Option<String>)> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
             return None;
         }
         let ct = query_process_creation_time(handle);
+        let pfn = if check_pfn {
+            query_process_package_family_name(handle)
+        } else {
+            None
+        };
         CloseHandle(handle);
-        Some(ct)
+        Some((ct, pfn))
     }
 }
 
@@ -4524,7 +4554,14 @@ mod tests {
             exited: false,
         });
         let hit = tracker
-            .resolve_pid_with_ct_query(matched_pid, |_| Some(123_456))
+            .resolve_pid_with_identity_query(
+                matched_pid,
+                |_, check_pfn| {
+                    assert!(!check_pfn);
+                    Some((123_456, None))
+                },
+                |_| panic!("slow path must not run on cache hit"),
+            )
             .expect("matched fast-path cache hit");
         assert_eq!(hit.rule.id, rule_id);
         assert_eq!(hit.exe_name, "fastpath-matched.exe");
@@ -4532,7 +4569,9 @@ mod tests {
 
         // 2. Dead/inaccessible process returns None immediately on fast path
         assert!(tracker
-            .resolve_pid_with_ct_query(matched_pid, |_| None)
+            .resolve_pid_with_identity_query(matched_pid, |_, _| None, |_| {
+                panic!("slow path must not run when process exited")
+            })
             .is_none());
 
         // 3. Seed unmatched record -> fast cache returns None without falling through
@@ -4555,10 +4594,15 @@ mod tests {
         });
         let mut queried = false;
         assert!(tracker
-            .resolve_pid_with_ct_query(unmatched_pid, |_| {
-                queried = true;
-                Some(654_321)
-            })
+            .resolve_pid_with_identity_query(
+                unmatched_pid,
+                |_, check_pfn| {
+                    assert!(!check_pfn);
+                    queried = true;
+                    Some((654_321, None))
+                },
+                |_| panic!("slow path must not run on unmatched cache hit"),
+            )
             .is_none());
         assert!(queried);
 
@@ -4582,10 +4626,14 @@ mod tests {
         });
         let mut zero_ct_queried = false;
         assert!(tracker
-            .resolve_pid_with_ct_query(zero_ct_pid, |_| {
-                zero_ct_queried = true;
-                Some(0)
-            })
+            .resolve_pid_with_identity_query(
+                zero_ct_pid,
+                |_, _| {
+                    zero_ct_queried = true;
+                    Some((0, None))
+                },
+                |_| None,
+            )
             .is_none());
         assert!(
             !zero_ct_queried,
@@ -4594,13 +4642,22 @@ mod tests {
 
         // 5. PID reuse (live creation_time mismatch) bypasses fast cache
         let mut reuse_queried = false;
+        let mut reuse_slow_called = false;
         assert!(tracker
-            .resolve_pid_with_ct_query(matched_pid, |_| {
-                reuse_queried = true;
-                Some(999_999)
-            })
+            .resolve_pid_with_identity_query(
+                matched_pid,
+                |_, _| {
+                    reuse_queried = true;
+                    Some((999_999, None))
+                },
+                |_| {
+                    reuse_slow_called = true;
+                    None
+                },
+            )
             .is_none());
         assert!(reuse_queried);
+        assert!(reuse_slow_called);
 
         // 6. policy_epoch bump (update_rules) invalidates fast cache
         tracker.update_rules(&[AppRule {
@@ -4620,10 +4677,14 @@ mod tests {
         }]);
         let mut after_epoch_queried = false;
         assert!(tracker
-            .resolve_pid_with_ct_query(matched_pid, |_| {
-                after_epoch_queried = true;
-                Some(123_456)
-            })
+            .resolve_pid_with_identity_query(
+                matched_pid,
+                |_, _| {
+                    after_epoch_queried = true;
+                    Some((123_456, None))
+                },
+                |_| None,
+            )
             .is_none());
         assert!(
             !after_epoch_queried,
@@ -4652,15 +4713,100 @@ mod tests {
         bump_registered_windowsapps_roots_epoch_for_test();
         let mut after_roots_queried = false;
         assert!(tracker
-            .resolve_pid_with_ct_query(matched_pid, |_| {
-                after_roots_queried = true;
-                Some(123_456)
-            })
+            .resolve_pid_with_identity_query(
+                matched_pid,
+                |_, _| {
+                    after_roots_queried = true;
+                    Some((123_456, None))
+                },
+                |_| None,
+            )
             .is_none());
         assert!(
             !after_roots_queried,
             "roots_epoch change must invalidate fast cache before calling ct query"
         );
+    }
+
+    #[test]
+    fn resolve_pid_fast_cache_re_evaluates_when_package_family_appears() {
+        let tracker = ProcessTreeTracker::new();
+        let rule_id = Uuid::new_v4();
+        tracker.update_rules(&[AppRule {
+            id: rule_id,
+            name: "Claude MSIX".into(),
+            enabled: true,
+            match_mode: MatchMode::PackageFamily,
+            pattern: "claude_pzs8sxrjxfjjc".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: Uuid::new_v4(),
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+        }]);
+
+        let pid = 888_201;
+        let base_rec = ProcessRecord {
+            pid,
+            creation_time: 777_888,
+            parent_pid: 4,
+            exe_path: r"c:\custom\claude.exe".into(),
+            exe_name: "claude.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            strict_conflict_blocked: false,
+            exited: false,
+        };
+        assert!(tracker.resolve_record(base_rec.clone()).is_none());
+
+        // While kernel PFN is still None, check_pfn is requested and fast cache stays unmatched.
+        let mut saw_check_pfn = false;
+        assert!(tracker
+            .resolve_pid_with_identity_query(
+                pid,
+                |_, check_pfn| {
+                    saw_check_pfn = check_pfn;
+                    Some((777_888, None))
+                },
+                |_| panic!("slow path must not run while PFN remains None"),
+            )
+            .is_none());
+        assert!(
+            saw_check_pfn,
+            "PackageFamily rule must request PFN re-check when cached PFN is None"
+        );
+
+        // Once kernel PFN appears (without changing creation_time or roots_epoch), fast cache
+        // MUST fall through to resolve_record and match the PackageFamily rule.
+        let mut updated = base_rec;
+        updated.package_family_name = Some("claude_pzs8sxrjxfjjc".into());
+        updated.kernel_package_family = true;
+        let mut slow_called = false;
+        let resolved = tracker
+            .resolve_pid_with_identity_query(
+                pid,
+                |_, check_pfn| {
+                    assert!(check_pfn);
+                    Some((777_888, Some("claude_pzs8sxrjxfjjc".into())))
+                },
+                |_| {
+                    slow_called = true;
+                    Some(updated)
+                },
+            )
+            .expect("must fall through and match PackageFamily rule when PFN appears");
+        assert!(slow_called);
+        assert_eq!(resolved.rule.id, rule_id);
     }
 
     #[test]

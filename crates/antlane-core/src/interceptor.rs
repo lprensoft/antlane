@@ -182,6 +182,7 @@ pub struct UdpBindPolicy {
     pub allow_quic: bool,
     pub bypass_tailscale: bool,
     pub bypass_lan_direct: bool,
+    pub target_exempt_direct: bool,
     pub event_logged: bool,
     pub roots_epoch: u64,
     #[allow(dead_code)]
@@ -1720,18 +1721,66 @@ impl SharedInterceptorState {
         }
     }
 
+    pub(crate) fn remove_tcp_bypass_for_socket(
+        &self,
+        local_ip: IpAddr,
+        local_port: u16,
+        remote_ip: IpAddr,
+        remote_port: u16,
+    ) {
+        if local_port == 0 {
+            return;
+        }
+        if !local_ip.is_unspecified() && !remote_ip.is_unspecified() && remote_port != 0 {
+            self.tcp_bypass
+                .remove(&(local_ip, local_port, remote_ip, remote_port));
+            return;
+        }
+        self.tcp_bypass.retain(|k, _| {
+            let local_matches = local_ip.is_unspecified() || k.0 == local_ip;
+            let remote_matches = (remote_ip.is_unspecified() || k.2 == remote_ip)
+                && (remote_port == 0 || k.3 == remote_port);
+            !(k.1 == local_port && local_matches && remote_matches)
+        });
+    }
+
+    pub(crate) fn insert_tcp_bypass_with_cap(
+        &self,
+        bypass_key: (IpAddr, u16, IpAddr, u16),
+        max_entries: usize,
+    ) {
+        if !self.tcp_bypass.contains_key(&bypass_key) && self.tcp_bypass.len() >= max_entries {
+            return;
+        }
+        self.tcp_bypass.insert(bypass_key, Instant::now());
+    }
+
     pub(crate) fn insert_tcp_bypass(&self, bypass_key: (IpAddr, u16, IpAddr, u16)) {
         const MAX_TCP_BYPASS: usize = 32768;
-        const TCP_BYPASS_IDLE: Duration = Duration::from_secs(300);
-        let now = Instant::now();
-        if !self.tcp_bypass.contains_key(&bypass_key) && self.tcp_bypass.len() >= MAX_TCP_BYPASS {
-            self.tcp_bypass
-                .retain(|_, ts| now.duration_since(*ts) < TCP_BYPASS_IDLE);
-            if self.tcp_bypass.len() >= MAX_TCP_BYPASS {
-                return;
-            }
+        self.insert_tcp_bypass_with_cap(bypass_key, MAX_TCP_BYPASS);
+    }
+
+    pub(crate) fn insert_ipv6_udp_bypass_with_cap(
+        &self,
+        src_ip: Ipv6Addr,
+        src_port: u16,
+        dst_ip: Ipv6Addr,
+        dst_port: u16,
+        pid: u32,
+        roots_epoch: u64,
+        max_entries: usize,
+    ) {
+        if pid == 0 || matches!(dst_port, 53 | 853) {
+            return;
         }
-        self.tcp_bypass.insert(bypass_key, now);
+        let key = (src_ip, src_port, dst_ip, dst_port);
+        if !self.ipv6_udp_bypass.contains_key(&key)
+            && self.ipv6_udp_bypass.len() >= max_entries
+        {
+            return;
+        }
+        self.ipv6_udp_bypass
+            .insert(key, (pid, roots_epoch, monotonic_now_ms()));
     }
 
     pub(crate) fn insert_ipv6_udp_bypass(
@@ -1744,23 +1793,15 @@ impl SharedInterceptorState {
         roots_epoch: u64,
     ) {
         const MAX_IPV6_UDP_BYPASS: usize = 16384;
-        const IDLE_MS: u64 = 300_000;
-        if pid == 0 || matches!(dst_port, 53 | 853) {
-            return;
-        }
-        let key = (src_ip, src_port, dst_ip, dst_port);
-        let now_ms = monotonic_now_ms();
-        if !self.ipv6_udp_bypass.contains_key(&key)
-            && self.ipv6_udp_bypass.len() >= MAX_IPV6_UDP_BYPASS
-        {
-            self.ipv6_udp_bypass
-                .retain(|_, (_, _, last_ms)| now_ms.saturating_sub(*last_ms) < IDLE_MS);
-            if self.ipv6_udp_bypass.len() >= MAX_IPV6_UDP_BYPASS {
-                return;
-            }
-        }
-        self.ipv6_udp_bypass
-            .insert(key, (pid, roots_epoch, now_ms));
+        self.insert_ipv6_udp_bypass_with_cap(
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+            pid,
+            roots_epoch,
+            MAX_IPV6_UDP_BYPASS,
+        );
     }
 
     pub(crate) fn check_ipv6_udp_bypass(
@@ -1775,14 +1816,13 @@ impl SharedInterceptorState {
             return false;
         }
         let key = (src_ip, src_port, dst_ip, dst_port);
-        let cached_pid = match self.ipv6_udp_bypass.get_mut(&key) {
-            Some(mut entry) => {
+        let cached_pid = match self.ipv6_udp_bypass.get(&key) {
+            Some(entry) => {
                 if entry.1 != roots_epoch {
                     drop(entry);
                     self.ipv6_udp_bypass.remove(&key);
                     return false;
                 }
-                entry.2 = monotonic_now_ms();
                 entry.0
             }
             None => return false,
@@ -1791,13 +1831,45 @@ impl SharedInterceptorState {
             DualStackCachedSocketMatch::Exact(p) | DualStackCachedSocketMatch::Wildcard(p)
                 if p == cached_pid =>
             {
+                if let Some(mut entry) = self.ipv6_udp_bypass.get_mut(&key) {
+                    if entry.0 == cached_pid && entry.1 == roots_epoch {
+                        entry.2 = monotonic_now_ms();
+                    }
+                }
                 true
             }
-            DualStackCachedSocketMatch::NotFound => true,
+            DualStackCachedSocketMatch::NotFound => false,
             _ => {
                 self.ipv6_udp_bypass.remove(&key);
                 false
             }
+        }
+    }
+
+    pub(crate) fn confirm_ipv6_udp_bypass_for_pid(
+        &self,
+        src_ip: Ipv6Addr,
+        src_port: u16,
+        dst_ip: Ipv6Addr,
+        dst_port: u16,
+        confirmed_pid: u32,
+        roots_epoch: u64,
+    ) -> bool {
+        if matches!(dst_port, 53 | 853) {
+            return false;
+        }
+        let key = (src_ip, src_port, dst_ip, dst_port);
+        if let Some(mut entry) = self.ipv6_udp_bypass.get_mut(&key) {
+            if entry.0 == confirmed_pid && entry.1 == roots_epoch {
+                entry.2 = monotonic_now_ms();
+                true
+            } else {
+                drop(entry);
+                self.ipv6_udp_bypass.remove(&key);
+                false
+            }
+        } else {
+            false
         }
     }
 
@@ -3531,7 +3603,10 @@ fn handle_socket_event(state: &SharedInterceptorState, addr: &WinDivertAddress) 
         let is_ipv6 = addr.ipv6();
         let local_ip = host_u32x4_to_ip(sock.local_addr, is_ipv6);
         state.remove_socket_pid(is_ipv6, sock.protocol, sock.local_port, local_ip, pid);
-        if sock.protocol == 17 {
+        if sock.protocol == 6 {
+            let remote_ip = host_u32x4_to_ip(sock.remote_addr, is_ipv6);
+            state.remove_tcp_bypass_for_socket(local_ip, sock.local_port, remote_ip, sock.remote_port);
+        } else if sock.protocol == 17 {
             state.remove_udp_flows_for_socket(sock.local_port, local_ip, pid);
         }
     }
@@ -4672,7 +4747,8 @@ fn handle_ipv4_tcp_packet(
     }
 
     let tcp_flags = pkt_slice[ihl + 13];
-    let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
+    let has_syn_flag = (tcp_flags & 0x02) != 0;
+    let is_syn = has_syn_flag && (tcp_flags & 0x10) == 0;
 
     // If an old proxied flow on this exact 4-tuple is in its delayed-cleanup closing window,
     // immediately disable forward (and stale reverse) NAT rewriting on the new SYN while
@@ -4688,7 +4764,7 @@ fn handle_ipv4_tcp_packet(
     );
 
     let bypass_key = (IpAddr::V4(src_ip), src_port, IpAddr::V4(dst_ip), dst_port);
-    if state.check_or_clear_tcp_bypass(bypass_key, is_syn) {
+    if state.check_or_clear_tcp_bypass(bypass_key, has_syn_flag) {
         return false;
     }
 
@@ -6091,15 +6167,15 @@ fn handle_outbound_ipv6_packet(
         return false;
     }
 
-    let is_tcp_syn = next_hdr == 6
-        && pkt_slice.len() >= transport_offset + 14
-        && (pkt_slice[transport_offset + 13] & 0x02) != 0
-        && (pkt_slice[transport_offset + 13] & 0x10) == 0;
+    let tcp_flags_opt = (next_hdr == 6 && pkt_slice.len() >= transport_offset + 14)
+        .then(|| pkt_slice[transport_offset + 13]);
+    let has_tcp_syn_flag = tcp_flags_opt.is_some_and(|f| (f & 0x02) != 0);
+    let is_tcp_syn = tcp_flags_opt.is_some_and(|f| (f & 0x02) != 0 && (f & 0x10) == 0);
 
     // Fast path: check IPv6 TCP/UDP bypass cache before locking config/dns_state or querying PIDs.
     if next_hdr == 6 {
         let tcp_bypass_key = (IpAddr::V6(src_ip), src_port, IpAddr::V6(dst_ip), dst_port);
-        if state.check_or_clear_tcp_bypass(tcp_bypass_key, is_tcp_syn) {
+        if state.check_or_clear_tcp_bypass(tcp_bypass_key, has_tcp_syn_flag) {
             return false;
         }
     } else if next_hdr == 17 && !matches!(dst_port, 53 | 853) {
@@ -6184,6 +6260,13 @@ fn handle_outbound_ipv6_packet(
     if state.is_ignored_pid(pid) {
         cache_ipv6_direct(false, true);
         return false;
+    }
+    if next_hdr == 17 && !matches!(dst_port, 53 | 853) {
+        let roots_epoch = crate::process_tree::registered_windowsapps_roots_epoch();
+        if state.confirm_ipv6_udp_bypass_for_pid(src_ip, src_port, dst_ip, dst_port, pid, roots_epoch)
+        {
+            return false;
+        }
     }
     let tcp_hint = if next_hdr == 6 {
         Some(TcpEndpointHint {
@@ -6535,7 +6618,7 @@ fn try_fast_direct_udp_policy(
     key: UdpPolicyKey,
     confirmed_pid: u32,
     roots_epoch: u64,
-) -> Option<Uuid> {
+) -> Option<(Uuid, bool)> {
     let now_ms = monotonic_now_ms();
     state.udp_policies.get_mut(&key).and_then(|mut existing| {
         if existing.roots_epoch == roots_epoch
@@ -6543,14 +6626,19 @@ fn try_fast_direct_udp_policy(
             && matches!(existing.action, RuleAction::Direct)
         {
             existing.last_active_ms = now_ms;
-            Some(existing.rule_id)
+            Some((existing.rule_id, existing.target_exempt_direct))
         } else {
             None
         }
     })
 }
 
-fn make_direct_udp_bypass_policy(pid: u32, roots_epoch: u64, now_ms: u64) -> UdpBindPolicy {
+fn make_direct_udp_bypass_policy(
+    pid: u32,
+    roots_epoch: u64,
+    now_ms: u64,
+    target_exempt_direct: bool,
+) -> UdpBindPolicy {
     UdpBindPolicy {
         pid,
         process_name: String::new(),
@@ -6564,6 +6652,7 @@ fn make_direct_udp_bypass_policy(pid: u32, roots_epoch: u64, now_ms: u64) -> Udp
         allow_quic: false,
         bypass_tailscale: false,
         bypass_lan_direct: false,
+        target_exempt_direct,
         event_logged: false,
         roots_epoch,
         created_at: Instant::now(),
@@ -6588,23 +6677,25 @@ fn lookup_cached_udp_policy(
     })
 }
 
+fn insert_udp_policy_bounded_with_cap(
+    state: &SharedInterceptorState,
+    key: UdpPolicyKey,
+    policy: UdpBindPolicy,
+    max_entries: usize,
+) {
+    if !state.udp_policies.contains_key(&key) && state.udp_policies.len() >= max_entries {
+        return;
+    }
+    state.udp_policies.insert(key, policy);
+}
+
 fn insert_udp_policy_bounded(
     state: &SharedInterceptorState,
     key: UdpPolicyKey,
     policy: UdpBindPolicy,
 ) {
     const MAX_UDP_POLICIES: usize = 16384;
-    const POLICY_IDLE_MS: u64 = 300_000;
-    if !state.udp_policies.contains_key(&key) && state.udp_policies.len() >= MAX_UDP_POLICIES {
-        let now_ms = policy.last_active_ms;
-        state
-            .udp_policies
-            .retain(|_, p| now_ms.saturating_sub(p.last_active_ms) < POLICY_IDLE_MS);
-        if state.udp_policies.len() >= MAX_UDP_POLICIES {
-            return;
-        }
-    }
-    state.udp_policies.insert(key, policy);
+    insert_udp_policy_bounded_with_cap(state, key, policy, MAX_UDP_POLICIES);
 }
 
 fn insert_udp_relay(
@@ -6669,6 +6760,9 @@ fn prune_udp_relay_for_direct_packet(
     rule_id: Uuid,
     roots_epoch: u64,
 ) {
+    if !state.udp_relays.contains_key(socket_key) {
+        return;
+    }
     if let Entry::Occupied(mut entry) = state.udp_relays.entry(*socket_key) {
         let lanes = entry.get_mut();
         lanes.retain(|_, ch| {
@@ -6918,8 +7012,10 @@ fn handle_outbound_ipv4_udp(
         && dns_state.mihomo_healthy;
 
     if !fake_ip_hit && !matches!(dst_port, 53 | 853) {
-        if let Some(rule_id) = try_fast_direct_udp_policy(state, policy_key, pid, roots_epoch) {
-            if !state.udp_relays.is_empty() {
+        if let Some((rule_id, target_exempt_direct)) =
+            try_fast_direct_udp_policy(state, policy_key, pid, roots_epoch)
+        {
+            if !target_exempt_direct {
                 let socket_key = UdpSocketKey {
                     client_ip: src_ip,
                     client_port: src_port,
@@ -6952,6 +7048,7 @@ fn handle_outbound_ipv4_udp(
                     allow_quic: resolved.rule.allow_quic,
                     bypass_tailscale: resolved.rule.bypass_tailscale,
                     bypass_lan_direct: resolved.rule.bypass_lan_direct,
+                    target_exempt_direct: false,
                     event_logged: false,
                     roots_epoch,
                     created_at: Instant::now(),
@@ -6982,6 +7079,7 @@ fn handle_outbound_ipv4_udp(
                             allow_quic: false,
                             bypass_tailscale: false,
                             bypass_lan_direct: false,
+                            target_exempt_direct: false,
                             event_logged: false,
                             roots_epoch,
                             created_at: Instant::now(),
@@ -6992,7 +7090,7 @@ fn handle_outbound_ipv4_udp(
                             insert_udp_policy_bounded(
                                 state,
                                 policy_key,
-                                make_direct_udp_bypass_policy(pid, roots_epoch, now_ms),
+                                make_direct_udp_bypass_policy(pid, roots_epoch, now_ms, true),
                             );
                         } else {
                             state.udp_policies.remove(&policy_key);
@@ -7019,30 +7117,29 @@ fn handle_outbound_ipv4_udp(
                                     allow_quic: false,
                                     bypass_tailscale: false,
                                     bypass_lan_direct: false,
+                                    target_exempt_direct: false,
                                     event_logged: false,
                                     roots_epoch,
                                     created_at: Instant::now(),
                                     last_active_ms: now_ms,
                                 }
                             } else {
-                                if !state.udp_relays.is_empty() {
-                                    let socket_key = UdpSocketKey {
-                                        client_ip: src_ip,
-                                        client_port: src_port,
-                                        pid,
-                                    };
-                                    prune_udp_relay_for_direct_packet(
-                                        state,
-                                        &socket_key,
-                                        Uuid::nil(),
-                                        roots_epoch,
-                                    );
-                                }
+                                let socket_key = UdpSocketKey {
+                                    client_ip: src_ip,
+                                    client_port: src_port,
+                                    pid,
+                                };
+                                prune_udp_relay_for_direct_packet(
+                                    state,
+                                    &socket_key,
+                                    Uuid::nil(),
+                                    roots_epoch,
+                                );
                                 if !matches!(dst_port, 53 | 853) {
                                     insert_udp_policy_bounded(
                                         state,
                                         policy_key,
-                                        make_direct_udp_bypass_policy(pid, roots_epoch, now_ms),
+                                        make_direct_udp_bypass_policy(pid, roots_epoch, now_ms, false),
                                     );
                                 } else {
                                     state.udp_policies.remove(&policy_key);
@@ -7064,6 +7161,7 @@ fn handle_outbound_ipv4_udp(
                                 allow_quic: false,
                                 bypass_tailscale: false,
                                 bypass_lan_direct: false,
+                                target_exempt_direct: false,
                                 event_logged: false,
                                 roots_epoch,
                                 created_at: Instant::now(),
@@ -7091,6 +7189,7 @@ fn handle_outbound_ipv4_udp(
                                 allow_quic: *allow_quic,
                                 bypass_tailscale: false,
                                 bypass_lan_direct: false,
+                                target_exempt_direct: false,
                                 event_logged: false,
                                 roots_epoch,
                                 created_at: Instant::now(),
@@ -7122,14 +7221,12 @@ fn handle_outbound_ipv4_udp(
 
     match &policy.action {
         RuleAction::Direct => {
-            if !state.udp_relays.is_empty() {
-                prune_udp_relay_for_direct_packet(
-                    state,
-                    &socket_key,
-                    policy.rule_id,
-                    policy.roots_epoch,
-                );
-            }
+            prune_udp_relay_for_direct_packet(
+                state,
+                &socket_key,
+                policy.rule_id,
+                policy.roots_epoch,
+            );
             false
         }
         RuleAction::Block => {
@@ -12076,6 +12173,7 @@ mod tests {
                 allow_quic: false,
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
+                target_exempt_direct: false,
                 event_logged: true,
                 roots_epoch: old_epoch,
                 created_at: Instant::now(),
@@ -14407,11 +14505,11 @@ mod tests {
         insert_udp_policy_bounded(
             &state,
             key_direct,
-            make_direct_udp_bypass_policy(4242, roots_epoch, old_ms),
+            make_direct_udp_bypass_policy(4242, roots_epoch, old_ms, false),
         );
         assert_eq!(
             try_fast_direct_udp_policy(&state, key_direct, 4242, roots_epoch),
-            Some(Uuid::nil())
+            Some((Uuid::nil(), false))
         );
         assert!(
             state.udp_policies.get(&key_direct).unwrap().last_active_ms >= old_ms,
@@ -14428,7 +14526,7 @@ mod tests {
         );
 
         // Proxy and Block policies must never take the direct fast-bypass path
-        let mut proxy_policy = make_direct_udp_bypass_policy(4242, roots_epoch, old_ms);
+        let mut proxy_policy = make_direct_udp_bypass_policy(4242, roots_epoch, old_ms, false);
         proxy_policy.action = RuleAction::Proxy {
             proxy_id: BUILTIN_MIHOMO_PROXY_ID,
         };
@@ -14438,13 +14536,301 @@ mod tests {
             None
         );
 
-        let mut block_policy = make_direct_udp_bypass_policy(4242, roots_epoch, old_ms);
+        let mut block_policy = make_direct_udp_bypass_policy(4242, roots_epoch, old_ms, false);
         block_policy.action = RuleAction::Block;
         insert_udp_policy_bounded(&state, key_block, block_policy);
         assert_eq!(
             try_fast_direct_udp_policy(&state, key_block, 4242, roots_epoch),
             None
         );
+    }
+
+    #[test]
+    fn ipv4_udp_target_exempt_direct_does_not_prune_active_proxy_relay_on_same_socket() {
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
+            tcp_bypass: DashMap::new(),
+            ipv6_udp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(NoopSink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(1),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        };
+
+        let client_ip = Ipv4Addr::new(192, 168, 1, 20);
+        let client_port = 55001u16;
+        let pid = 4242u32;
+        let roots_epoch = 5u64;
+        let socket_key = UdpSocketKey {
+            client_ip,
+            client_port,
+            pid,
+        };
+        let session_key = UdpSessionKey {
+            socket: socket_key,
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 17890,
+            },
+        };
+        let (tx, _rx) = mpsc::channel(4);
+        insert_udp_relay(
+            &state,
+            session_key,
+            UdpRelayChannel {
+                relay_id: 1,
+                route: UdpRelayRouteKey {
+                    pid,
+                    is_fake_ip: false,
+                    rule_id: DEFAULT_POLICY_RULE_ID,
+                    roots_epoch,
+                    ks_strict_epoch: 1,
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_host: "127.0.0.1".into(),
+                    proxy_port: 17890,
+                    proxy_username: None,
+                    proxy_password: None,
+                },
+                tx,
+                last_active: Instant::now(),
+            },
+        );
+
+        let lan_key = UdpPolicyKey {
+            local_ip: client_ip,
+            local_port: client_port,
+            remote_ip: Ipv4Addr::new(192, 168, 1, 99),
+            remote_port: 5353,
+        };
+        insert_udp_policy_bounded(
+            &state,
+            lan_key,
+            make_direct_udp_bypass_policy(pid, roots_epoch, monotonic_now_ms(), true),
+        );
+        let (rule_id, target_exempt) =
+            try_fast_direct_udp_policy(&state, lan_key, pid, roots_epoch).expect("LAN direct hit");
+        assert!(target_exempt);
+        if !target_exempt {
+            prune_udp_relay_for_direct_packet(&state, &socket_key, rule_id, roots_epoch);
+        }
+        assert!(
+            state.udp_relays.contains_key(&socket_key),
+            "target-exempt LAN direct hit must preserve active proxy relay on the same socket"
+        );
+
+        // Whole-socket DefaultAppPolicy::Direct entry reports target_exempt_direct == false and prunes non-Fake-IP relay
+        let direct_key = UdpPolicyKey {
+            local_ip: client_ip,
+            local_port: client_port,
+            remote_ip: Ipv4Addr::new(8, 8, 4, 4),
+            remote_port: 443,
+        };
+        insert_udp_policy_bounded(
+            &state,
+            direct_key,
+            make_direct_udp_bypass_policy(pid, roots_epoch, monotonic_now_ms(), false),
+        );
+        let (direct_rule_id, direct_exempt) =
+            try_fast_direct_udp_policy(&state, direct_key, pid, roots_epoch)
+                .expect("whole-socket direct hit");
+        assert!(!direct_exempt);
+        if !direct_exempt {
+            prune_udp_relay_for_direct_packet(&state, &socket_key, direct_rule_id, roots_epoch);
+        }
+        assert!(
+            !state.udp_relays.contains_key(&socket_key),
+            "whole-socket Direct policy hit must prune non-Fake-IP proxy relay"
+        );
+    }
+
+    #[test]
+    fn bypass_caches_skip_insertion_without_evicting_active_entries_at_capacity() {
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
+            tcp_bypass: DashMap::new(),
+            ipv6_udp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(NoopSink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(1),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        };
+
+        // TCP bypass cap = 2
+        let k1 = (
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)),
+            10001,
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            443,
+        );
+        let k2 = (
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)),
+            10002,
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            443,
+        );
+        let k3 = (
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)),
+            10003,
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            443,
+        );
+        state.insert_tcp_bypass_with_cap(k1, 2);
+        state.insert_tcp_bypass_with_cap(k2, 2);
+        state.insert_tcp_bypass_with_cap(k3, 2);
+        assert_eq!(state.tcp_bypass.len(), 2);
+        assert!(state.tcp_bypass.contains_key(&k1));
+        assert!(state.tcp_bypass.contains_key(&k2));
+        assert!(!state.tcp_bypass.contains_key(&k3));
+        // Updating existing key is still allowed at capacity
+        state.insert_tcp_bypass_with_cap(k1, 2);
+        assert_eq!(state.tcp_bypass.len(), 2);
+
+        // IPv6 UDP bypass cap = 2
+        let src_v6: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let dst_v6: Ipv6Addr = "fd7a:115c:a1e0::2".parse().unwrap();
+        state.insert_ipv6_udp_bypass_with_cap(src_v6, 40001, dst_v6, 41641, 5000, 1, 2);
+        state.insert_ipv6_udp_bypass_with_cap(src_v6, 40002, dst_v6, 41641, 5000, 1, 2);
+        state.insert_ipv6_udp_bypass_with_cap(src_v6, 40003, dst_v6, 41641, 5000, 1, 2);
+        assert_eq!(state.ipv6_udp_bypass.len(), 2);
+        assert!(state.ipv6_udp_bypass.contains_key(&(src_v6, 40001, dst_v6, 41641)));
+        assert!(state.ipv6_udp_bypass.contains_key(&(src_v6, 40002, dst_v6, 41641)));
+        assert!(!state.ipv6_udp_bypass.contains_key(&(src_v6, 40003, dst_v6, 41641)));
+        state.insert_ipv6_udp_bypass_with_cap(src_v6, 40001, dst_v6, 41641, 5001, 1, 2);
+        assert_eq!(
+            state
+                .ipv6_udp_bypass
+                .get(&(src_v6, 40001, dst_v6, 41641))
+                .unwrap()
+                .0,
+            5001
+        );
+
+        // IPv4 UDP policies cap = 2
+        let uk1 = UdpPolicyKey {
+            local_ip: Ipv4Addr::new(192, 168, 1, 2),
+            local_port: 50001,
+            remote_ip: Ipv4Addr::new(192, 168, 1, 9),
+            remote_port: 5000,
+        };
+        let uk2 = UdpPolicyKey {
+            local_port: 50002,
+            ..uk1
+        };
+        let uk3 = UdpPolicyKey {
+            local_port: 50003,
+            ..uk1
+        };
+        insert_udp_policy_bounded_with_cap(
+            &state,
+            uk1,
+            make_direct_udp_bypass_policy(5000, 1, monotonic_now_ms(), true),
+            2,
+        );
+        insert_udp_policy_bounded_with_cap(
+            &state,
+            uk2,
+            make_direct_udp_bypass_policy(5000, 1, monotonic_now_ms(), true),
+            2,
+        );
+        insert_udp_policy_bounded_with_cap(
+            &state,
+            uk3,
+            make_direct_udp_bypass_policy(5000, 1, monotonic_now_ms(), true),
+            2,
+        );
+        assert_eq!(state.udp_policies.len(), 2);
+        assert!(state.udp_policies.contains_key(&uk1));
+        assert!(state.udp_policies.contains_key(&uk2));
+        assert!(!state.udp_policies.contains_key(&uk3));
+        insert_udp_policy_bounded_with_cap(
+            &state,
+            uk1,
+            make_direct_udp_bypass_policy(5001, 1, monotonic_now_ms(), true),
+            2,
+        );
+        assert_eq!(state.udp_policies.get(&uk1).unwrap().pid, 5001);
     }
 
     #[test]
@@ -14503,12 +14889,42 @@ mod tests {
         let src_v6: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
         let dst_v6: Ipv6Addr = "fd7a:115c:a1e0::2".parse().unwrap();
         let tcp_key = (IpAddr::V6(src_v6), 22u16, IpAddr::V6(dst_v6), 54321u16);
+        let tcp_key_v4 = (
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+            22u16,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+            54321u16,
+        );
 
-        // IPv6 TCP bypass: non-SYN hits, SYN clears and returns false
+        // IPv6 TCP bypass: non-SYN hits, SYN clears, and SYN+ACK (0x12) also clears
         state.insert_tcp_bypass(tcp_key);
         assert!(state.check_or_clear_tcp_bypass(tcp_key, false));
-        assert!(!state.check_or_clear_tcp_bypass(tcp_key, true));
+        let syn_ack_has_syn = (0x12u8 & 0x02) != 0;
+        assert!(!state.check_or_clear_tcp_bypass(tcp_key, syn_ack_has_syn));
         assert!(!state.check_or_clear_tcp_bypass(tcp_key, false));
+
+        state.insert_tcp_bypass(tcp_key_v4);
+        assert!(state.check_or_clear_tcp_bypass(tcp_key_v4, false));
+        assert!(!state.check_or_clear_tcp_bypass(tcp_key_v4, syn_ack_has_syn));
+        assert!(!state.check_or_clear_tcp_bypass(tcp_key_v4, false));
+
+        // remove_tcp_bypass_for_socket: exact 4-tuple removal on connected close
+        state.insert_tcp_bypass(tcp_key);
+        state.insert_tcp_bypass(tcp_key_v4);
+        state.remove_tcp_bypass_for_socket(IpAddr::V6(src_v6), 22, IpAddr::V6(dst_v6), 54321);
+        assert!(!state.tcp_bypass.contains_key(&tcp_key));
+        assert!(state.tcp_bypass.contains_key(&tcp_key_v4));
+
+        // remove_tcp_bypass_for_socket: listener/wildcard close (remote_port == 0)
+        state.insert_tcp_bypass(tcp_key);
+        state.remove_tcp_bypass_for_socket(
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            22,
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            0,
+        );
+        assert!(!state.tcp_bypass.contains_key(&tcp_key));
+        assert!(!state.tcp_bypass.contains_key(&tcp_key_v4));
 
         let roots_epoch = 3u64;
         // DNS redline (53/853) and PID 0 must never be cached in ipv6_udp_bypass
@@ -14517,11 +14933,52 @@ mod tests {
         state.insert_ipv6_udp_bypass(src_v6, 41641, dst_v6, 41641, 0, roots_epoch);
         assert!(state.ipv6_udp_bypass.is_empty());
 
-        // Valid IPv6 UDP flow caches and hits when socket cache is absent (pre-existing socket)
+        // Socket cache NotFound MUST return false and MUST NOT refresh last_active_ms
         state.insert_ipv6_udp_bypass(src_v6, 41641, dst_v6, 41641, 5000, roots_epoch);
-        assert!(state.check_ipv6_udp_bypass(src_v6, 41641, dst_v6, 41641, roots_epoch));
+        state
+            .ipv6_udp_bypass
+            .get_mut(&(src_v6, 41641, dst_v6, 41641))
+            .unwrap()
+            .2 = 123;
+        assert!(!state.check_ipv6_udp_bypass(src_v6, 41641, dst_v6, 41641, roots_epoch));
+        assert_eq!(
+            state
+                .ipv6_udp_bypass
+                .get(&(src_v6, 41641, dst_v6, 41641))
+                .unwrap()
+                .2,
+            123
+        );
 
-        // Matching socket cache PID keeps bypass active
+        // Authoritative PID confirmation hits for matching PID and evicts on PID mismatch
+        assert!(state.confirm_ipv6_udp_bypass_for_pid(
+            src_v6,
+            41641,
+            dst_v6,
+            41641,
+            5000,
+            roots_epoch
+        ));
+        assert!(
+            state
+                .ipv6_udp_bypass
+                .get(&(src_v6, 41641, dst_v6, 41641))
+                .unwrap()
+                .2
+                > 123
+        );
+        assert!(!state.confirm_ipv6_udp_bypass_for_pid(
+            src_v6,
+            41641,
+            dst_v6,
+            41641,
+            9999,
+            roots_epoch
+        ));
+        assert!(state.ipv6_udp_bypass.is_empty());
+
+        // Matching socket cache PID keeps fast bypass active
+        state.insert_ipv6_udp_bypass(src_v6, 41641, dst_v6, 41641, 5000, roots_epoch);
         state.record_socket_pid(
             true,
             17,
