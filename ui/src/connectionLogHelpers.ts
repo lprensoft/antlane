@@ -37,6 +37,44 @@ export function compactConnectionEvents(
   return rows;
 }
 
+export interface ConnectionLogMetaDisplay {
+  showRuleText: boolean;
+  showOutboundBadge: boolean;
+  outboundTooltip: string;
+}
+
+const HIDDEN_OUTBOUND_BADGES = new Set(["DIRECT", "REJECT", "REJECT-DROP"]);
+
+export function resolveConnectionLogMetaDisplay(
+  ev: Pick<
+    ConnectionEvent,
+    "rule_name" | "mihomo_outbound" | "mihomo_chains" | "mihomo_rule"
+  >,
+): ConnectionLogMetaDisplay {
+  const showOutboundBadge = Boolean(
+    ev.mihomo_outbound &&
+      !HIDDEN_OUTBOUND_BADGES.has(ev.mihomo_outbound.toUpperCase()),
+  );
+  const showRuleText = Boolean(
+    ev.rule_name && !(showOutboundBadge && ev.rule_name === ev.mihomo_outbound),
+  );
+  const outboundTooltip = showOutboundBadge
+    ? [
+        ev.mihomo_chains && ev.mihomo_chains.length > 0
+          ? [...ev.mihomo_chains].reverse().join(" → ")
+          : ev.mihomo_outbound,
+        ev.mihomo_rule,
+      ]
+        .filter(Boolean)
+        .join("\n")
+    : "";
+  return {
+    showRuleText,
+    showOutboundBadge,
+    outboundTooltip,
+  };
+}
+
 export function resolveSelectedConnectionDetail(
   selectedEvent: ConnectionEvent | null,
   rawEvents: ConnectionEvent[],

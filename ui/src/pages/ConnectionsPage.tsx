@@ -14,6 +14,7 @@ import {
 } from "../types";
 import {
   compactConnectionEvents,
+  resolveConnectionLogMetaDisplay,
   resolveSelectedConnectionDetail,
   type CompactConnectionRow,
 } from "../connectionLogHelpers";
@@ -719,6 +720,7 @@ export function ConnectionsPage({
                   ? `${ev.root_process_name} · ${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`
                   : `${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`;
               const lane = decision.filterGroup ?? "neutral";
+              const metaDisplay = resolveConnectionLogMetaDisplay(ev);
 
               return (
                 <div
@@ -807,30 +809,19 @@ export function ConnectionsPage({
                     )}
                   </span>
                   <span className="conn-log-meta">
-                    {ev.rule_name && (
+                    {metaDisplay.showRuleText && ev.rule_name && (
                       <span className="conn-rule-text" title={ev.rule_name}>
                         {ev.rule_name}
                       </span>
                     )}
-                    {ev.mihomo_outbound &&
-                      !["DIRECT", "REJECT", "REJECT-DROP"].includes(
-                        ev.mihomo_outbound.toUpperCase(),
-                      ) &&
-                      ev.mihomo_outbound !== ev.rule_name && (
-                        <span
-                          className="conn-outbound-text"
-                          title={[
-                            ev.mihomo_chains && ev.mihomo_chains.length > 0
-                              ? [...ev.mihomo_chains].reverse().join(" → ")
-                              : ev.mihomo_outbound,
-                            ev.mihomo_rule,
-                          ]
-                            .filter(Boolean)
-                            .join("\n")}
-                        >
-                          {ev.mihomo_outbound}
-                        </span>
-                      )}
+                    {metaDisplay.showOutboundBadge && ev.mihomo_outbound && (
+                      <span
+                        className="conn-outbound-text"
+                        title={metaDisplay.outboundTooltip}
+                      >
+                        {ev.mihomo_outbound}
+                      </span>
+                    )}
                     <span
                       className={`conn-action-cell is-${lane}`}
                       title={decision.tooltip}

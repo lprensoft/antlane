@@ -2762,7 +2762,7 @@ select option {
   color: var(--muted);
   opacity: 0.85;
   padding: 1px 6px;
-  border-radius: 999px;
+  border-radius: 6px;
   border: 1px solid var(--border);
   white-space: nowrap;
   overflow: hidden;

@@ -7,21 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
-## [Unreleased]
+## [1.6.0] - 2026-12-25
 
 ### 中文说明
+
+#### 新增
+
+- **应用内副通道分流**：每条代理规则现支持配置最多 16 条按优先级匹配的副通道分流例外，可按衍生子进程名、自定义域名模式（精确域名、`+.` 后缀、`*.` 单级通配）或 4 套可预览域名的内置大流量预设（开发包管理器、GitHub 发布与大文件、AI 模型仓库、IDE 插件市场与更新）将特定流量分流至备用策略组、代理节点、跨订阅静态节点、独立代理、跟随内核默认分流，或经由专用带认证本地直连监听出站（无需开放 WFP 防火墙放行孔洞）。严守目标端口 `53` 与 `853` 永不直连绕过红线，并在未命中流量与内核离线期间保持网络锁严格阻断；同步接入配置方案、加密备份还原与 `antlane run --strict` 严格冲突校验。
+- **按规则出口探测与 AI 出口风控守护**：应用规则支持一键手动探测当前实际出口，并可启用按规则的 AI 出口风控守护，基于允许国家、必需 AI 服务可用性、最大风险评分、拒绝机房 IP 及出口漂移锁定（关闭、锁国家、锁精确 IP）持续巡检；支持可选的启动及变更前验放行阻断，在异常触发时可执行仅告警、按规则熔断阻断或零重启自动切备，并在仪表盘提供告警横幅、在实时通道图展示按规则出口与守护详情，完整接入配置方案与备份还原。
+- **流量统计域名归属、名称排序与搜索**：流量统计页面由 3 个视图扩展为「规则 / 域名 / 代理 / 应用」4 个视图，新增按「名称 / 上传 / 下载 / 连接数」4 列排序与关键词检索；规则展开行支持在「应用」与「域名」明细间切换，管理员可一键点击「加入副通道分流」跳转至对应规则并预填域名，普通用户模式下自动脱敏隐藏域名明细。
+- **Windows 原生桌面告警通知**：新增基于 Windows 原生通知中心的桌面告警提醒，在 AI 出口风控守护触发告警、自动切备、熔断阻断或恢复时即时通知；在轻量模式关闭主窗口后依然生效，同时兼容标准安装版与绿色便携版，并在设置页提供开关、测试通知按钮与备份持久化。
 
 #### 变更
 
 - **应用图标**：桌面应用、安装程序和后台服务换用深蓝底、薄荷绿弧线的新图标，并加宽小尺寸图标的笔画和留白，方便在系统托盘和标题栏中辨认。
+- **直连绕过流缓存与拦截器热路径优化**：为未命中或直连绕过的 UDP 与 IPv6 流量引入受容量限制且校验应用包身份的直连流缓存，并优化进程溯源与配置快照读取热路径，降低高并发直连流量场景下的拦截器 CPU 开销。
+- **系统日志可点击日志级别徽标**：将系统日志页头部冗余的设置跳转按钮整合为可点击的当前日志级别徽标，点击即可直接跳转并定位至设置页的日志级别选项，精简头部操作区布局。
+
+#### 修复
+
+- **连接日志出站节点徽标统一与圆角矩形样式**：统一连接日志中主混合端口行与普通应用规则行的代理出站节点徽标样式，修复主混合端口行因规则名与出站节点同名而隐藏出站徽标及代理链路、命中规则悬停提示的问题，并将出站节点徽标调整为与全应用一致的圆角矩形外观。
+- **自动化规则表格水平溢出**：修复窄窗口或长条件文案下自动化规则表格出现水平滚动溢出的布局问题。
 
 ---
 
 ### English
 
+#### Added
+
+- **Per-App Split-Lane Routing**: Application proxy rules now support up to 16 priority-ordered split-lane exceptions matched by derivative child process names, custom domain patterns (exact, `+.` suffix, `*.` single-level wildcard), or 4 inspectable built-in heavy-traffic presets (Dev Package Managers, GitHub Releases & Assets, AI Model Hubs, IDE Marketplaces & Updates). Secondary targets include proxy groups/nodes, cross-profile static nodes, standalone proxies, built-in auto-routing, or a dedicated authenticated local `DIRECT` listener without opening WFP firewall holes. Strictly enforces the never-direct port `53`/`853` redline and Kill Switch fail-closed protection for unmatched traffic and offline states, with full integration across presets, encrypted backup/restore, and `antlane run --strict` validation.
+- **Per-Rule Exit Probing & AI Exit Guard**: Adds on-demand per-rule exit probing and continuous per-rule AI Exit Guard monitoring against allowed countries, required AI availability, maximum risk score, datacenter rejection, and exit drift lock (`Off`, `Country`, or `Exact IP`). Supports opt-in pre-flight blocking until verified and `AlertOnly`, per-rule `Block`, or zero-restart `Failover` actions, surfaced via a Dashboard alert banner and per-rule exit details in Live Lanes, with full preset and backup/restore persistence.
+- **Domain Attribution, Name Sorting & Search in Traffic Statistics**: Expands **Traffic Statistics** from 3 tabs to 4 (**Rules / Domains / Proxies / Apps**), adds 4-column sorting (**Name / Upload / Download / Connections**) and keyword search, supports toggling between **Apps** and **Domains** inside expanded rule rows, and provides an administrator one-click **Add to Split-Lane** jump (with domain entries redacted for standard users).
+- **Windows Native Toast Alert Notifications**: Delivers native Windows Toast alerts when AI Exit Guard triggers an alert, failover, circuit-breaker block, or recovery. Works even when the main window is closed in Lightweight Mode across both installer and portable builds, with a **Settings** toggle, test notification button, and backup persistence.
+
 #### Changed
 
-- **App icon**: The desktop app, installer, and background service now use a navy icon with a mint curve. Bolder strokes and wider gaps make the small icon easier to recognize in the system tray and title bar.
+- **App Icon**: The desktop app, installer, and background service now use a navy icon with a mint curve. Bolder strokes and wider gaps make the small icon easier to recognize in the system tray and title bar.
+- **Direct Bypass Flow Caching & Interceptor Hot-Path Optimization**: Adds capacity-bounded, package-verified direct bypass flow caching for unmatched and direct UDP/IPv6 traffic alongside PID attribution and config snapshot hot-path optimizations to reduce interceptor CPU overhead under heavy direct traffic.
+- **Clickable Log-Level Badge in System Logs**: Replaces the redundant settings jump button in the **System Logs** header with a clickable log-level badge that navigates directly to the log-level setting, streamlining the header layout.
+
+#### Fixed
+
+- **Connection Log Outbound Node Badge Consistency & Rounded-Rectangle Styling**: Unifies proxy outbound node display across Mixed Port and App Rule rows in **Connection Logs**, restoring the outbound badge and proxy-chain / matched-rule hover tooltip on Mixed Port rows where the rule name matches the outbound node, and updates the badge geometry to match the app-wide rounded-rectangle style.
+- **Horizontal Overflow in Automation Rules Table**: Fixes horizontal table overflow in the **Automation** rules table at narrow window widths or with long condition labels.
+
+---
 
 ## [1.5.0] - 2026-12-23
 
