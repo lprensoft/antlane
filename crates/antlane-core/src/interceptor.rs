@@ -235,12 +235,93 @@ pub struct UdpRelayChannel {
     relay_id: u64,
     route: UdpRelayRouteKey,
     tx: mpsc::Sender<(Ipv4Addr, u16, Vec<u8>)>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
     last_active: Instant,
 }
 
 impl UdpRelayChannel {
+    fn new(
+        relay_id: u64,
+        route: UdpRelayRouteKey,
+        tx: mpsc::Sender<(Ipv4Addr, u16, Vec<u8>)>,
+    ) -> (Self, tokio::sync::watch::Receiver<bool>) {
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        (
+            Self {
+                relay_id,
+                route,
+                tx,
+                cancel_tx,
+                last_active: Instant::now(),
+            },
+            cancel_rx,
+        )
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.cancel_tx.send(true);
+    }
+
     pub fn is_recent(&self, now: Instant, max_idle: Duration) -> bool {
         now.duration_since(self.last_active) < max_idle
+    }
+}
+
+impl Drop for UdpRelayChannel {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+async fn wait_udp_relay_cancelled(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    while cancel_rx.changed().await.is_ok() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+}
+
+enum UdpRelayStep<In> {
+    Cancelled,
+    ControlClosed,
+    Outbound(Option<(Ipv4Addr, u16, Vec<u8>)>),
+    Inbound(In),
+}
+
+async fn next_udp_relay_step<ControlFut, InFut>(
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    rx: &mut mpsc::Receiver<(Ipv4Addr, u16, Vec<u8>)>,
+    control_closed: ControlFut,
+    inbound_fut: InFut,
+) -> UdpRelayStep<InFut::Output>
+where
+    ControlFut: std::future::Future<Output = ()>,
+    InFut: std::future::Future,
+{
+    if *cancel_rx.borrow() {
+        return UdpRelayStep::Cancelled;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_udp_relay_cancelled(cancel_rx) => UdpRelayStep::Cancelled,
+        _ = control_closed => UdpRelayStep::ControlClosed,
+        maybe_pkt = rx.recv() => {
+            if *cancel_rx.borrow() {
+                UdpRelayStep::Cancelled
+            } else {
+                UdpRelayStep::Outbound(maybe_pkt)
+            }
+        }
+        inbound = inbound_fut => {
+            if *cancel_rx.borrow() {
+                UdpRelayStep::Cancelled
+            } else {
+                UdpRelayStep::Inbound(inbound)
+            }
+        }
     }
 }
 
@@ -686,6 +767,7 @@ pub struct DnsInflightEntry {
     pub if_idx: u32,
     pub sub_if_idx: u32,
     pub reply_outbound: bool,
+    pub rule_id: Option<Uuid>,
     pub created_at: Instant,
 }
 
@@ -2604,12 +2686,20 @@ impl SharedInterceptorState {
                 enforcement_changed.iter().copied().collect();
             self.tcp_bypass.clear();
             self.ipv6_udp_bypass.clear();
-            self.dns_inflight.clear();
-            self.dns_ech_cache.clear();
+            self.dns_inflight.retain(|_, entry| {
+                !entry.rule_id.is_some_and(|rid| changed_set.contains(&rid))
+            });
             self.udp_policies
                 .retain(|_, policy| !changed_set.contains(&policy.rule_id));
             self.udp_relays.retain(|_, lanes| {
-                lanes.retain(|_, chan| !changed_set.contains(&chan.route.rule_id));
+                lanes.retain(|_, chan| {
+                    if changed_set.contains(&chan.route.rule_id) {
+                        chan.cancel();
+                        false
+                    } else {
+                        true
+                    }
+                });
                 !lanes.is_empty()
             });
             self.policy_tx.send_modify(|v| *v = v.wrapping_add(1));
@@ -4228,6 +4318,7 @@ fn inject_wsl_dns_query(
         if_idx,
         sub_if_idx: 0,
         reply_outbound: true,
+        rule_id: None,
         created_at: Instant::now(),
     };
     let mut allocated = None;
@@ -7919,16 +8010,8 @@ fn handle_outbound_ipv4_udp(
             let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
             let _ = tx.try_send((dst_ip, dst_port, payload));
             let relay_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
-            insert_udp_relay(
-                state,
-                key,
-                UdpRelayChannel {
-                    relay_id,
-                    route: expected_route,
-                    tx,
-                    last_active: Instant::now(),
-                },
-            );
+            let (udp_channel, mut cancel_rx) = UdpRelayChannel::new(relay_id, expected_route, tx);
+            insert_udp_relay(state, key, udp_channel);
 
             let handle_ref = Arc::clone(net_handle);
             let api_ref = Arc::clone(api);
@@ -7959,20 +8042,33 @@ fn handle_outbound_ipv4_udp(
             );
 
             rt.spawn(async move {
-                let relay = match Socks5UdpRelay::establish(&proxy, Duration::from_secs(4)).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
-                            state_ref
-                                .counters
-                                .mihomo_proxy_connect_errors
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        debug!("SOCKS5 UDP ASSOCIATE failed: {}", e);
+                let relay = tokio::select! {
+                    biased;
+                    _ = wait_udp_relay_cancelled(&mut cancel_rx) => {
                         remove_udp_relay_if_matching(&state_ref, &key, relay_id);
                         return;
                     }
+                    res = Socks5UdpRelay::establish(&proxy, Duration::from_secs(4)) => {
+                        match res {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
+                                    state_ref
+                                        .counters
+                                        .mihomo_proxy_connect_errors
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                debug!("SOCKS5 UDP ASSOCIATE failed: {}", e);
+                                remove_udp_relay_if_matching(&state_ref, &key, relay_id);
+                                return;
+                            }
+                        }
+                    }
                 };
+                if *cancel_rx.borrow() {
+                    remove_udp_relay_if_matching(&state_ref, &key, relay_id);
+                    return;
+                }
                 if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
                     if let Some(udp_port) = relay.local_udp_port().filter(|&p| p > 0) {
                         state_ref.event_sink.register_mihomo_flow_event(
@@ -8008,70 +8104,76 @@ fn handle_outbound_ipv4_udp(
                 recent_targets.insert(dst_port, dst_ip);
                 let mut last_target_ip = Some(dst_ip);
                 loop {
-                    tokio::select! {
-                        biased;
-                        _ = relay.wait_control_closed() => {
-                            break;
-                        }
-                        maybe_pkt = rx.recv() => {
-                            match maybe_pkt {
-                                Some((d_ip, d_port, data)) => {
-                                    if recent_targets.len() >= 256 {
-                                        recent_targets.clear();
+                    match next_udp_relay_step(
+                        &mut cancel_rx,
+                        &mut rx,
+                        relay.wait_control_closed(),
+                        tokio::time::timeout(
+                            Duration::from_secs(60),
+                            relay.recv_from(&mut recv_buf),
+                        ),
+                    )
+                    .await
+                    {
+                        UdpRelayStep::Cancelled | UdpRelayStep::ControlClosed => break,
+                        UdpRelayStep::Outbound(maybe_pkt) => match maybe_pkt {
+                            Some((d_ip, d_port, data)) => {
+                                if *cancel_rx.borrow() {
+                                    break;
+                                }
+                                if recent_targets.len() >= 256 {
+                                    recent_targets.clear();
+                                }
+                                recent_targets.insert(d_port, d_ip);
+                                last_target_ip = Some(d_ip);
+                                if relay
+                                    .send_to(&TargetAddr::Ip(IpAddr::V4(d_ip), d_port), &data)
+                                    .await
+                                    .is_ok()
+                                {
+                                    traffic_guard.add_up(data.len() as u64);
+                                }
+                            }
+                            None => break,
+                        },
+                        UdpRelayStep::Inbound(res) => match res {
+                            Ok(Ok((target_addr, n))) => {
+                                traffic_guard.add_down(n as u64);
+                                let remote_pair = match target_addr {
+                                    TargetAddr::Ip(IpAddr::V4(remote_ip), remote_port) => {
+                                        Some((remote_ip, remote_port))
                                     }
-                                    recent_targets.insert(d_port, d_ip);
-                                    last_target_ip = Some(d_ip);
-                                    if relay
-                                        .send_to(&TargetAddr::Ip(IpAddr::V4(d_ip), d_port), &data)
-                                        .await
-                                        .is_ok()
-                                    {
-                                        traffic_guard.add_up(data.len() as u64);
+                                    TargetAddr::Domain(_, remote_port) => recent_targets
+                                        .get(&remote_port)
+                                        .copied()
+                                        .or(last_target_ip)
+                                        .map(|ip| (ip, remote_port)),
+                                    _ => None,
+                                };
+                                if let Some((remote_ip, remote_port)) = remote_pair {
+                                    let mut raw = build_ipv4_udp_packet(
+                                        remote_ip,
+                                        remote_port,
+                                        key.socket.client_ip,
+                                        key.socket.client_port,
+                                        &recv_buf[..n],
+                                    );
+                                    let mut inject_addr = base_addr;
+                                    inject_addr.set_outbound(false);
+                                    inject_addr.set_impostor(true);
+                                    inject_addr.network_mut().if_idx = if_idx;
+                                    inject_addr.network_mut().sub_if_idx = sub_if_idx;
+                                    api_ref.calc_checksums(&mut raw, Some(&mut inject_addr), 0);
+                                    if handle_ref.send(&raw, &inject_addr).is_err() {
+                                        state_ref
+                                            .counters
+                                            .network_send_errors
+                                            .fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
-                                None => break,
                             }
-                        }
-                        res = tokio::time::timeout(Duration::from_secs(60), relay.recv_from(&mut recv_buf)) => {
-                            match res {
-                                Ok(Ok((target_addr, n))) => {
-                                    traffic_guard.add_down(n as u64);
-                                    let remote_pair = match target_addr {
-                                        TargetAddr::Ip(IpAddr::V4(remote_ip), remote_port) => {
-                                            Some((remote_ip, remote_port))
-                                        }
-                                        TargetAddr::Domain(_, remote_port) => recent_targets
-                                            .get(&remote_port)
-                                            .copied()
-                                            .or(last_target_ip)
-                                            .map(|ip| (ip, remote_port)),
-                                        _ => None,
-                                    };
-                                    if let Some((remote_ip, remote_port)) = remote_pair {
-                                        let mut raw = build_ipv4_udp_packet(
-                                            remote_ip,
-                                            remote_port,
-                                            key.socket.client_ip,
-                                            key.socket.client_port,
-                                            &recv_buf[..n],
-                                        );
-                                        let mut inject_addr = base_addr;
-                                        inject_addr.set_outbound(false);
-                                        inject_addr.set_impostor(true);
-                                        inject_addr.network_mut().if_idx = if_idx;
-                                        inject_addr.network_mut().sub_if_idx = sub_if_idx;
-                                        api_ref.calc_checksums(&mut raw, Some(&mut inject_addr), 0);
-                                        if handle_ref.send(&raw, &inject_addr).is_err() {
-                                            state_ref
-                                                .counters
-                                                .network_send_errors
-                                                .fetch_add(1, Ordering::Relaxed);
-                                        }
-                                    }
-                                }
-                                Ok(Err(_)) | Err(_) => break,
-                            }
-                        }
+                            Ok(Err(_)) | Err(_) => break,
+                        },
                     }
                 }
                 remove_udp_relay_if_matching(&state_ref, &key, relay_id);
@@ -8287,6 +8389,7 @@ fn try_handle_ipv4_udp_dns(
         if_idx: net.if_idx,
         sub_if_idx: net.sub_if_idx,
         reply_outbound: false,
+        rule_id: resolved_opt.as_ref().map(|r| r.rule.id),
         created_at: Instant::now(),
     };
     let mut allocated_tx_id = None;
@@ -12633,12 +12736,7 @@ mod tests {
         insert_udp_relay(
             &state,
             key,
-            UdpRelayChannel {
-                relay_id: 10,
-                route: route_a.clone(),
-                tx: tx_a,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(10, route_a.clone(), tx_a).0,
         );
 
         // Matching route reuses relay A.
@@ -12674,12 +12772,7 @@ mod tests {
         insert_udp_relay(
             &state,
             key,
-            UdpRelayChannel {
-                relay_id: 11,
-                route: route_b,
-                tx: tx_b,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(11, route_b, tx_b).0,
         );
         remove_udp_relay_if_matching(&state, &key, 10);
         assert!(state
@@ -12774,12 +12867,7 @@ mod tests {
         insert_udp_relay(
             &state,
             key,
-            UdpRelayChannel {
-                relay_id: 1,
-                route: fake_ip_route.clone(),
-                tx: tx.clone(),
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(1, fake_ip_route.clone(), tx.clone()).0,
         );
 
         // Regular LAN/direct packet matching the exact same Direct rule at the same roots_epoch
@@ -12800,12 +12888,7 @@ mod tests {
         insert_udp_relay(
             &state,
             key,
-            UdpRelayChannel {
-                relay_id: 2,
-                route: normal_proxy_route,
-                tx,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(2, normal_proxy_route, tx).0,
         );
         prune_udp_relay_for_direct_packet(&state, &socket_key, direct_rule_id, 5);
         assert!(!state.udp_relays.contains_key(&socket_key));
@@ -13671,22 +13754,12 @@ mod tests {
         insert_udp_relay(
             &state,
             key_6161,
-            UdpRelayChannel {
-                relay_id: 1,
-                route: dummy_route(6161),
-                tx: tx_6161,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(1, dummy_route(6161), tx_6161).0,
         );
         insert_udp_relay(
             &state,
             key_9999,
-            UdpRelayChannel {
-                relay_id: 2,
-                route: dummy_route(9999),
-                tx: tx_9999,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(2, dummy_route(9999), tx_9999).0,
         );
         state.remove_udp_flows_for_socket(61003, IpAddr::V4(loop_ip), 9999);
         assert_eq!(
@@ -15042,9 +15115,9 @@ mod tests {
         insert_udp_relay(
             &state,
             session_key,
-            UdpRelayChannel {
-                relay_id: 1,
-                route: UdpRelayRouteKey {
+            UdpRelayChannel::new(
+                1,
+                UdpRelayRouteKey {
                     pid,
                     is_fake_ip: false,
                     rule_id: DEFAULT_POLICY_RULE_ID,
@@ -15057,8 +15130,8 @@ mod tests {
                     proxy_password: None,
                 },
                 tx,
-                last_active: Instant::now(),
-            },
+            )
+            .0,
         );
 
         let lan_key = UdpPolicyKey {
@@ -20223,32 +20296,17 @@ mod tests {
         insert_udp_relay(
             &state,
             primary_key,
-            UdpRelayChannel {
-                relay_id: 1,
-                route: make_route(pid, 31001),
-                tx: tx_primary,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(1, make_route(pid, 31001), tx_primary).0,
         );
         insert_udp_relay(
             &state,
             split_key,
-            UdpRelayChannel {
-                relay_id: 2,
-                route: make_route(pid, 31050),
-                tx: tx_split,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(2, make_route(pid, 31050), tx_split).0,
         );
         insert_udp_relay(
             &state,
             other_pid_key,
-            UdpRelayChannel {
-                relay_id: 3,
-                route: make_route(8888, 31001),
-                tx: tx_other,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(3, make_route(8888, 31001), tx_other).0,
         );
 
         // Two-level index stores both lanes under ONE outer socket bucket for PID 7777.
@@ -20294,22 +20352,12 @@ mod tests {
         insert_udp_relay(
             &state,
             primary_key,
-            UdpRelayChannel {
-                relay_id: 4,
-                route: make_route(pid, 31001),
-                tx: tx_p2,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(4, make_route(pid, 31001), tx_p2).0,
         );
         insert_udp_relay(
             &state,
             split_key,
-            UdpRelayChannel {
-                relay_id: 5,
-                route: make_route(pid, 31050),
-                tx: tx_s2,
-                last_active: Instant::now(),
-            },
+            UdpRelayChannel::new(5, make_route(pid, 31050), tx_s2).0,
         );
         remove_udp_relays_for_socket(&state, &socket_7777);
         assert!(!state.udp_relays.contains_key(&socket_7777));
@@ -20759,22 +20807,24 @@ mod tests {
             proxy_id: BUILTIN_MIHOMO_PROXY_ID,
             proxy_port: 30001,
         };
-        let make_relay = |rid: Uuid, pid: u32, tx| UdpRelayChannel {
-            relay_id: pid as u64,
-            route: UdpRelayRouteKey {
-                pid,
-                is_fake_ip: false,
-                rule_id: rid,
-                roots_epoch: 0,
-                ks_strict_epoch: 1,
-                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-                proxy_host: "127.0.0.1".into(),
-                proxy_port: 30001,
-                proxy_username: None,
-                proxy_password: None,
-            },
-            tx,
-            last_active: Instant::now(),
+        let make_relay = |rid: Uuid, pid: u32, tx| {
+            UdpRelayChannel::new(
+                pid as u64,
+                UdpRelayRouteKey {
+                    pid,
+                    is_fake_ip: false,
+                    rule_id: rid,
+                    roots_epoch: 0,
+                    ks_strict_epoch: 1,
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_host: "127.0.0.1".into(),
+                    proxy_port: 30001,
+                    proxy_username: None,
+                    proxy_password: None,
+                },
+                tx,
+            )
+            .0
         };
         state.udp_relays.insert(
             sock_a,
@@ -20785,10 +20835,35 @@ mod tests {
             std::collections::HashMap::from([(lane_key, make_relay(rule_b_id, 8888, tx_b))]),
         );
 
+        // Insert per-rule dns_inflight entries + global dns_ech_cache entry to verify selective eviction
+        let make_dns_inflight = |rid: Option<Uuid>| DnsInflightEntry {
+            orig_tx_id: 42,
+            expected_dns_port: 15353,
+            client_ip: Ipv4Addr::LOCALHOST,
+            client_port: 53000,
+            orig_dns_ip: Ipv4Addr::new(8, 8, 8, 8),
+            orig_dns_port: 53,
+            if_idx: 1,
+            sub_if_idx: 0,
+            reply_outbound: false,
+            rule_id: rid,
+            created_at: Instant::now(),
+        };
+        state.dns_inflight.insert(1001, make_dns_inflight(Some(rule_id)));
+        state
+            .dns_inflight
+            .insert(1002, make_dns_inflight(Some(rule_b_id)));
+        state.dns_inflight.insert(1003, make_dns_inflight(None));
+        state.dns_ech_cache.ech_public_names.insert(
+            "cloudflare-ech.com".into(),
+            Instant::now() + Duration::from_secs(60),
+        );
+
         assert!(is_tcp_flow_still_authorized(&state, &flow_a, dst_ip));
         assert!(is_tcp_flow_still_authorized(&state, &flow_b, dst_ip));
 
-        // Rule A Allow -> Failover: ONLY Rule A's TCP flow & UDP relay/policy are revoked; Rule B stays untouched!
+        // Rule A Allow -> Failover: ONLY Rule A's TCP flow, UDP relay/policy & dns_inflight are revoked;
+        // Rule B's TCP/UDP/dns_inflight, system dns_inflight, and global dns_ech_cache stay untouched!
         let fail_changed = state.set_exit_guard_effects(std::collections::HashMap::from([(
             rule_id,
             RuleExitGuardRuntimeEffect::Failover {
@@ -20808,6 +20883,10 @@ mod tests {
         assert!(state.udp_policies.contains_key(&udp_key_b));
         assert!(!state.udp_relays.contains_key(&sock_a));
         assert!(state.udp_relays.contains_key(&sock_b));
+        assert!(!state.dns_inflight.contains_key(&1001));
+        assert!(state.dns_inflight.contains_key(&1002));
+        assert!(state.dns_inflight.contains_key(&1003));
+        assert!(state.dns_ech_cache.is_ech_public_name("cloudflare-ech.com"));
 
         // Rule A Failover -> Block: Rule A stays revoked while Rule B STILL stays authorized & untouched!
         let blk_changed = state.set_exit_guard_effects(std::collections::HashMap::from([(
@@ -20827,5 +20906,74 @@ mod tests {
         ));
         assert!(state.udp_policies.contains_key(&udp_key_b));
         assert!(state.udp_relays.contains_key(&sock_b));
+        assert!(state.dns_inflight.contains_key(&1002));
+        assert!(state.dns_inflight.contains_key(&1003));
+        assert!(state.dns_ech_cache.is_ech_public_name("cloudflare-ech.com"));
+    }
+
+    #[tokio::test]
+    async fn udp_relay_cancellation_discards_queued_packets_immediately() {
+        let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+        let rule_id = Uuid::new_v4();
+        let (channel, mut cancel_rx) = UdpRelayChannel::new(
+            77,
+            UdpRelayRouteKey {
+                pid: 4242,
+                is_fake_ip: false,
+                rule_id,
+                roots_epoch: 0,
+                ks_strict_epoch: 1,
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_host: "127.0.0.1".into(),
+                proxy_port: 30101,
+                proxy_username: None,
+                proxy_password: None,
+            },
+            tx.clone(),
+        );
+
+        // Enqueue multiple datagrams into the bounded MPSC queue before cancellation
+        for i in 0..5u8 {
+            tx.try_send((Ipv4Addr::new(1, 1, 1, 1), 443, vec![i; 16]))
+                .unwrap();
+        }
+        // Keep a clone of `tx` alive to prove termination comes from explicit cancellation,
+        // NOT from `rx.recv()` returning `None` after draining!
+        let _keep_tx_alive = tx;
+
+        // Dropping `channel` (as happens on `set_exit_guard_effects` removal) triggers `cancel()`
+        drop(channel);
+
+        let forwarded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let forwarded_task = Arc::clone(&forwarded);
+        let worker = tokio::spawn(async move {
+            loop {
+                match next_udp_relay_step(
+                    &mut cancel_rx,
+                    &mut rx,
+                    std::future::pending::<()>(),
+                    std::future::pending::<()>(),
+                )
+                .await
+                {
+                    UdpRelayStep::Cancelled | UdpRelayStep::ControlClosed => break,
+                    UdpRelayStep::Outbound(Some(_)) => {
+                        forwarded_task.fetch_add(1, Ordering::SeqCst);
+                    }
+                    UdpRelayStep::Outbound(None) => break,
+                    UdpRelayStep::Inbound(()) => {}
+                }
+            }
+        });
+
+        tokio::time::timeout(Duration::from_millis(500), worker)
+            .await
+            .expect("cancelled UDP relay worker must exit immediately")
+            .unwrap();
+        assert_eq!(
+            forwarded.load(Ordering::SeqCst),
+            0,
+            "queued MPSC packets must be discarded immediately on relay cancellation"
+        );
     }
 }
