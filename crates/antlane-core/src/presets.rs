@@ -3,9 +3,9 @@ use crate::mihomo::resolve_system_updater_fallback_proxy_id;
 use crate::mihomo_profiles::now_unix_ms;
 use antlane_common::{
     format_preset_changed_conflict, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
-    AutomationConfig, ConfigPreset, DefaultAppPolicy, GroupSelectionsState, MihomoConfig,
-    PresetRegistry, RuleAction, SplitLaneTarget, BUILTIN_MIHOMO_PROXY_ID, DEFAULT_PRESET_ID,
-    MAX_PRESETS, MAX_PRESET_NAME_CHARS,
+    AutomationConfig, ConfigPreset, DefaultAppPolicy, ExitGuardAction, GroupSelectionsState,
+    MihomoConfig, PresetRegistry, RuleAction, SplitLaneTarget, BUILTIN_MIHOMO_PROXY_ID,
+    DEFAULT_PRESET_ID, MAX_PRESETS, MAX_PRESET_NAME_CHARS,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -431,6 +431,26 @@ pub fn collect_preset_custom_proxy_refs(
                 }
             }
         }
+        if let Some(ref eg) = rule.exit_guard {
+            if eg.enabled || include_disabled_rules {
+                if let ExitGuardAction::Failover {
+                    ref fallback_target,
+                    ..
+                } = eg.action
+                {
+                    if let Some(pid) = parse_custom_proxy_mihomo_name(fallback_target) {
+                        out.push(CustomProxyRefLocation {
+                            proxy_id: pid,
+                            preset_id: Some(preset.id),
+                            preset_name: Some(preset.name.clone()),
+                            source_label: format!("应用规则「{}」Exit Guard 备用出口", rule.name),
+                            rule_enabled: rule.enabled && eg.enabled,
+                            blocks_admin_delete: true,
+                        });
+                    }
+                }
+            }
+        }
     }
     if let DefaultAppPolicy::Proxy {
         mihomo_target: Some(ref target),
@@ -795,6 +815,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         }
     }
 
@@ -1159,6 +1180,7 @@ mod tests {
                         mihomo_target: custom_proxy_mihomo_name(p_inactive),
                     },
                 }],
+                exit_guard: None,
             }],
             active_profile_id: None,
             active_routing_template_id: None,

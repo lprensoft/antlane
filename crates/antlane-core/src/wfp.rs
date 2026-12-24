@@ -3484,6 +3484,7 @@ mod tests {
             bypass_lan_direct: false,
             action: RuleAction::Proxy { proxy_id },
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -3499,6 +3500,7 @@ mod tests {
             bypass_lan_direct: false,
             action: RuleAction::Proxy { proxy_id },
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -3514,6 +3516,7 @@ mod tests {
             bypass_lan_direct: false,
             action: RuleAction::Block,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
 
         let collected = collect_kill_switch_targets(&cfg);
@@ -3637,6 +3640,7 @@ mod tests {
             bypass_lan_direct: false,
             action: RuleAction::Proxy { proxy_id },
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
 
         // Case A: Directory metadata exists (root.is_dir() == true), but enumerating root fails (e.g. ACL denied).
@@ -3760,6 +3764,7 @@ mod tests {
                 proxy_id: healthy_proxy_id,
             },
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -3775,6 +3780,7 @@ mod tests {
             bypass_lan_direct: false,
             action: RuleAction::Block,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
 
         let mut read_counts: HashMap<PathBuf, usize> = HashMap::new();
@@ -3948,6 +3954,7 @@ mod tests {
                 proxy_id: BUILTIN_MIHOMO_PROXY_ID,
             },
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         cfg.rules.push(AppRule {
             id: allowed_rule_id,
@@ -3965,6 +3972,7 @@ mod tests {
                 proxy_id: BUILTIN_MIHOMO_PROXY_ID,
             },
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
 
         let blocked_ids = HashSet::from([blocked_rule_id]);
@@ -4012,6 +4020,7 @@ mod tests {
             bypass_lan_direct,
             action: RuleAction::Proxy { proxy_id },
             split_lanes: Vec::new(),
+            exit_guard: None,
         }
     }
 
@@ -4253,6 +4262,7 @@ mod tests {
             bypass_lan_direct: false,
             action: RuleAction::Block,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let proxy_overlap = make_test_ks_proxy_rule("ProxyOverlap", &overlap_exe, proxy_id, true, true);
         let proxy_clean = make_test_ks_proxy_rule("ProxyClean", &clean_exe, proxy_id, true, true);
@@ -4772,6 +4782,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let mut cfg_cargo = AppConfig::default();

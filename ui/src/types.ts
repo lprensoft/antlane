@@ -651,6 +651,75 @@ export interface AppSplitLaneRule {
   target: SplitLaneTarget;
 }
 
+export type ExitDriftMode = "off" | "country" | "exact_ip";
+
+export type ExitGuardAction =
+  | { type: "alert_only" }
+  | { type: "block" }
+  | {
+      type: "failover";
+      fallback_target: string;
+      block_if_fallback_fails?: boolean;
+    };
+
+export interface RuleExitGuardConfig {
+  enabled: boolean;
+  allowed_countries?: string[];
+  required_ai_services?: string[];
+  max_risk_score?: number | null;
+  reject_datacenter?: boolean;
+  drift_mode?: ExitDriftMode;
+  pinned_ip?: string | null;
+  pinned_country_code?: string | null;
+  check_interval_minutes?: number;
+  probe_error_threshold?: number;
+  block_until_verified?: boolean;
+  action?: ExitGuardAction;
+}
+
+export type RuleExitGuardPhase =
+  | "idle"
+  | "checking"
+  | "healthy"
+  | "alert"
+  | "failover_active"
+  | "tripped_block"
+  | "paused";
+
+export interface RuleExitGuardStatus {
+  rule_id: string;
+  phase: RuleExitGuardPhase;
+  active_target?: string | null;
+  reason?: string | null;
+  consecutive_errors?: number;
+  paused_until_ms?: number | null;
+  last_probe?: ExitIpInfo | null;
+  checked_at_ms?: number | null;
+}
+
+export type ExitGuardAlertKind =
+  | "tripped_block"
+  | "failover_active"
+  | "alert"
+  | "recovered";
+
+export interface ExitGuardAlertEvent {
+  id: number;
+  rule_id: string;
+  rule_name: string;
+  kind: ExitGuardAlertKind;
+  reason: string;
+  fallback_target?: string | null;
+  timestamp_ms: number;
+}
+
+export interface UiPrefsSummary {
+  desktop_notifications_enabled: boolean;
+  lightweight_mode: boolean;
+  locale: string;
+  theme_mode: string;
+}
+
 export interface AppRule {
   id: string;
   name: string;
@@ -665,6 +734,7 @@ export interface AppRule {
   bypass_tailscale?: boolean;
   bypass_lan_direct?: boolean;
   split_lanes?: AppSplitLaneRule[];
+  exit_guard?: RuleExitGuardConfig | null;
 }
 
 export interface RuleSaveResult {
@@ -1111,6 +1181,8 @@ export interface EngineStatus {
   active_default_policy?: DefaultAppPolicy;
   presets_count?: number;
   automation?: AutomationRuntimeSummary;
+  exit_guard_statuses?: RuleExitGuardStatus[];
+  exit_guard_alerts?: ExitGuardAlertEvent[];
 }
 
 export interface MinimalCustomListenerItem {
@@ -1239,6 +1311,7 @@ export interface BackupUiPrefs {
   update_use_proxy?: boolean | null;
   lightweight_mode?: boolean | null;
   proxy_groups_default_collapsed?: boolean | null;
+  desktop_notifications_enabled?: boolean;
 }
 
 export interface BackupWarning {

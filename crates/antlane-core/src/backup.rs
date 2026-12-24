@@ -22,11 +22,12 @@ use crate::presets::{
 };
 use antlane_common::{
     custom_proxy_mihomo_name, is_cross_profile_mihomo_name,
-    normalize_and_validate_direct_bypass_config, normalize_and_validate_split_lanes,
-    parse_cross_profile_node_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
-    AutomationConfig, BackupEnvelopeInfo, BackupPreview, BackupUiPrefs, BackupWarning,
-    ConfigPreset, CustomListenerConfig, DefaultAppPolicy, DirectBypassConfig, DnsEnhancedMode,
-    DnsProxyScope, GroupSelectionsState, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile,
+    normalize_and_validate_direct_bypass_config, normalize_and_validate_exit_guard,
+    normalize_and_validate_split_lanes, parse_cross_profile_node_mihomo_name,
+    parse_custom_proxy_mihomo_name, AppConfig, AppRule, AutomationConfig, BackupEnvelopeInfo,
+    BackupPreview, BackupUiPrefs, BackupWarning, ConfigPreset, CustomListenerConfig,
+    DefaultAppPolicy, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, ExitGuardAction,
+    GroupSelectionsState, MihomoConfig, MihomoLogLevel, MihomoMode, MihomoProfile,
     MixedDefaultPolicy, PresetRegistry, ProfileSourceType, ProxyServerConfig, RoutingTemplate,
     RoutingTemplateKind, RuleAction, SplitLaneTarget, SystemUpdaterProxyConfig,
     BUILTIN_MIHOMO_PROXY_ID, CUSTOM_LISTENER_PREFIX, CUSTOM_PROXY_MIHOMO_PREFIX,
@@ -1106,6 +1107,8 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                         "allow_quic",
                         "bypass_tailscale",
                         "bypass_lan_direct",
+                        "split_lanes",
+                        "exit_guard",
                     ],
                     &mut out,
                 );
@@ -1331,6 +1334,7 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                     "update_use_proxy",
                     "lightweight_mode",
                     "proxy_groups_default_collapsed",
+                    "desktop_notifications_enabled",
                 ],
                 &mut out,
             );
@@ -1874,6 +1878,79 @@ fn validate_and_normalize_rules(
                     }
                     rule.split_lanes = valid_lanes;
                 }
+                if let Some(ref eg) = rule.exit_guard {
+                    let norm_eg = normalize_and_validate_exit_guard(eg)
+                        .map_err(|e| anyhow!("规则「{}」Exit Guard 配置无效: {e}", rule.name))?;
+                    let mut skip_rule_for_missing_eg_proxy = false;
+                    if let ExitGuardAction::Failover {
+                        ref fallback_target,
+                        ..
+                    } = norm_eg.action
+                    {
+                        if !fallback_target.is_empty() {
+                            if !is_valid_rule_target_input(fallback_target) {
+                                bail!(
+                                    "规则「{}」Exit Guard 备用出口目标名称包含非法字符",
+                                    rule.name
+                                );
+                            }
+                            if rule.kill_switch
+                                && crate::mihomo::is_direct_like_outbound(fallback_target)
+                            {
+                                bail!(
+                                    "开启防泄露（Kill Switch）的规则「{}」不允许 Exit Guard 备用出口直接绑定 DIRECT / PASS / COMPATIBLE",
+                                    rule.name
+                                );
+                            }
+                            if fallback_target
+                                .to_ascii_lowercase()
+                                .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                            {
+                                let Some(custom_id) =
+                                    parse_custom_proxy_mihomo_name(fallback_target)
+                                else {
+                                    bail!(
+                                        "规则「{}」Exit Guard 备用出口引用的独立代理标识格式无效",
+                                        rule.name
+                                    );
+                                };
+                                if !valid_proxy_ids.contains(&custom_id) {
+                                    if skipped_proxy_ids.contains(&custom_id) {
+                                        let entry = match preset_name {
+                                            Some(pn) => format!(
+                                                "预设「{}」应用规则「{}」Exit Guard 备用出口(所引用的独立代理因版本不兼容被跳过)",
+                                                pn, rule.name
+                                            ),
+                                            None => format!(
+                                                "应用规则「{}」Exit Guard 备用出口(所引用的独立代理因版本不兼容被跳过)",
+                                                rule.name
+                                            ),
+                                        };
+                                        skipped_items.push(entry);
+                                        skip_rule_for_missing_eg_proxy = true;
+                                    } else {
+                                        bail!(
+                                            "规则「{}」Exit Guard 备用出口引用的独立代理服务器（{}）不存在于备份中",
+                                            rule.name,
+                                            custom_id
+                                        );
+                                    }
+                                }
+                            } else if is_cross_profile_mihomo_name(fallback_target)
+                                && parse_cross_profile_node_mihomo_name(fallback_target).is_none()
+                            {
+                                bail!(
+                                    "规则「{}」Exit Guard 备用出口引用的跨订阅节点标识格式无效",
+                                    rule.name
+                                );
+                            }
+                        }
+                    }
+                    if skip_rule_for_missing_eg_proxy {
+                        continue;
+                    }
+                    rule.exit_guard = Some(norm_eg);
+                }
             }
             RuleAction::Direct | RuleAction::Block => {
                 if !rule.split_lanes.is_empty() {
@@ -1882,11 +1959,18 @@ fn validate_and_normalize_rules(
                         rule.name
                     );
                 }
+                if rule.exit_guard.is_some() {
+                    bail!(
+                        "规则「{}」为非代理规则，不允许配置 AI 出口风控守护（exit_guard）",
+                        rule.name
+                    );
+                }
                 rule.mihomo_target = None;
                 rule.allow_quic = false;
                 rule.bypass_tailscale = false;
                 rule.bypass_lan_direct = false;
                 rule.split_lanes.clear();
+                rule.exit_guard = None;
             }
         }
 
@@ -1948,6 +2032,19 @@ pub fn reconcile_imported_presets_with_local_registries(
             for lane in &rule.split_lanes {
                 if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
                     if let Some((pid, _)) = parse_cross_profile_node_mihomo_name(mihomo_target) {
+                        if !valid_profile_ids.contains(&pid) {
+                            missing_cross_profile_refs_count += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(ref eg) = rule.exit_guard {
+                if let ExitGuardAction::Failover {
+                    ref fallback_target,
+                    ..
+                } = eg.action
+                {
+                    if let Some((pid, _)) = parse_cross_profile_node_mihomo_name(fallback_target) {
                         if !valid_profile_ids.contains(&pid) {
                             missing_cross_profile_refs_count += 1;
                         }
@@ -3004,6 +3101,21 @@ pub fn prepare_backup_import(
                         }
                     }
                 }
+                if let Some(ref eg) = rule.exit_guard {
+                    if let ExitGuardAction::Failover {
+                        ref fallback_target,
+                        ..
+                    } = eg.action
+                    {
+                        if let Some((pid, _)) =
+                            parse_cross_profile_node_mihomo_name(fallback_target)
+                        {
+                            if !valid_prof_ids.contains(&pid) {
+                                missing_xp_count += 1;
+                            }
+                        }
+                    }
+                }
             }
             if let DefaultAppPolicy::Proxy {
                 mihomo_target: Some(ref t),
@@ -3275,6 +3387,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             }],
             block_ipv6_on_proxy: true,
             scan_app_dir_for_kill_switch: true,
@@ -3322,6 +3435,7 @@ mod tests {
             update_use_proxy: Some(false),
             lightweight_mode: Some(false),
             proxy_groups_default_collapsed: Some(false),
+            desktop_notifications_enabled: true,
         };
 
         (app, mihomo, (reg, yamls), ui_prefs)
@@ -4274,6 +4388,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
 
         let exported =
@@ -4333,6 +4448,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         let exported = build_backup_json(
             &app,
@@ -4636,6 +4752,7 @@ mod tests {
             bypass_tailscale: true,
             bypass_lan_direct: true,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
 
         let exported =
@@ -5395,6 +5512,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let legacy_cmd_rule = AppRule {
             id: Uuid::new_v4(),
@@ -6007,6 +6125,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let app_cfg = AppConfig {
             rules: vec![rule],
@@ -6064,6 +6183,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             }],
             ..AppConfig::default()
         };
@@ -6159,6 +6279,7 @@ mod tests {
                         },
                     },
                 ],
+                exit_guard: None,
             }],
             ..AppConfig::default()
         };
@@ -6228,6 +6349,7 @@ mod tests {
                         mihomo_target: custom_proxy_mihomo_name(Uuid::new_v4()),
                     },
                 }],
+                exit_guard: None,
             }],
             ..AppConfig::default()
         };
@@ -6272,6 +6394,7 @@ mod tests {
                         mihomo_target: "DIRECT".into(),
                     },
                 }],
+                exit_guard: None,
             }],
             ..AppConfig::default()
         };
@@ -6316,6 +6439,7 @@ mod tests {
                         },
                         target: SplitLaneTarget::Direct,
                     }],
+                    exit_guard: None,
                 },
                 AppRule {
                     id: shared_id,
@@ -6331,6 +6455,7 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
             ],
             ..AppConfig::default()
@@ -6346,5 +6471,123 @@ mod tests {
         )
         .unwrap();
         assert!(prepare_backup_import(&collision_json, None, 19080, &[], None).is_err());
+    }
+
+    #[test]
+    fn backup_v3_round_trips_exit_guard_and_validates_constraints() {
+        use antlane_common::{ExitDriftMode, ExitGuardAction, RuleExitGuardConfig};
+        let custom_proxy_id = Uuid::new_v4();
+        let custom_target = custom_proxy_mihomo_name(custom_proxy_id);
+        let cfg = AppConfig {
+            proxies: vec![ProxyServerConfig {
+                id: custom_proxy_id,
+                name: "BackupProxy".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "198.51.100.5".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+                tls: false,
+                tls_server_name: None,
+            }],
+            rules: vec![AppRule {
+                id: Uuid::new_v4(),
+                name: "Cursor".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "cursor.exe".into(),
+                include_children: true,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some("US-Primary".into()),
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+                split_lanes: Vec::new(),
+                exit_guard: Some(RuleExitGuardConfig {
+                    enabled: true,
+                    allowed_countries: vec!["us".into(), "jp".into()],
+                    required_ai_services: vec!["claude".into(), "chatgpt".into()],
+                    max_risk_score: Some(45),
+                    reject_datacenter: true,
+                    drift_mode: ExitDriftMode::Country,
+                    pinned_ip: Some("203.0.113.10".into()),
+                    pinned_country_code: Some("us".into()),
+                    check_interval_minutes: 10,
+                    probe_error_threshold: 2,
+                    block_until_verified: true,
+                    action: ExitGuardAction::Failover {
+                        fallback_target: custom_target.clone(),
+                        block_if_fallback_fails: true,
+                    },
+                }),
+            }],
+            ..AppConfig::default()
+        };
+        let mihomo_cfg = MihomoConfig::default();
+        let ui_prefs = BackupUiPrefs {
+            desktop_notifications_enabled: false,
+            ..BackupUiPrefs::default()
+        };
+        let json = build_backup_json(
+            &cfg,
+            &mihomo_cfg,
+            None,
+            None,
+            Some(ui_prefs.clone()),
+            false,
+            None,
+        )
+        .unwrap();
+        let prepared = prepare_backup_import(&json, None, 19080, &[], None).unwrap();
+        assert!(
+            prepared.preview.unknown_fields.is_empty(),
+            "exit_guard & desktop_notifications_enabled must not be flagged as unknown fields: {:?}",
+            prepared.preview.unknown_fields
+        );
+        let eg = prepared.app_config.rules[0].exit_guard.as_ref().unwrap();
+        assert_eq!(eg.allowed_countries, vec!["US", "JP"]);
+        assert_eq!(eg.pinned_country_code.as_deref(), Some("US"));
+        assert!(!prepared.ui_prefs.as_ref().unwrap().desktop_notifications_enabled);
+
+        // Reject exit_guard on Direct rule
+        let mut bad_direct = cfg.clone();
+        bad_direct.rules[0].action = RuleAction::Direct;
+        let bad_direct_json =
+            build_backup_json(&bad_direct, &mihomo_cfg, None, None, None, false, None).unwrap();
+        assert!(prepare_backup_import(&bad_direct_json, None, 19080, &[], None).is_err());
+
+        // Reject KS Failover pointing to DIRECT
+        let mut bad_ks_direct = cfg.clone();
+        bad_ks_direct.rules[0].exit_guard.as_mut().unwrap().action = ExitGuardAction::Failover {
+            fallback_target: "DIRECT".into(),
+            block_if_fallback_fails: true,
+        };
+        let bad_ks_json =
+            build_backup_json(&bad_ks_direct, &mihomo_cfg, None, None, None, false, None).unwrap();
+        assert!(prepare_backup_import(&bad_ks_json, None, 19080, &[], None).is_err());
+
+        // Reject missing custom proxy in fallback_target
+        let mut bad_missing_proxy = cfg.clone();
+        bad_missing_proxy.rules[0].exit_guard.as_mut().unwrap().action =
+            ExitGuardAction::Failover {
+                fallback_target: custom_proxy_mihomo_name(Uuid::new_v4()),
+                block_if_fallback_fails: true,
+            };
+        let bad_missing_json = build_backup_json(
+            &bad_missing_proxy,
+            &mihomo_cfg,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(prepare_backup_import(&bad_missing_json, None, 19080, &[], None).is_err());
     }
 }

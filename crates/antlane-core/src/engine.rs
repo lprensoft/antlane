@@ -1,3 +1,7 @@
+use crate::exit_guard::{
+    compute_rule_exit_target_key, BaselineCapture, ExitGuardStateMachine, ExitTargetKey,
+    FallbackProbeRequest, ProbeOutcome,
+};
 use crate::interceptor::{
     extract_bootstrap_ips, DnsEchCache, EventSink, InterceptorCounters, RuntimeDnsState,
     SharedInterceptorState, WinDivertInterceptor, WslState, DEFAULT_RELAY_PORT,
@@ -40,27 +44,27 @@ use crate::traffic_stats::{
 use crate::wfp::{write_wfp_audit_manifest, WfpManager};
 use crate::windivert_ffi::WinDivertApi;
 use antlane_common::{
-    compile_valid_lan_targets, custom_proxy_mihomo_name, format_pending_recovery_required,
-    is_cross_profile_mihomo_name, is_run_session_id, is_valid_package_family_name,
+    compile_valid_lan_targets, custom_proxy_mihomo_name, exit_guard_failover_binding_id,
+    format_pending_recovery_required, is_cross_profile_mihomo_name,
+    is_exit_guard_failover_binding_id, is_run_session_id, is_valid_package_family_name,
     new_run_session_id, normalize_and_validate_direct_bypass_config,
-    normalize_and_validate_split_lanes, parse_cross_profile_node_mihomo_name,
-    parse_custom_proxy_mihomo_name,
-    AiServiceProbeResult, AppConfig, AppRule, AutomationConfig, AutomationRuntimeSummary,
-    BackupEnvelopeInfo, BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning,
-    ConfigPreset, ConfigPresetInput, ConnectionEvent, CustomListenerConfig, DefaultAppPolicy,
-    DiagnosticsSnapshot, DirectBypassConfig, DnsProxyScope, EngineStatus, ExitIpInfo,
-    GeoAssetInfo, GroupSelectionsState, InboundListenScope, InboundListenerProtocol,
-    LanGuardReason, MatchMode, MihomoConfig, MihomoCoreChannel, MihomoCoreSource,
-    MihomoCoreUpdateCheckResult, MihomoCoreUpdatePhase, MihomoCoreUpdateProgress,
-    MihomoCoreUpdateTarget, MihomoDnsConfig, MihomoMode, MihomoProfile, MihomoProxiesSnapshot,
-    MihomoProxyProviderInfo, MihomoRuleItem, MihomoRuleProviderInfo, MinimalCustomListenerItem,
-    MinimalEngineStatus, MinimalPresetItem, NetworkTriggerCondition, PresetRegistry,
-    PresetRegistrySnapshot, PresetSaveResult, PresetSummary, PresetSwitchResult,
+    normalize_and_validate_exit_guard, normalize_and_validate_split_lanes,
+    parse_cross_profile_node_mihomo_name, parse_custom_proxy_mihomo_name, AiServiceProbeResult,
+    AppConfig, AppRule, AutomationConfig, AutomationRuntimeSummary, BackupEnvelopeInfo,
+    BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning, ConfigPreset,
+    ConfigPresetInput, ConnectionEvent, CustomListenerConfig, DefaultAppPolicy,
+    DiagnosticsSnapshot, DirectBypassConfig, DnsProxyScope, EngineStatus, ExitGuardAction,
+    ExitIpInfo, GeoAssetInfo, GroupSelectionsState, InboundListenScope, InboundListenerProtocol,
+    LanGuardReason, LiveLaneOutboundKind, MatchMode, MihomoConfig, MihomoCoreChannel,
+    MihomoCoreSource, MihomoCoreUpdateCheckResult, MihomoCoreUpdatePhase,
+    MihomoCoreUpdateProgress, MihomoCoreUpdateTarget, MihomoDnsConfig, MihomoMode, MihomoProfile,
+    MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem, MihomoRuleProviderInfo,
+    MinimalCustomListenerItem, MinimalEngineStatus, MinimalPresetItem, NetworkTriggerCondition,
+    PresetRegistry, PresetRegistrySnapshot, PresetSaveResult, PresetSummary, PresetSwitchResult,
     ProfileBindableNodesEntry, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
-    RedactedCustomListenerInfo,
-    RoutingTemplate, RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleDirectBlockInfo,
-    RuleSaveResult, RunSessionPolicy, RunningProcessInfo, SplitLaneTarget,
-    SubscriptionRoutingSummary,
+    RedactedCustomListenerInfo, RoutingTemplate, RoutingTemplateDetail, RuleAction,
+    RuleDeleteResult, RuleDirectBlockInfo, RuleExitGuardPhase, RuleExitGuardStatus, RuleSaveResult,
+    RunSessionPolicy, RunningProcessInfo, SplitLaneTarget, SubscriptionRoutingSummary,
     SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot, UserEngineStatus,
     UserMihomoConfigPatch, UserMihomoStatus, UserProxyInfo, WfpFilterRecord, WslProxyConfig,
     BUILTIN_MIHOMO_PROXY_ID, CUSTOM_LISTENER_PREFIX, CUSTOM_PROXY_MIHOMO_PREFIX,
@@ -574,6 +578,23 @@ pub fn extract_mihomo_rule_bindings(rules: &[AppRule]) -> Vec<RuleTargetBinding>
                 }
             }
         }
+        if let Some(ref eg) = r.exit_guard {
+            if eg.enabled {
+                if let ExitGuardAction::Failover {
+                    ref fallback_target,
+                    ..
+                } = eg.action
+                {
+                    let trimmed = fallback_target.trim();
+                    if !trimmed.is_empty() {
+                        bindings.push(RuleTargetBinding {
+                            rule_id: exit_guard_failover_binding_id(r.id),
+                            target: trimmed.to_string(),
+                        });
+                    }
+                }
+            }
+        }
     }
     bindings
 }
@@ -650,6 +671,24 @@ pub fn extract_mihomo_kill_switch_rules(rules: &[AppRule]) -> Vec<KillSwitchRule
                         target: Some(trimmed.to_string()),
                         allow_quic: r.allow_quic,
                     });
+                }
+            }
+        }
+        if let Some(ref eg) = r.exit_guard {
+            if eg.enabled {
+                if let ExitGuardAction::Failover {
+                    ref fallback_target,
+                    ..
+                } = eg.action
+                {
+                    let trimmed = fallback_target.trim();
+                    if !trimmed.is_empty() {
+                        ks_rules.push(KillSwitchRulePolicy {
+                            rule_id: exit_guard_failover_binding_id(r.id),
+                            target: Some(trimmed.to_string()),
+                            allow_quic: r.allow_quic,
+                        });
+                    }
                 }
             }
         }
@@ -832,6 +871,8 @@ pub struct AntlaneEngine {
     last_seen_mihomo_connect_errors: AtomicU64,
     presets: RwLock<PresetRegistry>,
     automation_summary: RwLock<AutomationRuntimeSummary>,
+    exit_guard: Arc<Mutex<ExitGuardStateMachine>>,
+    exit_guard_recheck_notify: Arc<tokio::sync::Notify>,
     emergency_unlock_in_progress: AtomicBool,
     started_at_ms: u64,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -1362,6 +1403,7 @@ impl AntlaneEngine {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -1671,6 +1713,8 @@ impl AntlaneEngine {
             last_seen_mihomo_connect_errors: AtomicU64::new(0),
             presets: RwLock::new(startup_presets.presets),
             automation_summary: RwLock::new(startup_presets.automation_summary),
+            exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
+            exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
             emergency_unlock_in_progress: AtomicBool::new(false),
             started_at_ms: now_unix_ms(),
             bg_tasks: Mutex::new(Vec::new()),
@@ -1688,6 +1732,7 @@ impl AntlaneEngine {
             }
         }
         engine.reconcile_pending_preset_selections_if_needed().await;
+        engine.sync_exit_guard_rules_to_interceptor();
         engine.spawn_background_workers();
         if !config_load_failed
             && engine.state.config.read().unwrap().wsl_proxy.enabled
@@ -1811,6 +1856,7 @@ impl AntlaneEngine {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -1868,6 +1914,8 @@ impl AntlaneEngine {
             last_seen_mihomo_connect_errors: AtomicU64::new(0),
             presets: RwLock::new(startup_presets.presets),
             automation_summary: RwLock::new(startup_presets.automation_summary),
+            exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
+            exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
             emergency_unlock_in_progress: AtomicBool::new(false),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -1879,6 +1927,32 @@ impl AntlaneEngine {
         let mut tasks = self.bg_tasks.lock().unwrap();
 
         // 1. Process snapshot & NAT cleanup every 1 second
+        let eng_eg = Arc::clone(self);
+        tasks.push(tokio::spawn(async move {
+            // Brief startup settle so Mihomo listeners finish booting before first Exit Guard pass
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let mut force_next = true;
+            loop {
+                if eng_eg.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                eng_eg.run_exit_guard_evaluation_pass(force_next).await;
+                force_next = false;
+
+                // Periodic tick every 30s with deterministic-bounded 0..15s jitter
+                let jitter_secs = now_unix_ms() % 16;
+                let sleep_dur = Duration::from_secs(30 + jitter_secs);
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                    _ = eng_eg.exit_guard_recheck_notify.notified() => {
+                        // Brief debounce to coalesce burst events (e.g. preset switch + network change)
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        force_next = true;
+                    }
+                }
+            }
+        }));
+
         let eng1 = Arc::clone(self);
         tasks.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -2471,6 +2545,7 @@ impl AntlaneEngine {
             ResumeRecoveryTiming::production(),
         )
         .await;
+        self.notify_exit_guard_recheck();
     }
 
     pub(crate) async fn complete_deferred_network_recovery_for_gateways(
@@ -3208,10 +3283,15 @@ impl AntlaneEngine {
         if self.presets.read().unwrap().revision != rev_before_mihomo {
             mihomo = self.mihomo.status().await;
         }
-        mihomo.stale_rule_bindings.retain(|id| !is_run_session_id(*id));
+        mihomo
+            .stale_rule_bindings
+            .retain(|id| !is_run_session_id(*id) && !is_exit_guard_failover_binding_id(*id));
         mihomo
             .direct_blocked_rules
-            .retain(|item| !is_run_session_id(item.rule_id));
+            .retain(|item| {
+                !is_run_session_id(item.rule_id)
+                    && !is_exit_guard_failover_binding_id(item.rule_id)
+            });
 
         let (
             cfg,
@@ -3295,6 +3375,43 @@ impl AntlaneEngine {
             crate::gateway::format_ipv4_gateways(&self.state.current_default_gateways());
         let wsl_status = self.state.wsl.status.read().unwrap().clone();
 
+        let (exit_guard_statuses, exit_guard_alerts) = {
+            let eg = self.exit_guard.lock().unwrap();
+            (eg.all_statuses(), eg.recent_alerts())
+        };
+        let mut live_apps = self.traffic_stats.live_app_lanes();
+        if !exit_guard_statuses.is_empty() {
+            let eg_map: HashMap<Uuid, &RuleExitGuardStatus> = exit_guard_statuses
+                .iter()
+                .map(|s| (s.rule_id, s))
+                .collect();
+            for lane in &mut live_apps {
+                if let Ok(rid) = Uuid::parse_str(&lane.rule_key) {
+                    if let Some(st) = eg_map.get(&rid) {
+                        match st.phase {
+                            RuleExitGuardPhase::TrippedBlock => {
+                                lane.outbound_kind = Some(LiveLaneOutboundKind::Block);
+                                lane.outbound = None;
+                            }
+                            RuleExitGuardPhase::FailoverActive => {
+                                if let Some(ref fb) = st.active_target {
+                                    lane.mihomo_target = Some(fb.clone());
+                                    if lane.outbound.is_none()
+                                        || lane.outbound_kind
+                                            == Some(LiveLaneOutboundKind::Unknown)
+                                    {
+                                        lane.outbound = Some(fb.clone());
+                                        lane.outbound_kind = Some(LiveLaneOutboundKind::Proxy);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
         EngineStatus {
             service_running: true,
             engine_enabled,
@@ -3309,7 +3426,7 @@ impl AntlaneEngine {
             active_tracked_pids,
             active_connections,
             active_apps: Some(active_apps),
-            live_apps: self.traffic_stats.live_app_lanes(),
+            live_apps,
             rules_count,
             enabled_rules_count,
             kill_switch_rules_count,
@@ -3341,6 +3458,8 @@ impl AntlaneEngine {
             active_default_policy,
             presets_count,
             automation,
+            exit_guard_statuses,
+            exit_guard_alerts,
         }
     }
 
@@ -3963,6 +4082,561 @@ impl AntlaneEngine {
     pub async fn check_ai_exit_probes(&self) -> Result<Vec<AiServiceProbeResult>> {
         let (proxy, _, _, _) = self.resolve_exit_probe_proxy().await?;
         Ok(probe_ai_exits_via_proxy(&proxy).await)
+    }
+
+    pub fn notify_exit_guard_recheck(&self) {
+        self.sync_exit_guard_rules_to_interceptor();
+        self.exit_guard_recheck_notify.notify_one();
+    }
+
+    fn sync_exit_guard_rules_to_interceptor(&self) -> Vec<Uuid> {
+        let rules = self.state.config.read().unwrap().rules.clone();
+        let now_ms = now_unix_ms();
+        let next_effects = {
+            let mut eg = self.exit_guard.lock().unwrap();
+            let _ = eg.sync_rules(&rules, now_ms);
+            eg.runtime_effects_map()
+        };
+        self.state.set_exit_guard_effects(next_effects)
+    }
+
+    async fn resolve_probe_proxy_for_rule_target(
+        &self,
+        proxy_id: Uuid,
+        target: Option<&str>,
+        kill_switch: bool,
+        allow_quic: bool,
+    ) -> Result<(ProxyServerConfig, String, String, Option<MihomoMode>)> {
+        if proxy_id == BUILTIN_MIHOMO_PROXY_ID {
+            let mihomo_status = self.mihomo.status().await;
+            if !mihomo_status.config.enabled || !mihomo_status.running {
+                return Err(anyhow!("内置代理内核未运行，无法探测规则出口"));
+            }
+            let mut proxy = self
+                .mihomo
+                .runtime_proxy()
+                .ok_or_else(|| anyhow!("内置代理内核监听端口尚未就绪"))?;
+            let explicit = target.map(str::trim).filter(|s| !s.is_empty());
+            if let Some(t) = explicit {
+                let port_opt = if kill_switch {
+                    self.state
+                        .mihomo_ks_target_ports
+                        .read()
+                        .unwrap()
+                        .get(t)
+                        .copied()
+                        .or_else(|| self.state.mihomo_target_ports.read().unwrap().get(t).copied())
+                } else {
+                    self.state
+                        .mihomo_target_ports
+                        .read()
+                        .unwrap()
+                        .get(t)
+                        .copied()
+                        .or_else(|| {
+                            self.state
+                                .mihomo_ks_target_ports
+                                .read()
+                                .unwrap()
+                                .get(t)
+                                .copied()
+                        })
+                };
+                if let Some(port) = port_opt.filter(|&p| p > 0) {
+                    proxy.port = port;
+                } else if let Some(custom_id) = parse_custom_proxy_mihomo_name(t) {
+                    let custom_proxy = self
+                        .state
+                        .config
+                        .read()
+                        .unwrap()
+                        .find_proxy(custom_id)
+                        .cloned()
+                        .ok_or_else(|| anyhow!("目标独立代理服务器不存在"))?;
+                    let label = custom_proxy.name.clone();
+                    return Ok((custom_proxy, "custom_proxy".to_string(), label, None));
+                } else {
+                    return Err(anyhow!("目标出口「{t}」监听端口未就绪或不存在"));
+                }
+            } else if kill_switch {
+                if allow_quic {
+                    if let Some(p) = *self.state.mihomo_ks_quic_rules_port.read().unwrap() {
+                        proxy.port = p;
+                    }
+                } else if let Some(p) = *self.state.mihomo_ks_rules_port.read().unwrap() {
+                    proxy.port = p;
+                }
+            } else if allow_quic {
+                if let Some(p) = *self.state.mihomo_quic_rules_port.read().unwrap() {
+                    proxy.port = p;
+                }
+            }
+            let via_label = explicit.unwrap_or("").to_string();
+            return Ok((
+                proxy,
+                "mihomo".to_string(),
+                via_label,
+                Some(mihomo_status.config.mode),
+            ));
+        }
+
+        let custom_proxy = self
+            .state
+            .config
+            .read()
+            .unwrap()
+            .find_proxy(proxy_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("规则关联的独立代理服务器不存在"))?;
+        let via_label = custom_proxy.name.clone();
+        Ok((custom_proxy, "custom_proxy".to_string(), via_label, None))
+    }
+
+    async fn execute_exit_probe_for_target(
+        &self,
+        proxy_id: Uuid,
+        target: Option<&str>,
+        needs_ai_probe: bool,
+        kill_switch: bool,
+        allow_quic: bool,
+    ) -> ProbeOutcome {
+        let (proxy, via_kind, via_label, mihomo_mode) = match self
+            .resolve_probe_proxy_for_rule_target(proxy_id, target, kill_switch, allow_quic)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return ProbeOutcome::TransientError(e.to_string()),
+        };
+
+        let mut info =
+            match lookup_exit_ip_via_proxy(&proxy, via_kind, via_label, mihomo_mode).await {
+                Ok(info) => info,
+                Err(e) => return ProbeOutcome::TransientError(e.to_string()),
+            };
+        if needs_ai_probe {
+            info.ai_probes = probe_ai_exits_via_proxy(&proxy).await;
+        }
+        ProbeOutcome::Success(info)
+    }
+
+    async fn persist_exit_guard_baselines(&self, captures: Vec<BaselineCapture>) {
+        if captures.is_empty() {
+            return;
+        }
+        if self.ensure_config_writable().is_err() {
+            return;
+        }
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        let mut updated_any = false;
+        let mut cfg_snapshot = self.state.config.read().unwrap().clone();
+        for cap in &captures {
+            if let Some(rule) = cfg_snapshot.rules.iter_mut().find(|r| r.id == cap.rule_id) {
+                if let Some(ref mut eg) = rule.exit_guard {
+                    if eg.pinned_ip.is_none() && !cap.ip.is_empty() {
+                        eg.pinned_ip = Some(cap.ip.clone());
+                        updated_any = true;
+                    }
+                    if eg.pinned_country_code.is_none() && cap.country_code.is_some() {
+                        eg.pinned_country_code = cap.country_code.clone();
+                        updated_any = true;
+                    }
+                }
+            }
+        }
+        if !updated_any {
+            return;
+        }
+        if let Err(e) = save_config(&self.config_path, &cfg_snapshot) {
+            warn!("Failed persisting auto-captured Exit Guard baseline to config.json: {}", e);
+            return;
+        }
+        *self.state.config.write().unwrap() = cfg_snapshot.clone();
+        self.state.process_tree.update_rules(&cfg_snapshot.rules);
+
+        let mut next_presets = self.presets.read().unwrap().clone();
+        let active_id = next_presets.active_preset_id;
+        if let Some(active) = next_presets.presets.iter_mut().find(|p| p.id == active_id) {
+            active.rules = cfg_snapshot.rules.clone();
+            active.updated_at_ms = now_unix_ms();
+        }
+        if let Err(e) = save_presets_registry(&presets_path(&self.config_path), &next_presets) {
+            warn!("Failed persisting auto-captured Exit Guard baseline to presets.json: {}", e);
+        } else {
+            *self.presets.write().unwrap() = next_presets;
+        }
+    }
+
+    async fn apply_exit_guard_effects_and_close_stale(&self, reason: &str) {
+        let next_effects = {
+            let eg = self.exit_guard.lock().unwrap();
+            eg.runtime_effects_map()
+        };
+        let changed = self.state.set_exit_guard_effects(next_effects);
+        if !changed.is_empty() {
+            self.close_stale_mihomo_connections_best_effort(reason)
+                .await;
+        }
+    }
+
+    pub async fn run_exit_guard_evaluation_pass(self: &Arc<Self>, force_all_enabled: bool) {
+        let cfg = self.state.config.read().unwrap().clone();
+        if !cfg.engine_enabled {
+            return;
+        }
+        let now_ms = now_unix_ms();
+        let target_rule_ids: Vec<Uuid> = {
+            let mut eg = self.exit_guard.lock().unwrap();
+            let _ = eg.sync_rules(&cfg.rules, now_ms);
+            if force_all_enabled {
+                cfg.rules
+                    .iter()
+                    .filter(|r| {
+                        r.enabled
+                            && matches!(r.action, RuleAction::Proxy { .. })
+                            && r.exit_guard.as_ref().is_some_and(|g| g.enabled)
+                    })
+                    .filter(|r| {
+                        eg.status_for_rule(r.id)
+                            .paused_until_ms
+                            .is_none_or(|until| now_ms >= until)
+                    })
+                    .map(|r| r.id)
+                    .collect()
+            } else {
+                eg.due_rule_ids(&cfg.rules, now_ms)
+            }
+        };
+        self.apply_exit_guard_effects_and_close_stale("exit guard rule sync")
+            .await;
+        if target_rule_ids.is_empty() {
+            return;
+        }
+
+        let proxies_snap = self.mihomo.get_proxies().await.ok();
+        let target_set: HashSet<Uuid> = target_rule_ids.into_iter().collect();
+        let rule_refs: Vec<&AppRule> = cfg
+            .rules
+            .iter()
+            .filter(|r| target_set.contains(&r.id))
+            .collect();
+        let groups = ExitGuardStateMachine::group_rules_by_target_key(&rule_refs, false, |r| {
+            compute_rule_exit_target_key(r, proxies_snap.as_ref())
+        });
+        if groups.is_empty() {
+            return;
+        }
+
+        // Mark checking before network I/O
+        {
+            let mut eg = self.exit_guard.lock().unwrap();
+            for grp in &groups {
+                for &rid in &grp.rule_ids {
+                    eg.mark_checking(rid);
+                }
+            }
+        }
+
+        // Execute deduplicated primary probes in bounded batches of 4
+        let mut fallback_reqs: Vec<FallbackProbeRequest> = Vec::new();
+        let mut baseline_captures: Vec<BaselineCapture> = Vec::new();
+        let mut any_effect_changed = false;
+
+        for chunk in groups.chunks(4) {
+            let mut set = tokio::task::JoinSet::new();
+            for grp in chunk {
+                let rep_rule = grp
+                    .rule_ids
+                    .first()
+                    .and_then(|id| cfg.rules.iter().find(|r| r.id == *id));
+                let ks = rep_rule.map(|r| r.kill_switch).unwrap_or(false);
+                let quic = rep_rule.map(|r| r.allow_quic).unwrap_or(false);
+                let proxy_id = grp.key.proxy_id;
+                let target = grp.key.effective_mihomo_target.clone();
+                let needs_ai = grp.needs_ai_probe;
+                let rule_ids = grp.rule_ids.clone();
+                let eng = Arc::clone(self);
+                set.spawn(async move {
+                    let outcome = eng
+                        .execute_exit_probe_for_target(
+                            proxy_id,
+                            target.as_deref(),
+                            needs_ai,
+                            ks,
+                            quic,
+                        )
+                        .await;
+                    (rule_ids, outcome)
+                });
+            }
+            let mut results = Vec::with_capacity(chunk.len());
+            while let Some(res) = set.join_next().await {
+                if let Ok(item) = res {
+                    results.push(item);
+                }
+            }
+            let eval_now = now_unix_ms();
+            let mut eg = self.exit_guard.lock().unwrap();
+            for (rule_ids, outcome) in results {
+                for rid in rule_ids {
+                    let Some(rule) = cfg.rules.iter().find(|r| r.id == rid) else {
+                        continue;
+                    };
+                    let res = eg.apply_primary_probe_result(rule, &outcome, eval_now);
+                    any_effect_changed |= res.effect_changed;
+                    if let Some(fb) = res.needs_fallback_probe {
+                        fallback_reqs.push(fb);
+                    }
+                    if let Some(cap) = res.auto_pin_baseline {
+                        baseline_captures.push(cap);
+                    }
+                }
+            }
+        }
+
+        // Execute deduplicated failover target probes if any rule tripped with Failover
+        if !fallback_reqs.is_empty() {
+            let mut fb_groups: HashMap<String, (bool, bool, bool, Vec<FallbackProbeRequest>)> =
+                HashMap::new();
+            for req in fallback_reqs {
+                let rule = cfg.rules.iter().find(|r| r.id == req.rule_id);
+                let needs_ai = rule
+                    .and_then(|r| r.exit_guard.as_ref())
+                    .is_some_and(|g| !g.required_ai_services.is_empty());
+                let ks = rule.map(|r| r.kill_switch).unwrap_or(false);
+                let quic = rule.map(|r| r.allow_quic).unwrap_or(false);
+                let entry = fb_groups
+                    .entry(req.fallback_target.clone())
+                    .or_insert_with(|| (needs_ai, ks, quic, Vec::new()));
+                entry.0 |= needs_ai;
+                entry.1 |= ks;
+                entry.2 |= quic;
+                entry.3.push(req);
+            }
+
+            let fb_items: Vec<(String, bool, bool, bool, Vec<FallbackProbeRequest>)> = fb_groups
+                .into_iter()
+                .map(|(t, (ai, ks, q, reqs))| (t, ai, ks, q, reqs))
+                .collect();
+            for chunk in fb_items.chunks(4) {
+                let mut set = tokio::task::JoinSet::new();
+                for (fb_target, needs_ai, ks, quic, reqs) in chunk {
+                    let t = fb_target.clone();
+                    let ai = *needs_ai;
+                    let k = *ks;
+                    let q = *quic;
+                    let reqs_owned = reqs.clone();
+                    let eng = Arc::clone(self);
+                    set.spawn(async move {
+                        let outcome = eng
+                            .execute_exit_probe_for_target(
+                                BUILTIN_MIHOMO_PROXY_ID,
+                                Some(&t),
+                                ai,
+                                k,
+                                q,
+                            )
+                            .await;
+                        (reqs_owned, outcome)
+                    });
+                }
+                let mut results = Vec::with_capacity(chunk.len());
+                while let Some(res) = set.join_next().await {
+                    if let Ok(item) = res {
+                        results.push(item);
+                    }
+                }
+                let eval_now = now_unix_ms();
+                let mut eg = self.exit_guard.lock().unwrap();
+                for (reqs, outcome) in results {
+                    for req in reqs {
+                        if let Some(rule) = cfg.rules.iter().find(|r| r.id == req.rule_id) {
+                            any_effect_changed |=
+                                eg.apply_fallback_probe_result(rule, &req, &outcome, eval_now);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !baseline_captures.is_empty() {
+            self.persist_exit_guard_baselines(baseline_captures).await;
+        }
+        if any_effect_changed {
+            self.apply_exit_guard_effects_and_close_stale("exit guard state transition")
+                .await;
+        }
+    }
+
+    pub async fn probe_rule_exit(&self, rule_id: Uuid) -> Result<RuleExitGuardStatus> {
+        let cfg = self.state.config.read().unwrap().clone();
+        let rule = cfg
+            .rules
+            .iter()
+            .find(|r| r.id == rule_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("找不到指定的规则"))?;
+        let RuleAction::Proxy { proxy_id } = rule.action else {
+            return Err(anyhow!("仅「走代理」规则支持出口 IP 与 AI 风控探测"));
+        };
+
+        let proxies_snap = self.mihomo.get_proxies().await.ok();
+        let key = compute_rule_exit_target_key(&rule, proxies_snap.as_ref())
+            .unwrap_or(ExitTargetKey {
+                proxy_id,
+                effective_mihomo_target: rule.mihomo_target.clone(),
+                resolved_leaf_node: None,
+            });
+        let now_ms = now_unix_ms();
+        {
+            let mut eg = self.exit_guard.lock().unwrap();
+            let _ = eg.sync_rules(&cfg.rules, now_ms);
+            if let Err(remaining_ms) = eg.check_and_record_manual_probe_cooldown(&key, now_ms) {
+                let secs = remaining_ms.div_ceil(1000).max(1);
+                return Err(anyhow!(
+                    "同一出口探测过于频繁，请 {secs} 秒后再试"
+                ));
+            }
+            eg.mark_checking(rule.id);
+        }
+
+        let outcome = self
+            .execute_exit_probe_for_target(
+                proxy_id,
+                rule.mihomo_target.as_deref(),
+                true, // manual probe always includes AI availability checks
+                rule.kill_switch,
+                rule.allow_quic,
+            )
+            .await;
+
+        let eval_now = now_unix_ms();
+        let apply_res = {
+            let mut eg = self.exit_guard.lock().unwrap();
+            eg.apply_primary_probe_result(&rule, &outcome, eval_now)
+        };
+        if let Some(fb_req) = apply_res.needs_fallback_probe {
+            let needs_ai = rule
+                .exit_guard
+                .as_ref()
+                .is_some_and(|g| !g.required_ai_services.is_empty());
+            let fb_outcome = self
+                .execute_exit_probe_for_target(
+                    BUILTIN_MIHOMO_PROXY_ID,
+                    Some(&fb_req.fallback_target),
+                    needs_ai,
+                    rule.kill_switch,
+                    rule.allow_quic,
+                )
+                .await;
+            let fb_now = now_unix_ms();
+            let mut eg = self.exit_guard.lock().unwrap();
+            let _ = eg.apply_fallback_probe_result(&rule, &fb_req, &fb_outcome, fb_now);
+        }
+        if let Some(cap) = apply_res.auto_pin_baseline {
+            self.persist_exit_guard_baselines(vec![cap]).await;
+        }
+        self.apply_exit_guard_effects_and_close_stale("manual exit probe")
+            .await;
+
+        let status = self.exit_guard.lock().unwrap().status_for_rule(rule_id);
+        if let ProbeOutcome::TransientError(err) = outcome {
+            if !rule.exit_guard.as_ref().is_some_and(|g| g.enabled) {
+                return Err(anyhow!("探测规则出口失败：{err}"));
+            }
+        }
+        Ok(status)
+    }
+
+    pub async fn accept_rule_exit_baseline(&self, rule_id: Uuid) -> Result<RuleExitGuardStatus> {
+        self.ensure_config_writable()?;
+        self.ensure_no_pending_switch_journal()?;
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
+
+        let (new_ip, new_cc) = self
+            .exit_guard
+            .lock()
+            .unwrap()
+            .latest_probe_baseline(rule_id)
+            .ok_or_else(|| anyhow!("当前规则尚无成功的出口探测记录，请先执行一次出口探测"))?;
+
+        let mut next_cfg = self.state.config.read().unwrap().clone();
+        let rule = next_cfg
+            .rules
+            .iter_mut()
+            .find(|r| r.id == rule_id)
+            .ok_or_else(|| anyhow!("找不到指定的规则"))?;
+        if !matches!(rule.action, RuleAction::Proxy { .. }) {
+            return Err(anyhow!("仅「走代理」规则支持采纳出口基线"));
+        }
+        let eg_cfg = rule
+            .exit_guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("该规则尚未启用 AI 出口风控守护"))?;
+        eg_cfg.pinned_ip = Some(new_ip);
+        if let Some(cc) = new_cc {
+            eg_cfg.pinned_country_code = Some(cc);
+        }
+        let updated_rule = rule.clone();
+
+        save_config(&self.config_path, &next_cfg)?;
+        *self.state.config.write().unwrap() = next_cfg.clone();
+        self.state.process_tree.update_rules(&next_cfg.rules);
+
+        let mut next_presets = self.presets.read().unwrap().clone();
+        let active_id = next_presets.active_preset_id;
+        if let Some(active) = next_presets.presets.iter_mut().find(|p| p.id == active_id) {
+            active.rules = next_cfg.rules.clone();
+            active.updated_at_ms = now_unix_ms();
+        }
+        next_presets.revision = next_presets.revision.saturating_add(1);
+        save_presets_registry(&presets_path(&self.config_path), &next_presets)?;
+        *self.presets.write().unwrap() = next_presets;
+
+        let now_ms = now_unix_ms();
+        let status = {
+            let mut eg = self.exit_guard.lock().unwrap();
+            let _ = eg.accept_baseline_applied(&updated_rule, now_ms);
+            eg.status_for_rule(rule_id)
+        };
+        self.apply_exit_guard_effects_and_close_stale("accept exit guard baseline")
+            .await;
+        Ok(status)
+    }
+
+    pub async fn pause_rule_exit_guard(
+        &self,
+        rule_id: Uuid,
+        duration_minutes: u16,
+    ) -> Result<RuleExitGuardStatus> {
+        let rule = self
+            .state
+            .config
+            .read()
+            .unwrap()
+            .rules
+            .iter()
+            .find(|r| r.id == rule_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("找不到指定的规则"))?;
+        if !matches!(rule.action, RuleAction::Proxy { .. }) {
+            return Err(anyhow!("仅「走代理」规则支持暂停或恢复 Exit Guard"));
+        }
+        if duration_minutes > 24 * 60 {
+            return Err(anyhow!("暂停时长不能超过 24 小时（1440 分钟）"));
+        }
+        let now_ms = now_unix_ms();
+        let status = {
+            let mut eg = self.exit_guard.lock().unwrap();
+            let _ = eg.pause_rule(&rule, duration_minutes, now_ms);
+            eg.status_for_rule(rule_id)
+        };
+        self.apply_exit_guard_effects_and_close_stale("pause/resume exit guard")
+            .await;
+        if duration_minutes == 0 {
+            self.exit_guard_recheck_notify.notify_one();
+        }
+        Ok(status)
     }
 
     pub async fn set_engine_enabled(&self, enabled: bool) -> Result<()> {
@@ -4877,6 +5551,14 @@ impl AntlaneEngine {
                                     || parse_custom_proxy_mihomo_name(mihomo_target) == Some(proxy_id)
                         )
                     })
+                    || r.exit_guard.as_ref().is_some_and(|eg| {
+                        matches!(
+                            &eg.action,
+                            ExitGuardAction::Failover { fallback_target, .. }
+                                if fallback_target.eq_ignore_ascii_case(&target_name)
+                                    || parse_custom_proxy_mihomo_name(fallback_target) == Some(proxy_id)
+                        )
+                    })
             }) {
                 return Err(anyhow!(
                     "无法删除该代理：规则「{}」正在引用它，请先修改或删除对应规则",
@@ -5473,6 +6155,10 @@ fn check_strict_run_persistent_rule_conflict(
             "无法以 --fail-closed / --strict 模式启动：目标程序已匹配包含指向直连或无效代理出站副通道的管理员持久化规则{}，无法兑现严格防泄漏保护",
             rule_label
         )),
+        Some(StrictPersistentRuleIncompatibility::ExitGuardFailoverDirectOrEmptyTarget) => Err(anyhow!(
+            "无法以 --fail-closed / --strict 模式启动：目标程序已匹配包含指向直连或无效备用出口（Exit Guard Failover）的管理员持久化规则{}，无法兑现严格防泄漏保护",
+            rule_label
+        )),
     }
 }
 
@@ -5649,6 +6335,7 @@ impl AntlaneEngine {
             bypass_tailscale: policy.bypass_tailscale,
             bypass_lan_direct: policy.bypass_lan_direct,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let activates_policy =
             rule.mihomo_target.is_some() || rule.kill_switch || rule.allow_quic;
@@ -5985,6 +6672,65 @@ impl AntlaneEngine {
                         }
                         rule.split_lanes = normalized_lanes;
                     }
+                    if let Some(ref eg) = rule.exit_guard {
+                        let norm_eg =
+                            normalize_and_validate_exit_guard(eg).map_err(|e| anyhow!(e))?;
+                        if let ExitGuardAction::Failover {
+                            ref fallback_target,
+                            ..
+                        } = norm_eg.action
+                        {
+                            if !fallback_target.is_empty() {
+                                if !is_valid_rule_target_input(fallback_target) {
+                                    return Err(anyhow!(
+                                        "Exit Guard 备用出口所选 mihomo 策略组或节点名称包含非法字符"
+                                    ));
+                                }
+                                if rule.kill_switch && is_direct_like_outbound(fallback_target) {
+                                    return Err(anyhow!(
+                                        "已开启防泄露（Kill Switch）的代理规则不允许 Exit Guard 备用出口直接绑定 DIRECT / PASS / COMPATIBLE"
+                                    ));
+                                }
+                                if fallback_target
+                                    .to_ascii_lowercase()
+                                    .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                                {
+                                    let Some(custom_id) =
+                                        parse_custom_proxy_mihomo_name(fallback_target)
+                                    else {
+                                        return Err(anyhow!(
+                                            "Exit Guard 备用出口所选独立代理服务器不存在，请先添加并保存"
+                                        ));
+                                    };
+                                    if !cfg.proxies.iter().any(|p| p.id == custom_id) {
+                                        return Err(anyhow!(
+                                            "Exit Guard 备用出口所选独立代理服务器不存在，请先添加并保存"
+                                        ));
+                                    }
+                                } else if is_cross_profile_mihomo_name(fallback_target) {
+                                    let Some((profile_id, _)) =
+                                        parse_cross_profile_node_mihomo_name(fallback_target)
+                                    else {
+                                        return Err(anyhow!(
+                                            "Exit Guard 备用出口所选跨订阅节点标识格式无效"
+                                        ));
+                                    };
+                                    if !self
+                                        .mihomo
+                                        .list_profiles()
+                                        .0
+                                        .iter()
+                                        .any(|p| p.id == profile_id)
+                                    {
+                                        return Err(anyhow!(
+                                            "Exit Guard 备用出口所选跨订阅节点对应的订阅不存在"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        rule.exit_guard = Some(norm_eg);
+                    }
                 }
                 RuleAction::Direct | RuleAction::Block => {
                     if !rule.split_lanes.is_empty() {
@@ -5992,11 +6738,17 @@ impl AntlaneEngine {
                             "仅「走代理」规则支持配置副通道分流例外（Split-Lane）"
                         ));
                     }
+                    if rule.exit_guard.is_some() {
+                        return Err(anyhow!(
+                            "仅「走代理」规则支持配置 AI 出口风控守护（Exit Guard）"
+                        ));
+                    }
                     rule.mihomo_target = None;
                     rule.allow_quic = false;
                     rule.bypass_tailscale = false;
                     rule.bypass_lan_direct = false;
                     rule.split_lanes.clear();
+                    rule.exit_guard = None;
                 }
             }
             let prev = cfg.rules.clone();
@@ -6043,7 +6795,17 @@ impl AntlaneEngine {
             && (rule.mihomo_target.is_some()
                 || rule.kill_switch
                 || rule.allow_quic
-                || rule.split_lanes.iter().any(|l| l.enabled));
+                || rule.split_lanes.iter().any(|l| l.enabled)
+                || rule.exit_guard.as_ref().is_some_and(|eg| {
+                    eg.enabled
+                        && matches!(
+                            eg.action,
+                            ExitGuardAction::Failover {
+                                ref fallback_target,
+                                ..
+                            } if !fallback_target.trim().is_empty()
+                        )
+                }));
         let next_bindings =
             extract_mihomo_rule_bindings_with_default(&next_combined, &default_policy);
         let prev_ks_rules = extract_mihomo_kill_switch_rules(&prev_combined);
@@ -6207,6 +6969,7 @@ impl AntlaneEngine {
             self.close_stale_mihomo_connections_best_effort("rule split-lane update")
                 .await;
         }
+        self.notify_exit_guard_recheck();
         let apply_error = if apply_errors.is_empty() {
             None
         } else {
@@ -6325,6 +7088,7 @@ impl AntlaneEngine {
                 apply_errors.push(format!("Mihomo 策略同步失败: {e}"));
             }
         }
+        self.sync_exit_guard_rules_to_interceptor();
         let apply_error = if apply_errors.is_empty() {
             None
         } else {
@@ -7665,6 +8429,7 @@ impl AntlaneEngine {
         self.sync_mihomo_runtime_to_state().await;
         if res.is_ok() {
             self.refresh_wsl_after_mihomo_change().await;
+            self.notify_exit_guard_recheck();
         }
         res
     }
@@ -7711,6 +8476,7 @@ impl AntlaneEngine {
         self.sync_mihomo_runtime_to_state().await;
         if res.is_ok() {
             self.refresh_wsl_after_mihomo_change().await;
+            self.notify_exit_guard_recheck();
         }
         res
     }
@@ -8137,6 +8903,7 @@ impl AntlaneEngine {
                 );
             }
         }
+        self.notify_exit_guard_recheck();
         Ok(())
     }
 
@@ -8964,6 +9731,14 @@ impl AntlaneEngine {
                             &lane.target,
                             SplitLaneTarget::Proxy { mihomo_target }
                                 if parse_cross_profile_node_mihomo_name(mihomo_target)
+                                    .is_some_and(|(pid, _)| pid == deleted_profile_id)
+                        )
+                    })
+                    || r.exit_guard.as_ref().is_some_and(|eg| {
+                        matches!(
+                            &eg.action,
+                            ExitGuardAction::Failover { fallback_target, .. }
+                                if parse_cross_profile_node_mihomo_name(fallback_target)
                                     .is_some_and(|(pid, _)| pid == deleted_profile_id)
                         )
                     })
@@ -9828,6 +10603,13 @@ impl AntlaneEngine {
                 ));
             }
         }
+        let existing_profile_ids: HashSet<Uuid> = self
+            .mihomo
+            .list_profiles()
+            .0
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
         for rule in &to_preset.rules {
             if rule.enabled
                 && rule.kill_switch
@@ -9845,6 +10627,56 @@ impl AntlaneEngine {
                     to_preset.name,
                     rule.name
                 ));
+            }
+            if let Some(ref eg) = rule.exit_guard {
+                if !matches!(rule.action, RuleAction::Proxy { .. }) {
+                    return Err(anyhow!(
+                        "预设「{}」规则「{}」为非代理规则，不允许配置 Exit Guard",
+                        to_preset.name,
+                        rule.name
+                    ));
+                }
+                let norm_eg = normalize_and_validate_exit_guard(eg).map_err(|e| {
+                    anyhow!(
+                        "预设「{}」规则「{}」Exit Guard 配置无效: {e}",
+                        to_preset.name,
+                        rule.name
+                    )
+                })?;
+                if let ExitGuardAction::Failover {
+                    ref fallback_target,
+                    ..
+                } = norm_eg.action
+                {
+                    if !fallback_target.is_empty() {
+                        if rule.enabled && rule.kill_switch && is_direct_like_outbound(fallback_target)
+                        {
+                            return Err(anyhow!(
+                                "预设「{}」规则「{}」开启了防泄露（Kill Switch），不允许 Exit Guard 备用出口绑定 DIRECT / PASS / COMPATIBLE",
+                                to_preset.name,
+                                rule.name
+                            ));
+                        }
+                        if is_cross_profile_mihomo_name(fallback_target) {
+                            let Some((pid, _)) =
+                                parse_cross_profile_node_mihomo_name(fallback_target)
+                            else {
+                                return Err(anyhow!(
+                                    "预设「{}」规则「{}」Exit Guard 备用出口跨订阅标识无效",
+                                    to_preset.name,
+                                    rule.name
+                                ));
+                            };
+                            if !existing_profile_ids.contains(&pid) {
+                                return Err(anyhow!(
+                                    "预设「{}」规则「{}」Exit Guard 备用出口引用的订阅不存在",
+                                    to_preset.name,
+                                    rule.name
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -10103,6 +10935,7 @@ impl AntlaneEngine {
         if mihomo_cfg_snapshot.dns.scope != DnsProxyScope::Off {
             let _ = flush_windows_dns_cache();
         }
+        self.notify_exit_guard_recheck();
         drop(mihomo_life);
         self.refresh_wsl_after_mihomo_change().await;
 
@@ -11565,6 +12398,14 @@ fn proxy_referenced_by_privileged_policy(
                     SplitLaneTarget::Proxy { mihomo_target }
                         if parse_custom_proxy_mihomo_name(mihomo_target) == Some(proxy_id)
                             || mihomo_target.eq_ignore_ascii_case(&target_name)
+                )
+            })
+            || r.exit_guard.as_ref().is_some_and(|eg| {
+                matches!(
+                    &eg.action,
+                    ExitGuardAction::Failover { fallback_target, .. }
+                        if parse_custom_proxy_mihomo_name(fallback_target) == Some(proxy_id)
+                            || fallback_target.eq_ignore_ascii_case(&target_name)
                 )
             })
     }) {
@@ -14111,6 +14952,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14164,6 +15006,8 @@ mod tests {
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
+            exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
+            exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -14276,6 +15120,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         assert!(!config_needs_wfp(&cfg, None));
 
@@ -14299,6 +15144,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         assert!(config_needs_wfp(&cfg, None));
         assert!(!config_needs_wfp(&cfg, Some(&exe)));
@@ -14347,6 +15193,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -14362,6 +15209,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -14377,6 +15225,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
 
         save_config(&cfg_path, &cfg).unwrap();
@@ -14450,6 +15299,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         assert!(config_references_builtin_mihomo(&cfg));
         let json = serde_json::to_string(&cfg).unwrap();
@@ -14478,6 +15328,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             AppRule {
                 id: Uuid::new_v4(),
@@ -14495,6 +15346,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
         ];
         let bindings = extract_mihomo_rule_bindings(&rules);
@@ -14735,6 +15587,7 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -14752,6 +15605,7 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -14769,6 +15623,7 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -14784,6 +15639,7 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -14799,6 +15655,7 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
             ],
             ..AppConfig::default()
@@ -15119,6 +15976,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15162,6 +16020,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let test_proc = crate::process_tree::ProcessRecord {
             pid: 999901,
@@ -15487,6 +16346,7 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 AppRule {
                     id: normal_id,
@@ -15502,6 +16362,7 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
             ],
             ..AppConfig::default()
@@ -15735,6 +16596,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15788,6 +16650,8 @@ mod tests {
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
+            exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
+            exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -15809,6 +16673,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             };
             let err = engine
                 .save_rule(ks_rule)
@@ -15835,6 +16700,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         match engine.save_rule(non_ks_rule).await {
             Ok(()) => {}
@@ -15876,6 +16742,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         assert!(engine.save_rule_with_result(invalid_rule).await.is_err());
         assert!(engine.state.config.read().unwrap().rules.is_empty());
@@ -15899,6 +16766,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let save_ok = engine
             .save_rule_with_result(valid_rule.clone())
@@ -16040,6 +16908,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16093,6 +16962,8 @@ mod tests {
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
+            exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
+            exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -16248,6 +17119,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         cfg.system_updater = SystemUpdaterProxyConfig {
             enabled: true,
@@ -16289,6 +17161,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16342,6 +17215,8 @@ mod tests {
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
+            exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
+            exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -16423,6 +17298,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16478,6 +17354,8 @@ mod tests {
             started_at_ms: 42,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
+            exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
+            exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -16580,6 +17458,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16633,6 +17512,8 @@ mod tests {
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
+            exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
+            exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -16779,6 +17660,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         save_config(&cfg_path, &cfg).unwrap();
 
@@ -16834,6 +17716,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16897,6 +17780,8 @@ mod tests {
             started_at_ms: 999,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
+            exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
+            exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -17006,6 +17891,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             });
         }
         assert_eq!(engine.get_status().await.builtin_proxy_kill_switch_rules_count, Some(0));
@@ -17030,6 +17916,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             });
         }
         assert_eq!(engine.get_status().await.builtin_proxy_kill_switch_rules_count, Some(1));
@@ -17056,6 +17943,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let rules = vec![
             make(true, true, MatchMode::ProcessName, RuleAction::Block),
@@ -17194,6 +18082,7 @@ rules:
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -17247,6 +18136,8 @@ rules:
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
+            exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
+            exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -17305,6 +18196,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
         let mihomo_pid = Arc::new(AtomicU32::new(0));
@@ -17336,6 +18228,7 @@ rules:
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -17389,6 +18282,8 @@ rules:
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
+            exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
+            exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -17555,6 +18450,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         save_config(&cfg_path, &cfg).unwrap();
 
@@ -17590,6 +18486,7 @@ rules:
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -17643,6 +18540,8 @@ rules:
             started_at_ms: 0,
             presets: RwLock::new(default_fallback_preset_registry()),
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
+            exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
+            exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -18400,6 +19299,7 @@ rules:
                     bypass_tailscale: true,
                     bypass_lan_direct: true,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 })
                 .await,
         );
@@ -18420,6 +19320,7 @@ rules:
                     bypass_tailscale: true,
                     bypass_lan_direct: true,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 })
                 .await,
         );
@@ -18444,6 +19345,7 @@ rules:
                     bypass_tailscale: true,
                     bypass_lan_direct: true,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 })
                 .await,
         );
@@ -18466,6 +19368,7 @@ rules:
                     bypass_tailscale: true,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 })
                 .await,
         );
@@ -18815,6 +19718,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: true,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         save_config(&cfg_path, &cfg).unwrap();
 
@@ -21037,6 +21941,7 @@ rules:
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             })
             .await
             .is_err());
@@ -21056,6 +21961,7 @@ rules:
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             }],
             ..AppConfig::default()
         };
@@ -21102,6 +22008,7 @@ rules:
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 owner_client_pid: 1,
                 owner_client_creation_time: 1,
@@ -21175,6 +22082,7 @@ rules:
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 owner_client_pid: self_pid,
                 owner_client_creation_time: self_rec.creation_time,
@@ -21238,6 +22146,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let strict_policy = RunSessionPolicy {
             fail_closed: true,
@@ -21479,6 +22388,7 @@ rules:
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 owner_client_pid: std::process::id(),
                 owner_client_creation_time: 1,
@@ -21720,6 +22630,7 @@ rules:
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 owner_client_pid: std::process::id(),
                 owner_client_creation_time: 1,
@@ -22092,6 +23003,7 @@ rules:
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 Some(DEFAULT_PRESET_ID),
                 Some(rev1),
@@ -22363,6 +23275,7 @@ rules:
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 });
             }
             save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
@@ -22428,6 +23341,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         let backup_bytes = serde_json::to_vec(&locked_backup_app).unwrap();
         let b_journal = PendingBackupImportJournal {
@@ -23519,6 +24433,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         engine
             .save_rule_with_result_expected(r.clone(), None, None)
@@ -23961,6 +24876,7 @@ rules:
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 None,
                 None,
@@ -24008,6 +24924,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         assert_eq!(sanitize_reserved_rule_ids(&mut dirty_cfg), 1);
         assert_ne!(dirty_cfg.rules[0].id, DEFAULT_POLICY_RULE_ID);
@@ -24648,6 +25565,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let rule_b = AppRule {
             id: Uuid::new_v4(),
@@ -24663,6 +25581,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         engine
@@ -25115,6 +26034,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let rule_b = AppRule {
             id: Uuid::new_v4(),
@@ -25130,6 +26050,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         engine
@@ -29810,6 +30731,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         assert!(engine.save_rule_with_result(bad_rule).await.is_err());
 
@@ -29832,6 +30754,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         assert!(engine.save_rule_with_result(missing_rule).await.is_err());
 
@@ -29854,6 +30777,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         engine.save_rule_with_result(valid_rule).await.unwrap();
 
@@ -29953,6 +30877,7 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         engine.save_rule_with_result(ks_rule).await.unwrap();
 
@@ -30979,6 +31904,7 @@ rules:
                 },
                 target: SplitLaneTarget::Direct,
             }],
+            exit_guard: None,
         };
         assert!(engine.save_rule(direct_with_split).await.is_err());
 
@@ -31010,6 +31936,7 @@ rules:
                     mihomo_target: "DIRECT".into(),
                 },
             }],
+            exit_guard: None,
         };
         assert!(engine.save_rule(ks_direct_proxy_split).await.is_err());
 
@@ -31069,6 +31996,7 @@ rules:
                     },
                 },
             ],
+            exit_guard: None,
         };
         engine.save_rule(valid_rule.clone()).await.unwrap();
 
@@ -31123,6 +32051,7 @@ rules:
                 },
                 target: SplitLaneTarget::Direct,
             }],
+            exit_guard: None,
         };
         assert!(engine.save_rule(colliding_with_rule_id).await.is_err());
 
@@ -31152,6 +32081,7 @@ rules:
                 },
                 target: SplitLaneTarget::Direct,
             }],
+            exit_guard: None,
         };
         assert!(engine.save_rule(colliding_with_lane_id).await.is_err());
 
@@ -31170,9 +32100,180 @@ rules:
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         assert!(engine.save_rule(rule_id_collides_with_lane).await.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn exit_guard_rule_validation_failover_bindings_and_deletion_protection() {
+        use antlane_common::{
+            cross_profile_node_mihomo_name, exit_guard_failover_binding_id, ExitDriftMode,
+            ExitGuardAction, RuleExitGuardConfig,
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "antlane-exit-guard-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let custom_proxy_id = Uuid::new_v4();
+        engine
+            .save_proxy(ProxyServerConfig {
+                id: custom_proxy_id,
+                name: "BackupSocks".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "198.51.100.11".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+                tls: false,
+                tls_server_name: None,
+            })
+            .await
+            .unwrap();
+        let custom_target = custom_proxy_mihomo_name(custom_proxy_id);
+
+        let prof_b = engine
+            .import_mihomo_local_yaml(
+                "SubB".into(),
+                "proxies:\n  - name: NodeB\n    type: socks5\n    server: 198.51.100.22\n    port: 1080\nrules:\n  - MATCH,DIRECT\n".into(),
+            )
+            .await
+            .unwrap();
+        let xp_target = cross_profile_node_mihomo_name(prof_b.id, "NodeB").unwrap();
+
+        let bad_direct = AppRule {
+            id: Uuid::new_v4(),
+            name: "DirectWithEG".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "bad.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: Some(RuleExitGuardConfig::default()),
+        };
+        assert!(engine.save_rule(bad_direct).await.is_err());
+
+        let bad_ks = AppRule {
+            id: Uuid::new_v4(),
+            name: "KsDirectFailover".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "cursor.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("US".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: Some(RuleExitGuardConfig {
+                enabled: true,
+                action: ExitGuardAction::Failover {
+                    fallback_target: "DIRECT".into(),
+                    block_if_fallback_fails: true,
+                },
+                ..Default::default()
+            }),
+        };
+        assert!(engine.save_rule(bad_ks.clone()).await.is_err());
+        assert_eq!(
+            strict_persistent_rule_incompatibility(&bad_ks, false, false, true),
+            Some(StrictPersistentRuleIncompatibility::ExitGuardFailoverDirectOrEmptyTarget)
+        );
+
+        let r1_id = Uuid::new_v4();
+        let r1 = AppRule {
+            id: r1_id,
+            name: "ClaudeApp".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "claude.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("US-Primary".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: Some(RuleExitGuardConfig {
+                enabled: true,
+                allowed_countries: vec!["US".into(), "JP".into()],
+                drift_mode: ExitDriftMode::Country,
+                action: ExitGuardAction::Failover {
+                    fallback_target: xp_target.clone(),
+                    block_if_fallback_fails: true,
+                },
+                ..Default::default()
+            }),
+        };
+        engine.save_rule(r1).await.unwrap();
+
+        let r2_id = Uuid::new_v4();
+        let r2 = AppRule {
+            id: r2_id,
+            name: "CodexApp".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "codex.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("US-Primary".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: Some(RuleExitGuardConfig {
+                enabled: true,
+                action: ExitGuardAction::Failover {
+                    fallback_target: custom_target.clone(),
+                    block_if_fallback_fails: true,
+                },
+                ..Default::default()
+            }),
+        };
+        engine.save_rule(r2).await.unwrap();
+
+        let saved_rules = engine.state.config.read().unwrap().rules.clone();
+        let bindings = extract_mihomo_rule_bindings(&saved_rules);
+        assert!(bindings
+            .iter()
+            .any(|b| b.rule_id == exit_guard_failover_binding_id(r1_id) && b.target == xp_target));
+        assert!(bindings.iter().any(
+            |b| b.rule_id == exit_guard_failover_binding_id(r2_id) && b.target == custom_target
+        ));
+        let ks_rules = extract_mihomo_kill_switch_rules(&saved_rules);
+        assert!(ks_rules.iter().any(|k| {
+            k.rule_id == exit_guard_failover_binding_id(r1_id)
+                && k.target.as_deref() == Some(xp_target.as_str())
+        }));
+
+        assert!(engine.delete_proxy(custom_proxy_id).await.is_err());
+        assert!(engine.delete_mihomo_profile(prof_b.id).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

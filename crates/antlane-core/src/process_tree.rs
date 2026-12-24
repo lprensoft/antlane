@@ -3431,6 +3431,7 @@ pub enum StrictPersistentRuleIncompatibility {
     DirectMihomoTarget,
     SplitLaneDirectOrAuto,
     SplitLaneDirectOrEmptyProxyTarget,
+    ExitGuardFailoverDirectOrEmptyTarget,
 }
 
 pub fn strict_persistent_rule_incompatibility(
@@ -3483,6 +3484,26 @@ pub fn strict_persistent_rule_incompatibility(
                         {
                             return Some(
                                 StrictPersistentRuleIncompatibility::SplitLaneDirectOrEmptyProxyTarget,
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(ref eg) = persistent_rule.exit_guard {
+                if eg.enabled {
+                    if let antlane_common::ExitGuardAction::Failover {
+                        ref fallback_target,
+                        ..
+                    } = eg.action
+                    {
+                        let target = fallback_target.trim();
+                        if target.is_empty()
+                            || target.eq_ignore_ascii_case("DIRECT")
+                            || target.eq_ignore_ascii_case("PASS")
+                            || target.eq_ignore_ascii_case("COMPATIBLE")
+                        {
+                            return Some(
+                                StrictPersistentRuleIncompatibility::ExitGuardFailoverDirectOrEmptyTarget,
                             );
                         }
                     }
@@ -4274,6 +4295,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -4325,6 +4347,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         tracker.update_rules(&[rule]);
 
@@ -4403,6 +4426,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         tracker.update_rules(std::slice::from_ref(&initial_rule));
 
@@ -4445,6 +4469,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         tracker.update_rules(&[initial_rule, curl_rule]);
 
@@ -4490,6 +4515,7 @@ mod tests {
             bypass_lan_direct: false,
             action: RuleAction::Proxy { proxy_id },
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -4539,6 +4565,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         tracker.update_rules(&[rule]);
 
@@ -4612,6 +4639,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         tracker.update_rules(&[rule]);
         let epoch = tracker.policy_epoch.load(Ordering::Acquire);
@@ -4756,6 +4784,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         }]);
         let mut after_epoch_queried = false;
         assert!(tracker
@@ -4830,6 +4859,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         }]);
 
         let pid = 888_201;
@@ -4960,6 +4990,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             AppRule {
                 id: direct_rule_id,
@@ -4975,6 +5006,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
         ]);
 
@@ -5110,6 +5142,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         tracker.update_rules(&[rule]);
 
@@ -5266,6 +5299,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -5314,6 +5348,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -5364,6 +5399,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         tracker.update_rules(&[rule.clone(), unrelated_rule.clone()]);
         assert!(
@@ -5455,6 +5491,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let reset_job_so_pid_is_unassigned = |tracker: &ProcessTreeTracker| {
@@ -5516,6 +5553,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -5568,6 +5606,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         tracker.update_rules(std::slice::from_ref(&initial_rule));
         let gen1 = tracker.jobs.get(&rule_id).expect("initial job group").generation;
@@ -5619,6 +5658,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -5674,6 +5714,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -5720,6 +5761,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         tracker.update_rules(&[rule]);
         let current_epoch = tracker.rules.lock().unwrap().epoch;
@@ -5843,6 +5885,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -5930,6 +5973,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -6027,6 +6071,7 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let rule_dir = AppRule {
             id: Uuid::new_v4(),
@@ -6044,6 +6089,7 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -6097,6 +6143,7 @@ mod tests {
             bypass_lan_direct: false,
             action: RuleAction::Block,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let direct_dir_rule = AppRule {
             id: Uuid::new_v4(),
@@ -6112,6 +6159,7 @@ mod tests {
             bypass_lan_direct: false,
             action: RuleAction::Direct,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -6152,6 +6200,7 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let low_direct_rule = AppRule {
             id: Uuid::new_v4(),
@@ -6167,6 +6216,7 @@ mod tests {
             bypass_lan_direct: false,
             action: RuleAction::Direct,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -6203,6 +6253,7 @@ mod tests {
                 proxy_id: Uuid::new_v4(),
             },
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let low_direct_rule = AppRule {
             id: Uuid::new_v4(),
@@ -6218,6 +6269,7 @@ mod tests {
             bypass_lan_direct: false,
             action: RuleAction::Direct,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -6261,6 +6313,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             owner_client_pid,
             owner_client_creation_time,
@@ -6338,6 +6391,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             }]);
             // update_rules must preserve active run sessions.
             assert_eq!(tracker.active_run_session_rules().len(), 1);
@@ -6785,6 +6839,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         tracker.update_rules(&[direct_git_rule.clone()]);
 
@@ -6899,6 +6954,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         tracker.update_rules(&[direct_git_rule, cmd_proxy_ks]);
         let strict_root_rec = ProcessRecord {
@@ -6967,6 +7023,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         tracker.update_rules(&[direct_parent_rule]);
 
@@ -7059,6 +7116,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: vec![],
+            exit_guard: None,
         };
 
         // Enabled Direct / BuiltinAuto / DIRECT-or-empty Proxy split lanes are incompatible.
@@ -7734,6 +7792,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         }]);
         let child_resolved = tracker
             .resolve_record(ProcessRecord {

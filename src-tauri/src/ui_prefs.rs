@@ -47,6 +47,8 @@ pub struct DesktopUiPrefs {
     pub window_bounds: Option<SavedWindowBounds>,
     #[serde(default)]
     pub lightweight_mode: Option<bool>,
+    #[serde(default)]
+    pub desktop_notifications_enabled: Option<bool>,
 }
 
 pub fn normalize_theme_mode(mode: &str) -> &'static str {
@@ -432,6 +434,7 @@ mod tests {
                 maximized: true,
             }),
             lightweight_mode: Some(false),
+            desktop_notifications_enabled: Some(true),
         };
         save_prefs_to_path(&path, &prefs).unwrap();
         assert_eq!(load_prefs_from_path(&path), prefs);

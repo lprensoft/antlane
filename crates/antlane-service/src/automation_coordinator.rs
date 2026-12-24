@@ -353,6 +353,7 @@ impl AutomationCoordinator {
         if probe_seq < state.min_probe_seq {
             return state.sm.status_snapshot(&state.config);
         }
+        let network_changed = state.last_probe.as_ref() != Some(&snapshot);
         state.min_probe_seq = probe_seq;
         state.last_probe_seq = probe_seq;
         state.last_probe = Some(snapshot.clone());
@@ -365,6 +366,9 @@ impl AutomationCoordinator {
         self.apply_decision(&mut state, &decision, Some(preset_snap.revision))
             .await;
         self.sync_summary(&state);
+        if network_changed {
+            self.engine.notify_exit_guard_recheck();
+        }
         state.sm.status_snapshot(&state.config)
     }
 

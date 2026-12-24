@@ -11,10 +11,10 @@ use crate::ui_prefs::{
 use crate::view_state::RelaunchViewState;
 use antlane_common::{
     custom_listener_config_fingerprint, custom_listener_runtime_matches_config,
-    custom_proxy_mihomo_name, EngineStatus, InboundListenScope, InboundListenerProtocol,
-    IpcRequest, IpcResponse, LanGuardReason, MihomoMode, MihomoProxiesSnapshot, MihomoProxyGroup,
-    MinimalCustomListenerItem, MinimalEngineStatus, MinimalPresetItem, PresetRegistrySnapshot,
-    DEFAULT_PRESET_ID,
+    custom_proxy_mihomo_name, EngineStatus, ExitGuardAlertEvent, InboundListenScope,
+    InboundListenerProtocol, IpcRequest, IpcResponse, LanGuardReason, MihomoMode,
+    MihomoProxiesSnapshot, MihomoProxyGroup, MinimalCustomListenerItem, MinimalEngineStatus,
+    MinimalPresetItem, PresetRegistrySnapshot, DEFAULT_PRESET_ID,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -732,6 +732,63 @@ struct NavRoutingState {
     pending: Option<RelaunchViewState>,
 }
 
+#[derive(Debug, Default)]
+pub struct ExitGuardAlertToastTracker {
+    initialized: bool,
+    last_service_started_at_ms: u64,
+    last_notified_alert_id: u64,
+}
+
+impl ExitGuardAlertToastTracker {
+    /// Collects newly-arrived Exit Guard alerts that should be surfaced as Windows native Toasts.
+    /// - Never notifies for `user_scoped` (standard-user) snapshots.
+    /// - Initializes high-water mark silently on first snapshot so old alerts never burst on startup.
+    /// - Resets high-water mark when `service_started_at_ms` changes (service restart).
+    /// - Advances high-water mark even when notifications are disabled so re-enabling does not replay stale alerts.
+    pub fn collect_new_alerts(
+        &mut self,
+        service_started_at_ms: u64,
+        alerts: &[ExitGuardAlertEvent],
+        user_scoped: bool,
+        notifications_enabled: bool,
+    ) -> Vec<ExitGuardAlertEvent> {
+        if user_scoped {
+            return Vec::new();
+        }
+        let max_id = alerts.iter().map(|a| a.id).max().unwrap_or(0);
+        if !self.initialized {
+            self.initialized = true;
+            self.last_service_started_at_ms = service_started_at_ms;
+            self.last_notified_alert_id = max_id;
+            return Vec::new();
+        }
+        if service_started_at_ms != 0
+            && self.last_service_started_at_ms != 0
+            && service_started_at_ms != self.last_service_started_at_ms
+        {
+            self.last_service_started_at_ms = service_started_at_ms;
+            self.last_notified_alert_id = 0;
+        } else if self.last_service_started_at_ms == 0 && service_started_at_ms != 0 {
+            self.last_service_started_at_ms = service_started_at_ms;
+        }
+
+        let mut fresh: Vec<ExitGuardAlertEvent> = alerts
+            .iter()
+            .filter(|a| a.id > self.last_notified_alert_id)
+            .cloned()
+            .collect();
+        fresh.sort_by_key(|a| a.id);
+        if let Some(last) = fresh.last() {
+            self.last_notified_alert_id = last.id;
+        }
+        if notifications_enabled {
+            fresh
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 pub struct AppLifecycleState {
     quitting: AtomicBool,
     action_in_flight: AtomicBool,
@@ -740,6 +797,7 @@ pub struct AppLifecycleState {
     pending_maximize: AtomicBool,
     window_maximized: AtomicBool,
     lightweight_mode: AtomicBool,
+    desktop_notifications_enabled: AtomicBool,
     mica_active: AtomicBool,
     window_generation: AtomicU64,
     locale: Mutex<AppLocale>,
@@ -752,6 +810,7 @@ pub struct AppLifecycleState {
     last_destroyed_at: Mutex<Option<Instant>>,
     last_hover_refresh: Mutex<Option<Instant>>,
     runtime: Mutex<TrayRuntimeState>,
+    alert_toast_tracker: Mutex<ExitGuardAlertToastTracker>,
 }
 
 impl AppLifecycleState {
@@ -764,6 +823,7 @@ impl AppLifecycleState {
             pending_maximize: AtomicBool::new(false),
             window_maximized: AtomicBool::new(false),
             lightweight_mode: AtomicBool::new(true),
+            desktop_notifications_enabled: AtomicBool::new(true),
             mica_active: AtomicBool::new(false),
             window_generation: AtomicU64::new(0),
             locale: Mutex::new(AppLocale::En),
@@ -776,6 +836,7 @@ impl AppLifecycleState {
             last_destroyed_at: Mutex::new(None),
             last_hover_refresh: Mutex::new(None),
             runtime: Mutex::new(TrayRuntimeState::default()),
+            alert_toast_tracker: Mutex::new(ExitGuardAlertToastTracker::default()),
         }
     }
 
@@ -805,6 +866,7 @@ impl AppLifecycleState {
             .to_string();
         self.set_theme_mode(theme);
         self.set_lightweight_mode(prefs.lightweight_mode.unwrap_or(true));
+        self.set_desktop_notifications_enabled(prefs.desktop_notifications_enabled.unwrap_or(true));
 
         if let Ok(mut guard) = self.window_bounds.lock() {
             *guard = prefs.window_bounds;
@@ -813,7 +875,8 @@ impl AppLifecycleState {
             let has_persisted = prefs.locale.is_some()
                 || prefs.theme_mode.is_some()
                 || prefs.window_bounds.is_some()
-                || prefs.lightweight_mode.is_some();
+                || prefs.lightweight_mode.is_some()
+                || prefs.desktop_notifications_enabled.is_some();
             *guard = if has_persisted {
                 Some(prefs.clone())
             } else {
@@ -840,6 +903,39 @@ impl AppLifecycleState {
 
     pub fn set_lightweight_mode(&self, enabled: bool) {
         self.lightweight_mode.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn desktop_notifications_enabled(&self) -> bool {
+        self.desktop_notifications_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_desktop_notifications_enabled(&self, enabled: bool) {
+        self.desktop_notifications_enabled
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn set_desktop_notifications_enabled_with_saver<F>(
+        &self,
+        enabled: bool,
+        save_fn: F,
+    ) -> Result<bool, String>
+    where
+        F: FnOnce(&DesktopUiPrefs) -> Result<(), String>,
+    {
+        let _guard = self
+            .prefs_save_lock
+            .lock()
+            .map_err(|_| "偏好保存状态锁异常".to_string())?;
+        let prev = self.desktop_notifications_enabled();
+        self.set_desktop_notifications_enabled(enabled);
+        if let Some(prefs) = self.dirty_prefs() {
+            if let Err(err) = save_fn(&prefs) {
+                self.set_desktop_notifications_enabled(prev);
+                return Err(err);
+            }
+            self.mark_prefs_saved(prefs);
+        }
+        Ok(self.desktop_notifications_enabled())
     }
 
     pub fn set_lightweight_mode_with_saver<F>(
@@ -961,6 +1057,7 @@ impl AppLifecycleState {
             theme_mode: Some(self.theme_mode()),
             window_bounds,
             lightweight_mode: Some(self.lightweight_mode()),
+            desktop_notifications_enabled: Some(self.desktop_notifications_enabled()),
         }
     }
 
@@ -1346,6 +1443,18 @@ pub fn set_lightweight_mode(app: &AppHandle, enabled: bool) -> Result<bool, Stri
         .set_lightweight_mode_with_saver(enabled, |prefs| ui_prefs::try_save_prefs(app, prefs))?;
     app_log::info(&format!(
         "Lightweight mode {}",
+        if next { "enabled" } else { "disabled" }
+    ));
+    Ok(next)
+}
+
+pub fn set_desktop_notifications_enabled(app: &AppHandle, enabled: bool) -> Result<bool, String> {
+    let lifecycle = app.state::<AppLifecycleState>();
+    let next = lifecycle.set_desktop_notifications_enabled_with_saver(enabled, |prefs| {
+        ui_prefs::try_save_prefs(app, prefs)
+    })?;
+    app_log::info(&format!(
+        "Desktop notifications {}",
         if next { "enabled" } else { "disabled" }
     ));
     Ok(next)
@@ -1882,6 +1991,25 @@ pub fn sync_from_engine_status(app: &AppHandle, status: &EngineStatus) {
     apply_runtime_update(app, |locale, state| {
         state.apply_engine_status(locale, status);
     });
+    let lifecycle = app.state::<AppLifecycleState>();
+    let locale = lifecycle.locale();
+    let enabled = lifecycle.desktop_notifications_enabled();
+    let to_notify = lifecycle
+        .alert_toast_tracker
+        .lock()
+        .ok()
+        .map(|mut tracker| {
+            tracker.collect_new_alerts(
+                status.started_at_ms,
+                &status.exit_guard_alerts,
+                status.user_scoped,
+                enabled,
+            )
+        })
+        .unwrap_or_default();
+    for ev in to_notify {
+        crate::notifications::dispatch_exit_guard_alert_toast_non_fatal(locale, ev);
+    }
 }
 
 fn resolve_friendly_tray_node_name(
@@ -3126,6 +3254,8 @@ mod tests {
             active_default_policy: Default::default(),
             presets_count: 2,
             automation: Default::default(),
+            exit_guard_statuses: Vec::new(),
+            exit_guard_alerts: Vec::new(),
         };
         engine_status.mihomo.config.enabled = true;
         state.apply_engine_status(AppLocale::En, &engine_status);
@@ -3303,9 +3433,11 @@ mod tests {
                 maximized: false,
             }),
             lightweight_mode: Some(true),
+            desktop_notifications_enabled: Some(true),
         };
         state.init_from_prefs(&initial);
         assert!(state.lightweight_mode());
+        assert!(state.desktop_notifications_enabled());
         assert_eq!(state.dirty_prefs(), None);
 
         state.set_locale(AppLocale::ZhCn);
@@ -3345,16 +3477,54 @@ mod tests {
             theme_mode: Some("system".to_string()),
             window_bounds: None,
             lightweight_mode: None,
+            desktop_notifications_enabled: None,
         };
         fresh.init_from_prefs(&legacy);
         assert!(fresh.lightweight_mode());
+        assert!(fresh.desktop_notifications_enabled());
 
         let disabled = DesktopUiPrefs {
             lightweight_mode: Some(false),
+            desktop_notifications_enabled: Some(false),
             ..legacy
         };
         fresh.init_from_prefs(&disabled);
         assert!(!fresh.lightweight_mode());
+        assert!(!fresh.desktop_notifications_enabled());
+    }
+
+    #[test]
+    fn exit_guard_alert_toast_tracker_dedups_startup_and_respects_user_scope() {
+        use antlane_common::ExitGuardAlertKind;
+        let mk = |id: u64| ExitGuardAlertEvent {
+            id,
+            rule_id: Uuid::new_v4(),
+            rule_name: "Cursor".into(),
+            kind: ExitGuardAlertKind::TrippedBlock,
+            reason: "bad country".into(),
+            fallback_target: None,
+            timestamp_ms: 1000 + id,
+        };
+        let mut tracker = ExitGuardAlertToastTracker::default();
+        assert!(tracker.collect_new_alerts(100, &[mk(1)], true, true).is_empty());
+        assert!(tracker
+            .collect_new_alerts(100, &[mk(1), mk(2)], false, true)
+            .is_empty());
+        let batch = tracker.collect_new_alerts(100, &[mk(1), mk(2), mk(3)], false, true);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, 3);
+        assert!(tracker
+            .collect_new_alerts(100, &[mk(1), mk(2), mk(3)], false, true)
+            .is_empty());
+        assert!(tracker
+            .collect_new_alerts(100, &[mk(3), mk(4)], false, false)
+            .is_empty());
+        assert!(tracker
+            .collect_new_alerts(100, &[mk(3), mk(4)], false, true)
+            .is_empty());
+        let after_restart = tracker.collect_new_alerts(200, &[mk(1)], false, true);
+        assert_eq!(after_restart.len(), 1);
+        assert_eq!(after_restart[0].id, 1);
     }
 
     #[test]
@@ -3365,6 +3535,7 @@ mod tests {
             theme_mode: Some("system".to_string()),
             window_bounds: None,
             lightweight_mode: Some(true),
+            desktop_notifications_enabled: Some(true),
         };
         state.init_from_prefs(&initial);
         assert!(state.lightweight_mode());
@@ -3665,6 +3836,8 @@ mod tests {
                     active_default_policy: Default::default(),
                     presets_count: 2,
                     automation: Default::default(),
+            exit_guard_statuses: Vec::new(),
+            exit_guard_alerts: Vec::new(),
                 };
                 st.mihomo.config.enabled = true;
                 st.mihomo.config.mode = mode;
@@ -4036,6 +4209,8 @@ mod tests {
             active_default_policy: Default::default(),
             presets_count: 1,
             automation: Default::default(),
+            exit_guard_statuses: Vec::new(),
+            exit_guard_alerts: Vec::new(),
         };
         engine_status.config.custom_listeners = vec![
             antlane_common::CustomListenerConfig {

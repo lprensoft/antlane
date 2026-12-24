@@ -63,6 +63,7 @@ import {
   type TrafficSortColumn,
   type TrafficSortDir,
 } from "../trafficStatsHelpers";
+import { canAddTrafficDomainToSplitLane } from "../exitGuardHelpers";
 
 export type { TrafficBreakdownTab };
 
@@ -87,6 +88,7 @@ interface TrafficStatsPageProps {
   onRangeChange: (next: TrafficRange) => void;
   activeTab: TrafficBreakdownTab;
   onTabChange: (next: TrafficBreakdownTab) => void;
+  onAddDomainToSplitLane?: (ruleId: string, domain: string) => void;
   locale: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onError: (msg: string | null) => void;
@@ -267,6 +269,7 @@ export function TrafficStatsPage({
   onRangeChange,
   activeTab,
   onTabChange,
+  onAddDomainToSplitLane,
   locale,
   t,
   onError,
@@ -1340,6 +1343,14 @@ export function TrafficStatsPage({
                           rule.domains.map((dom) => {
                             const isSentinel = isTrafficDomainSentinel(dom.domain);
                             const domLabel = resolveDomainLabel(dom.domain);
+                            const splitLaneTargetRule = onAddDomainToSplitLane
+                              ? canAddTrafficDomainToSplitLane({
+                                  isElevated,
+                                  ruleKey: rule.rule_key,
+                                  domain: dom.domain,
+                                  rules: status?.config?.rules,
+                                })
+                              : null;
                             return (
                               <div
                                 key={`${rule.rule_key}:domain:${dom.domain}`}
@@ -1356,6 +1367,22 @@ export function TrafficStatsPage({
                                   >
                                     {domLabel}
                                   </span>
+                                  {splitLaneTargetRule && onAddDomainToSplitLane && (
+                                    <button
+                                      type="button"
+                                      className="traffic-domain-split-btn"
+                                      title={t("traffic.addToSplitLaneTitle")}
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        onAddDomainToSplitLane(
+                                          splitLaneTargetRule.id,
+                                          dom.domain,
+                                        );
+                                      }}
+                                    >
+                                      {t("traffic.addToSplitLane")}
+                                    </button>
+                                  )}
                                 </div>
                                 <div className="traffic-row-num mono">
                                   {formatBytes(dom.upload_bytes)}

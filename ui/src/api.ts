@@ -51,6 +51,7 @@ import type {
   RoutingTemplateDetail,
   RoutingTemplatesResult,
   RuleDeleteResult,
+  RuleExitGuardStatus,
   RuleSaveResult,
   RunningProcessInfo,
   SavedRoutingTemplateResult,
@@ -58,6 +59,7 @@ import type {
   ThemeMode,
   TrafficBucketWindow,
   TrafficStatsSnapshot,
+  UiPrefsSummary,
   UpdateCheckResult,
   UserMihomoConfigPatch,
   WindowsServiceState,
@@ -92,6 +94,15 @@ export const api = {
   clearTrafficStats: () => invoke<void>("clear_traffic_stats"),
   checkExitIp: () => invoke<ExitIpInfo>("check_exit_ip"),
   checkAiExitProbes: () => invoke<AiServiceProbeResult[] | null>("check_ai_exit_probes"),
+  probeRuleExit: (ruleId: string) =>
+    invoke<RuleExitGuardStatus>("probe_rule_exit", { ruleId }),
+  acceptRuleExitBaseline: (ruleId: string) =>
+    invoke<RuleExitGuardStatus>("accept_rule_exit_baseline", { ruleId }),
+  pauseRuleExitGuard: (ruleId: string, durationMinutes: number) =>
+    invoke<RuleExitGuardStatus>("pause_rule_exit_guard", {
+      ruleId,
+      durationMinutes,
+    }),
   setEngineEnabled: (enabled: boolean) =>
     invoke<void>("set_engine_enabled", { enabled }),
   setBlockIpv6OnProxy: (enabled: boolean) =>
@@ -372,6 +383,16 @@ export const api = {
   getLightweightMode: () => invoke<boolean>("get_lightweight_mode"),
   setLightweightMode: (enabled: boolean) =>
     invoke<boolean>("set_lightweight_mode", { enabled }),
+  getUiPrefs: () => invoke<UiPrefsSummary>("get_ui_prefs"),
+  setUiPrefs: (params: {
+    desktopNotificationsEnabled?: boolean | null;
+    lightweightMode?: boolean | null;
+  }) =>
+    invoke<UiPrefsSummary>("set_ui_prefs", {
+      desktopNotificationsEnabled: params.desktopNotificationsEnabled ?? null,
+      lightweightMode: params.lightweightMode ?? null,
+    }),
+  sendTestNotification: () => invoke<void>("send_test_notification"),
   checkForUpdates: (
     includePrerelease: boolean,
     useCache = false,

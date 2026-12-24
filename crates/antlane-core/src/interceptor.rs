@@ -1,3 +1,4 @@
+use crate::exit_guard::RuleExitGuardRuntimeEffect;
 use crate::mihomo::{is_direct_like_outbound, SystemUpdaterRuntimeRoute};
 use crate::nat_table::{
     rewrite_ipv4_tcp_packet, rewrite_wsl_forward_ipv4_tcp_to_relay, rewrite_wsl_relay_reply_ipv4_tcp,
@@ -28,14 +29,13 @@ use crate::windivert_ffi::{
     WINDIVERT_PARAM_QUEUE_LENGTH, WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
 };
 use antlane_common::{
-    custom_proxy_mihomo_name, is_run_session_id, is_tailscale_ipv4, is_tailscale_ipv6,
-    parse_cross_profile_node_mihomo_name, parse_custom_proxy_mihomo_name, AppConfig, AppRule,
-    ConnectionEvent, DefaultAppPolicy,
-    DnsEnhancedMode, DnsProxyScope, MatchMode, ParsedLanTarget, ProxyHealthStatus, ProxyProtocol,
-    ProxyServerConfig, RuleAction, SplitLaneTarget, WslRuntimeStatus, BUILTIN_MIHOMO_PROXY_ID,
-    DEFAULT_POLICY_RULE_ID, SYSTEM_UPDATER_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID,
-    TRAFFIC_DEFAULT_POLICY_KEY, TRAFFIC_RUN_SESSION_KEY, TRAFFIC_SYSTEM_UPDATER_KEY,
-    TRAFFIC_WSL_PROXY_KEY,
+    custom_proxy_mihomo_name, exit_guard_failover_binding_id, is_run_session_id, is_tailscale_ipv4,
+    is_tailscale_ipv6, parse_cross_profile_node_mihomo_name, parse_custom_proxy_mihomo_name,
+    AppConfig, AppRule, ConnectionEvent, DefaultAppPolicy, DnsEnhancedMode, DnsProxyScope,
+    MatchMode, ParsedLanTarget, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
+    SplitLaneTarget, WslRuntimeStatus, BUILTIN_MIHOMO_PROXY_ID, DEFAULT_POLICY_RULE_ID,
+    SYSTEM_UPDATER_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID, TRAFFIC_DEFAULT_POLICY_KEY,
+    TRAFFIC_RUN_SESSION_KEY, TRAFFIC_SYSTEM_UPDATER_KEY, TRAFFIC_WSL_PROXY_KEY,
 };
 use anyhow::{anyhow, Result};
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -928,6 +928,7 @@ pub struct SharedInterceptorState {
     pub mihomo_ks_quic_rules_port: RwLock<Option<u16>>,
     pub mihomo_ks_target_ports: RwLock<std::collections::HashMap<String, u16>>,
     pub mihomo_split_direct_port: RwLock<Option<u16>>,
+    pub exit_guard_states: RwLock<std::collections::HashMap<Uuid, RuleExitGuardRuntimeEffect>>,
     pub mihomo_direct_blocked_rules: RwLock<std::collections::HashMap<Uuid, String>>,
     pub mihomo_ks_strict_epoch: AtomicU64,
     pub mihomo_system_updater_port: RwLock<Option<u16>>,
@@ -2533,6 +2534,115 @@ impl SharedInterceptorState {
             .cloned()
     }
 
+    pub fn exit_guard_effect(&self, rule_id: Uuid) -> RuleExitGuardRuntimeEffect {
+        self.exit_guard_states
+            .read()
+            .unwrap()
+            .get(&rule_id)
+            .cloned()
+            .unwrap_or(RuleExitGuardRuntimeEffect::Allow)
+    }
+
+    pub fn exit_guard_block_reason(&self, rule_id: Uuid) -> Option<String> {
+        match self.exit_guard_effect(rule_id) {
+            RuleExitGuardRuntimeEffect::Block { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub fn exit_guard_failover_target(&self, rule_id: Uuid) -> Option<String> {
+        match self.exit_guard_effect(rule_id) {
+            RuleExitGuardRuntimeEffect::Failover { target } if !target.trim().is_empty() => {
+                Some(target)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the active Kill Switch direct-block reason for `rule_id`, taking Exit Guard
+    /// failover into account (when Failover is active, checks the failover binding ID instead of
+    /// the primary rule ID).
+    pub fn effective_direct_block_reason(&self, rule_id: Uuid) -> Option<String> {
+        if self.exit_guard_failover_target(rule_id).is_some() {
+            self.direct_block_reason(exit_guard_failover_binding_id(rule_id))
+        } else {
+            self.direct_block_reason(rule_id)
+        }
+    }
+
+    /// Atomically replaces the active Exit Guard runtime effects map.
+    /// Returns the list of rule IDs whose effect changed, and invalidates all interceptor
+    /// bypass/policy caches + wakes active relays whenever any rule changed.
+    pub fn set_exit_guard_effects(
+        &self,
+        next: std::collections::HashMap<Uuid, RuleExitGuardRuntimeEffect>,
+    ) -> Vec<Uuid> {
+        let changed = {
+            let mut guard = self.exit_guard_states.write().unwrap();
+            let mut diff = Vec::new();
+            for (id, prev_eff) in guard.iter() {
+                let next_eff = next.get(id).unwrap_or(&RuleExitGuardRuntimeEffect::Allow);
+                if prev_eff != next_eff {
+                    diff.push(*id);
+                }
+            }
+            for (id, next_eff) in next.iter() {
+                if !guard.contains_key(id) && *next_eff != RuleExitGuardRuntimeEffect::Allow {
+                    diff.push(*id);
+                }
+            }
+            if !diff.is_empty() {
+                *guard = next;
+            }
+            diff
+        };
+        if !changed.is_empty() {
+            self.clear_caches();
+        }
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_exit_guard_block_event_rate_limited(
+        &self,
+        pid: u32,
+        process_name: String,
+        process_path: String,
+        root_process_name: Option<String>,
+        protocol: &str,
+        dst_ip: String,
+        dst_port: u16,
+        domain_sni: Option<String>,
+        rule_name: Option<String>,
+        reason: String,
+    ) {
+        let key = (pid, format!("__exit_guard__:{protocol}:{dst_ip}:{dst_port}"));
+        let now = Instant::now();
+        if let Some(last) = self.direct_bypass_log_last.get(&key) {
+            if now.duration_since(*last) < Duration::from_secs(2) {
+                return;
+            }
+        }
+        if self.direct_bypass_log_last.len() >= 4096 {
+            self.direct_bypass_log_last
+                .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
+        }
+        self.direct_bypass_log_last.insert(key, now);
+        self.emit_event(
+            pid,
+            process_name,
+            process_path,
+            root_process_name,
+            protocol,
+            dst_ip,
+            dst_port,
+            domain_sni,
+            "EXIT_GUARD_BLOCK",
+            rule_name,
+            Some(reason),
+        );
+    }
+
     pub fn update_direct_bypass_runtime(
         &self,
         targets: Vec<ParsedLanTarget>,
@@ -2647,9 +2757,29 @@ impl SharedInterceptorState {
                 proxy.port = (*self.mihomo_system_updater_port.read().unwrap())?;
                 return Some(proxy);
             }
-            let explicit_target = mihomo_target.filter(|s| !s.trim().is_empty());
+            let failover_target = match self.exit_guard_effect(rule_id) {
+                RuleExitGuardRuntimeEffect::Block { .. } => return None,
+                RuleExitGuardRuntimeEffect::Failover { target } => {
+                    let trimmed = target.trim().to_string();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    Some(trimmed)
+                }
+                RuleExitGuardRuntimeEffect::Allow => None,
+            };
+            let explicit_target = failover_target
+                .as_deref()
+                .or_else(|| mihomo_target.filter(|s| !s.trim().is_empty()));
             if kill_switch {
                 if let Some(target) = explicit_target {
+                    if failover_target.is_some()
+                        && self
+                            .direct_block_reason(exit_guard_failover_binding_id(rule_id))
+                            .is_some()
+                    {
+                        return None;
+                    }
                     proxy.port = *self.mihomo_ks_target_ports.read().unwrap().get(target)?;
                     return Some(proxy);
                 }
@@ -2663,7 +2793,8 @@ impl SharedInterceptorState {
             if let Some(target) = explicit_target {
                 if let Some(&port) = self.mihomo_target_ports.read().unwrap().get(target) {
                     proxy.port = port;
-                } else if parse_custom_proxy_mihomo_name(target).is_some()
+                } else if failover_target.is_some()
+                    || parse_custom_proxy_mihomo_name(target).is_some()
                     || parse_cross_profile_node_mihomo_name(target).is_some()
                 {
                     return None;
@@ -2876,6 +3007,7 @@ impl SharedInterceptorState {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             root_process_name: Some(matched.service_label),
         })
@@ -4435,7 +4567,8 @@ fn evaluate_effective_dns_policy(
             action: Some(r.rule.action.clone()),
             kill_switch: r.rule.kill_switch,
             rule_direct_blocked: r.rule.kill_switch
-                && state.direct_block_reason(r.rule.id).is_some(),
+                && (state.effective_direct_block_reason(r.rule.id).is_some()
+                    || state.exit_guard_block_reason(r.rule.id).is_some()),
             is_default_policy: false,
         };
     }
@@ -5259,8 +5392,25 @@ fn handle_ipv4_tcp_packet(
             }
             RuleAction::Block | RuleAction::Proxy { .. } => {
                 if let RuleAction::Proxy { proxy_id } = resolved.rule.action {
+                    if let Some(eg_reason) = state.exit_guard_block_reason(resolved.rule.id) {
+                        state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                        state.emit_exit_guard_block_event_rate_limited(
+                            pid,
+                            resolved.exe_name,
+                            resolved.exe_path,
+                            resolved.root_process_name,
+                            "TCP",
+                            dst_ip.to_string(),
+                            dst_port,
+                            None,
+                            Some(resolved.rule.name),
+                            eg_reason,
+                        );
+                        inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+                        return true;
+                    }
                     let rule_direct_blocked = resolved.rule.kill_switch
-                        && state.direct_block_reason(resolved.rule.id).is_some();
+                        && state.effective_direct_block_reason(resolved.rule.id).is_some();
                     if state
                         .check_direct_bypass(
                             &cfg,
@@ -5363,8 +5513,25 @@ fn handle_ipv4_tcp_packet(
             true
         }
         RuleAction::Proxy { proxy_id } => {
+            if let Some(eg_reason) = state.exit_guard_block_reason(resolved.rule.id) {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                state.emit_exit_guard_block_event_rate_limited(
+                    pid,
+                    resolved.exe_name,
+                    resolved.exe_path,
+                    resolved.root_process_name,
+                    "TCP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    None,
+                    Some(resolved.rule.name),
+                    eg_reason,
+                );
+                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+                return true;
+            }
             let direct_reason = if resolved.rule.kill_switch {
-                state.direct_block_reason(resolved.rule.id)
+                state.effective_direct_block_reason(resolved.rule.id)
             } else {
                 None
             };
@@ -5488,6 +5655,9 @@ fn handle_ipv4_tcp_packet(
                 return false;
             }
 
+            let effective_rule_target = state
+                .exit_guard_failover_target(resolved.rule.id)
+                .or_else(|| resolved.rule.mihomo_target.clone());
             let upstream_fingerprint = if resolved.rule.id == SYSTEM_UPDATER_RULE_ID {
                 SharedInterceptorState::system_updater_fingerprint(
                     &cfg,
@@ -5495,7 +5665,7 @@ fn handle_ipv4_tcp_packet(
                 )
             } else {
                 SharedInterceptorState::custom_proxy_fingerprint_for_target(
-                    resolved.rule.mihomo_target.as_deref(),
+                    effective_rule_target.as_deref(),
                     &cfg,
                 )
             };
@@ -5522,7 +5692,7 @@ fn handle_ipv4_tcp_packet(
                     proxy_id: proxy.id,
                     rule_id: resolved.rule.id,
                     rule_name: resolved.rule.name,
-                    mihomo_target: resolved.rule.mihomo_target.clone(),
+                    mihomo_target: effective_rule_target,
                     upstream_fingerprint,
                     rule_match_mode: resolved.rule.match_mode,
                     rule_pattern: AppConfig::normalize_pattern(
@@ -6497,8 +6667,27 @@ fn handle_outbound_ipv6_packet(
             true
         }
         RuleAction::Proxy { proxy_id } => {
+            if let Some(eg_reason) = state.exit_guard_block_reason(resolved.rule.id) {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                if next_hdr == 6 {
+                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
+                }
+                state.emit_exit_guard_block_event_rate_limited(
+                    pid,
+                    resolved.exe_name,
+                    resolved.exe_path,
+                    resolved.root_process_name,
+                    proto_label,
+                    dst_ip.to_string(),
+                    dst_port,
+                    None,
+                    Some(resolved.rule.name),
+                    eg_reason,
+                );
+                return true;
+            }
             let direct_reason = if resolved.rule.kill_switch {
-                state.direct_block_reason(resolved.rule.id)
+                state.effective_direct_block_reason(resolved.rule.id)
             } else {
                 None
             };
@@ -7414,8 +7603,24 @@ fn handle_outbound_ipv4_udp(
                 }
                 return false;
             }
+            if let Some(eg_reason) = state.exit_guard_block_reason(policy.rule_id) {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                state.emit_exit_guard_block_event_rate_limited(
+                    policy.pid,
+                    policy.process_name,
+                    policy.process_path,
+                    policy.root_process_name,
+                    "UDP",
+                    dst_ip.to_string(),
+                    dst_port,
+                    None,
+                    Some(policy.rule_name),
+                    eg_reason,
+                );
+                return true;
+            }
             let direct_reason = if policy.kill_switch {
-                state.direct_block_reason(policy.rule_id)
+                state.effective_direct_block_reason(policy.rule_id)
             } else {
                 None
             };
@@ -7603,6 +7808,9 @@ fn handle_outbound_ipv4_udp(
                         return true;
                     }
                     SplitLaneResolution::Primary => {
+                        if let Some(fb) = state.exit_guard_failover_target(policy.rule_id) {
+                            effective_mihomo_target = Some(fb);
+                        }
                         let proxy_opt = state.resolve_proxy_for_rule(
                             *proxy_id,
                             policy.mihomo_target.as_deref(),
@@ -9893,8 +10101,12 @@ async fn handle_relayed_tcp(
         return Ok(());
     }
 
+    if let Some(eg_reason) = state.exit_guard_block_reason(flow.rule_id) {
+        return Err(anyhow!("Flow blocked by Exit Guard: {eg_reason}"));
+    }
+
     if flow.kill_switch
-        && (state.direct_block_reason(flow.rule_id).is_some()
+        && (state.effective_direct_block_reason(flow.rule_id).is_some()
             || flow.ks_strict_epoch != state.mihomo_ks_strict_epoch.load(Ordering::Acquire))
     {
         return Err(anyhow!("Flow blocked by strict Kill Switch policy"));
@@ -10203,6 +10415,14 @@ pub(crate) fn resolve_split_lane_for_flow(
     ) {
         return SplitLaneResolution::Primary;
     }
+    if let Some(eg_reason) = state.exit_guard_block_reason(rule.id) {
+        return SplitLaneResolution::Blocked {
+            lane_id: rule.id,
+            lane_name: "Exit Guard".to_string(),
+            reason: eg_reason,
+            is_kill_switch_drop: true,
+        };
+    }
     for lane in rule.split_lanes.iter().filter(|l| l.enabled) {
         if !lane
             .criteria
@@ -10367,7 +10587,7 @@ pub(crate) fn is_relayed_tcp_flow_still_authorized(
     display_domain: Option<&str>,
     active_split: Option<&ActiveSplitLaneState>,
 ) -> bool {
-    if !is_tcp_flow_still_authorized(state, flow, orig_dst_ip) {
+    if !is_tcp_flow_still_authorized_inner(state, flow, orig_dst_ip, active_split.is_none()) {
         return false;
     }
     if flow.direct_dns_port.is_some()
@@ -10427,22 +10647,30 @@ fn is_proxy_rule_flow_active(
     expected_upstream_fingerprint: Option<u64>,
     orig_dst_ip: Ipv4Addr,
     orig_dst_port: u16,
+    check_primary_target: bool,
 ) -> bool {
     if rule.kill_switch != expected_kill_switch {
         return false;
     }
+    if state.exit_guard_block_reason(expected_rule_id).is_some() {
+        return false;
+    }
     let rule_direct_blocked =
-        rule.kill_switch && state.direct_block_reason(expected_rule_id).is_some();
+        rule.kill_switch && state.effective_direct_block_reason(expected_rule_id).is_some();
     if rule.kill_switch
         && (rule_direct_blocked
             || expected_ks_strict_epoch != state.mihomo_ks_strict_epoch.load(Ordering::Acquire))
     {
         return false;
     }
-    let rule_mihomo_target = rule.mihomo_target.as_deref();
+    let effective_primary_target = state
+        .exit_guard_failover_target(expected_rule_id)
+        .or_else(|| rule.mihomo_target.clone());
     match &rule.action {
         RuleAction::Proxy { proxy_id }
-            if *proxy_id == expected_proxy_id && rule_mihomo_target == expected_mihomo_target =>
+            if *proxy_id == expected_proxy_id
+                && (!check_primary_target
+                    || effective_primary_target.as_deref() == expected_mihomo_target) =>
         {
             let healthy = state
                 .health
@@ -10469,23 +10697,27 @@ fn is_proxy_rule_flow_active(
             {
                 return false;
             }
-            if state
-                .resolve_proxy_for_rule(
-                    *proxy_id,
-                    rule_mihomo_target,
-                    expected_rule_id,
-                    rule.kill_switch,
-                    rule.allow_quic,
+            if check_primary_target {
+                if state
+                    .resolve_proxy_for_rule(
+                        *proxy_id,
+                        rule.mihomo_target.as_deref(),
+                        expected_rule_id,
+                        rule.kill_switch,
+                        rule.allow_quic,
+                        cfg,
+                    )
+                    .is_none()
+                {
+                    return false;
+                }
+                if SharedInterceptorState::custom_proxy_fingerprint_for_target(
+                    effective_primary_target.as_deref(),
                     cfg,
-                )
-                .is_none()
-            {
-                return false;
-            }
-            if SharedInterceptorState::custom_proxy_fingerprint_for_target(rule_mihomo_target, cfg)
-                != expected_upstream_fingerprint
-            {
-                return false;
+                ) != expected_upstream_fingerprint
+                {
+                    return false;
+                }
             }
             healthy || !rule.kill_switch
         }
@@ -10498,6 +10730,15 @@ fn is_tcp_flow_still_authorized(
     flow: &NatFlowEntry,
     orig_dst_ip: Ipv4Addr,
 ) -> bool {
+    is_tcp_flow_still_authorized_inner(state, flow, orig_dst_ip, true)
+}
+
+fn is_tcp_flow_still_authorized_inner(
+    state: &SharedInterceptorState,
+    flow: &NatFlowEntry,
+    orig_dst_ip: Ipv4Addr,
+    check_primary_target: bool,
+) -> bool {
     let cfg = state.config.read().unwrap().clone();
     if !cfg.engine_enabled {
         return false;
@@ -10505,7 +10746,8 @@ fn is_tcp_flow_still_authorized(
     if flow.direct_dns_port.is_some() {
         if !flow.rule_id.is_nil()
             && flow.rule_id != DEFAULT_POLICY_RULE_ID
-            && state.direct_block_reason(flow.rule_id).is_some()
+            && (state.effective_direct_block_reason(flow.rule_id).is_some()
+                || state.exit_guard_block_reason(flow.rule_id).is_some())
         {
             return false;
         }
@@ -10621,6 +10863,7 @@ fn is_tcp_flow_still_authorized(
             flow.upstream_fingerprint,
             orig_dst_ip,
             flow.orig_dst_port,
+            check_primary_target,
         );
     }
 
@@ -10649,6 +10892,7 @@ fn is_tcp_flow_still_authorized(
         flow.upstream_fingerprint,
         orig_dst_ip,
         flow.orig_dst_port,
+        check_primary_target,
     )
 }
 
@@ -10689,6 +10933,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11466,6 +11711,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11572,6 +11818,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let mut cfg = AppConfig::default();
         cfg.rules.push(rule.clone());
@@ -11617,6 +11864,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11735,6 +11983,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let mut cfg = AppConfig::default();
         cfg.proxies.push(custom_proxy);
@@ -11786,6 +12035,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(target_ports),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11954,6 +12204,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(Some(31020)),
@@ -12048,6 +12299,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         }]);
         assert!(!is_tcp_flow_still_authorized(&state, &self_flow, dst));
         state.process_tree.update_rules(&[]);
@@ -12213,6 +12465,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12315,6 +12568,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12452,6 +12706,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12588,6 +12843,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12720,6 +12976,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let mut cfg = AppConfig::default();
         cfg.rules.push(rule.clone());
@@ -12777,6 +13034,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12870,6 +13128,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -13301,6 +13560,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         let dns_with_bootstrap = RuntimeDnsState {
             scope: DnsProxyScope::ControlledApps,
@@ -13723,6 +13983,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -13884,6 +14145,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         let mut cfg = AppConfig::default();
         cfg.rules.push(rule.clone());
@@ -13927,6 +14189,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(Some(31088)),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14220,6 +14483,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14293,6 +14557,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         let dns_with_bootstrap = RuntimeDnsState {
             scope: DnsProxyScope::ControlledApps,
@@ -14367,6 +14632,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14481,6 +14747,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14551,6 +14818,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14637,6 +14905,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         }]);
         state.process_tree.seed_process_for_test(crate::process_tree::ProcessRecord {
             pid: 4242,
@@ -14715,6 +14984,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14854,6 +15124,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15003,6 +15274,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15038,6 +15310,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             AppRule {
                 id: direct_rule_id,
@@ -15053,6 +15326,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
         ]);
 
@@ -15177,6 +15451,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15333,6 +15608,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15548,6 +15824,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16516,6 +16793,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16558,6 +16836,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
 
         // Ambiguous and TableQueryFailed must drop ordinary outbound TCP SYN when protective rules exist
@@ -16631,6 +16910,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
+            exit_guard: None,
         });
         assert_eq!(
             classify_unresolved_ipv4_tcp_packet(
@@ -16737,6 +17017,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             owner_client_pid: 900_000,
             owner_client_creation_time: 50,
@@ -16816,6 +17097,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             owner_client_pid: 900_000,
             owner_client_creation_time: 50,
@@ -16915,6 +17197,7 @@ mod tests {
             bypass_tailscale: true,
             bypass_lan_direct: true,
             split_lanes: Vec::new(),
+            exit_guard: None,
         };
         assert!(should_force_block_ipv6_for_proxy_rule(&cfg, &strict_rule));
         assert_eq!(
@@ -17009,6 +17292,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             owner_client_pid: 901_000,
             owner_client_creation_time: 50,
@@ -17078,6 +17362,7 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
+                exit_guard: None,
             },
             owner_client_pid: 901_000,
             owner_client_creation_time: 50,
@@ -17420,6 +17705,7 @@ mod tests {
             mihomo_ks_quic_rules_port: RwLock::new(None),
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -17833,6 +18119,7 @@ mod tests {
                     bypass_tailscale: false,
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
+                    exit_guard: None,
                 },
                 owner_client_pid: 1234,
                 owner_client_creation_time: 100,
@@ -19582,6 +19869,7 @@ mod tests {
                     target: SplitLaneTarget::BuiltinAuto,
                 },
             ],
+            exit_guard: None,
         };
         let cfg = AppConfig {
             rules: vec![rule.clone()],
@@ -19768,6 +20056,7 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             split_lanes: vec![],
+            exit_guard: None,
         };
         state.process_tree.register_run_session(
             crate::process_tree::EphemeralRunSession {
@@ -20014,5 +20303,234 @@ mod tests {
         }
         state.prune_idle_udp_relays(Instant::now(), Duration::from_secs(65));
         assert!(state.udp_relays.is_empty());
+    }
+
+    #[test]
+    fn exit_guard_failover_block_split_lane_dns_and_cache_invalidation() {
+        use antlane_common::{
+            AppSplitLaneRule, SplitLaneCombineMode, SplitLaneMatchCriteria, SplitLaneTarget,
+        };
+        struct LocalNoopSink;
+        impl EventSink for LocalNoopSink {
+            fn emit(&self, _ev: ConnectionEvent) {}
+        }
+        let rule_id = Uuid::new_v4();
+        let lane_id = Uuid::new_v4();
+        let rule = AppRule {
+            id: rule_id,
+            name: "Cursor".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "cursor.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("US-Primary".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: vec![AppSplitLaneRule {
+                id: lane_id,
+                name: "Crates".into(),
+                enabled: true,
+                criteria: SplitLaneMatchCriteria {
+                    child_processes: vec![],
+                    domains: vec!["+.crates.io".into()],
+                    domain_presets: vec![],
+                    combine_mode: SplitLaneCombineMode::Any,
+                },
+                target: SplitLaneTarget::Direct,
+            }],
+            exit_guard: None,
+        };
+        let cfg = AppConfig {
+            engine_enabled: true,
+            rules: vec![rule.clone()],
+            ..AppConfig::default()
+        };
+        let (policy_tx, policy_rx) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(cfg.clone()),
+            health: RwLock::new(std::collections::HashMap::from([(
+                BUILTIN_MIHOMO_PROXY_ID,
+                ProxyHealthStatus {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    healthy: true,
+                    latency_ms: Some(10),
+                    last_checked_ms: 1,
+                    last_error: None,
+                },
+            )])),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
+            tcp_bypass: DashMap::new(),
+            ipv6_udp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(LocalNoopSink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(Some(ProxyServerConfig {
+                id: BUILTIN_MIHOMO_PROXY_ID,
+                name: "Mihomo".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "127.0.0.1".into(),
+                port: 30000,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+                tls: false,
+                tls_server_name: None,
+            })),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::from([
+                ("US-Primary".to_string(), 30001),
+                ("JP-Backup".to_string(), 30002),
+            ])),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(Some(30010)),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::from([
+                ("US-Primary".to_string(), 30101),
+                ("JP-Backup".to_string(), 30102),
+            ])),
+            mihomo_split_direct_port: RwLock::new(Some(30200)),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(1),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(None),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+            wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
+        };
+
+        // Pre-populate bypass caches to verify set_exit_guard_effects invalidates them
+        state.tcp_bypass.insert(
+            (
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                10000,
+                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                443,
+            ),
+            Instant::now(),
+        );
+        state.ipv6_udp_bypass.insert(
+            (Ipv6Addr::LOCALHOST, 10001, Ipv6Addr::LOCALHOST, 443),
+            (4242, 0, 1000),
+        );
+
+        // 1. Allow -> primary resolves to US-Primary KS port 30101
+        let p_allow = state
+            .resolve_proxy_for_rule(
+                BUILTIN_MIHOMO_PROXY_ID,
+                rule.mihomo_target.as_deref(),
+                rule_id,
+                true,
+                false,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(p_allow.port, 30101);
+
+        // 2. Transition to Failover { JP-Backup } -> clears bypass caches, bumps policy_tx, routes primary to 30102,
+        //    while Split-Lane continues using its own secondary lane (30200)!
+        let changed = state.set_exit_guard_effects(std::collections::HashMap::from([(
+            rule_id,
+            RuleExitGuardRuntimeEffect::Failover {
+                target: "JP-Backup".into(),
+            },
+        )]));
+        assert_eq!(changed, vec![rule_id]);
+        assert!(state.tcp_bypass.is_empty());
+        assert!(state.ipv6_udp_bypass.is_empty());
+        assert_eq!(*policy_rx.borrow(), 1);
+
+        let p_failover = state
+            .resolve_proxy_for_rule(
+                BUILTIN_MIHOMO_PROXY_ID,
+                rule.mihomo_target.as_deref(),
+                rule_id,
+                true,
+                false,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(p_failover.port, 30102);
+
+        let split_during_failover = resolve_split_lane_for_flow(
+            &state,
+            &cfg,
+            &rule,
+            "cargo.exe",
+            true,
+            Some("static.crates.io"),
+            443,
+        );
+        assert!(matches!(
+            split_during_failover,
+            SplitLaneResolution::Matched { proxy, .. } if proxy.port == 30200
+        ));
+
+        // 3. Transition to Block -> blocks primary proxy (None), blocks Split-Lane, AND forces DNS 53/853 rule_direct_blocked!
+        let changed_block = state.set_exit_guard_effects(std::collections::HashMap::from([(
+            rule_id,
+            RuleExitGuardRuntimeEffect::Block {
+                reason: "IP risk too high".into(),
+            },
+        )]));
+        assert_eq!(changed_block, vec![rule_id]);
+        assert_eq!(*policy_rx.borrow(), 2);
+
+        assert!(state
+            .resolve_proxy_for_rule(
+                BUILTIN_MIHOMO_PROXY_ID,
+                rule.mihomo_target.as_deref(),
+                rule_id,
+                true,
+                false,
+                &cfg,
+            )
+            .is_none());
+
+        let split_during_block = resolve_split_lane_for_flow(
+            &state,
+            &cfg,
+            &rule,
+            "cargo.exe",
+            true,
+            Some("static.crates.io"),
+            443,
+        );
+        assert!(matches!(split_during_block, SplitLaneResolution::Blocked { .. }));
+
+        let resolved_proc = ResolvedProcess {
+            pid: 9999,
+            exe_path: r"C:\Apps\cursor.exe".into(),
+            exe_name: "cursor.exe".into(),
+            rule: rule.clone(),
+            root_process_name: None,
+        };
+        let dns_pol = evaluate_effective_dns_policy(&state, &cfg, 9999, Some(&resolved_proc));
+        assert!(dns_pol.rule_direct_blocked);
     }
 }

@@ -99,6 +99,18 @@ import {
   UnlockIcon,
   ZapIcon,
 } from "../components/Icons";
+import {
+  buildSplitLaneDraftNameForDomain,
+  buildAndValidateExitGuardConfig,
+  countryCodeToFlagEmoji,
+  createDefaultExitGuardDraft,
+  EXIT_GUARD_AI_SERVICES,
+  EXIT_GUARD_ALLOWED_INTERVALS,
+  EXIT_GUARD_COMMON_COUNTRIES,
+  getExitGuardPhaseBadgeMeta,
+  isExitGuardDriftTriggered,
+  type ExitGuardDraft,
+} from "../exitGuardHelpers";
 import { RuleAppIcon } from "../components/RuleAppIcon";
 import {
   Badge,
@@ -226,6 +238,11 @@ interface RulesPageProps {
   profileBindableNodes?: ProfileBindableNodesEntry[];
   openNewRuleSignal: number;
   onConsumeOpenNewRule: () => void;
+  pendingSplitLaneJump?: { ruleId: string; domain: string; seq: number } | null;
+  onConsumePendingSplitLaneJump?: () => void;
+  onProbeRuleExit?: (ruleId: string) => Promise<void>;
+  onAcceptRuleExitBaseline?: (ruleId: string) => Promise<void>;
+  onPauseRuleExitGuard?: (ruleId: string, durationMinutes: number) => Promise<void>;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshStatus: (force?: boolean) => Promise<void>;
   onSaveMihomoPatch?: (patch: Partial<MihomoConfig>) => Promise<boolean>;
@@ -276,6 +293,11 @@ export function RulesPage({
   profileBindableNodes = [],
   openNewRuleSignal,
   onConsumeOpenNewRule,
+  pendingSplitLaneJump = null,
+  onConsumePendingSplitLaneJump,
+  onProbeRuleExit,
+  onAcceptRuleExitBaseline,
+  onPauseRuleExitGuard,
   t,
   onRefreshStatus,
   onSaveMihomoPatch = async () => false,
@@ -332,6 +354,15 @@ export function RulesPage({
   const [splitLaneTargetSource, setSplitLaneTargetSource] = useState("");
   const [splitLaneProxyTarget, setSplitLaneProxyTarget] = useState("");
   const [splitLaneFormError, setSplitLaneFormError] = useState<string | null>(null);
+  const [exitGuardDraft, setExitGuardDraft] = useState<ExitGuardDraft>(() =>
+    createDefaultExitGuardDraft(null),
+  );
+  const [showExitGuard, setShowExitGuard] = useState(false);
+  const [exitGuardFallbackSource, setExitGuardFallbackSource] = useState("");
+  const [exitGuardFormError, setExitGuardFormError] = useState<string | null>(null);
+  const [probingRuleIds, setProbingRuleIds] = useState<Record<string, boolean>>({});
+  const [probeCooldownUntil, setProbeCooldownUntil] = useState<Record<string, number>>({});
+  const [guardActionPending, setGuardActionPending] = useState<Record<string, boolean>>({});
   const [sysUpdaterQuickPending, setSysUpdaterQuickPending] = useState(false);
   const [wslConfigOpen, setWslConfigOpen] = useState(false);
   const [wslSaving, setWslSaving] = useState(false);
@@ -1257,6 +1288,10 @@ export function RulesPage({
     setSplitLaneIsNew(false);
     setSplitLaneFormError(null);
     setSplitLanePreviewPresetId(null);
+    setExitGuardDraft(createDefaultExitGuardDraft(null));
+    setShowExitGuard(false);
+    setExitGuardFallbackSource("");
+    setExitGuardFormError(null);
     inspectPathReqSeqRef.current += 1;
     targetPickTracker.invalidate();
     setInspectedTargetState(null);
@@ -1978,6 +2013,25 @@ export function RulesPage({
       }
     }
 
+    let finalExitGuard: AppRule["exit_guard"] = undefined;
+    if (actionType === "proxy") {
+      const egRes = buildAndValidateExitGuardConfig(
+        exitGuardDraft,
+        finalKillSwitch,
+      );
+      if (egRes.errorKey) {
+        const msg = egRes.errorDetail
+          ? `${t(egRes.errorKey as TranslationKey)} (${egRes.errorDetail})`
+          : t(egRes.errorKey as TranslationKey);
+        setShowExitGuard(true);
+        setExitGuardFormError(msg);
+        onError(msg);
+        return;
+      }
+      setExitGuardFormError(null);
+      finalExitGuard = egRes.config ?? undefined;
+    }
+
     const saveEpoch = ruleFormEpochRef.current;
     const draftRule: AppRule = {
       id: ruleId,
@@ -1993,6 +2047,7 @@ export function RulesPage({
       bypass_tailscale: finalBypassTailscale,
       bypass_lan_direct: finalBypassLanDirect,
       ...(finalSplitLanes.length > 0 ? { split_lanes: finalSplitLanes } : {}),
+      ...(finalExitGuard ? { exit_guard: finalExitGuard } : {}),
     };
 
     setFormSubmitting(true);
@@ -2078,6 +2133,12 @@ export function RulesPage({
       setSplitLaneIsNew(false);
       setSplitLaneFormError(null);
       setSplitLanePreviewPresetId(null);
+      const egDraft = createDefaultExitGuardDraft(rule.exit_guard ?? null);
+      setExitGuardDraft(egDraft);
+      setShowExitGuard(Boolean(rule.exit_guard?.enabled));
+      const fbXp = parseCrossProfileNodeMihomoName(egDraft.fallbackTarget);
+      setExitGuardFallbackSource(fbXp ? fbXp.profileId : "");
+      setExitGuardFormError(null);
     } else {
       setActionType(rule.action.type);
       setRuleTargetSource("");
@@ -2091,8 +2152,108 @@ export function RulesPage({
       setSplitLaneIsNew(false);
       setSplitLaneFormError(null);
       setSplitLanePreviewPresetId(null);
+      setExitGuardDraft(createDefaultExitGuardDraft(null));
+      setShowExitGuard(false);
+      setExitGuardFallbackSource("");
+      setExitGuardFormError(null);
     }
     onScrollTop();
+  };
+
+  // P0 Closed-Loop Synergy: jump from TrafficStats expanded rule domain -> pre-filled Split-Lane draft
+  useEffect(() => {
+    if (!pendingSplitLaneJump || adminUnavailable) return;
+    const targetRule = (status?.config?.rules ?? []).find(
+      (r) => r.id === pendingSplitLaneJump.ruleId && r.action.type === "proxy",
+    );
+    if (!targetRule) {
+      onConsumePendingSplitLaneJump?.();
+      return;
+    }
+    handleEditRule(targetRule);
+    setShowSplitLanes(true);
+    setEditingSplitLaneId(crypto.randomUUID());
+    setSplitLaneIsNew(true);
+    setSplitLaneName(buildSplitLaneDraftNameForDomain(pendingSplitLaneJump.domain));
+    setSplitLaneEnabled(true);
+    setSplitLaneChildProcsText("");
+    setSplitLaneDomainsText(pendingSplitLaneJump.domain.trim());
+    setSplitLanePresets([]);
+    setSplitLanePreviewPresetId(null);
+    setSplitLaneCombineMode("any");
+    setSplitLaneTargetType("builtin_auto");
+    setSplitLaneTargetSource("");
+    setSplitLaneProxyTarget("");
+    setSplitLaneFormError(null);
+    onConsumePendingSplitLaneJump?.();
+  }, [pendingSplitLaneJump?.seq]);
+
+  const exitGuardByRuleId = useMemo(() => {
+    const map = new Map<string, NonNullable<EngineStatus["exit_guard_statuses"]>[number]>();
+    for (const st of status?.exit_guard_statuses ?? []) {
+      map.set(st.rule_id, st);
+    }
+    return map;
+  }, [status?.exit_guard_statuses]);
+
+  const handleManualProbeRule = async (targetRuleId: string) => {
+    if (!onProbeRuleExit || adminUnavailable || probingRuleIds[targetRuleId]) return;
+    const now = Date.now();
+    if ((probeCooldownUntil[targetRuleId] ?? 0) > now) return;
+    setProbingRuleIds((prev) => ({ ...prev, [targetRuleId]: true }));
+    onError(null);
+    try {
+      await onProbeRuleExit(targetRuleId);
+      setProbeCooldownUntil((prev) => ({ ...prev, [targetRuleId]: Date.now() + 5000 }));
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      if (mountedRef.current) {
+        setProbingRuleIds((prev) => {
+          const next = { ...prev };
+          delete next[targetRuleId];
+          return next;
+        });
+      }
+    }
+  };
+
+  const handleAcceptBaselineAction = async (targetRuleId: string) => {
+    if (!onAcceptRuleExitBaseline || adminUnavailable || guardActionPending[targetRuleId]) return;
+    setGuardActionPending((prev) => ({ ...prev, [targetRuleId]: true }));
+    onError(null);
+    try {
+      await onAcceptRuleExitBaseline(targetRuleId);
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      if (mountedRef.current) {
+        setGuardActionPending((prev) => {
+          const next = { ...prev };
+          delete next[targetRuleId];
+          return next;
+        });
+      }
+    }
+  };
+
+  const handlePauseGuardAction = async (targetRuleId: string, durationMinutes: number) => {
+    if (!onPauseRuleExitGuard || adminUnavailable || guardActionPending[targetRuleId]) return;
+    setGuardActionPending((prev) => ({ ...prev, [targetRuleId]: true }));
+    onError(null);
+    try {
+      await onPauseRuleExitGuard(targetRuleId, durationMinutes);
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      if (mountedRef.current) {
+        setGuardActionPending((prev) => {
+          const next = { ...prev };
+          delete next[targetRuleId];
+          return next;
+        });
+      }
+    }
   };
 
   const updateRuleRealtime = (rule: AppRule, patch: Partial<AppRule>) => {
@@ -3799,6 +3960,477 @@ export function RulesPage({
                       </div>
                     );
                   })()}
+
+                  {/* Collapsible AI Exit Guard section */}
+                  {(() => {
+                    const otherProfileEntries = profileBindableNodes.filter(
+                      (entry) =>
+                        entry.profile_id !== activeProfileId && entry.nodes.length > 0,
+                    );
+                    const fbSelectedSourceEntry = exitGuardFallbackSource
+                      ? profileBindableNodes.find(
+                          (entry) => entry.profile_id === exitGuardFallbackSource,
+                        )
+                      : undefined;
+                    const fbShowSourcePicker =
+                      otherProfileEntries.length > 0 || Boolean(fbSelectedSourceEntry);
+                    const fbSourceOptions: SelectOption[] = [
+                      {
+                        value: "",
+                        label: t("rules.targetSourceActive"),
+                      },
+                      ...otherProfileEntries.map((entry) => ({
+                        value: entry.profile_id,
+                        label: `${entry.profile_name} (${t("rules.targetSourceNodeCount", {
+                          count: entry.nodes.length,
+                        })})`,
+                      })),
+                    ];
+                    let fbProxyOptions: SelectOption[];
+                    if (exitGuardFallbackSource) {
+                      const known = new Set<string>();
+                      const opts: SelectOption[] = [];
+                      for (const node of fbSelectedSourceEntry?.nodes ?? []) {
+                        const encoded = crossProfileNodeMihomoName(
+                          fbSelectedSourceEntry!.profile_id,
+                          node.name,
+                        );
+                        if (!encoded) continue;
+                        known.add(encoded);
+                        opts.push({
+                          value: encoded,
+                          group: fbSelectedSourceEntry?.profile_name,
+                          label: node.proxy_type
+                            ? `${node.name} (${node.proxy_type})`
+                            : node.name,
+                        });
+                      }
+                      if (
+                        exitGuardDraft.fallbackTarget.trim() &&
+                        !known.has(exitGuardDraft.fallbackTarget)
+                      ) {
+                        const xp = parseCrossProfileNodeMihomoName(
+                          exitGuardDraft.fallbackTarget,
+                        );
+                        opts.push({
+                          value: exitGuardDraft.fallbackTarget,
+                          label: xp
+                            ? t("rules.crossProfileTargetStaleOpt", { name: xp.nodeName })
+                            : exitGuardDraft.fallbackTarget,
+                        });
+                      }
+                      fbProxyOptions = opts;
+                    } else {
+                      const opts: SelectOption[] = [
+                        ...proxies.map((p) => ({
+                          value: customProxyMihomoName(p.id),
+                          group: t("rules.customProxyOptGroup"),
+                          label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+                        })),
+                        ...groups.map((g) => ({
+                          value: g.name,
+                          group: t("rules.mihomoGroupOptGroup"),
+                          label: `${g.name} (${g.now || g.group_type})`,
+                        })),
+                        ...bindableNodes.map((nodeName) => {
+                          const node = mihomoProxiesSnap?.nodes[nodeName];
+                          return {
+                            value: nodeName,
+                            group: t("rules.mihomoNodeOptGroup"),
+                            label: node
+                              ? `${nodeName} (${node.proxy_type})`
+                              : nodeName,
+                          };
+                        }),
+                      ];
+                      if (
+                        exitGuardDraft.fallbackTarget.trim() &&
+                        !opts.some((o) => o.value === exitGuardDraft.fallbackTarget)
+                      ) {
+                        opts.push({
+                          value: exitGuardDraft.fallbackTarget,
+                          label: t("rules.mihomoTargetStaleOpt", {
+                            name: exitGuardDraft.fallbackTarget,
+                          }),
+                        });
+                      }
+                      fbProxyOptions = opts;
+                    }
+
+                    const toggleAiService = (svc: string) => {
+                      setExitGuardDraft((prev) => {
+                        const has = prev.requiredAiServices.includes(svc);
+                        return {
+                          ...prev,
+                          requiredAiServices: has
+                            ? prev.requiredAiServices.filter((s) => s !== svc)
+                            : [...prev.requiredAiServices, svc],
+                        };
+                      });
+                    };
+
+                    const toggleQuickCountry = (cc: string) => {
+                      setExitGuardDraft((prev) => {
+                        const cur = prev.allowedCountriesText
+                          .split(/[\s,，;；]+/)
+                          .map((s) => s.trim().toUpperCase())
+                          .filter(Boolean);
+                        const next = cur.includes(cc)
+                          ? cur.filter((c) => c !== cc)
+                          : [...cur, cc];
+                        return { ...prev, allowedCountriesText: next.join(", ") };
+                      });
+                    };
+
+                    return (
+                      <div className="rule-adv-net-box rule-exit-guard-box">
+                        <button
+                          type="button"
+                          className="rule-adv-net-trigger"
+                          aria-expanded={showExitGuard}
+                          onClick={() => setShowExitGuard((v) => !v)}
+                        >
+                          <span className="rule-adv-net-trigger-left">
+                            <ChevronRightIcon
+                              width={14}
+                              height={14}
+                              className={`rule-adv-net-chevron${showExitGuard ? " is-open" : ""}`}
+                            />
+                            <ShieldIcon width={14} height={14} />
+                            <span className="rule-adv-net-title">
+                              {t("exitGuard.sectionTitle")}
+                            </span>
+                            {exitGuardDraft.enabled && (
+                              <Badge tone="accent">{t("exitGuard.phaseHealthy")}</Badge>
+                            )}
+                          </span>
+                        </button>
+
+                        {showExitGuard && (
+                          <div className="rule-adv-net-body rule-exit-guard-body">
+                            <div className="rule-adv-net-sub">
+                              {t("exitGuard.sectionHint")}
+                            </div>
+
+                            <label
+                              className="rule-eg-toggle-row"
+                              title={adminTip}
+                            >
+                              <div className="rule-eg-toggle-copy">
+                                <span className="rule-eg-toggle-title">
+                                  {t("exitGuard.enableLabel")}
+                                </span>
+                                <span className="rule-adv-net-sub">
+                                  {t("exitGuard.enableDesc")}
+                                </span>
+                              </div>
+                              <ToggleSwitch
+                                size="sm"
+                                checked={exitGuardDraft.enabled}
+                                disabled={formDisabled}
+                                onChange={(checked) =>
+                                  setExitGuardDraft((prev) => ({
+                                    ...prev,
+                                    enabled: checked,
+                                  }))
+                                }
+                                ariaLabel={t("exitGuard.enableLabel")}
+                              />
+                            </label>
+
+                            <div className="field">
+                              <label>{t("exitGuard.allowedCountriesLabel")}</label>
+                              <input
+                                type="text"
+                                className="input mono"
+                                disabled={formDisabled}
+                                title={adminTip}
+                                placeholder={t("exitGuard.allowedCountriesPlaceholder")}
+                                value={exitGuardDraft.allowedCountriesText}
+                                onChange={(e) => {
+                                  setExitGuardDraft((prev) => ({
+                                    ...prev,
+                                    allowedCountriesText: e.target.value,
+                                  }));
+                                  setExitGuardFormError(null);
+                                }}
+                              />
+                              <div className="rule-eg-chip-row">
+                                {EXIT_GUARD_COMMON_COUNTRIES.map((cc) => {
+                                  const active = exitGuardDraft.allowedCountriesText
+                                    .toUpperCase()
+                                    .split(/[\s,，;；]+/)
+                                    .includes(cc);
+                                  return (
+                                    <button
+                                      key={cc}
+                                      type="button"
+                                      disabled={formDisabled}
+                                      className={`rule-eg-chip${active ? " is-active" : ""}`}
+                                      onClick={() => toggleQuickCountry(cc)}
+                                    >
+                                      <span>{countryCodeToFlagEmoji(cc)}</span>
+                                      <span>{cc}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            <div className="field">
+                              <label>{t("exitGuard.requiredAiLabel")}</label>
+                              <div className="rule-eg-chip-row">
+                                {EXIT_GUARD_AI_SERVICES.map((svc) => {
+                                  const active = exitGuardDraft.requiredAiServices.includes(svc);
+                                  const label =
+                                    svc === "chatgpt"
+                                      ? "ChatGPT"
+                                      : svc === "claude"
+                                        ? "Claude"
+                                        : "Gemini";
+                                  return (
+                                    <button
+                                      key={svc}
+                                      type="button"
+                                      disabled={formDisabled}
+                                      title={adminTip}
+                                      className={`rule-eg-chip${active ? " is-active" : ""}`}
+                                      onClick={() => toggleAiService(svc)}
+                                    >
+                                      {label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            <div className="rule-eg-grid-2">
+                              <div className="field">
+                                <label>{t("exitGuard.maxRiskLabel")}</label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={100}
+                                  className="input mono"
+                                  disabled={formDisabled}
+                                  title={adminTip}
+                                  placeholder={t("exitGuard.maxRiskPlaceholder")}
+                                  value={exitGuardDraft.maxRiskScoreText}
+                                  onChange={(e) => {
+                                    setExitGuardDraft((prev) => ({
+                                      ...prev,
+                                      maxRiskScoreText: e.target.value,
+                                    }));
+                                    setExitGuardFormError(null);
+                                  }}
+                                />
+                              </div>
+
+                              <div className="field">
+                                <label>{t("exitGuard.driftModeLabel")}</label>
+                                <SegmentedControl<"off" | "country" | "exact_ip">
+                                  size="sm"
+                                  disabled={formDisabled}
+                                  ariaLabel={t("exitGuard.driftModeLabel")}
+                                  value={exitGuardDraft.driftMode}
+                                  onChange={(mode) =>
+                                    setExitGuardDraft((prev) => ({
+                                      ...prev,
+                                      driftMode: mode,
+                                    }))
+                                  }
+                                  options={[
+                                    { value: "off", label: t("exitGuard.driftOff") },
+                                    { value: "country", label: t("exitGuard.driftCountry") },
+                                    { value: "exact_ip", label: t("exitGuard.driftExactIp") },
+                                  ]}
+                                />
+                                {exitGuardDraft.driftMode !== "off" && (
+                                  <div className="rule-adv-net-sub">
+                                    {exitGuardDraft.pinnedIp || exitGuardDraft.pinnedCountryCode
+                                      ? `${t("exitGuard.baselinePinned")}: ${[
+                                          exitGuardDraft.pinnedCountryCode,
+                                          exitGuardDraft.pinnedIp,
+                                        ]
+                                          .filter(Boolean)
+                                          .join(" · ")}`
+                                      : t("exitGuard.baselinePending")}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+
+                            <label className="rule-eg-check-row" title={adminTip}>
+                              <input
+                                type="checkbox"
+                                disabled={formDisabled}
+                                checked={exitGuardDraft.rejectDatacenter}
+                                onChange={(e) =>
+                                  setExitGuardDraft((prev) => ({
+                                    ...prev,
+                                    rejectDatacenter: e.target.checked,
+                                  }))
+                                }
+                              />
+                              <span>
+                                <strong>{t("exitGuard.rejectDatacenterLabel")}</strong>
+                                <span className="rule-adv-net-sub" style={{ display: "block" }}>
+                                  {t("exitGuard.rejectDatacenterDesc")}
+                                </span>
+                              </span>
+                            </label>
+
+                            <div className="rule-eg-grid-2">
+                              <div className="field">
+                                <label>{t("exitGuard.intervalLabel")}</label>
+                                <SegmentedControl<string>
+                                  size="sm"
+                                  disabled={formDisabled}
+                                  ariaLabel={t("exitGuard.intervalLabel")}
+                                  value={String(exitGuardDraft.checkIntervalMinutes)}
+                                  onChange={(v) =>
+                                    setExitGuardDraft((prev) => ({
+                                      ...prev,
+                                      checkIntervalMinutes: Number(v) || 10,
+                                    }))
+                                  }
+                                  options={EXIT_GUARD_ALLOWED_INTERVALS.map((n) => ({
+                                    value: String(n),
+                                    label: t("exitGuard.intervalUnit", { n }),
+                                  }))}
+                                />
+                              </div>
+
+                              <div className="field">
+                                <label>{t("exitGuard.errorThresholdLabel")}</label>
+                                <CustomSelect
+                                  fullWidth
+                                  disabled={formDisabled}
+                                  value={String(exitGuardDraft.probeErrorThreshold)}
+                                  onChange={(v) =>
+                                    setExitGuardDraft((prev) => ({
+                                      ...prev,
+                                      probeErrorThreshold: Number(v) || 2,
+                                    }))
+                                  }
+                                  options={[1, 2, 3, 4, 5].map((n) => ({
+                                    value: String(n),
+                                    label: t("exitGuard.errorThresholdHint", { n }),
+                                  }))}
+                                />
+                              </div>
+                            </div>
+
+                            <div className="field">
+                              <label>{t("exitGuard.actionLabel")}</label>
+                              <SegmentedControl<"alert_only" | "block" | "failover">
+                                size="sm"
+                                disabled={formDisabled}
+                                ariaLabel={t("exitGuard.actionLabel")}
+                                value={exitGuardDraft.actionType}
+                                onChange={(act) => {
+                                  setExitGuardDraft((prev) => ({
+                                    ...prev,
+                                    actionType: act,
+                                  }));
+                                  setExitGuardFormError(null);
+                                }}
+                                options={[
+                                  {
+                                    value: "alert_only",
+                                    label: t("exitGuard.actionAlertOnly"),
+                                  },
+                                  { value: "block", label: t("exitGuard.actionBlock") },
+                                  {
+                                    value: "failover",
+                                    label: t("exitGuard.actionFailover"),
+                                  },
+                                ]}
+                              />
+                            </div>
+
+                            {exitGuardDraft.actionType === "failover" && (
+                              <div className="rule-eg-failover-box">
+                                {fbShowSourcePicker && (
+                                  <div className="field">
+                                    <label>{t("rules.splitLaneTargetSourceLabel")}</label>
+                                    <CustomSelect
+                                      fullWidth
+                                      disabled={formDisabled}
+                                      value={exitGuardFallbackSource}
+                                      onChange={(nextSource) => {
+                                        setExitGuardFallbackSource(nextSource);
+                                        setExitGuardDraft((prev) => ({
+                                          ...prev,
+                                          fallbackTarget: "",
+                                        }));
+                                      }}
+                                      options={fbSourceOptions}
+                                    />
+                                  </div>
+                                )}
+                                <div className="field">
+                                  <label>{t("exitGuard.fallbackTargetLabel")}</label>
+                                  <CustomSelect
+                                    fullWidth
+                                    searchable
+                                    searchPlaceholder={t("rules.proxyTargetSearchPlaceholder")}
+                                    emptySearchText={t("rules.proxyTargetSearchEmpty")}
+                                    placeholder={t("exitGuard.fallbackTargetPlaceholder")}
+                                    disabled={formDisabled}
+                                    value={exitGuardDraft.fallbackTarget}
+                                    onChange={(val) => {
+                                      setExitGuardDraft((prev) => ({
+                                        ...prev,
+                                        fallbackTarget: val,
+                                      }));
+                                      setExitGuardFormError(null);
+                                    }}
+                                    options={fbProxyOptions}
+                                  />
+                                </div>
+                                <label className="rule-eg-check-row" title={adminTip}>
+                                  <input
+                                    type="checkbox"
+                                    disabled={formDisabled}
+                                    checked={exitGuardDraft.blockIfFallbackFails}
+                                    onChange={(e) =>
+                                      setExitGuardDraft((prev) => ({
+                                        ...prev,
+                                        blockIfFallbackFails: e.target.checked,
+                                      }))
+                                    }
+                                  />
+                                  <span>{t("exitGuard.blockIfFallbackFailsLabel")}</span>
+                                </label>
+                              </div>
+                            )}
+
+                            {exitGuardDraft.actionType !== "alert_only" && (
+                              <label className="rule-eg-check-row" title={adminTip}>
+                                <input
+                                  type="checkbox"
+                                  disabled={formDisabled}
+                                  checked={exitGuardDraft.blockUntilVerified}
+                                  onChange={(e) =>
+                                    setExitGuardDraft((prev) => ({
+                                      ...prev,
+                                      blockUntilVerified: e.target.checked,
+                                    }))
+                                  }
+                                />
+                                <span>{t("exitGuard.blockUntilVerifiedLabel")}</span>
+                              </label>
+                            )}
+
+                            {exitGuardFormError && (
+                              <div className="inline-hint danger">{exitGuardFormError}</div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </>
               )}
             </section>
@@ -4234,6 +4866,181 @@ export function RulesPage({
                                     {t("rules.mihomoTargetStaleBadge")}
                                   </Badge>
                                 )}
+                                {r.enabled && (() => {
+                                  const egStatus = exitGuardByRuleId.get(r.id);
+                                  const egEnabled = Boolean(r.exit_guard?.enabled);
+                                  const isProbing = Boolean(probingRuleIds[r.id]);
+                                  const inCooldown =
+                                    (probeCooldownUntil[r.id] ?? 0) > Date.now();
+                                  const isPendingAction = Boolean(guardActionPending[r.id]);
+                                  const probe = egStatus?.last_probe ?? null;
+                                  const phaseMeta = egStatus
+                                    ? getExitGuardPhaseBadgeMeta(egStatus.phase)
+                                    : null;
+                                  const showQuickActions =
+                                    egEnabled &&
+                                    egStatus &&
+                                    (egStatus.phase === "tripped_block" ||
+                                      egStatus.phase === "failover_active" ||
+                                      egStatus.phase === "alert" ||
+                                      egStatus.phase === "paused");
+                                  const driftTriggered = isExitGuardDriftTriggered(r, egStatus);
+                                  const probeTooltip = probe
+                                    ? [
+                                        `${probe.country_code || "?"} · ${probe.ip}`,
+                                        typeof probe.risk_score === "number"
+                                          ? `Risk: ${probe.risk_score}`
+                                          : null,
+                                        probe.network_type ? `Type: ${probe.network_type}` : null,
+                                        probe.isp || probe.organization || null,
+                                        ...(probe.ai_probes ?? []).map(
+                                          (a) => `${a.service.toUpperCase()}: ${a.status}`,
+                                        ),
+                                      ]
+                                        .filter(Boolean)
+                                        .join(" | ")
+                                    : undefined;
+
+                                  return (
+                                    <div className="rule-exit-guard-inline">
+                                      {egEnabled && phaseMeta && (
+                                        <Badge
+                                          tone={phaseMeta.tone}
+                                          className="rule-feature-badge"
+                                          title={egStatus?.reason || undefined}
+                                        >
+                                          {t(phaseMeta.labelKey as TranslationKey)}
+                                          {egStatus?.phase === "failover_active" &&
+                                          egStatus.active_target
+                                            ? ` → ${egStatus.active_target}`
+                                            : ""}
+                                        </Badge>
+                                      )}
+
+                                      {probe && (
+                                        <span
+                                          className="rule-exit-capsule"
+                                          title={probeTooltip}
+                                        >
+                                          {countryCodeToFlagEmoji(probe.country_code) && (
+                                            <span className="rule-exit-flag">
+                                              {countryCodeToFlagEmoji(probe.country_code)}
+                                            </span>
+                                          )}
+                                          <span className="mono">
+                                            {probe.country_code || probe.ip}
+                                          </span>
+                                          {typeof probe.risk_score === "number" && (
+                                            <span
+                                              className={`rule-exit-risk ${
+                                                probe.risk_score <= 25
+                                                  ? "is-low"
+                                                  : probe.risk_score <= 60
+                                                    ? "is-med"
+                                                    : "is-high"
+                                              }`}
+                                            >
+                                              {probe.risk_score}
+                                            </span>
+                                          )}
+                                          {probe.network_type === "datacenter" && (
+                                            <span className="rule-exit-net is-dc">DC</span>
+                                          )}
+                                          {(probe.ai_probes?.length ?? 0) > 0 && (
+                                            <span className="rule-exit-ai-dots">
+                                              {EXIT_GUARD_AI_SERVICES.map((svc) => {
+                                                const item = probe.ai_probes?.find(
+                                                  (p) => p.service.toLowerCase() === svc,
+                                                );
+                                                if (!item) return null;
+                                                const dotCls =
+                                                  item.status === "available"
+                                                    ? "is-ok"
+                                                    : item.status === "restricted"
+                                                      ? "is-bad"
+                                                      : "is-unk";
+                                                return (
+                                                  <span
+                                                    key={svc}
+                                                    className={`rule-exit-ai-dot ${dotCls}`}
+                                                    title={`${svc.toUpperCase()}: ${item.status}`}
+                                                  />
+                                                );
+                                              })}
+                                            </span>
+                                          )}
+                                        </span>
+                                      )}
+
+                                      {onProbeRuleExit && (
+                                        <button
+                                          type="button"
+                                          className="rule-eg-mini-btn"
+                                          disabled={
+                                            adminUnavailable || isProbing || inCooldown
+                                          }
+                                          title={adminTip ?? t("exitGuard.probeBtn")}
+                                          onClick={() => void handleManualProbeRule(r.id)}
+                                        >
+                                          <RefreshIcon
+                                            width={11}
+                                            height={11}
+                                            className={isProbing ? "dash-spin" : undefined}
+                                          />
+                                          <span>
+                                            {isProbing
+                                              ? t("exitGuard.probing")
+                                              : t("exitGuard.probeBtn")}
+                                          </span>
+                                        </button>
+                                      )}
+
+                                      {showQuickActions && (
+                                        <span className="rule-eg-quick-actions">
+                                          {driftTriggered && onAcceptRuleExitBaseline && (
+                                            <button
+                                              type="button"
+                                              className="rule-eg-mini-btn is-accent"
+                                              disabled={adminUnavailable || isPendingAction}
+                                              title={adminTip}
+                                              onClick={() =>
+                                                void handleAcceptBaselineAction(r.id)
+                                              }
+                                            >
+                                              {t("exitGuard.acceptBaseline")}
+                                            </button>
+                                          )}
+                                          {onPauseRuleExitGuard &&
+                                            (egStatus?.phase === "paused" ? (
+                                              <button
+                                                type="button"
+                                                className="rule-eg-mini-btn is-accent"
+                                                disabled={adminUnavailable || isPendingAction}
+                                                title={adminTip}
+                                                onClick={() =>
+                                                  void handlePauseGuardAction(r.id, 0)
+                                                }
+                                              >
+                                                {t("exitGuard.resumeGuard")}
+                                              </button>
+                                            ) : (
+                                              <button
+                                                type="button"
+                                                className="rule-eg-mini-btn"
+                                                disabled={adminUnavailable || isPendingAction}
+                                                title={adminTip}
+                                                onClick={() =>
+                                                  void handlePauseGuardAction(r.id, 30)
+                                                }
+                                              >
+                                                {t("exitGuard.pause30m")}
+                                              </button>
+                                            ))}
+                                        </span>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
                               </div>
                             </div>
                           );
