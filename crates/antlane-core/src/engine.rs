@@ -1,6 +1,6 @@
 use crate::exit_guard::{
-    compute_rule_exit_target_key, BaselineCapture, ExitGuardStateMachine, ExitTargetKey,
-    FallbackProbeRequest, ProbeOutcome,
+    compute_rule_exit_target_key, rule_guard_fingerprint, BaselineCapture, ExitGuardStateMachine,
+    ExitTargetKey, FallbackProbeRequest, ProbeOutcome,
 };
 use crate::interceptor::{
     extract_bootstrap_ips, DnsEchCache, EventSink, InterceptorCounters, RuntimeDnsState,
@@ -4100,9 +4100,74 @@ impl AntlaneEngine {
         self.state.set_exit_guard_effects(next_effects)
     }
 
+    fn select_mihomo_probe_port(
+        &self,
+        binding_id: Uuid,
+        explicit: Option<&str>,
+        kill_switch: bool,
+        allow_quic: bool,
+        default_port: u16,
+    ) -> Result<Option<u16>> {
+        if kill_switch {
+            if let Some(reason) = self.state.direct_block_reason(binding_id) {
+                return Err(anyhow!("防泄露严格策略已阻断该出口：{reason}"));
+            }
+        }
+        if let Some(t) = explicit {
+            if kill_switch {
+                // Fail closed: Kill Switch probes MUST ONLY use the sanitized KS listener
+                // port and MUST NEVER fall back to a non-KS listener port.
+                let port = self
+                    .state
+                    .mihomo_ks_target_ports
+                    .read()
+                    .unwrap()
+                    .get(t)
+                    .copied()
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| {
+                        anyhow!("防泄露专用出口监听端口未就绪或已被直连阻断（{t}）")
+                    })?;
+                return Ok(Some(port));
+            }
+            let port_opt = self
+                .state
+                .mihomo_target_ports
+                .read()
+                .unwrap()
+                .get(t)
+                .copied()
+                .filter(|&p| p > 0);
+            if let Some(port) = port_opt {
+                return Ok(Some(port));
+            }
+            if parse_custom_proxy_mihomo_name(t).is_some() {
+                return Ok(None);
+            }
+            return Err(anyhow!("目标出口「{t}」监听端口未就绪或不存在"));
+        }
+        if kill_switch {
+            let port = if allow_quic {
+                (*self.state.mihomo_ks_quic_rules_port.read().unwrap()).filter(|&p| p > 0)
+            } else {
+                (*self.state.mihomo_ks_rules_port.read().unwrap()).filter(|&p| p > 0)
+            }
+            .ok_or_else(|| anyhow!("防泄露专用默认分流监听端口未就绪"))?;
+            return Ok(Some(port));
+        }
+        if allow_quic {
+            if let Some(p) = (*self.state.mihomo_quic_rules_port.read().unwrap()).filter(|&p| p > 0)
+            {
+                return Ok(Some(p));
+            }
+        }
+        Ok(Some(default_port))
+    }
+
     async fn resolve_probe_proxy_for_rule_target(
         &self,
         proxy_id: Uuid,
+        binding_id: Uuid,
         target: Option<&str>,
         kill_switch: bool,
         allow_quic: bool,
@@ -4117,58 +4182,32 @@ impl AntlaneEngine {
                 .runtime_proxy()
                 .ok_or_else(|| anyhow!("内置代理内核监听端口尚未就绪"))?;
             let explicit = target.map(str::trim).filter(|s| !s.is_empty());
-            if let Some(t) = explicit {
-                let port_opt = if kill_switch {
-                    self.state
-                        .mihomo_ks_target_ports
-                        .read()
-                        .unwrap()
-                        .get(t)
-                        .copied()
-                        .or_else(|| self.state.mihomo_target_ports.read().unwrap().get(t).copied())
-                } else {
-                    self.state
-                        .mihomo_target_ports
-                        .read()
-                        .unwrap()
-                        .get(t)
-                        .copied()
-                        .or_else(|| {
-                            self.state
-                                .mihomo_ks_target_ports
+            match self.select_mihomo_probe_port(
+                binding_id,
+                explicit,
+                kill_switch,
+                allow_quic,
+                proxy.port,
+            )? {
+                Some(port) => {
+                    proxy.port = port;
+                }
+                None => {
+                    if let Some(t) = explicit {
+                        if let Some(custom_id) = parse_custom_proxy_mihomo_name(t) {
+                            let custom_proxy = self
+                                .state
+                                .config
                                 .read()
                                 .unwrap()
-                                .get(t)
-                                .copied()
-                        })
-                };
-                if let Some(port) = port_opt.filter(|&p| p > 0) {
-                    proxy.port = port;
-                } else if let Some(custom_id) = parse_custom_proxy_mihomo_name(t) {
-                    let custom_proxy = self
-                        .state
-                        .config
-                        .read()
-                        .unwrap()
-                        .find_proxy(custom_id)
-                        .cloned()
-                        .ok_or_else(|| anyhow!("目标独立代理服务器不存在"))?;
-                    let label = custom_proxy.name.clone();
-                    return Ok((custom_proxy, "custom_proxy".to_string(), label, None));
-                } else {
-                    return Err(anyhow!("目标出口「{t}」监听端口未就绪或不存在"));
-                }
-            } else if kill_switch {
-                if allow_quic {
-                    if let Some(p) = *self.state.mihomo_ks_quic_rules_port.read().unwrap() {
-                        proxy.port = p;
+                                .find_proxy(custom_id)
+                                .cloned()
+                                .ok_or_else(|| anyhow!("目标独立代理服务器不存在"))?;
+                            let label = custom_proxy.name.clone();
+                            return Ok((custom_proxy, "custom_proxy".to_string(), label, None));
+                        }
                     }
-                } else if let Some(p) = *self.state.mihomo_ks_rules_port.read().unwrap() {
-                    proxy.port = p;
-                }
-            } else if allow_quic {
-                if let Some(p) = *self.state.mihomo_quic_rules_port.read().unwrap() {
-                    proxy.port = p;
+                    return Err(anyhow!("目标出口监听端口未就绪或不存在"));
                 }
             }
             let via_label = explicit.unwrap_or("").to_string();
@@ -4195,13 +4234,14 @@ impl AntlaneEngine {
     async fn execute_exit_probe_for_target(
         &self,
         proxy_id: Uuid,
+        binding_id: Uuid,
         target: Option<&str>,
         needs_ai_probe: bool,
         kill_switch: bool,
         allow_quic: bool,
     ) -> ProbeOutcome {
         let (proxy, via_kind, via_label, mihomo_mode) = match self
-            .resolve_probe_proxy_for_rule_target(proxy_id, target, kill_switch, allow_quic)
+            .resolve_probe_proxy_for_rule_target(proxy_id, binding_id, target, kill_switch, allow_quic)
             .await
         {
             Ok(v) => v,
@@ -4223,46 +4263,86 @@ impl AntlaneEngine {
         if captures.is_empty() {
             return;
         }
-        if self.ensure_config_writable().is_err() {
+        if self.ensure_config_writable().is_err() || self.ensure_no_pending_switch_journal().is_err()
+        {
             return;
         }
         let _rule_guard = self.rule_mutation_lock.lock().await;
-        let mut updated_any = false;
-        let mut cfg_snapshot = self.state.config.read().unwrap().clone();
-        for cap in &captures {
-            if let Some(rule) = cfg_snapshot.rules.iter_mut().find(|r| r.id == cap.rule_id) {
-                if let Some(ref mut eg) = rule.exit_guard {
-                    if eg.pinned_ip.is_none() && !cap.ip.is_empty() {
-                        eg.pinned_ip = Some(cap.ip.clone());
-                        updated_any = true;
-                    }
-                    if eg.pinned_country_code.is_none() && cap.country_code.is_some() {
-                        eg.pinned_country_code = cap.country_code.clone();
-                        updated_any = true;
+        if self.ensure_mutation_preconditions_locked().is_err() {
+            return;
+        }
+        let mut eligible: Vec<BaselineCapture> = Vec::new();
+        {
+            let cfg = self.state.config.read().unwrap();
+            for cap in captures {
+                let Some(rule) = cfg.rules.iter().find(|r| r.id == cap.rule_id && r.enabled) else {
+                    continue;
+                };
+                if !matches!(rule.action, RuleAction::Proxy { .. }) {
+                    continue;
+                }
+                if rule_guard_fingerprint(rule) != cap.expected_fingerprint {
+                    continue;
+                }
+                if let Some(ref eg) = rule.exit_guard {
+                    if (eg.pinned_ip.is_none() && !cap.ip.is_empty())
+                        || (eg.pinned_country_code.is_none() && cap.country_code.is_some())
+                    {
+                        eligible.push(cap);
                     }
                 }
             }
         }
-        if !updated_any {
+        if eligible.is_empty() {
             return;
         }
-        if let Err(e) = save_config(&self.config_path, &cfg_snapshot) {
-            warn!("Failed persisting auto-captured Exit Guard baseline to config.json: {}", e);
-            return;
-        }
-        *self.state.config.write().unwrap() = cfg_snapshot.clone();
-        self.state.process_tree.update_rules(&cfg_snapshot.rules);
 
-        let mut next_presets = self.presets.read().unwrap().clone();
-        let active_id = next_presets.active_preset_id;
-        if let Some(active) = next_presets.presets.iter_mut().find(|p| p.id == active_id) {
-            active.rules = cfg_snapshot.rules.clone();
-            active.updated_at_ms = now_unix_ms();
-        }
-        if let Err(e) = save_presets_registry(&presets_path(&self.config_path), &next_presets) {
-            warn!("Failed persisting auto-captured Exit Guard baseline to presets.json: {}", e);
-        } else {
-            *self.presets.write().unwrap() = next_presets;
+        let apply_to_rules = |rules: &mut [AppRule]| {
+            for cap in &eligible {
+                if let Some(rule) = rules.iter_mut().find(|r| r.id == cap.rule_id) {
+                    if let Some(ref mut eg) = rule.exit_guard {
+                        if eg.pinned_ip.is_none() && !cap.ip.is_empty() {
+                            eg.pinned_ip = Some(cap.ip.clone());
+                        }
+                        if eg.pinned_country_code.is_none() && cap.country_code.is_some() {
+                            eg.pinned_country_code = cap.country_code.clone();
+                        }
+                    }
+                }
+            }
+        };
+
+        let commit_res = self.commit_active_preset_and_app_config_class_a(
+            None,
+            None,
+            |preset| {
+                apply_to_rules(&mut preset.rules);
+                Ok(())
+            },
+            |app_cfg| {
+                apply_to_rules(&mut app_cfg.rules);
+            },
+        );
+        match commit_res {
+            Ok((_, next_cfg, save_cfg_err)) => {
+                if let Some(e) = save_cfg_err {
+                    warn!(
+                        "Auto-captured Exit Guard baseline saved to presets.json, but config.json projection failed: {}",
+                        e
+                    );
+                }
+                self.state.process_tree.update_rules(&next_cfg.rules);
+                let mut eg = self.exit_guard.lock().unwrap();
+                for cap in &eligible {
+                    if let Some(updated_rule) = next_cfg.rules.iter().find(|r| r.id == cap.rule_id)
+                    {
+                        eg.sync_pinned_baseline_fingerprint(updated_rule);
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Failed persisting auto-captured Exit Guard baseline: {}", e);
+            }
         }
     }
 
@@ -4319,9 +4399,27 @@ impl AntlaneEngine {
             .iter()
             .filter(|r| target_set.contains(&r.id))
             .collect();
-        let groups = ExitGuardStateMachine::group_rules_by_target_key(&rule_refs, false, |r| {
+        let probed_fps: HashMap<Uuid, u64> = rule_refs
+            .iter()
+            .map(|r| (r.id, rule_guard_fingerprint(r)))
+            .collect();
+
+        // Separate Kill Switch vs non-Kill Switch groups so KS rules NEVER share a non-KS probe,
+        // while rules sharing the same (ExitTargetKey, kill_switch) still deduplicate to 1 probe.
+        let ks_refs: Vec<&AppRule> = rule_refs.iter().copied().filter(|r| r.kill_switch).collect();
+        let non_ks_refs: Vec<&AppRule> =
+            rule_refs.iter().copied().filter(|r| !r.kill_switch).collect();
+        let mut groups: Vec<(crate::exit_guard::DeduplicatedProbeGroup, bool)> = Vec::new();
+        for g in ExitGuardStateMachine::group_rules_by_target_key(&ks_refs, false, |r| {
             compute_rule_exit_target_key(r, proxies_snap.as_ref())
-        });
+        }) {
+            groups.push((g, true));
+        }
+        for g in ExitGuardStateMachine::group_rules_by_target_key(&non_ks_refs, false, |r| {
+            compute_rule_exit_target_key(r, proxies_snap.as_ref())
+        }) {
+            groups.push((g, false));
+        }
         if groups.is_empty() {
             return;
         }
@@ -4329,7 +4427,7 @@ impl AntlaneEngine {
         // Mark checking before network I/O
         {
             let mut eg = self.exit_guard.lock().unwrap();
-            for grp in &groups {
+            for (grp, _) in &groups {
                 for &rid in &grp.rule_ids {
                     eg.mark_checking(rid);
                 }
@@ -4337,28 +4435,30 @@ impl AntlaneEngine {
         }
 
         // Execute deduplicated primary probes in bounded batches of 4
-        let mut fallback_reqs: Vec<FallbackProbeRequest> = Vec::new();
+        let mut fallback_reqs: Vec<(FallbackProbeRequest, u64, bool)> = Vec::new();
         let mut baseline_captures: Vec<BaselineCapture> = Vec::new();
         let mut any_effect_changed = false;
 
         for chunk in groups.chunks(4) {
             let mut set = tokio::task::JoinSet::new();
-            for grp in chunk {
+            for (grp, is_ks) in chunk {
                 let rep_rule = grp
                     .rule_ids
                     .first()
                     .and_then(|id| cfg.rules.iter().find(|r| r.id == *id));
-                let ks = rep_rule.map(|r| r.kill_switch).unwrap_or(false);
+                let rep_id = rep_rule.map(|r| r.id).unwrap_or_else(Uuid::nil);
                 let quic = rep_rule.map(|r| r.allow_quic).unwrap_or(false);
                 let proxy_id = grp.key.proxy_id;
                 let target = grp.key.effective_mihomo_target.clone();
                 let needs_ai = grp.needs_ai_probe;
                 let rule_ids = grp.rule_ids.clone();
+                let ks = *is_ks;
                 let eng = Arc::clone(self);
                 set.spawn(async move {
                     let outcome = eng
                         .execute_exit_probe_for_target(
                             proxy_id,
+                            rep_id,
                             target.as_deref(),
                             needs_ai,
                             ks,
@@ -4375,16 +4475,40 @@ impl AntlaneEngine {
                 }
             }
             let eval_now = now_unix_ms();
+            // Re-read LIVE config after async network I/O to avoid stale-snapshot race
+            let live_rules = self.state.config.read().unwrap().rules.clone();
             let mut eg = self.exit_guard.lock().unwrap();
+            let sync_changed = eg.sync_rules(&live_rules, eval_now);
+            any_effect_changed |= !sync_changed.is_empty();
             for (rule_ids, outcome) in results {
                 for rid in rule_ids {
-                    let Some(rule) = cfg.rules.iter().find(|r| r.id == rid) else {
+                    let Some(&expected_fp) = probed_fps.get(&rid) else {
                         continue;
                     };
-                    let res = eg.apply_primary_probe_result(rule, &outcome, eval_now);
+                    let Some(live_rule) = live_rules.iter().find(|r| {
+                        r.id == rid
+                            && r.enabled
+                            && matches!(r.action, RuleAction::Proxy { .. })
+                            && rule_guard_fingerprint(r) == expected_fp
+                    }) else {
+                        continue;
+                    };
+                    // Per-rule KS direct-block guard (in case another rule in same group wasn't blocked)
+                    let effective_outcome = if live_rule.kill_switch {
+                        if let Some(reason) = self.state.direct_block_reason(live_rule.id) {
+                            ProbeOutcome::TransientError(format!(
+                                "防泄露严格策略已阻断该出口：{reason}"
+                            ))
+                        } else {
+                            outcome.clone()
+                        }
+                    } else {
+                        outcome.clone()
+                    };
+                    let res = eg.apply_primary_probe_result(live_rule, &effective_outcome, eval_now);
                     any_effect_changed |= res.effect_changed;
                     if let Some(fb) = res.needs_fallback_probe {
-                        fallback_reqs.push(fb);
+                        fallback_reqs.push((fb, expected_fp, live_rule.kill_switch));
                     }
                     if let Some(cap) = res.auto_pin_baseline {
                         baseline_captures.push(cap);
@@ -4395,41 +4519,46 @@ impl AntlaneEngine {
 
         // Execute deduplicated failover target probes if any rule tripped with Failover
         if !fallback_reqs.is_empty() {
-            let mut fb_groups: HashMap<String, (bool, bool, bool, Vec<FallbackProbeRequest>)> =
-                HashMap::new();
-            for req in fallback_reqs {
-                let rule = cfg.rules.iter().find(|r| r.id == req.rule_id);
+            let live_rules_fb = self.state.config.read().unwrap().rules.clone();
+            let mut fb_groups: HashMap<
+                (String, bool),
+                (bool, bool, Uuid, Vec<(FallbackProbeRequest, u64)>),
+            > = HashMap::new();
+            for (req, expected_fp, ks) in fallback_reqs {
+                let rule = live_rules_fb.iter().find(|r| r.id == req.rule_id);
                 let needs_ai = rule
                     .and_then(|r| r.exit_guard.as_ref())
                     .is_some_and(|g| !g.required_ai_services.is_empty());
-                let ks = rule.map(|r| r.kill_switch).unwrap_or(false);
                 let quic = rule.map(|r| r.allow_quic).unwrap_or(false);
+                let fb_binding_id = exit_guard_failover_binding_id(req.rule_id);
                 let entry = fb_groups
-                    .entry(req.fallback_target.clone())
-                    .or_insert_with(|| (needs_ai, ks, quic, Vec::new()));
+                    .entry((req.fallback_target.clone(), ks))
+                    .or_insert_with(|| (needs_ai, quic, fb_binding_id, Vec::new()));
                 entry.0 |= needs_ai;
-                entry.1 |= ks;
-                entry.2 |= quic;
-                entry.3.push(req);
+                entry.1 |= quic;
+                entry.3.push((req, expected_fp));
             }
 
-            let fb_items: Vec<(String, bool, bool, bool, Vec<FallbackProbeRequest>)> = fb_groups
-                .into_iter()
-                .map(|(t, (ai, ks, q, reqs))| (t, ai, ks, q, reqs))
-                .collect();
+            let fb_items: Vec<(String, bool, bool, bool, Uuid, Vec<(FallbackProbeRequest, u64)>)> =
+                fb_groups
+                    .into_iter()
+                    .map(|((t, ks), (ai, q, bid, reqs))| (t, ks, ai, q, bid, reqs))
+                    .collect();
             for chunk in fb_items.chunks(4) {
                 let mut set = tokio::task::JoinSet::new();
-                for (fb_target, needs_ai, ks, quic, reqs) in chunk {
+                for (fb_target, ks, needs_ai, quic, binding_id, reqs) in chunk {
                     let t = fb_target.clone();
                     let ai = *needs_ai;
                     let k = *ks;
                     let q = *quic;
+                    let bid = *binding_id;
                     let reqs_owned = reqs.clone();
                     let eng = Arc::clone(self);
                     set.spawn(async move {
                         let outcome = eng
                             .execute_exit_probe_for_target(
                                 BUILTIN_MIHOMO_PROXY_ID,
+                                bid,
                                 Some(&t),
                                 ai,
                                 k,
@@ -4446,13 +4575,40 @@ impl AntlaneEngine {
                     }
                 }
                 let eval_now = now_unix_ms();
+                let live_rules = self.state.config.read().unwrap().rules.clone();
                 let mut eg = self.exit_guard.lock().unwrap();
+                let sync_changed = eg.sync_rules(&live_rules, eval_now);
+                any_effect_changed |= !sync_changed.is_empty();
                 for (reqs, outcome) in results {
-                    for req in reqs {
-                        if let Some(rule) = cfg.rules.iter().find(|r| r.id == req.rule_id) {
-                            any_effect_changed |=
-                                eg.apply_fallback_probe_result(rule, &req, &outcome, eval_now);
-                        }
+                    for (req, expected_fp) in reqs {
+                        let Some(live_rule) = live_rules.iter().find(|r| {
+                            r.id == req.rule_id
+                                && r.enabled
+                                && matches!(r.action, RuleAction::Proxy { .. })
+                                && rule_guard_fingerprint(r) == expected_fp
+                        }) else {
+                            continue;
+                        };
+                        let effective_outcome = if live_rule.kill_switch {
+                            if let Some(reason) = self
+                                .state
+                                .direct_block_reason(exit_guard_failover_binding_id(live_rule.id))
+                            {
+                                ProbeOutcome::TransientError(format!(
+                                    "防泄露严格策略已阻断备用出口：{reason}"
+                                ))
+                            } else {
+                                outcome.clone()
+                            }
+                        } else {
+                            outcome.clone()
+                        };
+                        any_effect_changed |= eg.apply_fallback_probe_result(
+                            live_rule,
+                            &req,
+                            &effective_outcome,
+                            eval_now,
+                        );
                     }
                 }
             }
@@ -4478,6 +4634,7 @@ impl AntlaneEngine {
         let RuleAction::Proxy { proxy_id } = rule.action else {
             return Err(anyhow!("仅「走代理」规则支持出口 IP 与 AI 风控探测"));
         };
+        let probed_fp = rule_guard_fingerprint(&rule);
 
         let proxies_snap = self.mihomo.get_proxies().await.ok();
         let key = compute_rule_exit_target_key(&rule, proxies_snap.as_ref())
@@ -4492,9 +4649,7 @@ impl AntlaneEngine {
             let _ = eg.sync_rules(&cfg.rules, now_ms);
             if let Err(remaining_ms) = eg.check_and_record_manual_probe_cooldown(&key, now_ms) {
                 let secs = remaining_ms.div_ceil(1000).max(1);
-                return Err(anyhow!(
-                    "同一出口探测过于频繁，请 {secs} 秒后再试"
-                ));
+                return Err(anyhow!("同一出口探测过于频繁，请 {secs} 秒后再试"));
             }
             eg.mark_checking(rule.id);
         }
@@ -4502,6 +4657,7 @@ impl AntlaneEngine {
         let outcome = self
             .execute_exit_probe_for_target(
                 proxy_id,
+                rule.id,
                 rule.mihomo_target.as_deref(),
                 true, // manual probe always includes AI availability checks
                 rule.kill_switch,
@@ -4510,9 +4666,18 @@ impl AntlaneEngine {
             .await;
 
         let eval_now = now_unix_ms();
+        let live_rules = self.state.config.read().unwrap().rules.clone();
         let apply_res = {
             let mut eg = self.exit_guard.lock().unwrap();
-            eg.apply_primary_probe_result(&rule, &outcome, eval_now)
+            let _ = eg.sync_rules(&live_rules, eval_now);
+            let Some(live_rule) = live_rules.iter().find(|r| {
+                r.id == rule_id
+                    && matches!(r.action, RuleAction::Proxy { .. })
+                    && rule_guard_fingerprint(r) == probed_fp
+            }) else {
+                return Err(anyhow!("探测期间规则已被修改或删除，请重试"));
+            };
+            eg.apply_primary_probe_result(live_rule, &outcome, eval_now)
         };
         if let Some(fb_req) = apply_res.needs_fallback_probe {
             let needs_ai = rule
@@ -4522,6 +4687,7 @@ impl AntlaneEngine {
             let fb_outcome = self
                 .execute_exit_probe_for_target(
                     BUILTIN_MIHOMO_PROXY_ID,
+                    exit_guard_failover_binding_id(rule.id),
                     Some(&fb_req.fallback_target),
                     needs_ai,
                     rule.kill_switch,
@@ -4529,8 +4695,17 @@ impl AntlaneEngine {
                 )
                 .await;
             let fb_now = now_unix_ms();
+            let live_rules_fb = self.state.config.read().unwrap().rules.clone();
             let mut eg = self.exit_guard.lock().unwrap();
-            let _ = eg.apply_fallback_probe_result(&rule, &fb_req, &fb_outcome, fb_now);
+            let _ = eg.sync_rules(&live_rules_fb, fb_now);
+            if let Some(live_rule) = live_rules_fb.iter().find(|r| {
+                r.id == rule_id
+                    && r.enabled
+                    && matches!(r.action, RuleAction::Proxy { .. })
+                    && rule_guard_fingerprint(r) == probed_fp
+            }) {
+                let _ = eg.apply_fallback_probe_result(live_rule, &fb_req, &fb_outcome, fb_now);
+            }
         }
         if let Some(cap) = apply_res.auto_pin_baseline {
             self.persist_exit_guard_baselines(vec![cap]).await;
@@ -4560,38 +4735,66 @@ impl AntlaneEngine {
             .latest_probe_baseline(rule_id)
             .ok_or_else(|| anyhow!("当前规则尚无成功的出口探测记录，请先执行一次出口探测"))?;
 
-        let mut next_cfg = self.state.config.read().unwrap().clone();
-        let rule = next_cfg
-            .rules
-            .iter_mut()
-            .find(|r| r.id == rule_id)
-            .ok_or_else(|| anyhow!("找不到指定的规则"))?;
-        if !matches!(rule.action, RuleAction::Proxy { .. }) {
-            return Err(anyhow!("仅「走代理」规则支持采纳出口基线"));
+        {
+            let cfg = self.state.config.read().unwrap();
+            let rule = cfg
+                .rules
+                .iter()
+                .find(|r| r.id == rule_id)
+                .ok_or_else(|| anyhow!("找不到指定的规则"))?;
+            if !matches!(rule.action, RuleAction::Proxy { .. }) {
+                return Err(anyhow!("仅「走代理」规则支持采纳出口基线"));
+            }
+            if rule.exit_guard.is_none() {
+                return Err(anyhow!("该规则尚未启用 AI 出口风控守护"));
+            }
         }
-        let eg_cfg = rule
-            .exit_guard
-            .as_mut()
-            .ok_or_else(|| anyhow!("该规则尚未启用 AI 出口风控守护"))?;
-        eg_cfg.pinned_ip = Some(new_ip);
-        if let Some(cc) = new_cc {
-            eg_cfg.pinned_country_code = Some(cc);
-        }
-        let updated_rule = rule.clone();
 
-        save_config(&self.config_path, &next_cfg)?;
-        *self.state.config.write().unwrap() = next_cfg.clone();
+        let ip_for_preset = new_ip.clone();
+        let cc_for_preset = new_cc.clone();
+        let (_, next_cfg, save_cfg_err) = self.commit_active_preset_and_app_config_class_a(
+            None,
+            None,
+            |preset| {
+                let rule = preset
+                    .rules
+                    .iter_mut()
+                    .find(|r| r.id == rule_id)
+                    .ok_or_else(|| anyhow!("找不到指定的规则"))?;
+                let eg_cfg = rule
+                    .exit_guard
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("该规则尚未启用 AI 出口风控守护"))?;
+                eg_cfg.pinned_ip = Some(ip_for_preset);
+                if let Some(cc) = cc_for_preset {
+                    eg_cfg.pinned_country_code = Some(cc);
+                }
+                Ok(())
+            },
+            |app_cfg| {
+                if let Some(rule) = app_cfg.rules.iter_mut().find(|r| r.id == rule_id) {
+                    if let Some(ref mut eg_cfg) = rule.exit_guard {
+                        eg_cfg.pinned_ip = Some(new_ip);
+                        if let Some(cc) = new_cc {
+                            eg_cfg.pinned_country_code = Some(cc);
+                        }
+                    }
+                }
+            },
+        )?;
+        if let Some(e) = save_cfg_err {
+            warn!(
+                "Accepted Exit Guard baseline committed to presets.json, but config.json projection failed: {}",
+                e
+            );
+        }
         self.state.process_tree.update_rules(&next_cfg.rules);
-
-        let mut next_presets = self.presets.read().unwrap().clone();
-        let active_id = next_presets.active_preset_id;
-        if let Some(active) = next_presets.presets.iter_mut().find(|p| p.id == active_id) {
-            active.rules = next_cfg.rules.clone();
-            active.updated_at_ms = now_unix_ms();
-        }
-        next_presets.revision = next_presets.revision.saturating_add(1);
-        save_presets_registry(&presets_path(&self.config_path), &next_presets)?;
-        *self.presets.write().unwrap() = next_presets;
+        let updated_rule = next_cfg
+            .rules
+            .iter()
+            .find(|r| r.id == rule_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("找不到指定的规则"))?;
 
         let now_ms = now_unix_ms();
         let status = {
@@ -4727,6 +4930,11 @@ impl AntlaneEngine {
         }
         if toggle_res.is_ok() {
             let _ = self.refresh_wsl_status().await;
+            if cur_enabled {
+                self.notify_exit_guard_recheck();
+            } else {
+                self.sync_exit_guard_rules_to_interceptor();
+            }
         }
         toggle_res
     }
@@ -8813,6 +9021,7 @@ impl AntlaneEngine {
         }
         if res.is_ok() {
             self.refresh_wsl_after_mihomo_change().await;
+            self.notify_exit_guard_recheck();
         }
         res
     }
@@ -12065,6 +12274,7 @@ impl AntlaneEngine {
 
         drop(_rule_guard);
         let _ = self.reconcile_pending_preset_selections_if_needed().await;
+        self.notify_exit_guard_recheck();
 
         info!(
             "Configuration backup restored: rules={}, custom_proxies={}, custom_rules={}, profiles_imported={}, preserved_existing={}",
@@ -14273,7 +14483,10 @@ pub(crate) fn normalize_and_validate_custom_proxy(
 }
 
 pub(crate) fn is_reserved_rule_id(id: Uuid) -> bool {
-    id == DEFAULT_POLICY_RULE_ID || id == SYSTEM_UPDATER_RULE_ID || is_run_session_id(id)
+    id == DEFAULT_POLICY_RULE_ID
+        || id == SYSTEM_UPDATER_RULE_ID
+        || is_run_session_id(id)
+        || is_exit_guard_failover_binding_id(id)
 }
 
 pub(crate) fn sanitize_reserved_rule_ids_in_rules(rules: &mut [AppRule]) -> usize {
@@ -32273,6 +32486,84 @@ rules:
 
         assert!(engine.delete_proxy(custom_proxy_id).await.is_err());
         assert!(engine.delete_mihomo_profile(prof_b.id).await.is_err());
+
+        // 5. Reject saving a rule whose ID is in the reserved Exit Guard failover binding namespace
+        let reserved_eg_id = exit_guard_failover_binding_id(r1_id);
+        assert!(is_reserved_rule_id(reserved_eg_id));
+        let bad_reserved_rule = AppRule {
+            id: reserved_eg_id,
+            name: "ReservedId".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "reserved.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+        };
+        assert!(engine.save_rule(bad_reserved_rule).await.is_err());
+
+        // 6. KS probe must fail closed when target is missing from mihomo_ks_target_ports or direct-blocked
+        engine
+            .state
+            .mihomo_target_ports
+            .write()
+            .unwrap()
+            .insert("DirectSelected".into(), 31111);
+        engine
+            .state
+            .mihomo_direct_blocked_rules
+            .write()
+            .unwrap()
+            .insert(r1_id, "DIRECT blocked".into());
+        let direct_block_err = engine
+            .select_mihomo_probe_port(r1_id, Some("DirectSelected"), true, false, 7890)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            direct_block_err.contains("防泄露严格策略已阻断该出口"),
+            "expected KS direct-block error, got: {direct_block_err}"
+        );
+        // Even without direct_block_reason, a KS probe MUST NOT fall back to non-KS mihomo_target_ports
+        engine
+            .state
+            .mihomo_direct_blocked_rules
+            .write()
+            .unwrap()
+            .remove(&r1_id);
+        let missing_ks_err = engine
+            .select_mihomo_probe_port(r1_id, Some("DirectSelected"), true, false, 7890)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_ks_err.contains("防泄露专用出口监听端口未就绪"),
+            "expected missing KS port fail-closed error, got: {missing_ks_err}"
+        );
+        // Non-KS probe uses mihomo_target_ports normally
+        assert_eq!(
+            engine
+                .select_mihomo_probe_port(r1_id, Some("DirectSelected"), false, false, 7890)
+                .unwrap(),
+            Some(31111)
+        );
+        // Once KS port is mounted, KS probe uses KS port (not non-KS port)
+        engine
+            .state
+            .mihomo_ks_target_ports
+            .write()
+            .unwrap()
+            .insert("DirectSelected".into(), 32222);
+        assert_eq!(
+            engine
+                .select_mihomo_probe_port(r1_id, Some("DirectSelected"), true, false, 7890)
+                .unwrap(),
+            Some(32222)
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

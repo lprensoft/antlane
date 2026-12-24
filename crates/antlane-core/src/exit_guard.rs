@@ -68,6 +68,7 @@ pub struct BaselineCapture {
     pub rule_id: Uuid,
     pub ip: String,
     pub country_code: Option<String>,
+    pub expected_fingerprint: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -263,42 +264,96 @@ pub fn evaluate_fallback_probe_against_policy(
     evaluate_probe_inner(cfg, outcome, false)
 }
 
-fn fnv1a_rule_guard_fingerprint(rule: &AppRule) -> u64 {
+pub(crate) fn rule_guard_fingerprint(rule: &AppRule) -> u64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h = OFFSET;
-    let mut feed = |bytes: &[u8]| {
+    fn feed(h: &mut u64, bytes: &[u8]) {
         for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(PRIME);
         }
-    };
-    feed(&[u8::from(rule.enabled)]);
+    }
+    fn feed_str(h: &mut u64, s: &str) {
+        feed(h, &(s.len() as u64).to_le_bytes());
+        feed(h, s.as_bytes());
+    }
+    let mut h = OFFSET;
+    feed(&mut h, &[u8::from(rule.enabled)]);
     match rule.action {
         RuleAction::Proxy { proxy_id } => {
-            feed(&[1]);
-            feed(proxy_id.as_bytes());
+            feed(&mut h, &[1]);
+            feed(&mut h, proxy_id.as_bytes());
         }
-        RuleAction::Direct => feed(&[2]),
-        RuleAction::Block => feed(&[3]),
+        RuleAction::Direct => feed(&mut h, &[2]),
+        RuleAction::Block => feed(&mut h, &[3]),
     }
     if let Some(t) = rule.mihomo_target.as_deref() {
-        feed(t.trim().as_bytes());
+        feed(&mut h, &[1]);
+        feed_str(&mut h, t.trim());
+    } else {
+        feed(&mut h, &[0]);
     }
-    feed(&[0xff]);
+    feed(&mut h, &[0xff]);
     if let Some(ref eg) = rule.exit_guard {
-        feed(&[u8::from(eg.enabled), u8::from(eg.block_until_verified)]);
+        feed(
+            &mut h,
+            &[
+                1,
+                u8::from(eg.enabled),
+                u8::from(eg.block_until_verified),
+                u8::from(eg.reject_datacenter),
+                eg.probe_error_threshold,
+            ],
+        );
+        feed(&mut h, &(eg.allowed_countries.len() as u64).to_le_bytes());
+        for cc in &eg.allowed_countries {
+            feed_str(&mut h, &cc.trim().to_ascii_uppercase());
+        }
+        feed(&mut h, &(eg.required_ai_services.len() as u64).to_le_bytes());
+        for svc in &eg.required_ai_services {
+            feed_str(&mut h, &svc.trim().to_ascii_lowercase());
+        }
+        match eg.max_risk_score {
+            Some(score) => feed(&mut h, &[1, score]),
+            None => feed(&mut h, &[0]),
+        }
+        match eg.drift_mode {
+            ExitDriftMode::Off => feed(&mut h, &[0]),
+            ExitDriftMode::Country => feed(&mut h, &[1]),
+            ExitDriftMode::ExactIp => feed(&mut h, &[2]),
+        }
+        match eg.pinned_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ip) => {
+                feed(&mut h, &[1]);
+                feed_str(&mut h, ip);
+            }
+            None => feed(&mut h, &[0]),
+        }
+        match eg
+            .pinned_country_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(cc) => {
+                feed(&mut h, &[1]);
+                feed_str(&mut h, &cc.to_ascii_uppercase());
+            }
+            None => feed(&mut h, &[0]),
+        }
         match &eg.action {
-            ExitGuardAction::AlertOnly => feed(&[0]),
-            ExitGuardAction::Block => feed(&[1]),
+            ExitGuardAction::AlertOnly => feed(&mut h, &[0]),
+            ExitGuardAction::Block => feed(&mut h, &[1]),
             ExitGuardAction::Failover {
                 fallback_target,
                 block_if_fallback_fails,
             } => {
-                feed(&[2, u8::from(*block_if_fallback_fails)]);
-                feed(fallback_target.trim().as_bytes());
+                feed(&mut h, &[2, u8::from(*block_if_fallback_fails)]);
+                feed_str(&mut h, fallback_target.trim());
             }
         }
+    } else {
+        feed(&mut h, &[0]);
     }
     h
 }
@@ -397,7 +452,7 @@ impl ExitGuardStateMachine {
         }
 
         for (&rule_id, rule) in &active_proxy_ids {
-            let fp = fnv1a_rule_guard_fingerprint(rule);
+            let fp = rule_guard_fingerprint(rule);
             let eg_enabled = rule.exit_guard.as_ref().is_some_and(|eg| eg.enabled);
             if !eg_enabled {
                 if let Some(entry) = self.entries.get_mut(&rule_id) {
@@ -428,6 +483,7 @@ impl ExitGuardStateMachine {
                 entry.consecutive_errors = 0;
                 entry.consecutive_primary_healthy_for_failback = 0;
                 entry.paused_until_ms = None;
+                entry.checked_at_ms = None;
                 entry.phase = RuleExitGuardPhase::Idle;
                 entry.effect = RuleExitGuardRuntimeEffect::Allow;
                 entry.active_target = rule.mihomo_target.clone();
@@ -620,7 +676,7 @@ impl ExitGuardStateMachine {
         outcome: &ProbeOutcome,
         now_ms: u64,
     ) -> PrimaryProbeApplyOutcome {
-        let fp = fnv1a_rule_guard_fingerprint(rule);
+        let fp = rule_guard_fingerprint(rule);
         let entry = self.entries.entry(rule.id).or_default();
         entry.config_fingerprint = fp;
         entry.checked_at_ms = Some(now_ms);
@@ -692,6 +748,7 @@ impl ExitGuardStateMachine {
                                 .map(str::trim)
                                 .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
                                 .map(|s| s.to_ascii_uppercase()),
+                            expected_fingerprint: fp,
                         })
                     } else {
                         None
@@ -1061,6 +1118,15 @@ impl ExitGuardStateMachine {
         Some((ip.to_string(), cc))
     }
 
+    /// Updates the stored fingerprint after auto-pinning a newly captured baseline so
+    /// the subsequent `sync_rules` call does not treat auto-pinning as a user policy edit
+    /// or spuriously re-trigger `block_until_verified`.
+    pub fn sync_pinned_baseline_fingerprint(&mut self, updated_rule: &AppRule) {
+        if let Some(entry) = self.entries.get_mut(&updated_rule.id) {
+            entry.config_fingerprint = rule_guard_fingerprint(updated_rule);
+        }
+    }
+
     /// Clears a drift trip after baseline acceptance and re-evaluates the cached probe against
     /// the updated rule config. Returns `true` if runtime effect changed.
     pub fn accept_baseline_applied(&mut self, updated_rule: &AppRule, now_ms: u64) -> bool {
@@ -1069,7 +1135,7 @@ impl ExitGuardStateMachine {
             .get(&updated_rule.id)
             .and_then(|e| e.last_probe.clone());
         if let Some(entry) = self.entries.get_mut(&updated_rule.id) {
-            entry.config_fingerprint = fnv1a_rule_guard_fingerprint(updated_rule);
+            entry.config_fingerprint = rule_guard_fingerprint(updated_rule);
         }
         if let Some(info) = cached {
             let outcome = self.apply_primary_probe_result(
@@ -1458,6 +1524,7 @@ mod tests {
                 rule_id: rid,
                 ip: "1.1.1.1".into(),
                 country_code: Some("US".into()),
+                expected_fingerprint: rule_guard_fingerprint(&rule),
             })
         );
 
@@ -1596,6 +1663,29 @@ mod tests {
         assert!(res.effect_changed);
         assert_eq!(sm.status_for_rule(rid).phase, RuleExitGuardPhase::Healthy);
         assert_eq!(sm.runtime_effects_map().get(&rid), None);
+
+        // Tightening policy criteria (e.g. allowed_countries / max_risk_score / reject_datacenter)
+        // MUST change config_fingerprint, reset verified_once & checked_at_ms, and re-arm Checking + Block!
+        let mut tightened = rule.clone();
+        tightened.exit_guard.as_mut().unwrap().allowed_countries = vec!["JP".into()];
+        let changed_after_tighten = sm.sync_rules(&[tightened.clone()], 3_000);
+        assert_eq!(changed_after_tighten, vec![rid]);
+        assert_eq!(sm.status_for_rule(rid).phase, RuleExitGuardPhase::Checking);
+        assert_eq!(sm.status_for_rule(rid).checked_at_ms, None);
+        assert!(matches!(
+            sm.runtime_effects_map().get(&rid),
+            Some(RuleExitGuardRuntimeEffect::Block { .. })
+        ));
+
+        // Auto-pinning baseline via sync_pinned_baseline_fingerprint must NOT spuriously re-trigger Block
+        let jp_ok = sample_probe("198.51.100.20", Some("JP"), None, None, vec![]);
+        let _ = sm.apply_primary_probe_result(&tightened, &ProbeOutcome::Success(jp_ok), 4_000);
+        assert_eq!(sm.status_for_rule(rid).phase, RuleExitGuardPhase::Healthy);
+        tightened.exit_guard.as_mut().unwrap().pinned_ip = Some("198.51.100.20".into());
+        sm.sync_pinned_baseline_fingerprint(&tightened);
+        let changed_after_pin = sm.sync_rules(&[tightened], 5_000);
+        assert!(changed_after_pin.is_empty());
+        assert_eq!(sm.status_for_rule(rid).phase, RuleExitGuardPhase::Healthy);
     }
 
     #[test]

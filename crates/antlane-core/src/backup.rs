@@ -6589,5 +6589,20 @@ mod tests {
         )
         .unwrap();
         assert!(prepare_backup_import(&bad_missing_json, None, 19080, &[], None).is_err());
+
+        // Reject reserved Exit Guard failover binding UUID in rule.id
+        let mut bad_reserved_id = cfg.clone();
+        bad_reserved_id.rules[0].id = antlane_common::exit_guard_failover_binding_id(Uuid::new_v4());
+        let bad_reserved_json = build_backup_json(
+            &bad_reserved_id,
+            &mihomo_cfg,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(prepare_backup_import(&bad_reserved_json, None, 19080, &[], None).is_err());
     }
 }

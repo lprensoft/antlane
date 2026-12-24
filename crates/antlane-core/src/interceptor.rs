@@ -4563,12 +4563,13 @@ fn evaluate_effective_dns_policy(
     resolved_opt: Option<&ResolvedProcess>,
 ) -> EffectiveDnsPolicy {
     if let Some(r) = resolved_opt {
+        let eg_blocked = state.exit_guard_block_reason(r.rule.id).is_some();
         return EffectiveDnsPolicy {
             action: Some(r.rule.action.clone()),
-            kill_switch: r.rule.kill_switch,
-            rule_direct_blocked: r.rule.kill_switch
-                && (state.effective_direct_block_reason(r.rule.id).is_some()
-                    || state.exit_guard_block_reason(r.rule.id).is_some()),
+            kill_switch: r.rule.kill_switch || eg_blocked,
+            rule_direct_blocked: eg_blocked
+                || (r.rule.kill_switch
+                    && state.effective_direct_block_reason(r.rule.id).is_some()),
             is_default_policy: false,
         };
     }
@@ -20532,5 +20533,56 @@ mod tests {
         };
         let dns_pol = evaluate_effective_dns_policy(&state, &cfg, 9999, Some(&resolved_proc));
         assert!(dns_pol.rule_direct_blocked);
+        assert!(dns_pol.kill_switch);
+
+        // 4. Non-KS rule with Exit Guard Block MUST ALSO hard-block DNS 53 (IPv4 & IPv6) and DoT 853!
+        let mut non_ks_rule = rule.clone();
+        non_ks_rule.kill_switch = false;
+        let non_ks_proc = ResolvedProcess {
+            pid: 9998,
+            exe_path: r"C:\Apps\cursor.exe".into(),
+            exe_name: "cursor.exe".into(),
+            rule: non_ks_rule,
+            root_process_name: None,
+        };
+        let non_ks_dns_pol = evaluate_effective_dns_policy(&state, &cfg, 9998, Some(&non_ks_proc));
+        assert!(non_ks_dns_pol.rule_direct_blocked);
+        assert!(non_ks_dns_pol.kill_switch);
+        let healthy_dns_state = RuntimeDnsState {
+            scope: DnsProxyScope::ControlledApps,
+            enhanced_mode: DnsEnhancedMode::RedirHost,
+            block_dot_853: true,
+            fail_closed: false,
+            dns_port: Some(15353),
+            mihomo_healthy: true,
+            bootstrap_ips: Default::default(),
+        };
+        assert_eq!(
+            decide_ipv4_dns_53(
+                &healthy_dns_state,
+                non_ks_dns_pol.action.as_ref(),
+                non_ks_dns_pol.kill_switch,
+                non_ks_dns_pol.rule_direct_blocked,
+            ),
+            DnsPort53Decision::BlockKillSwitch
+        );
+        assert_eq!(
+            should_block_dot_853(
+                &healthy_dns_state,
+                non_ks_dns_pol.action.as_ref(),
+                non_ks_dns_pol.kill_switch,
+                non_ks_dns_pol.rule_direct_blocked,
+            ),
+            Some("KILL_SWITCH_DROP")
+        );
+        assert_eq!(
+            should_block_ipv6_dns_53_decision(
+                &healthy_dns_state,
+                non_ks_dns_pol.action.as_ref(),
+                non_ks_dns_pol.kill_switch,
+                non_ks_dns_pol.rule_direct_blocked,
+            ),
+            Some("KILL_SWITCH_DROP")
+        );
     }
 }

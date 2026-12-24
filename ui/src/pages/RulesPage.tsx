@@ -4101,7 +4101,7 @@ export function RulesPage({
                               {t("exitGuard.sectionTitle")}
                             </span>
                             {exitGuardDraft.enabled && (
-                              <Badge tone="accent">{t("exitGuard.phaseHealthy")}</Badge>
+                              <Badge tone="accent">{t("rules.summaryStateEnabled")}</Badge>
                             )}
                           </span>
                         </button>
@@ -4166,6 +4166,7 @@ export function RulesPage({
                                       key={cc}
                                       type="button"
                                       disabled={formDisabled}
+                                      title={adminTip}
                                       className={`rule-eg-chip${active ? " is-active" : ""}`}
                                       onClick={() => toggleQuickCountry(cc)}
                                     >
@@ -4979,7 +4980,11 @@ export function RulesPage({
                                           disabled={
                                             adminUnavailable || isProbing || inCooldown
                                           }
-                                          title={adminTip ?? t("exitGuard.probeBtn")}
+                                          title={getAdminRequiredTooltip(
+                                            t,
+                                            adminLocked,
+                                            { fallbackTitle: t("exitGuard.probeBtn") },
+                                          )}
                                           onClick={() => void handleManualProbeRule(r.id)}
                                         >
                                           <RefreshIcon
