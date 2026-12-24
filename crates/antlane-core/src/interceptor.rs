@@ -267,19 +267,22 @@ impl UdpRelayChannel {
     }
 }
 
-impl Drop for UdpRelayChannel {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
-
 async fn wait_udp_relay_cancelled(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
     if *cancel_rx.borrow() {
         return;
     }
-    while cancel_rx.changed().await.is_ok() {
-        if *cancel_rx.borrow() {
-            return;
+    loop {
+        match cancel_rx.changed().await {
+            Ok(()) => {
+                if *cancel_rx.borrow() {
+                    return;
+                }
+            }
+            Err(_) => {
+                // Sender dropped without explicit `cancel()` (graceful socket close / idle prune):
+                // pend forever so `select!` lets `rx.recv()` drain all queued datagrams until `None`.
+                std::future::pending::<()>().await;
+            }
         }
     }
 }
@@ -3187,6 +3190,11 @@ impl SharedInterceptorState {
         self.tcp_bypass.clear();
         self.ipv6_udp_bypass.clear();
         self.udp_policies.clear();
+        for entry in self.udp_relays.iter() {
+            for chan in entry.value().values() {
+                chan.cancel();
+            }
+        }
         self.udp_relays.clear();
         self.dns_inflight.clear();
         self.dns_log_last.clear();
@@ -3201,6 +3209,11 @@ impl SharedInterceptorState {
         self.udp_flow_pids.clear();
         self.ipv6_udp_bypass.clear();
         self.udp_policies.clear();
+        for entry in self.udp_relays.iter() {
+            for chan in entry.value().values() {
+                chan.cancel();
+            }
+        }
         self.udp_relays.clear();
     }
 
@@ -7122,11 +7135,14 @@ fn insert_udp_relay(
     key: UdpSessionKey,
     channel: UdpRelayChannel,
 ) {
-    state
+    if let Some(prev) = state
         .udp_relays
         .entry(key.socket)
         .or_default()
-        .insert(key.lane, channel);
+        .insert(key.lane, channel)
+    {
+        prev.cancel();
+    }
 }
 
 fn try_reuse_udp_relay(
@@ -7170,7 +7186,11 @@ fn remove_udp_relays_for_socket(
     state: &SharedInterceptorState,
     socket_key: &UdpSocketKey,
 ) {
-    state.udp_relays.remove(socket_key);
+    if let Some((_, lanes)) = state.udp_relays.remove(socket_key) {
+        for chan in lanes.into_values() {
+            chan.cancel();
+        }
+    }
 }
 
 fn prune_udp_relay_for_direct_packet(
@@ -7185,9 +7205,13 @@ fn prune_udp_relay_for_direct_packet(
     if let Entry::Occupied(mut entry) = state.udp_relays.entry(*socket_key) {
         let lanes = entry.get_mut();
         lanes.retain(|_, ch| {
-            ch.route.is_fake_ip
+            let keep = ch.route.is_fake_ip
                 && ch.route.rule_id == rule_id
-                && ch.route.roots_epoch == roots_epoch
+                && ch.route.roots_epoch == roots_epoch;
+            if !keep {
+                ch.cancel();
+            }
+            keep
         });
         if lanes.is_empty() {
             entry.remove();
@@ -20941,7 +20965,8 @@ mod tests {
         // NOT from `rx.recv()` returning `None` after draining!
         let _keep_tx_alive = tx;
 
-        // Dropping `channel` (as happens on `set_exit_guard_effects` removal) triggers `cancel()`
+        // Explicit policy revocation calls `cancel()` before dropping the channel
+        channel.cancel();
         drop(channel);
 
         let forwarded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -20973,7 +20998,70 @@ mod tests {
         assert_eq!(
             forwarded.load(Ordering::SeqCst),
             0,
-            "queued MPSC packets must be discarded immediately on relay cancellation"
+            "queued MPSC packets must be discarded immediately on explicit policy revocation"
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_relay_graceful_close_drains_queued_packets_before_exit() {
+        let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+        let rule_id = Uuid::new_v4();
+        let (channel, mut cancel_rx) = UdpRelayChannel::new(
+            78,
+            UdpRelayRouteKey {
+                pid: 4243,
+                is_fake_ip: false,
+                rule_id,
+                roots_epoch: 0,
+                ks_strict_epoch: 1,
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_host: "127.0.0.1".into(),
+                proxy_port: 30101,
+                proxy_username: None,
+                proxy_password: None,
+            },
+            tx.clone(),
+        );
+
+        // Enqueue 5 datagrams before graceful socket close (e.g. remove_udp_flows_for_socket)
+        for i in 0..5u8 {
+            tx.try_send((Ipv4Addr::new(1, 1, 1, 1), 443, vec![i]))
+                .unwrap();
+        }
+        // Drop both `tx` and `channel` WITHOUT calling `channel.cancel()`
+        drop(tx);
+        drop(channel);
+
+        let forwarded = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let forwarded_task = Arc::clone(&forwarded);
+        let worker = tokio::spawn(async move {
+            loop {
+                match next_udp_relay_step(
+                    &mut cancel_rx,
+                    &mut rx,
+                    std::future::pending::<()>(),
+                    std::future::pending::<()>(),
+                )
+                .await
+                {
+                    UdpRelayStep::Cancelled | UdpRelayStep::ControlClosed => break,
+                    UdpRelayStep::Outbound(Some((_, _, data))) => {
+                        forwarded_task.lock().unwrap().push(data[0]);
+                    }
+                    UdpRelayStep::Outbound(None) => break,
+                    UdpRelayStep::Inbound(()) => {}
+                }
+            }
+        });
+
+        tokio::time::timeout(Duration::from_millis(500), worker)
+            .await
+            .expect("gracefully closed UDP relay worker must exit after draining queue")
+            .unwrap();
+        assert_eq!(
+            *forwarded.lock().unwrap(),
+            vec![0, 1, 2, 3, 4],
+            "graceful socket close must drain and forward all 5 queued datagrams before exiting"
         );
     }
 }

@@ -873,6 +873,7 @@ pub struct AntlaneEngine {
     automation_summary: RwLock<AutomationRuntimeSummary>,
     exit_guard: Arc<Mutex<ExitGuardStateMachine>>,
     exit_guard_recheck_notify: Arc<tokio::sync::Notify>,
+    exit_guard_route_epoch: AtomicU64,
     emergency_unlock_in_progress: AtomicBool,
     started_at_ms: u64,
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -1715,6 +1716,7 @@ impl AntlaneEngine {
             automation_summary: RwLock::new(startup_presets.automation_summary),
             exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
             exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
+            exit_guard_route_epoch: AtomicU64::new(0),
             emergency_unlock_in_progress: AtomicBool::new(false),
             started_at_ms: now_unix_ms(),
             bg_tasks: Mutex::new(Vec::new()),
@@ -1916,6 +1918,7 @@ impl AntlaneEngine {
             automation_summary: RwLock::new(startup_presets.automation_summary),
             exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
             exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
+            exit_guard_route_epoch: AtomicU64::new(0),
             emergency_unlock_in_progress: AtomicBool::new(false),
             started_at_ms: 0,
             bg_tasks: Mutex::new(Vec::new()),
@@ -4084,7 +4087,12 @@ impl AntlaneEngine {
         Ok(probe_ai_exits_via_proxy(&proxy).await)
     }
 
+    pub fn bump_exit_guard_route_epoch(&self) -> u64 {
+        self.exit_guard_route_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     pub fn notify_exit_guard_recheck(&self) {
+        self.bump_exit_guard_route_epoch();
         self.sync_exit_guard_rules_to_interceptor();
         self.exit_guard_recheck_notify.notify_one();
     }
@@ -4381,20 +4389,23 @@ impl AntlaneEngine {
                     .await
                 }
             },
+            |_| {},
         )
         .await;
     }
 
-    async fn run_exit_guard_evaluation_pass_with_hooks<GP, GPFut, F, Fut>(
+    async fn run_exit_guard_evaluation_pass_with_hooks<GP, GPFut, F, Fut, B>(
         self: &Arc<Self>,
         force_all_enabled: bool,
         get_proxies_fn: GP,
         probe_fn: F,
+        mut on_batch_finished: B,
     ) where
         GP: FnOnce() -> GPFut,
         GPFut: std::future::Future<Output = Option<MihomoProxiesSnapshot>>,
         F: Fn(Uuid, Uuid, Option<String>, bool, bool, bool) -> Fut + Send + Sync + Clone + 'static,
         Fut: std::future::Future<Output = ProbeOutcome> + Send + 'static,
+        B: FnMut(usize),
     {
         let cfg = self.state.config.read().unwrap().clone();
         if !cfg.engine_enabled {
@@ -4479,11 +4490,14 @@ impl AntlaneEngine {
         // violations/recoveries and per-batch failovers IMMEDIATELY after each batch finishes
         // (before later batches start and before disk baseline persistence runs).
         let mut all_baseline_captures: Vec<BaselineCapture> = Vec::new();
-        // Pass-scoped fallback probe result cache keyed by (fallback_target, kill_switch, allow_quic)
-        // -> (includes_ai, ProbeOutcome) so shared fallback targets across batches are probed at most once.
-        let mut fallback_cache: HashMap<(String, bool, bool), (bool, ProbeOutcome)> = HashMap::new();
+        // Pass-scoped fallback probe result cache keyed by (fallback_target, kill_switch, allow_quic, route_epoch)
+        // -> (includes_ai, ProbeOutcome) so shared fallback targets across batches are probed at most once
+        // under the same route epoch, while any routing change immediately invalidates stale entries.
+        let mut fallback_cache: HashMap<(String, bool, bool, u64), (bool, ProbeOutcome)> =
+            HashMap::new();
 
-        for chunk in groups.chunks(4) {
+        for (batch_idx, chunk) in groups.chunks(4).enumerate() {
+            let batch_start_epoch = self.exit_guard_route_epoch.load(Ordering::Acquire);
             let mut set = tokio::task::JoinSet::new();
             for (grp, is_ks, is_quic) in chunk {
                 let rep_id = grp.rule_ids.first().copied().unwrap_or_else(Uuid::nil);
@@ -4504,6 +4518,12 @@ impl AntlaneEngine {
                 if let Ok(item) = res {
                     results.push(item);
                 }
+            }
+            // Fence against mid-probe routing changes: discard stale primary probe results
+            // instead of applying/persisting outcomes measured against an outdated route!
+            if self.exit_guard_route_epoch.load(Ordering::Acquire) != batch_start_epoch {
+                self.exit_guard_recheck_notify.notify_one();
+                continue;
             }
             let eval_now = now_unix_ms();
             // Re-read LIVE config after async network I/O to avoid stale-snapshot race
@@ -4559,6 +4579,7 @@ impl AntlaneEngine {
 
             // Immediately probe & enforce needed failovers for THIS batch before moving to next batch
             if !batch_fallback_reqs.is_empty() {
+                let fb_route_epoch = self.exit_guard_route_epoch.load(Ordering::Acquire);
                 let live_rules_fb = self.state.config.read().unwrap().rules.clone();
                 let mut fb_groups: HashMap<
                     (String, bool, bool),
@@ -4589,7 +4610,7 @@ impl AntlaneEngine {
                 )> = Vec::new();
                 for ((t, ks, q), (ai, bid, reqs)) in fb_groups {
                     if let Some((cached_ai, cached_outcome)) =
-                        fallback_cache.get(&(t.clone(), ks, q))
+                        fallback_cache.get(&(t.clone(), ks, q, fb_route_epoch))
                     {
                         if *cached_ai || !ai {
                             cached_fb_results.push((reqs, cached_outcome.clone()));
@@ -4599,7 +4620,9 @@ impl AntlaneEngine {
                     uncached_fb_items.push((t, ks, q, ai, bid, reqs));
                 }
 
-                if !cached_fb_results.is_empty() {
+                if !cached_fb_results.is_empty()
+                    && self.exit_guard_route_epoch.load(Ordering::Acquire) == fb_route_epoch
+                {
                     let fb_now = now_unix_ms();
                     let live_rules = self.state.config.read().unwrap().rules.clone();
                     {
@@ -4641,6 +4664,7 @@ impl AntlaneEngine {
                 }
 
                 for fb_chunk in uncached_fb_items.chunks(4) {
+                    let fb_chunk_start_epoch = self.exit_guard_route_epoch.load(Ordering::Acquire);
                     let mut fb_set = tokio::task::JoinSet::new();
                     for (fb_target, ks, quic, needs_ai, binding_id, reqs) in fb_chunk {
                         let t = fb_target.clone();
@@ -4660,7 +4684,7 @@ impl AntlaneEngine {
                                 q,
                             )
                             .await;
-                            ((t, k, q), ai, reqs_owned, outcome)
+                            ((t, k, q, fb_chunk_start_epoch), ai, reqs_owned, outcome)
                         });
                     }
                     let mut fb_results = Vec::with_capacity(fb_chunk.len());
@@ -4668,6 +4692,11 @@ impl AntlaneEngine {
                         if let Ok(item) = res {
                             fb_results.push(item);
                         }
+                    }
+                    // Fence against mid-probe routing changes: discard stale fallback probe results
+                    if self.exit_guard_route_epoch.load(Ordering::Acquire) != fb_chunk_start_epoch {
+                        self.exit_guard_recheck_notify.notify_one();
+                        continue;
                     }
                     let fb_now = now_unix_ms();
                     let live_rules = self.state.config.read().unwrap().rules.clone();
@@ -4710,6 +4739,7 @@ impl AntlaneEngine {
                     let _ = self.sync_exit_guard_effects_to_interceptor();
                 }
             }
+            on_batch_finished(batch_idx);
         }
 
         // Persist auto-captured baselines independently AFTER all enforcement is already live
@@ -4750,6 +4780,7 @@ impl AntlaneEngine {
             eg.mark_checking(rule.id);
         }
 
+        let probe_start_epoch = self.exit_guard_route_epoch.load(Ordering::Acquire);
         let outcome = self
             .execute_exit_probe_for_target(
                 proxy_id,
@@ -4760,6 +4791,9 @@ impl AntlaneEngine {
                 rule.allow_quic,
             )
             .await;
+        if self.exit_guard_route_epoch.load(Ordering::Acquire) != probe_start_epoch {
+            return Err(anyhow!("探测期间代理路由已变更，请重新探测"));
+        }
 
         let eval_now = now_unix_ms();
         let live_rules = self.state.config.read().unwrap().rules.clone();
@@ -4781,6 +4815,7 @@ impl AntlaneEngine {
                 .exit_guard
                 .as_ref()
                 .is_some_and(|g| !g.required_ai_services.is_empty());
+            let fb_start_epoch = self.exit_guard_route_epoch.load(Ordering::Acquire);
             let fb_outcome = self
                 .execute_exit_probe_for_target(
                     BUILTIN_MIHOMO_PROXY_ID,
@@ -4791,6 +4826,9 @@ impl AntlaneEngine {
                     rule.allow_quic,
                 )
                 .await;
+            if self.exit_guard_route_epoch.load(Ordering::Acquire) != fb_start_epoch {
+                return Err(anyhow!("探测期间代理路由已变更，请重新探测"));
+            }
             let fb_now = now_unix_ms();
             let live_rules_fb = self.state.config.read().unwrap().rules.clone();
             {
@@ -5763,6 +5801,7 @@ impl AntlaneEngine {
         if reloaded {
             self.sync_mihomo_runtime_to_state().await;
         }
+        self.notify_exit_guard_recheck();
         Ok(())
     }
 
@@ -8304,6 +8343,7 @@ impl AntlaneEngine {
         self.reconcile_pending_preset_selections_if_needed().await;
         self.refresh_wsl_after_mihomo_change_with_lan_hint(prev_mixed_lan)
             .await;
+        self.notify_exit_guard_recheck();
         Ok(())
     }
 
@@ -8395,6 +8435,9 @@ impl AntlaneEngine {
         self.reconcile_pending_preset_selections_if_needed().await;
         self.refresh_wsl_after_mihomo_change_with_lan_hint(prev_mixed_lan)
             .await;
+        if prev_cfg.mode != next_cfg.mode || prev_cfg.custom_rules != next_cfg.custom_rules {
+            self.notify_exit_guard_recheck();
+        }
         Ok(())
     }
 
@@ -8454,6 +8497,7 @@ impl AntlaneEngine {
         self.sync_mihomo_runtime_to_state().await;
         if res.is_ok() {
             self.refresh_wsl_after_mihomo_change().await;
+            self.notify_exit_guard_recheck();
         }
         res
     }
@@ -8482,6 +8526,7 @@ impl AntlaneEngine {
         }
         if res.is_ok() {
             self.refresh_wsl_after_mihomo_change().await;
+            self.notify_exit_guard_recheck();
         }
         res
     }
@@ -9291,6 +9336,9 @@ impl AntlaneEngine {
         self.sync_mihomo_runtime_to_state().await;
         if res.is_ok() {
             self.refresh_wsl_after_mihomo_change().await;
+            if activate {
+                self.notify_exit_guard_recheck();
+            }
         }
         res
     }
@@ -9332,6 +9380,7 @@ impl AntlaneEngine {
                 if self.mihomo.runtime_config_generation() != prev_gen
                     || self.mihomo.runtime_dns_strategy() != prev_dns
                 {
+                    self.notify_exit_guard_recheck();
                     if let Err(flush_err) = flush_windows_dns_cache() {
                         warn!(
                             "Auto DNS cache flush failed after errored proxy-provider update changed DNS state: {}",
@@ -9356,6 +9405,7 @@ impl AntlaneEngine {
                 );
             }
         }
+        self.notify_exit_guard_recheck();
         Ok(outcome.runtime_config_generation)
     }
 
@@ -9371,14 +9421,19 @@ impl AntlaneEngine {
         expected_runtime_config_generation: Option<u64>,
     ) -> Result<u64> {
         self.ensure_config_writable()?;
-        self.mihomo
+        let res = self
+            .mihomo
             .update_rule_provider_for_caller(
                 name,
                 caller_elevated,
                 expected_profile_id,
                 expected_runtime_config_generation,
             )
-            .await
+            .await;
+        if res.is_ok() {
+            self.notify_exit_guard_recheck();
+        }
+        res
     }
 
     pub fn list_geo_assets(&self) -> Vec<GeoAssetInfo> {
@@ -15317,6 +15372,7 @@ mod tests {
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
             exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
             exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
+            exit_guard_route_epoch: AtomicU64::new(0),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -16961,6 +17017,7 @@ mod tests {
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
             exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
             exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
+            exit_guard_route_epoch: AtomicU64::new(0),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -17273,6 +17330,7 @@ mod tests {
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
             exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
             exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
+            exit_guard_route_epoch: AtomicU64::new(0),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -17526,6 +17584,7 @@ mod tests {
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
             exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
             exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
+            exit_guard_route_epoch: AtomicU64::new(0),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -17665,6 +17724,7 @@ mod tests {
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
             exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
             exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
+            exit_guard_route_epoch: AtomicU64::new(0),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -17823,6 +17883,7 @@ mod tests {
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
             exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
             exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
+            exit_guard_route_epoch: AtomicU64::new(0),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -18091,6 +18152,7 @@ mod tests {
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
             exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
             exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
+            exit_guard_route_epoch: AtomicU64::new(0),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -18447,6 +18509,7 @@ rules:
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
             exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
             exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
+            exit_guard_route_epoch: AtomicU64::new(0),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -18593,6 +18656,7 @@ rules:
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
             exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
             exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
+            exit_guard_route_epoch: AtomicU64::new(0),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -18851,6 +18915,7 @@ rules:
             automation_summary: RwLock::new(AutomationRuntimeSummary::default()),
             exit_guard: Arc::new(Mutex::new(ExitGuardStateMachine::new())),
             exit_guard_recheck_notify: Arc::new(tokio::sync::Notify::new()),
+            exit_guard_route_epoch: AtomicU64::new(0),
             emergency_unlock_in_progress: AtomicBool::new(false),
             bg_tasks: Mutex::new(Vec::new()),
         };
@@ -32752,6 +32817,7 @@ rules:
                 |_p, _b, _t, _ai, _ks, _q| async {
                     ProbeOutcome::TransientError("unexpected".into())
                 },
+                |_| {},
             )
             .await;
         assert_eq!(gp_calls.load(Ordering::SeqCst), 0);
@@ -32772,6 +32838,7 @@ rules:
                 |_p, _b, _t, _ai, _ks, _q| async {
                     ProbeOutcome::TransientError("unexpected".into())
                 },
+                |_| {},
             )
             .await;
         assert_eq!(gp_calls.load(Ordering::SeqCst), 0);
@@ -32847,6 +32914,7 @@ rules:
                         })
                     }
                 },
+                |_| {},
             )
             .await;
 
@@ -32935,6 +33003,7 @@ rules:
                         ai_probes: Vec::new(),
                     })
                 },
+                |_| {},
             )
             .await;
         let updated_reason = engine
@@ -32949,6 +33018,217 @@ rules:
             *policy_rx.borrow(),
             epoch_before,
             "Block.reason update must NOT bump policy_tx or churn connections"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn exit_guard_route_epoch_invalidates_cross_batch_fallback_cache_and_fences_inflight_probes()
+    {
+        use antlane_common::{ExitDriftMode, RuleExitGuardConfig};
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "antlane-eg-route-epoch-test-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.json");
+        let engine = Arc::new(AntlaneEngine::new_offline_for_test(cfg_path));
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let make_rule = |name: &str, target: &str, action: ExitGuardAction| AppRule {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: format!("{name}.exe"),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some(target.into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: Some(RuleExitGuardConfig {
+                enabled: true,
+                allowed_countries: vec!["US".into()],
+                drift_mode: ExitDriftMode::Off,
+                action,
+                ..Default::default()
+            }),
+        };
+
+        // 1. Cross-batch route-epoch invalidation for shared fallback group "FB-Group":
+        // Batch 1 (chunk 0, 4 targets: P1, P2, P3, P4): P1 fails primary (CN) and probes FB-Group -> US -> FailoverActive.
+        // Between Batch 1 and Batch 2: route epoch bumps AND FB-Group switches to DE.
+        // Batch 2 (chunk 1, target P5): P5 fails primary (CN), MUST NOT reuse Batch 1's cached US result,
+        // probes FB-Group a 2nd time -> DE -> TrippedBlock!
+        let r_b1 = make_rule(
+            "rb1",
+            "P1",
+            ExitGuardAction::Failover {
+                fallback_target: "FB-Group".into(),
+                block_if_fallback_fails: true,
+            },
+        );
+        let r_pad2 = make_rule("rpad2", "P2", ExitGuardAction::Block);
+        let r_pad3 = make_rule("rpad3", "P3", ExitGuardAction::Block);
+        let r_pad4 = make_rule("rpad4", "P4", ExitGuardAction::Block);
+        let r_b2 = make_rule(
+            "rb2",
+            "P5",
+            ExitGuardAction::Failover {
+                fallback_target: "FB-Group".into(),
+                block_if_fallback_fails: true,
+            },
+        );
+        for r in [&r_b1, &r_pad2, &r_pad3, &r_pad4, &r_b2] {
+            engine.save_rule(r.clone()).await.unwrap();
+        }
+        {
+            let mut w = engine.state.config.write().unwrap();
+            w.engine_enabled = true;
+        }
+
+        let fb_probe_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fb_switched_to_de = Arc::new(AtomicBool::new(false));
+        let fb_count_cb = Arc::clone(&fb_probe_count);
+        let fb_switch_cb = Arc::clone(&fb_switched_to_de);
+        let eng_between = Arc::clone(&engine);
+        let fb_switch_between = Arc::clone(&fb_switched_to_de);
+
+        engine
+            .run_exit_guard_evaluation_pass_with_hooks(
+                true,
+                || async { None },
+                move |_p, _b, target, _ai, _ks, _q| {
+                    let fb_count = Arc::clone(&fb_count_cb);
+                    let fb_switch = Arc::clone(&fb_switch_cb);
+                    async move {
+                        let (ip, cc) = match target.as_deref() {
+                            Some("P1") | Some("P5") => ("198.51.100.1", "CN"),
+                            Some("FB-Group") => {
+                                fb_count.fetch_add(1, Ordering::SeqCst);
+                                if fb_switch.load(Ordering::SeqCst) {
+                                    ("198.51.100.99", "DE")
+                                } else {
+                                    ("203.0.113.10", "US")
+                                }
+                            }
+                            _ => ("203.0.113.20", "US"),
+                        };
+                        ProbeOutcome::Success(ExitIpInfo {
+                            ip: ip.into(),
+                            country: Some(cc.into()),
+                            country_code: Some(cc.into()),
+                            region: None,
+                            city: None,
+                            isp: None,
+                            asn: None,
+                            organization: None,
+                            via_kind: "mihomo".into(),
+                            via_label: target.unwrap_or_default(),
+                            mihomo_mode: None,
+                            provider: "test".into(),
+                            latency_ms: 10,
+                            checked_at_ms: 1_000,
+                            risk_score: None,
+                            risk_provider: None,
+                            network_type: None,
+                            is_native: None,
+                            ai_probes: Vec::new(),
+                        })
+                    }
+                },
+                move |batch_idx| {
+                    if batch_idx == 0 {
+                        // Between Batch 1 and Batch 2: simulate Mihomo group selection switching FB-Group to DE!
+                        fb_switch_between.store(true, Ordering::SeqCst);
+                        eng_between.bump_exit_guard_route_epoch();
+                    }
+                },
+            )
+            .await;
+
+        assert_eq!(
+            fb_probe_count.load(Ordering::SeqCst),
+            2,
+            "Batch 2 MUST NOT reuse Batch 1's fallback cache after route epoch bumped"
+        );
+        assert!(matches!(
+            engine.state.exit_guard_effect(r_b1.id),
+            crate::exit_guard::RuleExitGuardRuntimeEffect::Failover { ref target } if target == "FB-Group"
+        ));
+        assert!(
+            matches!(
+                engine.state.exit_guard_effect(r_b2.id),
+                crate::exit_guard::RuleExitGuardRuntimeEffect::Block { .. }
+            ),
+            "Batch 2 rule MUST transition to TrippedBlock after re-probing FB-Group -> DE"
+        );
+        assert_eq!(
+            engine.exit_guard.lock().unwrap().status_for_rule(r_b2.id).phase,
+            antlane_common::RuleExitGuardPhase::TrippedBlock
+        );
+
+        // 2. In-flight probe fencing: bumping route epoch mid-probe MUST discard stale primary probe result!
+        let r_inflight = make_rule("rinflight", "P-INFLIGHT", ExitGuardAction::Block);
+        let r_inflight_id = r_inflight.id;
+        engine.save_rule(r_inflight).await.unwrap();
+        let eng_inflight = Arc::clone(&engine);
+        engine
+            .run_exit_guard_evaluation_pass_with_hooks(
+                false, // only r_inflight is due!
+                || async { None },
+                move |_p, _b, target, _ai, _ks, _q| {
+                    let eng = Arc::clone(&eng_inflight);
+                    async move {
+                        // Simulate routing change happening WHILE the external probe is in flight!
+                        eng.bump_exit_guard_route_epoch();
+                        ProbeOutcome::Success(ExitIpInfo {
+                            ip: "198.51.100.88".into(),
+                            country: Some("China".into()),
+                            country_code: Some("CN".into()),
+                            region: None,
+                            city: None,
+                            isp: None,
+                            asn: None,
+                            organization: None,
+                            via_kind: "mihomo".into(),
+                            via_label: target.unwrap_or_default(),
+                            mihomo_mode: None,
+                            provider: "test".into(),
+                            latency_ms: 10,
+                            checked_at_ms: 2_000,
+                            risk_score: None,
+                            risk_provider: None,
+                            network_type: None,
+                            is_native: None,
+                            ai_probes: Vec::new(),
+                        })
+                    }
+                },
+                |_| {},
+            )
+            .await;
+
+        assert_eq!(
+            engine.state.exit_guard_effect(r_inflight_id),
+            crate::exit_guard::RuleExitGuardRuntimeEffect::Allow,
+            "stale in-flight probe result after mid-probe route change MUST be discarded"
+        );
+        let inflight_status = engine
+            .exit_guard
+            .lock()
+            .unwrap()
+            .status_for_rule(r_inflight_id);
+        assert_eq!(inflight_status.last_probe, None);
+        assert_ne!(
+            inflight_status.phase,
+            antlane_common::RuleExitGuardPhase::TrippedBlock
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
