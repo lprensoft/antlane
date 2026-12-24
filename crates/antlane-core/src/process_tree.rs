@@ -1851,9 +1851,142 @@ impl ProcessTreeTracker {
     /// 3) Direct path/name rule match
     /// 4) Ancestor chain walk with `parent.creation_time <= child.creation_time` validation + tombstone cache
     pub fn resolve_pid(&self, pid: u32) -> Option<ResolvedProcess> {
+        self.resolve_pid_with_ct_query(pid, query_live_process_creation_time)
+    }
+
+    pub(crate) fn lookup_cached_rule_for_record(
+        &self,
+        pid: u32,
+        exe_path: String,
+        exe_name: String,
+        root_process_name: Option<String>,
+        matched_rule_id: Option<Uuid>,
+        strict_conflict_blocked: bool,
+        expected_epoch: u64,
+        expected_roots_epoch: u64,
+    ) -> Option<Option<ResolvedProcess>> {
+        match matched_rule_id {
+            None => {
+                if self.policy_epoch.load(Ordering::Acquire) == expected_epoch
+                    && registered_windowsapps_roots_epoch() == expected_roots_epoch
+                {
+                    Some(None)
+                } else {
+                    None
+                }
+            }
+            Some(rule_id) => {
+                if is_run_session_id(rule_id) {
+                    let sessions_guard = self.run_sessions.lock().unwrap();
+                    if self.policy_epoch.load(Ordering::Acquire) != expected_epoch
+                        || registered_windowsapps_roots_epoch() != expected_roots_epoch
+                    {
+                        return None;
+                    }
+                    let s_entry = sessions_guard
+                        .iter()
+                        .find(|entry| entry.session.session_id == rule_id)?;
+                    Some(Some(ResolvedProcess {
+                        pid,
+                        exe_path,
+                        exe_name,
+                        rule: s_entry.session.rule.clone(),
+                        root_process_name,
+                    }))
+                } else {
+                    let rules_guard = self.rules.lock().unwrap();
+                    if self.policy_epoch.load(Ordering::Acquire) != expected_epoch
+                        || registered_windowsapps_roots_epoch() != expected_roots_epoch
+                    {
+                        return None;
+                    }
+                    let entry = rules_guard
+                        .entries
+                        .iter()
+                        .find(|entry| entry.rule.id == rule_id)?;
+                    let effective_rule = if strict_conflict_blocked {
+                        synthesize_strict_conflict_block_rule(&entry.rule)
+                    } else {
+                        entry.rule.clone()
+                    };
+                    Some(Some(ResolvedProcess {
+                        pid,
+                        exe_path,
+                        exe_name,
+                        rule: effective_rule,
+                        root_process_name,
+                    }))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resolve_pid_with_ct_query<F>(&self, pid: u32, query_ct: F) -> Option<ResolvedProcess>
+    where
+        F: FnOnce(u32) -> Option<u64>,
+    {
         if pid <= 4 {
             return None;
         }
+        let epoch = self.policy_epoch.load(Ordering::Acquire);
+        let roots_epoch = registered_windowsapps_roots_epoch();
+        let cached_hit = self.records.get(&pid).and_then(|cached| {
+            if cached.creation_time != 0
+                && !cached.exited
+                && cached.evaluated_epoch == epoch
+                && cached.evaluated_roots_epoch == roots_epoch
+            {
+                let (exe_path, exe_name, root_process_name) = if cached.matched_rule_id.is_some() {
+                    (
+                        cached.exe_path.clone(),
+                        cached.exe_name.clone(),
+                        cached.root_process_name.clone(),
+                    )
+                } else {
+                    (String::new(), String::new(), None)
+                };
+                Some((
+                    cached.creation_time,
+                    cached.matched_rule_id,
+                    cached.strict_conflict_blocked,
+                    exe_path,
+                    exe_name,
+                    root_process_name,
+                ))
+            } else {
+                None
+            }
+        });
+
+        if let Some((
+            cached_ct,
+            matched_rule_id,
+            strict_conflict_blocked,
+            exe_path,
+            exe_name,
+            root_process_name,
+        )) = cached_hit
+        {
+            match query_ct(pid) {
+                None => return None,
+                Some(live_ct) if live_ct == cached_ct => {
+                    if let Some(res) = self.lookup_cached_rule_for_record(
+                        pid,
+                        exe_path,
+                        exe_name,
+                        root_process_name,
+                        matched_rule_id,
+                        strict_conflict_blocked,
+                        epoch,
+                        roots_epoch,
+                    ) {
+                        return res;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+
         let live = query_live_process(pid)?;
         self.resolve_record(live)
     }
@@ -1862,6 +1995,60 @@ impl ProcessTreeTracker {
         let pid = live.pid;
         if pid <= 4 {
             return None;
+        }
+
+        // Fast cache check before locking rules/run_sessions or allocating lookup maps
+        {
+            let epoch = self.policy_epoch.load(Ordering::Acquire);
+            let roots_epoch = registered_windowsapps_roots_epoch();
+            let cached_hit = self.records.get(&pid).and_then(|cached| {
+                if cached.creation_time == live.creation_time
+                    && cached.evaluated_epoch == epoch
+                    && cached.evaluated_roots_epoch == roots_epoch
+                    && cached.package_family_name == live.package_family_name
+                {
+                    let (exe_path, exe_name, root_process_name) =
+                        if cached.matched_rule_id.is_some() {
+                            (
+                                cached.exe_path.clone(),
+                                cached.exe_name.clone(),
+                                cached.root_process_name.clone(),
+                            )
+                        } else {
+                            (String::new(), String::new(), None)
+                        };
+                    Some((
+                        cached.matched_rule_id,
+                        cached.strict_conflict_blocked,
+                        exe_path,
+                        exe_name,
+                        root_process_name,
+                    ))
+                } else {
+                    None
+                }
+            });
+            if let Some((
+                matched_rule_id,
+                strict_conflict_blocked,
+                exe_path,
+                exe_name,
+                root_process_name,
+            )) = cached_hit
+            {
+                if let Some(res) = self.lookup_cached_rule_for_record(
+                    pid,
+                    exe_path,
+                    exe_name,
+                    root_process_name,
+                    matched_rule_id,
+                    strict_conflict_blocked,
+                    epoch,
+                    roots_epoch,
+                ) {
+                    return res;
+                }
+            }
         }
 
         let (epoch, rules, sessions) = {
@@ -1896,7 +2083,7 @@ impl ProcessTreeTracker {
             .collect();
         let creation_time = live.creation_time;
 
-        // 1. Fast cache check ensuring no PID reuse mismatch
+        // Re-check cache after taking the snapshot in case a concurrent resolver populated it
         if let Some(cached) = self.records.get(&pid) {
             if cached.creation_time == creation_time
                 && cached.evaluated_epoch == epoch
@@ -3467,6 +3654,18 @@ pub fn is_process_alive_with_creation_time(pid: u32, expected_creation_time: u64
     probe_process_exit_status(pid, expected_creation_time) == ProcessExitStatus::Alive
 }
 
+fn query_live_process_creation_time(pid: u32) -> Option<u64> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let ct = query_process_creation_time(handle);
+        CloseHandle(handle);
+        Some(ct)
+    }
+}
+
 pub fn query_live_process(pid: u32) -> Option<ProcessRecord> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -4280,6 +4479,187 @@ mod tests {
                 "svchost.exe".to_string(),
                 None
             ))
+        );
+    }
+
+    #[test]
+    fn resolve_pid_fast_cache_hits_and_invalidates_on_pid_reuse_and_epoch_changes() {
+        let tracker = ProcessTreeTracker::new();
+        let rule_id = Uuid::new_v4();
+        let rule = AppRule {
+            id: rule_id,
+            name: "Matched Test".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "fastpath-matched.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: antlane_common::RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+        };
+        tracker.update_rules(&[rule]);
+        let epoch = tracker.policy_epoch.load(Ordering::Acquire);
+        let roots_epoch = registered_windowsapps_roots_epoch();
+
+        // 1. Seed matched record with valid creation_time and current epochs -> fast cache hit
+        let matched_pid = 888_101;
+        tracker.seed_process_for_test(ProcessRecord {
+            pid: matched_pid,
+            creation_time: 123_456,
+            parent_pid: 4,
+            exe_path: r"c:\tools\fastpath-matched.exe".into(),
+            exe_name: "fastpath-matched.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: Some(rule_id),
+            root_process_name: Some("parent.exe".into()),
+            evaluated_epoch: epoch,
+            evaluated_roots_epoch: roots_epoch,
+            last_seen: Instant::now(),
+            strict_conflict_blocked: false,
+            exited: false,
+        });
+        let hit = tracker
+            .resolve_pid_with_ct_query(matched_pid, |_| Some(123_456))
+            .expect("matched fast-path cache hit");
+        assert_eq!(hit.rule.id, rule_id);
+        assert_eq!(hit.exe_name, "fastpath-matched.exe");
+        assert_eq!(hit.root_process_name.as_deref(), Some("parent.exe"));
+
+        // 2. Dead/inaccessible process returns None immediately on fast path
+        assert!(tracker
+            .resolve_pid_with_ct_query(matched_pid, |_| None)
+            .is_none());
+
+        // 3. Seed unmatched record -> fast cache returns None without falling through
+        let unmatched_pid = 888_102;
+        tracker.seed_process_for_test(ProcessRecord {
+            pid: unmatched_pid,
+            creation_time: 654_321,
+            parent_pid: 4,
+            exe_path: r"c:\tools\unmatched.exe".into(),
+            exe_name: "unmatched.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            evaluated_epoch: epoch,
+            evaluated_roots_epoch: roots_epoch,
+            last_seen: Instant::now(),
+            strict_conflict_blocked: false,
+            exited: false,
+        });
+        let mut queried = false;
+        assert!(tracker
+            .resolve_pid_with_ct_query(unmatched_pid, |_| {
+                queried = true;
+                Some(654_321)
+            })
+            .is_none());
+        assert!(queried);
+
+        // 4. creation_time == 0 must NOT hit the fast-path cache blindly
+        let zero_ct_pid = 888_103;
+        tracker.seed_process_for_test(ProcessRecord {
+            pid: zero_ct_pid,
+            creation_time: 0,
+            parent_pid: 4,
+            exe_path: r"c:\tools\zero-ct.exe".into(),
+            exe_name: "zero-ct.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: Some(rule_id),
+            root_process_name: None,
+            evaluated_epoch: epoch,
+            evaluated_roots_epoch: roots_epoch,
+            last_seen: Instant::now(),
+            strict_conflict_blocked: false,
+            exited: false,
+        });
+        let mut zero_ct_queried = false;
+        assert!(tracker
+            .resolve_pid_with_ct_query(zero_ct_pid, |_| {
+                zero_ct_queried = true;
+                Some(0)
+            })
+            .is_none());
+        assert!(
+            !zero_ct_queried,
+            "creation_time == 0 must skip fast ct-only cache check"
+        );
+
+        // 5. PID reuse (live creation_time mismatch) bypasses fast cache
+        let mut reuse_queried = false;
+        assert!(tracker
+            .resolve_pid_with_ct_query(matched_pid, |_| {
+                reuse_queried = true;
+                Some(999_999)
+            })
+            .is_none());
+        assert!(reuse_queried);
+
+        // 6. policy_epoch bump (update_rules) invalidates fast cache
+        tracker.update_rules(&[AppRule {
+            id: rule_id,
+            name: "Matched Test Updated".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "fastpath-matched.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: antlane_common::RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+        }]);
+        let mut after_epoch_queried = false;
+        assert!(tracker
+            .resolve_pid_with_ct_query(matched_pid, |_| {
+                after_epoch_queried = true;
+                Some(123_456)
+            })
+            .is_none());
+        assert!(
+            !after_epoch_queried,
+            "policy_epoch change must invalidate fast cache before calling ct query"
+        );
+
+        // 7. roots_epoch bump invalidates fast cache
+        let epoch2 = tracker.policy_epoch.load(Ordering::Acquire);
+        let roots_epoch2 = registered_windowsapps_roots_epoch();
+        tracker.seed_process_for_test(ProcessRecord {
+            pid: matched_pid,
+            creation_time: 123_456,
+            parent_pid: 4,
+            exe_path: r"c:\tools\fastpath-matched.exe".into(),
+            exe_name: "fastpath-matched.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            matched_rule_id: Some(rule_id),
+            root_process_name: None,
+            evaluated_epoch: epoch2,
+            evaluated_roots_epoch: roots_epoch2,
+            last_seen: Instant::now(),
+            strict_conflict_blocked: false,
+            exited: false,
+        });
+        bump_registered_windowsapps_roots_epoch_for_test();
+        let mut after_roots_queried = false;
+        assert!(tracker
+            .resolve_pid_with_ct_query(matched_pid, |_| {
+                after_roots_queried = true;
+                Some(123_456)
+            })
+            .is_none());
+        assert!(
+            !after_roots_queried,
+            "roots_epoch change must invalidate fast cache before calling ct query"
         );
     }
 
