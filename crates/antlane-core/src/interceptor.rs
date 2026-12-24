@@ -262,6 +262,10 @@ impl UdpRelayChannel {
         let _ = self.cancel_tx.send(true);
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancel_tx.borrow()
+    }
+
     fn cancel_sender(&self) -> tokio::sync::watch::Sender<bool> {
         self.cancel_tx.clone()
     }
@@ -3213,12 +3217,12 @@ impl SharedInterceptorState {
         Some(u64::from_le_bytes(first8))
     }
 
-    fn udp_revoke_epochs_snapshot(&self, rule_id: Uuid) -> (u64, u64) {
-        let global = self.udp_global_revoke_epoch.load(Ordering::Acquire);
+    fn snapshot_udp_revoke_epochs(&self, rule_id: Uuid) -> (u64, u64) {
+        let global = self.udp_global_revoke_epoch.load(Ordering::SeqCst);
         let rule = self
             .udp_rule_revoke_epochs
             .get(&rule_id)
-            .map(|e| e.load(Ordering::Acquire))
+            .map(|e| e.load(Ordering::SeqCst))
             .unwrap_or(0);
         (global, rule)
     }
@@ -3227,7 +3231,7 @@ impl SharedInterceptorState {
         self.udp_rule_revoke_epochs
             .entry(rule_id)
             .or_insert_with(|| AtomicU64::new(0))
-            .fetch_add(1, Ordering::AcqRel);
+            .fetch_add(1, Ordering::SeqCst);
     }
 
     fn register_udp_relay_task(
@@ -3236,20 +3240,22 @@ impl SharedInterceptorState {
         rule_id: Uuid,
         cancel_tx: tokio::sync::watch::Sender<bool>,
         created_epochs: (u64, u64),
-    ) -> UdpRelayTaskRegistrationGuard {
+    ) -> Option<UdpRelayTaskRegistrationGuard> {
         self.active_udp_relay_tasks
             .insert(relay_id, (rule_id, cancel_tx.clone()));
-        if self.udp_revoke_epochs_snapshot(rule_id) != created_epochs {
+        if self.snapshot_udp_revoke_epochs(rule_id) != created_epochs {
+            self.active_udp_relay_tasks.remove(&relay_id);
             let _ = cancel_tx.send(true);
+            return None;
         }
-        UdpRelayTaskRegistrationGuard {
+        Some(UdpRelayTaskRegistrationGuard {
             state: Arc::clone(self),
             relay_id,
-        }
+        })
     }
 
     fn cancel_all_udp_relays_atomically(&self) {
-        self.udp_global_revoke_epoch.fetch_add(1, Ordering::AcqRel);
+        self.udp_global_revoke_epoch.fetch_add(1, Ordering::SeqCst);
         self.udp_relays.retain(|_, lanes| {
             for chan in lanes.values() {
                 chan.cancel();
@@ -7216,12 +7222,35 @@ fn try_reuse_udp_relay(
     expected_route: &UdpRelayRouteKey,
     pkt: (Ipv4Addr, u16, Vec<u8>),
 ) -> std::result::Result<(), (Ipv4Addr, u16, Vec<u8>)> {
-    if let Some(mut lanes) = state.udp_relays.get_mut(&key.socket) {
+    if let Entry::Occupied(mut entry) = state.udp_relays.entry(key.socket) {
+        let lanes = entry.get_mut();
         if let Some(existing) = lanes.get_mut(&key.lane) {
+            if existing.is_cancelled() {
+                lanes.remove(&key.lane);
+                if lanes.is_empty() {
+                    entry.remove();
+                }
+                return Err(pkt);
+            }
             if existing.route == *expected_route {
-                existing.last_active = Instant::now();
-                let _ = existing.tx.try_send(pkt);
-                return Ok(());
+                match existing.tx.try_send(pkt) {
+                    Ok(()) => {
+                        existing.last_active = Instant::now();
+                        return Ok(());
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        // Queue backpressure: drop this datagram cleanly without spawning a duplicate relay.
+                        existing.last_active = Instant::now();
+                        return Ok(());
+                    }
+                    Err(mpsc::error::TrySendError::Closed(returned_pkt)) => {
+                        lanes.remove(&key.lane);
+                        if lanes.is_empty() {
+                            entry.remove();
+                        }
+                        return Err(returned_pkt);
+                    }
+                }
             }
         }
     }
@@ -7764,6 +7793,9 @@ fn handle_outbound_ipv4_udp(
             true
         }
         RuleAction::Proxy { proxy_id } => {
+            // Snapshot revocation epochs BEFORE reading Exit Guard / Split-Lane / proxy route policy
+            // so any concurrent revocation during route resolution is fenced at registration time.
+            let created_udp_epochs = state.snapshot_udp_revoke_epochs(policy.rule_id);
             if policy.rule_id == SYSTEM_UPDATER_RULE_ID {
                 if is_non_global_ipv4(dst_ip) {
                     return false;
@@ -8086,6 +8118,10 @@ fn handle_outbound_ipv4_udp(
                 },
             };
 
+            if state.snapshot_udp_revoke_epochs(policy.rule_id) != created_udp_epochs {
+                return true;
+            }
+
             let payload = match try_reuse_udp_relay(
                 state,
                 &key,
@@ -8096,17 +8132,20 @@ fn handle_outbound_ipv4_udp(
                 Err((_, _, pkt)) => pkt,
             };
 
-            let created_udp_epochs = state.udp_revoke_epochs_snapshot(policy.rule_id);
             let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
             let _ = tx.try_send((dst_ip, dst_port, payload));
             let relay_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
             let (udp_channel, mut cancel_rx) = UdpRelayChannel::new(relay_id, expected_route, tx);
-            let task_reg_guard = state.register_udp_relay_task(
+            let Some(task_reg_guard) = state.register_udp_relay_task(
                 relay_id,
                 policy.rule_id,
                 udp_channel.cancel_sender(),
                 created_udp_epochs,
-            );
+            ) else {
+                // Policy/route changed concurrently since routing decision; drop stale packet
+                // without inserting into `udp_relays` or spawning a relay task.
+                return true;
+            };
             insert_udp_relay(state, key, udp_channel);
 
             let handle_ref = Arc::clone(net_handle);
@@ -21304,15 +21343,16 @@ mod tests {
                     proxy_port: 30101,
                 },
             };
-            let created = state.udp_revoke_epochs_snapshot(rule_id);
+            let created = state.snapshot_udp_revoke_epochs(rule_id);
             let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
             for i in 0..5u8 {
                 tx.try_send((Ipv4Addr::new(1, 1, 1, 1), 443, vec![i]))
                     .unwrap();
             }
             let (ch, mut cancel_rx) = UdpRelayChannel::new(501, make_route(rule_id, pid), tx);
-            let reg_guard =
-                state.register_udp_relay_task(501, rule_id, ch.cancel_sender(), created);
+            let reg_guard = state
+                .register_udp_relay_task(501, rule_id, ch.cancel_sender(), created)
+                .expect("fresh registration should succeed");
             insert_udp_relay(&state, key, ch);
             assert!(state.active_udp_relay_tasks.contains_key(&501));
 
@@ -21371,15 +21411,16 @@ mod tests {
                     proxy_port: 30101,
                 },
             };
-            let created = state.udp_revoke_epochs_snapshot(rule_id);
+            let created = state.snapshot_udp_revoke_epochs(rule_id);
             let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
             for i in 0..5u8 {
                 tx.try_send((Ipv4Addr::new(1, 1, 1, 1), 443, vec![i]))
                     .unwrap();
             }
             let (ch, mut cancel_rx) = UdpRelayChannel::new(502, make_route(rule_id, pid), tx);
-            let reg_guard =
-                state.register_udp_relay_task(502, rule_id, ch.cancel_sender(), created);
+            let reg_guard = state
+                .register_udp_relay_task(502, rule_id, ch.cancel_sender(), created)
+                .expect("fresh registration should succeed");
             insert_udp_relay(&state, key, ch);
 
             // Step A: normal socket close removes channel from udp_relays (draining begins)
@@ -21430,11 +21471,12 @@ mod tests {
             assert!(state.active_udp_relay_tasks.is_empty());
         }
 
-        // 3. Global clear_caches() / reset_attribution_caches(): cancels detached draining tasks atomically
-        //    AND fences a concurrently-spawning task whose created_epochs was snapshotted before clear!
+        // 3. Global clear_caches() / rule revocation between route snapshot and registration:
+        //    - cancels detached draining tasks atomically;
+        //    - register_udp_relay_task returns None (never inserted into udp_relays or active_udp_relay_tasks).
         {
             let other_rule = Uuid::new_v4();
-            let pre_clear_epochs = state.udp_revoke_epochs_snapshot(other_rule);
+            let pre_clear_epochs = state.snapshot_udp_revoke_epochs(other_rule);
 
             // Detached draining task
             let (tx1, mut rx1) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
@@ -21442,8 +21484,9 @@ mod tests {
                 .unwrap();
             let (ch1, mut cancel_rx1) =
                 UdpRelayChannel::new(503, make_route(other_rule, 7003), tx1);
-            let reg_guard1 =
-                state.register_udp_relay_task(503, other_rule, ch1.cancel_sender(), pre_clear_epochs);
+            let reg_guard1 = state
+                .register_udp_relay_task(503, other_rule, ch1.cancel_sender(), pre_clear_epochs)
+                .expect("registration before clear should succeed");
             drop(ch1); // detached from udp_relays, draining
 
             state.clear_caches();
@@ -21460,30 +21503,116 @@ mod tests {
             ));
             drop(reg_guard1);
 
-            // Task registering AFTER clear_caches() with stale pre_clear_epochs self-cancels immediately!
-            let (tx2, mut rx2) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+            // Task registering AFTER clear_caches() with stale pre_clear_epochs MUST be rejected (None)!
+            let (tx2, _rx2) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
             tx2.try_send((Ipv4Addr::new(8, 8, 8, 8), 443, vec![7]))
                 .unwrap();
-            let (ch2, mut cancel_rx2) =
+            let (ch2, cancel_rx2) =
                 UdpRelayChannel::new(504, make_route(other_rule, 7004), tx2);
-            let reg_guard2 =
-                state.register_udp_relay_task(504, other_rule, ch2.cancel_sender(), pre_clear_epochs);
-            assert!(
-                *cancel_rx2.borrow(),
-                "concurrently-spawning task with stale global epoch must self-cancel on registration"
+            let reg_res2 = state.register_udp_relay_task(
+                504,
+                other_rule,
+                ch2.cancel_sender(),
+                pre_clear_epochs,
             );
-            assert!(matches!(
-                next_udp_relay_step(
-                    &mut cancel_rx2,
-                    &mut rx2,
-                    std::future::pending::<()>(),
-                    std::future::pending::<()>(),
-                )
-                .await,
-                UdpRelayStep::Cancelled
-            ));
-            drop(ch2);
-            drop(reg_guard2);
+            assert!(
+                reg_res2.is_none(),
+                "stale registration after global clear must return None"
+            );
+            assert!(ch2.is_cancelled());
+            assert!(*cancel_rx2.borrow());
+            assert!(!state.active_udp_relay_tasks.contains_key(&504));
+            assert!(state.udp_relays.is_empty());
+
+            // Same when per-rule Exit Guard policy changes between route snapshot and registration!
+            let pre_rule_block_epochs = state.snapshot_udp_revoke_epochs(other_rule);
+            let _ = state.set_exit_guard_effects(std::collections::HashMap::from([(
+                other_rule,
+                RuleExitGuardRuntimeEffect::Block {
+                    reason: "blocked mid-route".into(),
+                },
+            )]));
+            let (tx3, _rx3) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+            let (ch3, cancel_rx3) =
+                UdpRelayChannel::new(505, make_route(other_rule, 7005), tx3);
+            let reg_res3 = state.register_udp_relay_task(
+                505,
+                other_rule,
+                ch3.cancel_sender(),
+                pre_rule_block_epochs,
+            );
+            assert!(
+                reg_res3.is_none(),
+                "stale registration after per-rule Exit Guard trip must return None"
+            );
+            assert!(ch3.is_cancelled());
+            assert!(*cancel_rx3.borrow());
+            assert!(!state.active_udp_relay_tasks.contains_key(&505));
+            assert!(state.udp_relays.is_empty());
+        }
+
+        // 4. try_reuse_udp_relay rejects cancelled and closed relays (evicting them) and handles Full cleanly
+        {
+            let reuse_rule = Uuid::new_v4();
+            let route = make_route(reuse_rule, 7010);
+            let key = UdpSessionKey {
+                socket: UdpSocketKey {
+                    client_ip: Ipv4Addr::LOCALHOST,
+                    client_port: 52010,
+                    pid: 7010,
+                },
+                lane: UdpOutboundLaneKey {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_port: 30101,
+                },
+            };
+
+            // (a) Cancelled relay: rejected, evicted, and packet is NOT queued!
+            let (tx_c, mut rx_c) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(4);
+            let (ch_c, _cancel_rx_c) = UdpRelayChannel::new(601, route.clone(), tx_c);
+            ch_c.cancel();
+            insert_udp_relay(&state, key, ch_c);
+            let res_c = try_reuse_udp_relay(
+                &state,
+                &key,
+                &route,
+                (Ipv4Addr::new(1, 1, 1, 1), 443, b"no-reuse-cancelled".to_vec()),
+            );
+            assert_eq!(res_c.unwrap_err().2, b"no-reuse-cancelled".to_vec());
+            assert!(rx_c.try_recv().is_err());
+            assert!(!state.udp_relays.contains_key(&key.socket));
+
+            // (b) Closed relay (receiver dropped): rejected (NOT false Ok), evicted!
+            let (tx_closed, rx_closed) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(4);
+            let (ch_closed, _cancel_rx_closed) = UdpRelayChannel::new(602, route.clone(), tx_closed);
+            insert_udp_relay(&state, key, ch_closed);
+            drop(rx_closed);
+            let res_closed = try_reuse_udp_relay(
+                &state,
+                &key,
+                &route,
+                (Ipv4Addr::new(1, 1, 1, 1), 443, b"no-reuse-closed".to_vec()),
+            );
+            assert_eq!(res_closed.unwrap_err().2, b"no-reuse-closed".to_vec());
+            assert!(!state.udp_relays.contains_key(&key.socket));
+
+            // (c) Full relay (backpressure): returns Ok(()) without spawning duplicate relay, keeps lane intact!
+            let (tx_full, mut rx_full) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(1);
+            tx_full
+                .try_send((Ipv4Addr::new(1, 1, 1, 1), 443, b"first".to_vec()))
+                .unwrap();
+            let (ch_full, _cancel_rx_full) = UdpRelayChannel::new(603, route.clone(), tx_full);
+            insert_udp_relay(&state, key, ch_full);
+            assert!(try_reuse_udp_relay(
+                &state,
+                &key,
+                &route,
+                (Ipv4Addr::new(1, 1, 1, 1), 443, b"second-dropped".to_vec()),
+            )
+            .is_ok());
+            assert!(state.udp_relays.contains_key(&key.socket));
+            assert_eq!(rx_full.try_recv().unwrap().2, b"first".to_vec());
+            assert!(rx_full.try_recv().is_err());
             assert!(state.active_udp_relay_tasks.is_empty());
         }
     }
