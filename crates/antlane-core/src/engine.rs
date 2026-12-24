@@ -1405,6 +1405,9 @@ impl AntlaneEngine {
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(HashMap::new()),
+            active_udp_relay_tasks: dashmap::DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: dashmap::DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -1859,6 +1862,9 @@ impl AntlaneEngine {
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(HashMap::new()),
+            active_udp_relay_tasks: dashmap::DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: dashmap::DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -8666,6 +8672,7 @@ impl AntlaneEngine {
                     id,
                 )
             });
+        let (_, prev_active_profile) = self.mihomo.list_profiles();
         let res = self
             .mihomo
             .commit_fetched_remote_profile_locked(
@@ -8679,8 +8686,14 @@ impl AntlaneEngine {
         drop(mihomo_life);
         drop(_rule_guard);
         self.sync_mihomo_runtime_to_state().await;
-        if res.is_ok() {
+        if let Ok(ref profile) = res {
             self.refresh_wsl_after_mihomo_change().await;
+            let (_, next_active_profile) = self.mihomo.list_profiles();
+            if next_active_profile != prev_active_profile
+                || next_active_profile == Some(profile.id)
+            {
+                self.notify_exit_guard_recheck();
+            }
         }
         res
     }
@@ -8848,6 +8861,7 @@ impl AntlaneEngine {
             Box::new(move |pid, was_active, next_active_id| {
                 self.commit_profile_deletion_in_presets(pid, was_active, next_active_id)
             });
+        let (_, prev_active_profile) = self.mihomo.list_profiles();
         let res = self
             .mihomo
             .delete_profile_for_caller_with_preset_commit(
@@ -8860,6 +8874,10 @@ impl AntlaneEngine {
         self.sync_mihomo_runtime_to_state().await;
         if res.is_ok() {
             self.refresh_wsl_after_mihomo_change().await;
+            let (_, next_active_profile) = self.mihomo.list_profiles();
+            if next_active_profile != prev_active_profile {
+                self.notify_exit_guard_recheck();
+            }
         }
         res
     }
@@ -8916,6 +8934,7 @@ impl AntlaneEngine {
                 warn!("Auto DNS cache flush failed after routing template change: {}", e);
             }
         }
+        self.notify_exit_guard_recheck();
     }
 
     pub async fn save_routing_template(
@@ -9322,6 +9341,7 @@ impl AntlaneEngine {
             Box::new(move |id, _name| {
                 self.commit_active_preset_profile_ref(expected_preset_id, expected_revision, id)
             });
+        let (_, prev_active_profile) = self.mihomo.list_profiles();
         let res = self
             .mihomo
             .import_share_links_for_caller_with_preset_commit(
@@ -9334,9 +9354,12 @@ impl AntlaneEngine {
             )
             .await;
         self.sync_mihomo_runtime_to_state().await;
-        if res.is_ok() {
+        if let Ok(ref profile) = res {
             self.refresh_wsl_after_mihomo_change().await;
-            if activate {
+            let (_, next_active_profile) = self.mihomo.list_profiles();
+            if next_active_profile != prev_active_profile
+                || next_active_profile == Some(profile.id)
+            {
                 self.notify_exit_guard_recheck();
             }
         }
@@ -9453,6 +9476,9 @@ impl AntlaneEngine {
             .update_geo_asset(name, proxy_url.as_deref(), block_ipv6)
             .await;
         self.sync_mihomo_runtime_to_state().await;
+        if res.is_ok() {
+            self.notify_exit_guard_recheck();
+        }
         res
     }
 
@@ -11436,6 +11462,9 @@ impl AntlaneEngine {
             self.sync_mihomo_runtime_to_state().await;
             self.state.clear_caches();
             let _ = self.sync_wfp_state().await;
+            if controller_mutated {
+                self.notify_exit_guard_recheck();
+            }
         }
         if post_apply_failed {
             return false;
@@ -15317,6 +15346,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(HashMap::new()),
+            active_udp_relay_tasks: dashmap::DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: dashmap::DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16342,6 +16374,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(HashMap::new()),
+            active_udp_relay_tasks: dashmap::DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: dashmap::DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16962,6 +16997,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(HashMap::new()),
+            active_udp_relay_tasks: dashmap::DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: dashmap::DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -17275,6 +17313,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(HashMap::new()),
+            active_udp_relay_tasks: dashmap::DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: dashmap::DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -17529,6 +17570,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(HashMap::new()),
+            active_udp_relay_tasks: dashmap::DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: dashmap::DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -17667,6 +17711,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(HashMap::new()),
+            active_udp_relay_tasks: dashmap::DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: dashmap::DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -17828,6 +17875,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(HashMap::new()),
+            active_udp_relay_tasks: dashmap::DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: dashmap::DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -18087,6 +18137,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(HashMap::new()),
+            active_udp_relay_tasks: dashmap::DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: dashmap::DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -18454,6 +18507,9 @@ rules:
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(HashMap::new()),
+            active_udp_relay_tasks: dashmap::DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: dashmap::DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -18601,6 +18657,9 @@ rules:
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(HashMap::new()),
+            active_udp_relay_tasks: dashmap::DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: dashmap::DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -18860,6 +18919,9 @@ rules:
             mihomo_ks_target_ports: RwLock::new(HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(HashMap::new()),
+            active_udp_relay_tasks: dashmap::DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: dashmap::DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -33229,6 +33291,131 @@ rules:
         assert_ne!(
             inflight_status.phase,
             antlane_common::RuleExitGuardPhase::TrippedBlock
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn exit_guard_route_epoch_bumps_on_profile_auto_activate_and_routing_template_mutations() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "antlane-eg-route-coverage-test-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+        engine.set_mock_wfp_sync_error_for_test(None);
+
+        let cur_epoch = || engine.exit_guard_route_epoch.load(Ordering::Acquire);
+
+        // 1. Importing first share-link profile with activate=false auto-activates it -> MUST bump route epoch!
+        let e0 = cur_epoch();
+        let first_share = engine
+            .import_mihomo_share_links(
+                "FirstShare".into(),
+                "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@198.51.100.10:8388#Node1".into(),
+                false, // first profile auto-activates even when activate == false!
+            )
+            .await
+            .unwrap();
+        assert_eq!(engine.list_mihomo_profiles().1, Some(first_share.id));
+        let e1 = cur_epoch();
+        assert!(
+            e1 > e0,
+            "first share-link profile auto-activation must bump exit_guard_route_epoch ({e0} -> {e1})"
+        );
+
+        // 2. Importing a second share-link profile with activate=false does NOT change active profile -> no spurious bump
+        let _second_inactive = engine
+            .import_mihomo_share_links(
+                "SecondInactive".into(),
+                "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@198.51.100.11:8388#Node2".into(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(engine.list_mihomo_profiles().1, Some(first_share.id));
+        let e2 = cur_epoch();
+        assert_eq!(e2, e1);
+
+        // 3. Importing a share-link profile with activate=true changes active profile -> MUST bump route epoch!
+        let third_active = engine
+            .import_mihomo_share_links(
+                "ThirdActive".into(),
+                "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@198.51.100.12:8388#Node3".into(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(engine.list_mihomo_profiles().1, Some(third_active.id));
+        let e3 = cur_epoch();
+        assert!(
+            e3 > e2,
+            "activating newly imported profile must bump exit_guard_route_epoch ({e2} -> {e3})"
+        );
+
+        // 4. Deleting the currently active profile switches active profile -> MUST bump route epoch!
+        engine.delete_mihomo_profile(third_active.id).await.unwrap();
+        let e4 = cur_epoch();
+        assert!(
+            e4 > e3,
+            "deleting active profile must bump exit_guard_route_epoch ({e3} -> {e4})"
+        );
+
+        // 5. Creating & applying a routing template -> MUST bump route epoch!
+        let tpl_yaml = "proxy-groups:\n  - name: PROXY\n    type: select\n    use:\n      - default\n    include-all-proxies: true\nrules:\n  - MATCH,PROXY\n";
+        let (tpl, _) = engine
+            .save_routing_template(
+                None,
+                "CustomRoute".into(),
+                "Test".into(),
+                tpl_yaml.into(),
+                true,
+            )
+            .await
+            .unwrap();
+        let e5 = cur_epoch();
+        assert!(
+            e5 > e4,
+            "saving & applying routing template must bump exit_guard_route_epoch ({e4} -> {e5})"
+        );
+
+        // 6. Updating the active routing template -> MUST bump route epoch!
+        let tpl_yaml_v2 = "proxy-groups:\n  - name: PROXY\n    type: select\n    include-all-proxies: true\nrules:\n  - DOMAIN,example.com,DIRECT\n  - MATCH,PROXY\n";
+        let _ = engine
+            .save_routing_template(
+                Some(tpl.id),
+                "CustomRoute".into(),
+                "Updated".into(),
+                tpl_yaml_v2.into(),
+                false,
+            )
+            .await
+            .unwrap();
+        let e6 = cur_epoch();
+        assert!(
+            e6 > e5,
+            "updating active routing template must bump exit_guard_route_epoch ({e5} -> {e6})"
+        );
+
+        // 7. Switching back to default routing template (apply_routing_template(None)) -> MUST bump route epoch!
+        engine.apply_routing_template(None).await.unwrap();
+        let e7 = cur_epoch();
+        assert!(
+            e7 > e6,
+            "applying routing template must bump exit_guard_route_epoch ({e6} -> {e7})"
+        );
+
+        // 8. Applying custom template again, then deleting active routing template -> MUST bump route epoch!
+        engine.apply_routing_template(Some(tpl.id)).await.unwrap();
+        let e8 = cur_epoch();
+        assert!(e8 > e7);
+        engine.delete_routing_template(tpl.id).await.unwrap();
+        let e9 = cur_epoch();
+        assert!(
+            e9 > e8,
+            "deleting active routing template must bump exit_guard_route_epoch ({e8} -> {e9})"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

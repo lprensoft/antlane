@@ -262,8 +262,23 @@ impl UdpRelayChannel {
         let _ = self.cancel_tx.send(true);
     }
 
+    fn cancel_sender(&self) -> tokio::sync::watch::Sender<bool> {
+        self.cancel_tx.clone()
+    }
+
     pub fn is_recent(&self, now: Instant, max_idle: Duration) -> bool {
         now.duration_since(self.last_active) < max_idle
+    }
+}
+
+struct UdpRelayTaskRegistrationGuard {
+    state: Arc<SharedInterceptorState>,
+    relay_id: u64,
+}
+
+impl Drop for UdpRelayTaskRegistrationGuard {
+    fn drop(&mut self) {
+        self.state.active_udp_relay_tasks.remove(&self.relay_id);
     }
 }
 
@@ -1014,6 +1029,9 @@ pub struct SharedInterceptorState {
     pub mihomo_ks_target_ports: RwLock<std::collections::HashMap<String, u16>>,
     pub mihomo_split_direct_port: RwLock<Option<u16>>,
     pub exit_guard_states: RwLock<std::collections::HashMap<Uuid, RuleExitGuardRuntimeEffect>>,
+    pub active_udp_relay_tasks: DashMap<u64, (Uuid, tokio::sync::watch::Sender<bool>)>,
+    pub udp_global_revoke_epoch: AtomicU64,
+    pub udp_rule_revoke_epochs: DashMap<Uuid, AtomicU64>,
     pub mihomo_direct_blocked_rules: RwLock<std::collections::HashMap<Uuid, String>>,
     pub mihomo_ks_strict_epoch: AtomicU64,
     pub mihomo_system_updater_port: RwLock<Option<u16>>,
@@ -2687,6 +2705,9 @@ impl SharedInterceptorState {
         if !enforcement_changed.is_empty() {
             let changed_set: std::collections::HashSet<Uuid> =
                 enforcement_changed.iter().copied().collect();
+            for &rid in &enforcement_changed {
+                self.bump_udp_rule_revoke_epoch(rid);
+            }
             self.tcp_bypass.clear();
             self.ipv6_udp_bypass.clear();
             self.dns_inflight.retain(|_, entry| {
@@ -2705,6 +2726,12 @@ impl SharedInterceptorState {
                 });
                 !lanes.is_empty()
             });
+            // Also cancel any live or already-detached draining UDP relay tasks for affected rules
+            for entry in self.active_udp_relay_tasks.iter() {
+                if changed_set.contains(&entry.value().0) {
+                    let _ = entry.value().1.send(true);
+                }
+            }
             self.policy_tx.send_modify(|v| *v = v.wrapping_add(1));
         }
         enforcement_changed
@@ -3186,16 +3213,59 @@ impl SharedInterceptorState {
         Some(u64::from_le_bytes(first8))
     }
 
+    fn udp_revoke_epochs_snapshot(&self, rule_id: Uuid) -> (u64, u64) {
+        let global = self.udp_global_revoke_epoch.load(Ordering::Acquire);
+        let rule = self
+            .udp_rule_revoke_epochs
+            .get(&rule_id)
+            .map(|e| e.load(Ordering::Acquire))
+            .unwrap_or(0);
+        (global, rule)
+    }
+
+    fn bump_udp_rule_revoke_epoch(&self, rule_id: Uuid) {
+        self.udp_rule_revoke_epochs
+            .entry(rule_id)
+            .or_insert_with(|| AtomicU64::new(0))
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn register_udp_relay_task(
+        self: &Arc<Self>,
+        relay_id: u64,
+        rule_id: Uuid,
+        cancel_tx: tokio::sync::watch::Sender<bool>,
+        created_epochs: (u64, u64),
+    ) -> UdpRelayTaskRegistrationGuard {
+        self.active_udp_relay_tasks
+            .insert(relay_id, (rule_id, cancel_tx.clone()));
+        if self.udp_revoke_epochs_snapshot(rule_id) != created_epochs {
+            let _ = cancel_tx.send(true);
+        }
+        UdpRelayTaskRegistrationGuard {
+            state: Arc::clone(self),
+            relay_id,
+        }
+    }
+
+    fn cancel_all_udp_relays_atomically(&self) {
+        self.udp_global_revoke_epoch.fetch_add(1, Ordering::AcqRel);
+        self.udp_relays.retain(|_, lanes| {
+            for chan in lanes.values() {
+                chan.cancel();
+            }
+            false
+        });
+        for entry in self.active_udp_relay_tasks.iter() {
+            let _ = entry.value().1.send(true);
+        }
+    }
+
     pub fn clear_caches(&self) {
         self.tcp_bypass.clear();
         self.ipv6_udp_bypass.clear();
         self.udp_policies.clear();
-        for entry in self.udp_relays.iter() {
-            for chan in entry.value().values() {
-                chan.cancel();
-            }
-        }
-        self.udp_relays.clear();
+        self.cancel_all_udp_relays_atomically();
         self.dns_inflight.clear();
         self.dns_log_last.clear();
         self.dns_ech_cache.clear();
@@ -3209,12 +3279,7 @@ impl SharedInterceptorState {
         self.udp_flow_pids.clear();
         self.ipv6_udp_bypass.clear();
         self.udp_policies.clear();
-        for entry in self.udp_relays.iter() {
-            for chan in entry.value().values() {
-                chan.cancel();
-            }
-        }
-        self.udp_relays.clear();
+        self.cancel_all_udp_relays_atomically();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8031,10 +8096,17 @@ fn handle_outbound_ipv4_udp(
                 Err((_, _, pkt)) => pkt,
             };
 
+            let created_udp_epochs = state.udp_revoke_epochs_snapshot(policy.rule_id);
             let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
             let _ = tx.try_send((dst_ip, dst_port, payload));
             let relay_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
             let (udp_channel, mut cancel_rx) = UdpRelayChannel::new(relay_id, expected_route, tx);
+            let task_reg_guard = state.register_udp_relay_task(
+                relay_id,
+                policy.rule_id,
+                udp_channel.cancel_sender(),
+                created_udp_epochs,
+            );
             insert_udp_relay(state, key, udp_channel);
 
             let handle_ref = Arc::clone(net_handle);
@@ -8066,6 +8138,7 @@ fn handle_outbound_ipv4_udp(
             );
 
             rt.spawn(async move {
+                let _task_reg_guard = task_reg_guard;
                 let relay = tokio::select! {
                     biased;
                     _ = wait_udp_relay_cancelled(&mut cancel_rx) => {
@@ -11080,6 +11153,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -11858,6 +11934,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12011,6 +12090,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12182,6 +12264,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(target_ports),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12351,6 +12436,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(Some(31020)),
@@ -12612,6 +12700,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12715,6 +12806,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12843,6 +12937,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -12970,6 +13067,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -13161,6 +13261,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -13255,6 +13358,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14100,6 +14206,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14306,6 +14415,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14600,6 +14712,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14749,6 +14864,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14864,6 +14982,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -14935,6 +15056,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15101,6 +15225,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15241,6 +15368,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15391,6 +15521,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15568,6 +15701,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15725,6 +15861,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -15941,6 +16080,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -16910,6 +17052,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -17822,6 +17967,9 @@ mod tests {
             mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
             mihomo_split_direct_port: RwLock::new(None),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(0),
             mihomo_system_updater_port: RwLock::new(None),
@@ -20497,6 +20645,9 @@ mod tests {
             ])),
             mihomo_split_direct_port: RwLock::new(Some(30200)),
             exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
             mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
             mihomo_ks_strict_epoch: AtomicU64::new(1),
             mihomo_system_updater_port: RwLock::new(None),
@@ -21063,5 +21214,277 @@ mod tests {
             vec![0, 1, 2, 3, 4],
             "graceful socket close must drain and forward all 5 queued datagrams before exiting"
         );
+    }
+
+    #[tokio::test]
+    async fn udp_relay_close_then_exit_guard_block_and_global_clear_cancel_draining_tasks() {
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+
+        let rule_id = Uuid::new_v4();
+        let cfg = AppConfig::default();
+        let (policy_tx, _policy_rx) = tokio::sync::watch::channel(0u64);
+        let state = Arc::new(SharedInterceptorState {
+            config: RwLock::new(cfg),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(true),
+            tcp_bypass: DashMap::new(),
+            ipv6_udp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(NoopSink),
+            next_event_id: AtomicU64::new(1),
+            next_flow_id: AtomicU64::new(1),
+            self_pid: 1,
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(1),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(None),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+            wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
+        });
+
+        let make_route = |rid: Uuid, pid: u32| UdpRelayRouteKey {
+            pid,
+            is_fake_ip: false,
+            rule_id: rid,
+            roots_epoch: 0,
+            ks_strict_epoch: 1,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            proxy_host: "127.0.0.1".into(),
+            proxy_port: 30101,
+            proxy_username: None,
+            proxy_password: None,
+        };
+
+        // 1. Graceful socket close WITHOUT revocation: drains all 5 packets and cleans up active_udp_relay_tasks (zero leak)
+        {
+            let client_ip = Ipv4Addr::LOCALHOST;
+            let client_port = 52001;
+            let pid = 7001;
+            let key = UdpSessionKey {
+                socket: UdpSocketKey {
+                    client_ip,
+                    client_port,
+                    pid,
+                },
+                lane: UdpOutboundLaneKey {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_port: 30101,
+                },
+            };
+            let created = state.udp_revoke_epochs_snapshot(rule_id);
+            let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+            for i in 0..5u8 {
+                tx.try_send((Ipv4Addr::new(1, 1, 1, 1), 443, vec![i]))
+                    .unwrap();
+            }
+            let (ch, mut cancel_rx) = UdpRelayChannel::new(501, make_route(rule_id, pid), tx);
+            let reg_guard =
+                state.register_udp_relay_task(501, rule_id, ch.cancel_sender(), created);
+            insert_udp_relay(&state, key, ch);
+            assert!(state.active_udp_relay_tasks.contains_key(&501));
+
+            // Normal socket close removes from udp_relays without cancelling
+            state.remove_udp_flows_for_socket(client_port, IpAddr::V4(client_ip), pid);
+            assert!(!state.udp_relays.contains_key(&key.socket));
+            assert!(state.active_udp_relay_tasks.contains_key(&501));
+
+            let forwarded = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let forwarded_task = Arc::clone(&forwarded);
+            let worker = tokio::spawn(async move {
+                let _guard = reg_guard;
+                loop {
+                    match next_udp_relay_step(
+                        &mut cancel_rx,
+                        &mut rx,
+                        std::future::pending::<()>(),
+                        std::future::pending::<()>(),
+                    )
+                    .await
+                    {
+                        UdpRelayStep::Cancelled | UdpRelayStep::ControlClosed => break,
+                        UdpRelayStep::Outbound(Some((_, _, data))) => {
+                            forwarded_task.lock().unwrap().push(data[0]);
+                        }
+                        UdpRelayStep::Outbound(None) => break,
+                        UdpRelayStep::Inbound(()) => {}
+                    }
+                }
+            });
+            tokio::time::timeout(Duration::from_millis(500), worker)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(*forwarded.lock().unwrap(), vec![0, 1, 2, 3, 4]);
+            assert!(
+                state.active_udp_relay_tasks.is_empty(),
+                "RAII guard must remove task from active_udp_relay_tasks on exit"
+            );
+        }
+
+        // 2. Close-then-block: normal socket close detaches from udp_relays, then Exit Guard Block
+        //    revokes the draining task via active_udp_relay_tasks so 0 remaining packets are forwarded!
+        {
+            let client_ip = Ipv4Addr::LOCALHOST;
+            let client_port = 52002;
+            let pid = 7002;
+            let key = UdpSessionKey {
+                socket: UdpSocketKey {
+                    client_ip,
+                    client_port,
+                    pid,
+                },
+                lane: UdpOutboundLaneKey {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_port: 30101,
+                },
+            };
+            let created = state.udp_revoke_epochs_snapshot(rule_id);
+            let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+            for i in 0..5u8 {
+                tx.try_send((Ipv4Addr::new(1, 1, 1, 1), 443, vec![i]))
+                    .unwrap();
+            }
+            let (ch, mut cancel_rx) = UdpRelayChannel::new(502, make_route(rule_id, pid), tx);
+            let reg_guard =
+                state.register_udp_relay_task(502, rule_id, ch.cancel_sender(), created);
+            insert_udp_relay(&state, key, ch);
+
+            // Step A: normal socket close removes channel from udp_relays (draining begins)
+            state.remove_udp_flows_for_socket(client_port, IpAddr::V4(client_ip), pid);
+            assert!(!state.udp_relays.contains_key(&key.socket));
+            assert!(state.active_udp_relay_tasks.contains_key(&502));
+
+            // Step B: Exit Guard trips Block BEFORE the draining task forwards queued packets!
+            let changed = state.set_exit_guard_effects(std::collections::HashMap::from([(
+                rule_id,
+                RuleExitGuardRuntimeEffect::Block {
+                    reason: "tripped while draining".into(),
+                },
+            )]));
+            assert_eq!(changed, vec![rule_id]);
+
+            let forwarded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let forwarded_task = Arc::clone(&forwarded);
+            let worker = tokio::spawn(async move {
+                let _guard = reg_guard;
+                loop {
+                    match next_udp_relay_step(
+                        &mut cancel_rx,
+                        &mut rx,
+                        std::future::pending::<()>(),
+                        std::future::pending::<()>(),
+                    )
+                    .await
+                    {
+                        UdpRelayStep::Cancelled | UdpRelayStep::ControlClosed => break,
+                        UdpRelayStep::Outbound(Some(_)) => {
+                            forwarded_task.fetch_add(1, Ordering::SeqCst);
+                        }
+                        UdpRelayStep::Outbound(None) => break,
+                        UdpRelayStep::Inbound(()) => {}
+                    }
+                }
+            });
+            tokio::time::timeout(Duration::from_millis(500), worker)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                forwarded.load(Ordering::SeqCst),
+                0,
+                "close-then-block must cancel draining task immediately with 0 queued packets forwarded"
+            );
+            assert!(state.active_udp_relay_tasks.is_empty());
+        }
+
+        // 3. Global clear_caches() / reset_attribution_caches(): cancels detached draining tasks atomically
+        //    AND fences a concurrently-spawning task whose created_epochs was snapshotted before clear!
+        {
+            let other_rule = Uuid::new_v4();
+            let pre_clear_epochs = state.udp_revoke_epochs_snapshot(other_rule);
+
+            // Detached draining task
+            let (tx1, mut rx1) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+            tx1.try_send((Ipv4Addr::new(8, 8, 8, 8), 443, vec![9]))
+                .unwrap();
+            let (ch1, mut cancel_rx1) =
+                UdpRelayChannel::new(503, make_route(other_rule, 7003), tx1);
+            let reg_guard1 =
+                state.register_udp_relay_task(503, other_rule, ch1.cancel_sender(), pre_clear_epochs);
+            drop(ch1); // detached from udp_relays, draining
+
+            state.clear_caches();
+            assert!(*cancel_rx1.borrow());
+            assert!(matches!(
+                next_udp_relay_step(
+                    &mut cancel_rx1,
+                    &mut rx1,
+                    std::future::pending::<()>(),
+                    std::future::pending::<()>(),
+                )
+                .await,
+                UdpRelayStep::Cancelled
+            ));
+            drop(reg_guard1);
+
+            // Task registering AFTER clear_caches() with stale pre_clear_epochs self-cancels immediately!
+            let (tx2, mut rx2) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+            tx2.try_send((Ipv4Addr::new(8, 8, 8, 8), 443, vec![7]))
+                .unwrap();
+            let (ch2, mut cancel_rx2) =
+                UdpRelayChannel::new(504, make_route(other_rule, 7004), tx2);
+            let reg_guard2 =
+                state.register_udp_relay_task(504, other_rule, ch2.cancel_sender(), pre_clear_epochs);
+            assert!(
+                *cancel_rx2.borrow(),
+                "concurrently-spawning task with stale global epoch must self-cancel on registration"
+            );
+            assert!(matches!(
+                next_udp_relay_step(
+                    &mut cancel_rx2,
+                    &mut rx2,
+                    std::future::pending::<()>(),
+                    std::future::pending::<()>(),
+                )
+                .await,
+                UdpRelayStep::Cancelled
+            ));
+            drop(ch2);
+            drop(reg_guard2);
+            assert!(state.active_udp_relay_tasks.is_empty());
+        }
     }
 }
