@@ -86,6 +86,19 @@ const MAX_CONTROLLER_RULES_RESP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONTROLLER_PROVIDERS_RESP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONTROLLER_RULE_PROVIDERS_RESP_BYTES: usize = 8 * 1024 * 1024;
 const CONTROLLER_PROVIDER_UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTROLLER_HOT_RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const MIHOMO_STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn watchdog_reload_backoff_duration(failures: u32) -> Duration {
+    let secs = match failures {
+        0 | 1 => 5,
+        2 => 10,
+        3 => 20,
+        4 => 30,
+        _ => 60,
+    };
+    Duration::from_secs(secs)
+}
 const MAX_CONTROLLER_RULES_COUNT: usize = 100_000;
 pub const MAX_LOCAL_YAML_BYTES: usize = 6 * 1024 * 1024;
 const MAX_GEO_ASSET_BYTES: u64 = 64 * 1024 * 1024;
@@ -5205,8 +5218,11 @@ fn parse_and_harden_profile_mapping(
         None => minimal_skeleton_yaml(),
     };
 
-    let parsed: Value = serde_yaml::from_str(source)
+    let mut parsed: Value = serde_yaml::from_str(source)
         .map_err(|e| anyhow!("YAML 解析失败: {e}"))?;
+    parsed
+        .apply_merge()
+        .map_err(|e| anyhow!("YAML 锚点合并 (<<) 展开失败: {e}"))?;
     let mut root = match parsed {
         Value::Mapping(m) => m,
         _ => bail!("配置文件顶层必须是 YAML Mapping 对象"),
@@ -9892,19 +9908,50 @@ fn parse_connections_response(status: u16, body: &[u8]) -> Result<MihomoConnecti
     Ok(MihomoConnectionsSnapshot { connections })
 }
 
-pub async fn hot_reload_controller_config(
+async fn hot_reload_controller_config_with_timeout(
     port: u16,
     secret: &str,
     runtime_yaml_path: &Path,
+    read_timeout: Duration,
 ) -> Result<()> {
     let payload = serde_json::json!({
         "path": runtime_yaml_path.to_string_lossy().into_owned(),
     })
     .to_string();
-    let (status, body) =
-        controller_http_request(port, secret, "PUT", "/configs?force=true", Some(&payload))
-            .await?;
+    let (status, body) = controller_http_request_with_timeout(
+        port,
+        secret,
+        "PUT",
+        "/configs?force=true",
+        Some(&payload),
+        read_timeout,
+    )
+    .await
+    .map_err(|e| {
+        if is_controller_response_timeout(&e) {
+            e.context(format!(
+                "mihomo 热重载在 {} 秒内未完成（若配置包含大量未缓存的远程规则集或订阅源，内核可能仍在后台下载，稍后将自动重试）",
+                read_timeout.as_secs()
+            ))
+        } else {
+            e
+        }
+    })?;
     parse_reload_response(status, &body)
+}
+
+pub async fn hot_reload_controller_config(
+    port: u16,
+    secret: &str,
+    runtime_yaml_path: &Path,
+) -> Result<()> {
+    hot_reload_controller_config_with_timeout(
+        port,
+        secret,
+        runtime_yaml_path,
+        CONTROLLER_HOT_RELOAD_TIMEOUT,
+    )
+    .await
 }
 
 pub async fn fetch_controller_rules(port: u16, secret: &str) -> Result<Vec<MihomoRuleItem>> {
@@ -12397,7 +12444,14 @@ fn compute_system_updater_runtime_route(
         MihomoMode::Direct => 2u8,
     };
     let parsed_profile_root: Option<Mapping> = if !custom_proxies.is_empty() {
-        profile_yaml.and_then(|yaml| serde_yaml::from_str::<Mapping>(yaml).ok())
+        profile_yaml.and_then(|yaml| {
+            let mut val = serde_yaml::from_str::<Value>(yaml).ok()?;
+            val.apply_merge().ok()?;
+            match val {
+                Value::Mapping(m) => Some(m),
+                _ => None,
+            }
+        })
     } else {
         None
     };
@@ -12686,6 +12740,8 @@ pub struct MihomoManager {
     socks_health_probe_cache: Mutex<SocksHealthProbeCache>,
     consecutive_failures: Mutex<u32>,
     next_restart_at: Mutex<Option<Instant>>,
+    watchdog_reload_failures: Mutex<u32>,
+    next_watchdog_reload_at: Mutex<Option<Instant>>,
     rule_bindings: RwLock<Vec<RuleTargetBinding>>,
     kill_switch_rules: RwLock<Vec<KillSwitchRulePolicy>>,
     non_ks_allow_quic_auto: RwLock<bool>,
@@ -13173,6 +13229,8 @@ impl MihomoManager {
             socks_health_probe_cache: Mutex::new(SocksHealthProbeCache::default()),
             consecutive_failures: Mutex::new(0),
             next_restart_at: Mutex::new(None),
+            watchdog_reload_failures: Mutex::new(0),
+            next_watchdog_reload_at: Mutex::new(None),
             rule_bindings: RwLock::new(Vec::new()),
             kill_switch_rules: RwLock::new(Vec::new()),
             non_ks_allow_quic_auto: RwLock::new(false),
@@ -13325,6 +13383,27 @@ impl MihomoManager {
     fn applied_profile_drifted(&self, cfg: &MihomoConfig) -> bool {
         let current_fp = self.current_profile_fingerprint(cfg);
         current_fp.is_none() || *self.last_applied_profile_fingerprint.read().unwrap() != current_fp
+    }
+
+    fn reset_watchdog_reload_backoff(&self) {
+        *self.watchdog_reload_failures.lock().unwrap() = 0;
+        *self.next_watchdog_reload_at.lock().unwrap() = None;
+    }
+
+    fn watchdog_reload_backoff_due(&self) -> bool {
+        self.next_watchdog_reload_at
+            .lock()
+            .unwrap()
+            .map(|t| Instant::now() >= t)
+            .unwrap_or(true)
+    }
+
+    fn record_watchdog_reload_failure(&self) -> Duration {
+        let mut fails = self.watchdog_reload_failures.lock().unwrap();
+        *fails = fails.saturating_add(1);
+        let delay = watchdog_reload_backoff_duration(*fails);
+        *self.next_watchdog_reload_at.lock().unwrap() = Some(Instant::now() + delay);
+        delay
     }
 
     #[cfg(test)]
@@ -15793,9 +15872,12 @@ impl MihomoManager {
             Some(raw) => raw,
             None => minimal_skeleton_yaml(),
         };
-        let Value::Mapping(mut root) =
-            serde_yaml::from_str::<Value>(source).context("解析活动订阅 YAML 失败")?
-        else {
+        let mut parsed =
+            serde_yaml::from_str::<Value>(source).context("解析活动订阅 YAML 失败")?;
+        parsed
+            .apply_merge()
+            .context("展开活动订阅 YAML 锚点合并 (<<) 失败")?;
+        let Value::Mapping(mut root) = parsed else {
             bail!("活动订阅 YAML 根节点不是映射对象");
         };
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
@@ -17091,6 +17173,7 @@ impl MihomoManager {
                     e
                 );
                 self.dns_alignment_pending.store(true, Ordering::Release);
+                self.record_watchdog_reload_failure();
                 return false;
             }
         };
@@ -17116,6 +17199,7 @@ impl MihomoManager {
                     e
                 );
                 self.dns_alignment_pending.store(true, Ordering::Release);
+                self.record_watchdog_reload_failure();
                 return false;
             }
         };
@@ -17165,6 +17249,7 @@ impl MihomoManager {
             *self.last_applied_mode.write().unwrap() = Some(cfg.mode);
             self.dns_alignment_pending
                 .store(live_selections.provider_enrichment_incomplete, Ordering::Release);
+            self.reset_watchdog_reload_backoff();
             return epoch_bumped;
         }
 
@@ -17197,6 +17282,7 @@ impl MihomoManager {
                     );
                     *self.last_dns_strategy.write().unwrap() = None;
                     self.dns_alignment_pending.store(true, Ordering::Release);
+                    self.record_watchdog_reload_failure();
                     false
                 } else {
                     self.commit_hot_reloaded_runtime_state(
@@ -17210,6 +17296,7 @@ impl MihomoManager {
                     .await;
                     self.dns_alignment_pending
                         .store(live_selections.provider_enrichment_incomplete, Ordering::Release);
+                    self.reset_watchdog_reload_backoff();
                     true
                 }
             }
@@ -17219,6 +17306,7 @@ impl MihomoManager {
                     e
                 );
                 self.dns_alignment_pending.store(true, Ordering::Release);
+                self.record_watchdog_reload_failure();
                 false
             }
         }
@@ -17504,7 +17592,7 @@ impl MihomoManager {
         );
 
         let mut version = None;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + MIHOMO_STARTUP_READY_TIMEOUT;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = child.try_wait() {
                 self.clear_published_state();
@@ -17533,7 +17621,8 @@ impl MihomoManager {
             self.clear_published_state();
             let tail = self.recent_logs(5).join(" | ");
             let msg = format!(
-                "mihomo 控制面未在 5 秒内就绪{}",
+                "mihomo 控制面未在 {} 秒内就绪{}",
+                MIHOMO_STARTUP_READY_TIMEOUT.as_secs(),
                 if tail.is_empty() {
                     String::new()
                 } else {
@@ -17569,6 +17658,7 @@ impl MihomoManager {
         *self.last_error.write().unwrap() = None;
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
+        self.reset_watchdog_reload_backoff();
         self.spawn_telemetry_streams(controller_port, &controller_secret);
 
         info!(
@@ -17764,7 +17854,7 @@ impl MihomoManager {
 
         {
             let mut grace = self.reload_grace_until.lock().unwrap();
-            *grace = Some(Instant::now() + Duration::from_secs(6));
+            *grace = Some(Instant::now() + CONTROLLER_HOT_RELOAD_TIMEOUT + Duration::from_secs(2));
         }
 
         let (
@@ -17876,14 +17966,17 @@ impl MihomoManager {
             )
             .await
             .inspect_err(|e| {
+                *self.reload_grace_until.lock().unwrap() = None;
                 *self.last_error.write().unwrap() = Some(e.to_string());
                 if cfg.dns.scope != DnsProxyScope::Off || cur_dns_port.is_some() {
                     self.dns_alignment_pending.store(true, Ordering::Release);
                 }
+                self.record_watchdog_reload_failure();
             })?;
 
         if let Err(e) = hot_reload_controller_config(ctrl_port, &ctrl_secret, &generated.path).await
         {
+            *self.reload_grace_until.lock().unwrap() = None;
             if live_override.is_none() || profile_changed {
                 self.provider_node_type_cache.write().unwrap().clear();
             }
@@ -17892,7 +17985,13 @@ impl MihomoManager {
                 *self.last_dns_strategy.write().unwrap() = None;
                 self.dns_alignment_pending.store(true, Ordering::Release);
             }
+            self.record_watchdog_reload_failure();
             return Err(e);
+        }
+
+        {
+            let mut grace = self.reload_grace_until.lock().unwrap();
+            *grace = Some(Instant::now() + Duration::from_secs(6));
         }
 
         let committed = self
@@ -17907,6 +18006,7 @@ impl MihomoManager {
             .await;
 
         *self.last_applied_profile_fingerprint.write().unwrap() = current_profile_fp;
+        self.reset_watchdog_reload_backoff();
 
         if profile_changed {
             *self.group_selections.write().unwrap() = LiveProxySelections::default();
@@ -18716,6 +18816,7 @@ impl MihomoManager {
         }
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
+        self.reset_watchdog_reload_backoff();
 
         let only_unified_delay_changed = config_changes_only_unified_delay(&existing_cfg, &new_cfg);
         if !(remove_staged_after_stop || cleanup_bundled_alias_after_stop) {
@@ -19878,6 +19979,7 @@ impl MihomoManager {
         *self.default_proxy_id.write().unwrap() = new_default_proxy_id;
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
+        self.reset_watchdog_reload_backoff();
 
         if new_cfg.enabled {
             let binary_check = self.resolve_binary_path_for_config(&new_cfg);
@@ -20174,6 +20276,7 @@ impl MihomoManager {
         }
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
+        self.reset_watchdog_reload_backoff();
 
         if cfg_load_failed || registry_error.is_some() || tpl_registry_error.is_some() {
             self.stop_locked().await;
@@ -20826,6 +20929,7 @@ impl MihomoManager {
         }
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
+        self.reset_watchdog_reload_backoff();
 
         if cfg.enabled {
             self.reload_locked(block_ipv6_on_proxy).await?;
@@ -20964,6 +21068,7 @@ impl MihomoManager {
             }
             *self.consecutive_failures.lock().unwrap() = 0;
             *self.next_restart_at.lock().unwrap() = None;
+            self.reset_watchdog_reload_backoff();
             if cfg.enabled {
                 self.reload_locked(block_ipv6_on_proxy).await?;
             } else {
@@ -21195,6 +21300,7 @@ impl MihomoManager {
             if cfg.enabled {
                 *self.consecutive_failures.lock().unwrap() = 0;
                 *self.next_restart_at.lock().unwrap() = None;
+                self.reset_watchdog_reload_backoff();
                 self.reload_locked(block_ipv6_on_proxy).await?;
             } else {
                 *self.last_error.write().unwrap() = None;
@@ -21676,6 +21782,7 @@ impl MihomoManager {
         if (is_active || needs_cross_profile_reload) && cfg.enabled {
             *self.consecutive_failures.lock().unwrap() = 0;
             *self.next_restart_at.lock().unwrap() = None;
+            self.reset_watchdog_reload_backoff();
             self.reload_locked(block_ipv6_on_proxy).await?;
         }
 
@@ -21808,6 +21915,7 @@ impl MihomoManager {
         *self.registry_error.write().unwrap() = None;
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
+        self.reset_watchdog_reload_backoff();
 
         if cfg.enabled {
             self.reload_locked(block_ipv6_on_proxy).await?;
@@ -24464,7 +24572,7 @@ impl MihomoManager {
 
         let mut rt_alive = false;
         let mut pending_align_rt = None;
-        let mut need_full_reload = false;
+        let mut full_reload_reason: Option<&'static str> = None;
         let exited_status = {
             let mut rt_guard = self.runtime.lock().await;
             if let Some(rt) = rt_guard.as_mut() {
@@ -24473,7 +24581,7 @@ impl MihomoManager {
                         rt_alive = true;
                         let stale_dns_port = !dns_enabled && rt.internal_dns_port.is_some();
                         if stale_dns_port {
-                            need_full_reload = true;
+                            full_reload_reason = Some("stale_dns_port");
                         } else {
                             let pending = self.dns_alignment_pending.load(Ordering::Acquire);
                             let missing_dns_port = dns_enabled && rt.internal_dns_port.is_none();
@@ -24521,12 +24629,12 @@ impl MihomoManager {
             }
         };
 
-        if rt_alive && !need_full_reload && self.applied_profile_drifted(&cfg_snapshot) {
-            need_full_reload = true;
+        if rt_alive && full_reload_reason.is_none() && self.applied_profile_drifted(&cfg_snapshot) {
+            full_reload_reason = Some("profile_drift");
             pending_align_rt = None;
         }
 
-        if rt_alive && !need_full_reload {
+        if rt_alive && full_reload_reason.is_none() {
             if dns_enabled && cfg_snapshot.dns.sync_windows_nrpt {
                 const NRPT_POLL_INTERVAL: Duration = Duration::from_secs(4);
                 let poll_due = self
@@ -24542,7 +24650,7 @@ impl MihomoManager {
                     let drifted = *self.applied_nrpt_snapshot.read().unwrap() != Some(live_nrpt);
                     if drifted {
                         info!("Detected Windows NRPT policy change; hot-reloading mihomo DNS");
-                        need_full_reload = true;
+                        full_reload_reason = Some("nrpt_drift");
                         pending_align_rt = None;
                     }
                 }
@@ -24553,18 +24661,24 @@ impl MihomoManager {
                 .as_ref()
                 .is_some_and(|s| !s.is_empty())
             {
-                need_full_reload = true;
+                full_reload_reason = Some("nrpt_drift");
                 pending_align_rt = None;
             }
         }
 
-        if need_full_reload {
+        if let Some(reason) = full_reload_reason {
+            if !self.watchdog_reload_backoff_due() {
+                return false;
+            }
             return match self.reload_locked(block_ipv6_on_proxy).await {
                 Ok(()) => true,
                 Err(e) => {
+                    if self.watchdog_reload_backoff_due() {
+                        self.record_watchdog_reload_failure();
+                    }
                     warn!(
-                        "Failed retiring stale DNS listener via watchdog reload; will retry: {}",
-                        e
+                        "Watchdog full reload ({}) failed; backing off retry: {}",
+                        reason, e
                     );
                     false
                 }
@@ -24585,6 +24699,9 @@ impl MihomoManager {
             ks_target_ports,
         )) = pending_align_rt
         {
+            if !self.watchdog_reload_backoff_due() {
+                return false;
+            }
             let cfg = self.config.read().unwrap().clone();
             let current_strategy = self.last_dns_strategy.read().unwrap().clone();
             let current_strict_sig = *self.last_strict_yaml_signature.read().unwrap();
@@ -26050,6 +26167,7 @@ impl MihomoManager {
             *self.config.write().unwrap() = next_cfg;
             *self.consecutive_failures.lock().unwrap() = 0;
             *self.next_restart_at.lock().unwrap() = None;
+            self.reset_watchdog_reload_backoff();
             if prev_cfg.enabled {
                 if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
                     return Err(self
@@ -26387,6 +26505,7 @@ impl MihomoManager {
         *self.config.write().unwrap() = next_cfg;
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
+        self.reset_watchdog_reload_backoff();
 
         if prev_cfg.enabled {
             if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
@@ -26524,6 +26643,7 @@ impl MihomoManager {
             *self.config.write().unwrap() = next_cfg;
             *self.consecutive_failures.lock().unwrap() = 0;
             *self.next_restart_at.lock().unwrap() = None;
+            self.reset_watchdog_reload_backoff();
             if prev_cfg.enabled {
                 if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
                     return Err(self
@@ -40333,8 +40453,14 @@ rules:
         assert_eq!(*manager.published_dns_port.read().unwrap(), Some(19053));
         assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
 
-        // 3) Watchdog retries full reload and retires stale DNS listener once controller succeeds
+        // 3) Watchdog respects reload backoff right after failed save_config reload,
+        //    then retries full reload and retires stale DNS listener once due.
         fail_reload.store(false, Ordering::SeqCst);
+        assert!(!manager.reconcile_watchdog(true).await);
+        assert_eq!(reload_hits.load(Ordering::SeqCst), 2);
+
+        *manager.next_watchdog_reload_at.lock().unwrap() =
+            Some(Instant::now() - Duration::from_millis(1));
         assert!(manager.reconcile_watchdog(true).await);
         assert_eq!(reload_hits.load(Ordering::SeqCst), 3);
         assert_eq!(*manager.published_dns_port.read().unwrap(), None);
@@ -40348,6 +40474,8 @@ rules:
             .is_none());
         assert!(manager.last_error.read().unwrap().is_none());
         assert!(!manager.dns_alignment_pending.load(Ordering::Acquire));
+        assert_eq!(*manager.watchdog_reload_failures.lock().unwrap(), 0);
+        assert!(manager.next_watchdog_reload_at.lock().unwrap().is_none());
 
         manager.stop().await;
         drop(mock);
@@ -78161,5 +78289,689 @@ rules:
             .direct_blocked_rules
             .iter()
             .any(|b| b.rule_id == ks_split_id));
+    }
+
+    #[test]
+    fn parse_and_harden_profile_mapping_expands_yaml_merge_keys_for_providers_and_groups() {
+        let cfg_no_mixed = MihomoConfig::default();
+        let valid_yaml = r#"
+rule-anchor: &rp_http
+  type: http
+  format: mrs
+  behavior: classical
+  interval: 86400
+group-anchor: &auto_group
+  type: url-test
+  url: "http://www.gstatic.com/generate_204"
+  interval: 300
+  include-all: true
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "AutoAll"
+    <<: *auto_group
+rule-providers:
+  MyRules:
+    <<: *rp_http
+    url: "https://example.com/rules.mrs"
+    path: "./unsafe/../../escape.mrs"
+rules:
+  - RULE-SET,MyRules,AutoAll
+  - MATCH,AutoAll
+"#;
+        let root = parse_and_harden_profile_mapping(
+            Some(valid_yaml),
+            &cfg_no_mixed,
+            true,
+            19092,
+            "secret",
+            None,
+        )
+        .unwrap();
+        let rp = mapping_get_ci(&root, "rule-providers")
+            .and_then(Value::as_mapping)
+            .unwrap()
+            .get("MyRules")
+            .and_then(Value::as_mapping)
+            .unwrap();
+        let safe_path = rp.get("path").and_then(Value::as_str).unwrap();
+        assert!(
+            safe_path.starts_with("./providers/rule-providers/") && safe_path.ends_with(".mrs"),
+            "anchored HTTP rule-provider path must be rewritten to safe cache path, got: {safe_path}"
+        );
+
+        let bad_http_yaml = r#"
+rule-anchor: &bad_http
+  type: http
+  url: "http://0.0.0.0/forbidden.yaml"
+rule-providers:
+  Bad:
+    <<: *bad_http
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(
+            parse_and_harden_profile_mapping(
+                Some(bad_http_yaml),
+                &cfg_no_mixed,
+                true,
+                19092,
+                "secret",
+                None,
+            )
+            .is_err(),
+            "anchored HTTP rule-provider with forbidden URL must be rejected"
+        );
+
+        let bad_file_yaml = r#"
+rule-anchor: &bad_file
+  type: file
+  path: "../../escape.yaml"
+rule-providers:
+  BadFile:
+    <<: *bad_file
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(
+            parse_and_harden_profile_mapping(
+                Some(bad_file_yaml),
+                &cfg_no_mixed,
+                true,
+                19092,
+                "secret",
+                None,
+            )
+            .is_err(),
+            "anchored file rule-provider with traversal path must be rejected"
+        );
+
+        let mut cfg_mixed = MihomoConfig::default();
+        cfg_mixed.mixed_port_enabled = true;
+        cfg_mixed.mixed_port = 7897;
+        let mut xp_proxy = Mapping::new();
+        xp_proxy.insert(
+            Value::String("name".into()),
+            Value::String(cross_profile_node_mihomo_name(Uuid::new_v4(), "XP-Node").unwrap()),
+        );
+        xp_proxy.insert(Value::String("type".into()), Value::String("socks5".into()));
+        xp_proxy.insert(
+            Value::String("server".into()),
+            Value::String("198.51.100.77".into()),
+        );
+        xp_proxy.insert(Value::String("port".into()), Value::Number(1080.into()));
+        let mut root_for_build = parse_and_harden_profile_mapping(
+            Some(valid_yaml),
+            &cfg_mixed,
+            true,
+            19092,
+            "secret",
+            None,
+        )
+        .unwrap();
+        let mut used = HashSet::from([19091u16, 19092u16]);
+        let mut next_port = 35000u16;
+        let built = build_runtime_yaml_inner_with_nrpt(
+            &mut root_for_build,
+            true,
+            &cfg_mixed,
+            true,
+            19091,
+            "pass",
+            19092,
+            "secret",
+            None,
+            false,
+            None,
+            false,
+            &[],
+            &[],
+            false,
+            &[],
+            &LiveProxySelections::default(),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &WslProxyConfig::default(),
+            &[],
+            false,
+            None,
+            None,
+            &[],
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            false,
+            None,
+            &crate::nrpt::NrptSnapshot::default(),
+            &[xp_proxy],
+            false,
+            &mut used,
+            |_| {
+                let p = next_port;
+                next_port += 1;
+                Ok(p)
+            },
+        )
+        .unwrap();
+        assert!(
+            built.has_auto_selector_groups,
+            "url-test group inherited via YAML merge key must be detected"
+        );
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        assert!(
+            parsed.get("find-process-mode").is_none(),
+            "classical behavior inherited via YAML merge key must preserve find-process-mode when mixed port is enabled"
+        );
+        let auto_group = parsed
+            .get("proxy-groups")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .find(|g| g.get("name").and_then(Value::as_str) == Some("AutoAll"))
+            .unwrap();
+        let exclude_filter = auto_group
+            .get("exclude-filter")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            exclude_filter.contains("antlane-xp-"),
+            "include-all group inherited via YAML merge key must exclude cross-profile proxies, got exclude-filter={exclude_filter:?}"
+        );
+    }
+
+    #[test]
+    fn load_effective_dns_root_mapping_and_updater_route_expand_yaml_merge_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-merge-dns-updater-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let manager = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let profile_id = Uuid::new_v4();
+
+        let custom_id = Uuid::new_v4();
+        let custom_name = custom_proxy_mihomo_name(custom_id);
+        let yaml = format!(
+            r#"
+group-base: &group_base
+  type: select
+  proxies:
+    - "{custom_name}"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "MergedGroup"
+    <<: *group_base
+rules:
+  - MATCH,MergedGroup
+"#
+        );
+        write_profile_yaml(manager.home_dir(), profile_id, &yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_id);
+            reg.profiles.push(MihomoProfile {
+                id: profile_id,
+                name: "Merged".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::ControlledApps;
+        cfg.active_profile_id = Some(profile_id);
+        *manager.config.write().unwrap() = cfg.clone();
+
+        let proxy_v1 = vec![ProxyServerConfig {
+            id: custom_id,
+            name: "CustomA".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.20".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        }];
+        *manager.custom_proxies.write().unwrap() = proxy_v1.clone();
+
+        let (root, _, _) = manager.load_effective_dns_root_mapping().unwrap();
+        let grp = mapping_get_ci(&root, "proxy-groups")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .first()
+            .and_then(Value::as_mapping)
+            .unwrap();
+        assert_eq!(grp.get("type").and_then(Value::as_str), Some("select"));
+        assert_eq!(
+            grp.get("proxies")
+                .and_then(Value::as_sequence)
+                .and_then(|s| s.first())
+                .and_then(Value::as_str),
+            Some(custom_name.as_str())
+        );
+
+        let dns_strategy = manager
+            .compute_dns_strategy_for(&cfg, &LiveProxySelections::default())
+            .unwrap();
+        assert!(
+            matches!(
+                dns_strategy,
+                Some(DnsOutboundStrategy::PinnedProxy(ref name)) if name == "MergedGroup"
+            ),
+            "expected PinnedProxy(\"MergedGroup\") DNS strategy for merged proxy group, got: {dns_strategy:?}"
+        );
+
+        let mut proxy_v2 = proxy_v1.clone();
+        proxy_v2[0].port = 1081;
+        let pinned = SystemUpdaterRoutingMode::PinnedTarget("MergedGroup".into());
+        let route_v1 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned,
+            Some(profile_id),
+            Some(&yaml),
+            &[],
+            &proxy_v1,
+        );
+        let route_v2 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned,
+            Some(profile_id),
+            Some(&yaml),
+            &[],
+            &proxy_v2,
+        );
+        assert_ne!(
+            route_v1, route_v2,
+            "updater route fingerprint must reflect custom proxy port changes referenced via YAML merge key"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hot_reload_controller_config_timeout_budget_and_error_message() {
+        assert!(CONTROLLER_HOT_RELOAD_TIMEOUT >= Duration::from_secs(30));
+        assert!(MIHOMO_STARTUP_READY_TIMEOUT >= Duration::from_secs(30));
+
+        let mock = MockControllerServerGuard::spawn(|mut sock| {
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let dummy_yaml = Path::new("C:\\temp\\runtime.yaml");
+        let err = hot_reload_controller_config_with_timeout(
+            mock.port,
+            "secret",
+            dummy_yaml,
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            is_controller_response_timeout(&err),
+            "timeout error must preserve ControllerResponseTimeoutError in chain: {err:#}"
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("mihomo 热重载") && msg.contains("自动重试"),
+            "timeout error message must explain slow hot reload and retry hint, got: {msg}"
+        );
+
+        hot_reload_controller_config_with_timeout(
+            mock.port,
+            "secret",
+            dummy_yaml,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        drop(mock);
+    }
+
+    #[tokio::test]
+    async fn reconcile_watchdog_applies_exponential_backoff_on_profile_drift_reload_failure() {
+        assert_eq!(watchdog_reload_backoff_duration(1), Duration::from_secs(5));
+        assert_eq!(watchdog_reload_backoff_duration(2), Duration::from_secs(10));
+        assert_eq!(watchdog_reload_backoff_duration(3), Duration::from_secs(20));
+        assert_eq!(watchdog_reload_backoff_duration(4), Duration::from_secs(30));
+        assert_eq!(watchdog_reload_backoff_duration(5), Duration::from_secs(60));
+
+        let bin = repo_bundled_mihomo_path();
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-watchdog-reload-backoff-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_id = Uuid::new_v4();
+        let yaml_v1 = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n";
+        let yaml_v2 = "proxies: []\nproxy-groups: []\nrules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n  - MATCH,DIRECT\n";
+        write_profile_yaml(manager.home_dir(), profile_id, yaml_v1).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_id);
+            reg.profiles.push(MihomoProfile {
+                id: profile_id,
+                name: "BackoffProfile".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg;
+        manager.mark_current_profile_applied_for_test();
+
+        let put_count = Arc::new(AtomicU32::new(0));
+        let fail_put = Arc::new(AtomicBool::new(true));
+        let put_srv = Arc::clone(&put_count);
+        let fail_srv = Arc::clone(&fail_put);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let puts = Arc::clone(&put_srv);
+            let should_fail = Arc::clone(&fail_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let resp = if first_line.starts_with("PUT /configs") {
+                    puts.fetch_add(1, Ordering::SeqCst);
+                    if should_fail.load(Ordering::SeqCst) {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                    } else {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"proxies\":{}}"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            quic_rules_port: None,
+            ks_rules_port: None,
+            ks_quic_rules_port: None,
+            ks_target_ports: HashMap::new(),
+            system_updater_port: None,
+        });
+
+        // Trigger profile drift
+        write_profile_yaml(manager.home_dir(), profile_id, yaml_v2).unwrap();
+        manager.invalidate_profile_yaml_hash_cache();
+
+        assert!(!manager.reconcile_watchdog(true).await);
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+        assert_eq!(*manager.watchdog_reload_failures.lock().unwrap(), 1);
+        assert!(manager.next_watchdog_reload_at.lock().unwrap().is_some());
+
+        // Immediate subsequent watchdog ticks must back off without sending PUT /configs
+        assert!(!manager.reconcile_watchdog(true).await);
+        assert!(!manager.reconcile_watchdog(true).await);
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+
+        // Once backoff elapses, watchdog retries and increments failure count
+        *manager.next_watchdog_reload_at.lock().unwrap() =
+            Some(Instant::now() - Duration::from_millis(1));
+        assert!(!manager.reconcile_watchdog(true).await);
+        assert_eq!(put_count.load(Ordering::SeqCst), 2);
+        assert_eq!(*manager.watchdog_reload_failures.lock().unwrap(), 2);
+
+        // Recovery clears backoff state
+        fail_put.store(false, Ordering::SeqCst);
+        *manager.next_watchdog_reload_at.lock().unwrap() =
+            Some(Instant::now() - Duration::from_millis(1));
+        assert!(manager.reconcile_watchdog(true).await);
+        assert_eq!(put_count.load(Ordering::SeqCst), 3);
+        assert_eq!(*manager.watchdog_reload_failures.lock().unwrap(), 0);
+        assert!(manager.next_watchdog_reload_at.lock().unwrap().is_none());
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reconcile_watchdog_applies_backoff_on_alignment_reload_failure() {
+        let bin = repo_bundled_mihomo_path();
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-watchdog-align-backoff-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_id = Uuid::new_v4();
+        let yaml = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "NodeA"
+rules:
+  - MATCH,Proxy
+"#;
+        write_profile_yaml(manager.home_dir(), profile_id, yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_id);
+            reg.profiles.push(MihomoProfile {
+                id: profile_id,
+                name: "AlignBackoff".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::ControlledApps;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg;
+        manager.mark_current_profile_applied_for_test();
+        manager.dns_alignment_pending.store(true, Ordering::Release);
+
+        let put_count = Arc::new(AtomicU32::new(0));
+        let put_srv = Arc::clone(&put_count);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let puts = Arc::clone(&put_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let resp = if first_line.starts_with("PUT /configs") {
+                    puts.fetch_add(1, Ordering::SeqCst);
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"proxies\":{}}"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: Some(19053),
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            quic_rules_port: None,
+            ks_rules_port: None,
+            ks_quic_rules_port: None,
+            ks_target_ports: HashMap::new(),
+            system_updater_port: None,
+        });
+
+        assert!(!manager.reconcile_watchdog(true).await);
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+        assert_eq!(*manager.watchdog_reload_failures.lock().unwrap(), 1);
+
+        // Immediate subsequent calls must back off without spamming PUT /configs
+        assert!(!manager.reconcile_watchdog(true).await);
+        assert!(!manager.reconcile_watchdog(true).await);
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

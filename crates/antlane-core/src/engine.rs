@@ -2082,6 +2082,7 @@ impl AntlaneEngine {
         tasks.push(tokio::spawn(async move {
             const PENDING_BACKOFF_SECS: [u64; 5] = [2, 5, 10, 20, 30];
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_pid = eng3.mihomo.runtime_pid();
             let mut backoff_idx: usize = 0;
             let mut next_pending_reconcile_at: Option<tokio::time::Instant> = None;
