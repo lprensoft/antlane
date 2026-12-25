@@ -11,6 +11,74 @@ const __dirname = path.dirname(__filename);
 const uiRoot = path.resolve(__dirname, "..");
 const require = createRequire(path.join(uiRoot, "package.json"));
 const esbuild = require("esbuild");
+const ts = require("typescript");
+
+function readJsxAttrValue(attr, sourceFile) {
+  if (!attr.initializer) return true;
+  if (ts.isStringLiteral(attr.initializer)) return attr.initializer.text;
+  if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
+    const expr = attr.initializer.expression;
+    if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+      return expr.text;
+    }
+    return expr.getText(sourceFile);
+  }
+  return attr.initializer.getText(sourceFile);
+}
+
+function collectExitGuardSegmentedControls(sourceText) {
+  const sourceFile = ts.createSourceFile(
+    "RulesPage.tsx",
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  let exitGuardBody = null;
+  function findBody(node) {
+    if (exitGuardBody) return;
+    if (ts.isJsxElement(node)) {
+      const classAttr = node.openingElement.attributes.properties.find(
+        (p) => ts.isJsxAttribute(p) && p.name.text === "className",
+      );
+      if (classAttr) {
+        const cls = readJsxAttrValue(classAttr, sourceFile);
+        if (typeof cls === "string" && cls.includes("rule-exit-guard-body")) {
+          exitGuardBody = node;
+          return;
+        }
+      }
+    }
+    ts.forEachChild(node, findBody);
+  }
+  findBody(sourceFile);
+  if (!exitGuardBody) return null;
+
+  const controls = [];
+  function findControls(node) {
+    if (ts.isJsxSelfClosingElement(node) || ts.isJsxOpeningElement(node)) {
+      if (node.tagName.getText(sourceFile) === "SegmentedControl") {
+        let size;
+        let ariaLabel;
+        for (const prop of node.attributes.properties) {
+          if (!ts.isJsxAttribute(prop)) continue;
+          if (prop.name.text === "size") {
+            size = readJsxAttrValue(prop, sourceFile);
+          } else if (prop.name.text === "ariaLabel") {
+            const raw = readJsxAttrValue(prop, sourceFile);
+            const keyMatch =
+              typeof raw === "string" ? raw.match(/^t\("([^"]+)"\)$/) : null;
+            ariaLabel = keyMatch ? keyMatch[1] : raw;
+          }
+        }
+        controls.push({ ariaLabel, size });
+      }
+    }
+    ts.forEachChild(node, findControls);
+  }
+  findControls(exitGuardBody);
+  return controls;
+}
 
 let tmpDir;
 let helpers;
@@ -282,16 +350,35 @@ describe("Exit Guard UI helpers", () => {
     assert.match(rulesSrc, /className="rule-adv-net rule-exit-guard-panel"/);
     assert.doesNotMatch(rulesSrc, /rule-adv-net-box|rule-adv-net-trigger/);
 
-    const egBodyStart = rulesSrc.indexOf("rule-exit-guard-body");
-    assert.ok(egBodyStart > 0, "Expected rule-exit-guard-body in RulesPage.tsx");
-    const egBodyEnd = rulesSrc.indexOf('className="form-footer"', egBodyStart);
-    assert.ok(egBodyEnd > egBodyStart, "Expected form-footer after Exit Guard body");
-    const egBodySlice = rulesSrc.slice(egBodyStart, egBodyEnd);
-    assert.doesNotMatch(
-      egBodySlice,
-      /<SegmentedControl\b[^>]*\bsize="sm"/,
-      "Exit Guard SegmentedControls should use default --control-height-md to match sibling inputs/selects",
+    const egControls = collectExitGuardSegmentedControls(rulesSrc);
+    assert.ok(egControls, "Expected rule-exit-guard-body JSX element in RulesPage.tsx");
+    assert.equal(
+      egControls.length,
+      3,
+      `Expected 3 SegmentedControl components inside rule-exit-guard-body, found ${egControls.length}`,
     );
+    assert.deepEqual(
+      egControls.map((c) => c.ariaLabel).sort(),
+      [
+        "exitGuard.actionLabel",
+        "exitGuard.driftModeLabel",
+        "exitGuard.intervalLabel",
+      ],
+    );
+    for (const ctrl of egControls) {
+      assert.ok(
+        ctrl.size === undefined || ctrl.size === "md",
+        `Expected ${ctrl.ariaLabel} SegmentedControl to use default --control-height-md, got size=${JSON.stringify(ctrl.size)}`,
+      );
+    }
+
+    // Sanity-check that the AST parser catches size="sm" even on generic <SegmentedControl<...>> elements.
+    const genericSample = collectExitGuardSegmentedControls(
+      `<div className="rule-exit-guard-body"><SegmentedControl<"a" | "b"> size="sm" ariaLabel={t("exitGuard.driftModeLabel")} /></div>`,
+    );
+    assert.deepEqual(genericSample, [
+      { ariaLabel: "exitGuard.driftModeLabel", size: "sm" },
+    ]);
 
     assert.doesNotMatch(
       stylesSrc,
