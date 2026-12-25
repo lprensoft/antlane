@@ -9399,6 +9399,30 @@ fn is_controller_reload_rejected(err: &anyhow::Error) -> bool {
         .any(|cause| cause.is::<ControllerReloadRejectedError>())
 }
 
+#[derive(Debug)]
+pub(crate) struct PersistedConfigAtGenerationError {
+    pub(crate) generation: u64,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for PersistedConfigAtGenerationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.source, f)
+    }
+}
+
+impl std::error::Error for PersistedConfigAtGenerationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+pub(crate) fn persisted_config_generation_from_err(err: &anyhow::Error) -> Option<u64> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<PersistedConfigAtGenerationError>())
+        .map(|e| e.generation)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn controller_http_request_on_stream_with_limits<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
@@ -13545,6 +13569,11 @@ impl MihomoManager {
     #[cfg(test)]
     pub(crate) fn is_full_reload_pending_for_test(&self) -> bool {
         self.full_reload_pending.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bump_runtime_config_generation_for_test(&self) -> u64 {
+        self.runtime_config_generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     #[cfg(test)]
@@ -19058,11 +19087,25 @@ impl MihomoManager {
                     let mut rolled = new_cfg.clone();
                     rolled.mode = existing_cfg.mode;
                     let _ = save_mihomo_config_file(&self.config_file_path, &rolled);
-                    *self.config.write().unwrap() = rolled;
-                    return Err(anyhow!(
+                    *self.config.write().unwrap() = rolled.clone();
+                    let msg_err = anyhow!(
                         "全局 Mihomo 设置已保存，但同步写入当前预设运行模式失败（已将 mode 回滚为 {:?}）: {err}",
                         existing_cfg.mode
-                    ));
+                    );
+                    if rolled != existing_cfg {
+                        if rolled.enabled {
+                            self.full_reload_pending.store(true, Ordering::Release);
+                            if rolled.dns != existing_cfg.dns {
+                                self.dns_alignment_pending.store(true, Ordering::Release);
+                            }
+                            self.reset_watchdog_reload_backoff();
+                        }
+                        return Err(anyhow::Error::new(PersistedConfigAtGenerationError {
+                            generation: self.runtime_config_generation(),
+                            source: msg_err,
+                        }));
+                    }
+                    return Err(msg_err);
                 }
             }
             Ok(())
@@ -19206,8 +19249,13 @@ impl MihomoManager {
                     } else {
                         self.full_reload_pending.store(false, Ordering::Release);
                     }
+                    return Err(reload_err);
                 }
-                return Err(reload_err);
+                let generation = self.runtime_config_generation();
+                return Err(anyhow::Error::new(PersistedConfigAtGenerationError {
+                    generation,
+                    source: reload_err,
+                }));
             }
         } else {
             self.stop_locked().await;
