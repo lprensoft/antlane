@@ -1017,6 +1017,38 @@ pub(crate) fn match_geosite_cn_private_file(
 }
 
 #[cfg(test)]
+pub(crate) fn find_real_geosite_cn_root_override(
+    geosite_path: &Path,
+    candidate_parents: &[&str],
+    mut accept_sub: impl FnMut(&str, &str) -> bool,
+) -> Option<(String, String)> {
+    let queries: Vec<GeositeQuery> = candidate_parents
+        .iter()
+        .map(|parent| GeositeQuery {
+            domain_lower: parent.to_ascii_lowercase(),
+            is_suffix: true,
+            direct_child_only: false,
+        })
+        .collect();
+    let results = match_geosite_cn_private_file(geosite_path, &queries);
+    for (q, res) in queries.iter().zip(results.into_iter()) {
+        if res.matched {
+            continue;
+        }
+        for ov in res.sub_overrides {
+            if let GeositeSubOverride::RootDomain(sub) = ov {
+                if is_strict_subdomain_of(&sub, &q.domain_lower)
+                    && accept_sub(&q.domain_lower, &sub)
+                {
+                    return Some((q.domain_lower.clone(), sub));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -1793,11 +1825,19 @@ mod tests {
             .join("x64")
             .join("geosite.dat");
         if geosite_path.is_file() {
+            let (cn_parent, cn_sub) = find_real_geosite_cn_root_override(
+                &geosite_path,
+                &["microsoft.com", "bing.com", "windowsupdate.com", "live.com"],
+                |_, _| true,
+            )
+            .expect(
+                "real geosite.dat must contain a CN subdomain override under a foreign .com parent",
+            );
             let real_res = match_geosite_cn_private_file(
                 &geosite_path,
                 &[
                     GeositeQuery {
-                        domain_lower: "microsoft.com".into(),
+                        domain_lower: cn_parent.clone(),
                         is_suffix: true,
                         direct_child_only: false,
                     },
@@ -1811,7 +1851,12 @@ mod tests {
             assert!(!real_res[0].matched);
             assert!(real_res[0]
                 .sub_overrides
-                .contains(&GeositeSubOverride::RootDomain("update.microsoft.com".into())));
+                .contains(&GeositeSubOverride::RootDomain(cn_sub)));
+            assert!(real_res[0].sub_overrides.iter().all(|ov| match ov {
+                GeositeSubOverride::RootDomain(d) | GeositeSubOverride::Full(d) => {
+                    is_strict_subdomain_of(d, &cn_parent)
+                }
+            }));
             assert!(!real_res[1].matched);
             assert!(real_res[1]
                 .sub_overrides

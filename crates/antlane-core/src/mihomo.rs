@@ -4790,7 +4790,7 @@ fn build_hardened_dns_mapping(
     // Tier 2b: Windows NRPT exemption rules restore Antlane's normal DNS fallback for carved-out
     // subdomains under an emitted NRPT server rule (without overriding more-specific Tier 1 rules).
     // For non-domestic suffix exemptions, preserve stricter `geosite:cn,private` & built-in local
-    // subdomain classifications (e.g. `update.microsoft.com`, `10.in-addr.arpa`).
+    // subdomain classifications (e.g. `geosite:cn` subdomains under `microsoft.com`, `10.in-addr.arpa`).
     let mut emitted_exemption_matchers: Vec<AtomicDomainMatcher> = Vec::new();
     if cfg.dns.sync_windows_nrpt && !nrpt_snapshot.exemptions.is_empty() {
         struct PendingExemption {
@@ -37221,6 +37221,18 @@ rules:
             pattern: "+.api.*.corp.org".into(),
             servers: vec!["10.77.0.1".into()],
         }];
+        let cn_override_pair = geosite_opt.map(|path| {
+            crate::dns_policy::find_real_geosite_cn_root_override(
+                path,
+                &["microsoft.com", "bing.com", "windowsupdate.com", "live.com"],
+                |_, _| true,
+            )
+            .expect("real geosite.dat must contain a CN subdomain override under a foreign .com parent")
+        });
+        let exemption_parent = cn_override_pair
+            .as_ref()
+            .map(|(p, _)| p.as_str())
+            .unwrap_or("microsoft.com");
         let suffix_wild_built = build_hardened_dns_mapping(
             &suffix_wild_cfg,
             false,
@@ -37243,7 +37255,7 @@ rules:
                         servers: vec!["10.66.0.3".into()],
                     },
                 ],
-                exemptions: vec!["+.microsoft.com".into(), "+.in-addr.arpa".into()],
+                exemptions: vec![format!("+.{exemption_parent}"), "+.in-addr.arpa".into()],
             },
         )
         .unwrap();
@@ -37261,7 +37273,7 @@ rules:
             seq_strs(suffix_wild_policy, "+.dev.corp.org"),
             vec!["10.66.0.1#DIRECT"]
         );
-        if geosite_opt.is_some() {
+        if let Some((cn_parent, cn_sub)) = cn_override_pair {
             let domestic_expected: Vec<String> = default_dns_nameservers()
                 .into_iter()
                 .map(|s| ensure_dns_outbound_tag(&s, "DIRECT"))
@@ -37271,11 +37283,11 @@ rules:
                 .map(|s| ensure_dns_outbound_tag(&s, "Proxy"))
                 .collect();
             assert_eq!(
-                seq_strs(suffix_wild_policy, "+.microsoft.com"),
+                seq_strs(suffix_wild_policy, &format!("+.{cn_parent}")),
                 overseas_expected
             );
             assert_eq!(
-                seq_strs(suffix_wild_policy, "+.update.microsoft.com"),
+                seq_strs(suffix_wild_policy, &format!("+.{cn_sub}")),
                 domestic_expected
             );
             assert_eq!(
@@ -37347,6 +37359,35 @@ rules:
             println!("SKIP: bundled runtime/mihomo/x64/mihomo.exe not present");
             return;
         }
+        let geosite_src = bin.parent().unwrap().join("geosite.dat");
+        if !geosite_src.is_file() {
+            if in_ci {
+                panic!("Expected bundled runtime/mihomo/x64/geosite.dat in CI");
+            }
+            println!("SKIP: bundled runtime/mihomo/x64/geosite.dat not present");
+            return;
+        }
+        let (cn_parent, cn_sub) = crate::dns_policy::find_real_geosite_cn_root_override(
+            &geosite_src,
+            &["microsoft.com", "bing.com", "windowsupdate.com", "live.com"],
+            |_, sub| !sub.split('.').any(|lbl| lbl == "svc"),
+        )
+        .expect(
+            "real geosite.dat must contain a non-svc CN subdomain override under a foreign .com parent",
+        );
+        let overseas_probe = format!("overseas-test.{cn_parent}");
+        let overseas_check = match_geosite_cn_private_file(
+            &geosite_src,
+            &[GeositeQuery {
+                domain_lower: overseas_probe.clone(),
+                is_suffix: false,
+                direct_child_only: false,
+            }],
+        );
+        assert!(
+            !overseas_check[0].matched,
+            "overseas probe {overseas_probe} must not match geosite:cn,private"
+        );
         let udp = match tokio::net::UdpSocket::bind("127.0.0.1:0").await {
             Ok(s) => s,
             Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => return,
@@ -37413,7 +37454,7 @@ rules:
                     servers: vec![format!("127.0.0.1:{nrpt_port}")],
                 },
             ],
-            exemptions: vec!["+.microsoft.com".into(), "+.in-addr.arpa".into()],
+            exemptions: vec![format!("+.{cn_parent}"), "+.in-addr.arpa".into()],
         }));
         let mock_nrpt_reader = Arc::clone(&mock_nrpt);
         mgr.set_nrpt_provider_for_test(Arc::new(move |_| {
@@ -37426,10 +37467,7 @@ rules:
         if geoip_src.is_file() {
             fs::copy(&geoip_src, home_dir.join("geoip.metadb")).unwrap();
         }
-        let geosite_src = bin.parent().unwrap().join("geosite.dat");
-        if geosite_src.is_file() {
-            fs::copy(&geosite_src, home_dir.join("geosite.dat")).unwrap();
-        }
+        fs::copy(&geosite_src, home_dir.join("geosite.dat")).unwrap();
 
         let profile_yaml = r#"
 proxies:
@@ -37741,22 +37779,20 @@ rules:
                         "NRPT +.stg.corp.org must handle other.stg.corp.org in {mode:?}"
                     );
                 }
-                // When NRPT is OFF in Fake-IP mode, non-User domains (e.g. `microsoft.com`) are
+                // When NRPT is OFF in Fake-IP mode, non-User domains (e.g. `cn_parent`) are
                 // not in `fake-ip-filter`, so Mihomo returns a synthetic 198.18.0.0/16 address.
                 // Verify real upstream routing in Redir-Host (both phases) and in Fake-IP when
                 // NRPT adds the parent rules (`+.com`, `+.arpa`) to `fake-ip-filter`.
                 if mode == DnsEnhancedMode::RedirHost || nrpt_on {
                     assert_eq!(
-                        query_dns_a_first_record(&udp, dns_port, base + 6, "update.microsoft.com")
-                            .await,
+                        query_dns_a_first_record(&udp, dns_port, base + 6, &cn_sub).await,
                         domestic_ans,
-                        "update.microsoft.com must keep geosite:cn domestic DNS (nrpt={nrpt_on}, mode={mode:?})"
+                        "{cn_sub} must keep geosite:cn domestic DNS (nrpt={nrpt_on}, mode={mode:?})"
                     );
                     assert_eq!(
-                        query_dns_a_first_record(&udp, dns_port, base + 7, "www.microsoft.com")
-                            .await,
+                        query_dns_a_first_record(&udp, dns_port, base + 7, &overseas_probe).await,
                         overseas_ans,
-                        "www.microsoft.com must route to overseas DNS (nrpt={nrpt_on}, mode={mode:?})"
+                        "{overseas_probe} must route to overseas DNS (nrpt={nrpt_on}, mode={mode:?})"
                     );
                     assert_eq!(
                         query_dns_a_first_record(&udp, dns_port, base + 8, "1.0.0.10.in-addr.arpa")
@@ -37766,8 +37802,7 @@ rules:
                     );
                 } else {
                     let fake_ms =
-                        query_dns_a_first_record(&udp, dns_port, base + 6, "update.microsoft.com")
-                            .await;
+                        query_dns_a_first_record(&udp, dns_port, base + 6, &cn_sub).await;
                     assert_eq!(fake_ms.octets()[0], 198);
                     assert_eq!(fake_ms.octets()[1], 18);
                 }
