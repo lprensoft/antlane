@@ -23,7 +23,7 @@ const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_PIPE_BUSY: i32 = 231;
 const MAX_IPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STATUS_IPC_RESPONSE_BYTES: usize = 64 * 1024;
-const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub(crate) async fn read_bounded_response_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,

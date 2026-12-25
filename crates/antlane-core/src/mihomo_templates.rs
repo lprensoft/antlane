@@ -467,7 +467,7 @@ fn builtin_public_rule_provider_urls() -> &'static HashSet<String> {
         let mut set = HashSet::new();
         for raw in [BUILTIN_CLASH_FILTER_YAML, BUILTIN_CLASH_MINIMAL_YAML] {
             if let Ok(mut parsed) = serde_yaml::from_str::<Value>(raw) {
-                let _ = parsed.apply_merge();
+                let _ = crate::mihomo::apply_yaml_merge_recursive(&mut parsed);
                 if let Some(root) = parsed.as_mapping() {
                     if let Some(Value::Mapping(rp)) = mapping_get_ci(root, "rule-providers") {
                         for (_, v) in rp {
@@ -500,8 +500,7 @@ pub fn is_builtin_public_rule_provider_url(url: &str) -> bool {
 pub fn yaml_contains_sensitive_rule_providers(yaml_content: &str) -> Result<bool> {
     let mut parsed: Value =
         serde_yaml::from_str(yaml_content).map_err(|e| anyhow!("YAML 解析失败: {e}"))?;
-    parsed
-        .apply_merge()
+    crate::mihomo::apply_yaml_merge_recursive(&mut parsed)
         .map_err(|e| anyhow!("YAML 锚点合并失败: {e}"))?;
     let Some(root) = parsed.as_mapping() else {
         return Ok(false);
@@ -579,8 +578,7 @@ pub fn yaml_contains_sensitive_rule_providers(yaml_content: &str) -> Result<bool
 pub fn redact_routing_template_yaml_for_standard_user(yaml_content: &str) -> Result<(String, bool)> {
     let mut parsed: Value =
         serde_yaml::from_str(yaml_content).map_err(|e| anyhow!("YAML 解析失败: {e}"))?;
-    parsed
-        .apply_merge()
+    crate::mihomo::apply_yaml_merge_recursive(&mut parsed)
         .map_err(|e| anyhow!("YAML 锚点合并失败: {e}"))?;
     let Some(root) = parsed.as_mapping_mut() else {
         return Ok((yaml_content.to_string(), false));
@@ -709,7 +707,7 @@ pub fn yaml_defines_proxy_group_ci(yaml_content: &str, group_name: &str) -> bool
     let Ok(mut parsed) = serde_yaml::from_str::<Value>(yaml_content) else {
         return false;
     };
-    if parsed.apply_merge().is_err() {
+    if crate::mihomo::apply_yaml_merge_recursive(&mut parsed).is_err() {
         return false;
     }
     let Some(root) = parsed.as_mapping() else {
@@ -925,7 +923,7 @@ fn validate_template_rules(val: &Value) -> Result<Value> {
 pub fn compute_template_stats(yaml_content: &str) -> Result<TemplateStats> {
     let mut val: Value = serde_yaml::from_str(yaml_content)
         .map_err(|e| anyhow!("模板 YAML 解析失败: {e}"))?;
-    val.apply_merge()
+    crate::mihomo::apply_yaml_merge_recursive(&mut val)
         .map_err(|e| anyhow!("模板 YAML 锚点合并失败: {e}"))?;
     let root = val
         .as_mapping()
@@ -991,8 +989,7 @@ fn extract_and_validate_routing_template_yaml_classified(
 
     let mut parsed: Value = serde_yaml::from_str(raw_yaml)
         .map_err(|e| (ExtractFailureKind::InvalidYaml, anyhow!("YAML 解析失败: {e}")))?;
-    parsed
-        .apply_merge()
+    crate::mihomo::apply_yaml_merge_recursive(&mut parsed)
         .map_err(|e| (ExtractFailureKind::InvalidYaml, anyhow!("YAML 锚点合并失败: {e}")))?;
 
     let orig_root = parsed.as_mapping().ok_or_else(|| {
@@ -1204,8 +1201,7 @@ pub fn merge_profile_with_routing_template(
 
     let mut base_val: Value = serde_yaml::from_str(base_source)
         .map_err(|e| anyhow!("订阅 YAML 解析失败: {e}"))?;
-    base_val
-        .apply_merge()
+    crate::mihomo::apply_yaml_merge_recursive(&mut base_val)
         .map_err(|e| anyhow!("订阅 YAML 锚点合并失败: {e}"))?;
     let base_root = base_val
         .as_mapping_mut()
@@ -1213,8 +1209,7 @@ pub fn merge_profile_with_routing_template(
 
     let mut tpl_val: Value = serde_yaml::from_str(template_yaml)
         .map_err(|e| anyhow!("规则模板 YAML 解析失败: {e}"))?;
-    tpl_val
-        .apply_merge()
+    crate::mihomo::apply_yaml_merge_recursive(&mut tpl_val)
         .map_err(|e| anyhow!("规则模板 YAML 锚点合并失败: {e}"))?;
     let tpl_root = tpl_val
         .as_mapping()
