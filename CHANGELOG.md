@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [1.6.1] - 2026-12-25
+
+### 中文说明
+
+#### 修复
+
+- **内置内核订阅与模板的递归 YAML 锚点合并展开**：将订阅解析、安全加固校验、DNS 配置提取与分流模板处理中的 YAML 合并键（`<<`）展开逻辑升级为自底向上的递归展开（带嵌套深度上限保护），修复包含多层或链式锚点合并的订阅及规则集配置出现字段遗漏、规则集缓存路径未重写或校验失败的问题。
+- **内置内核大配置启动与热重载超时及退避重试**：将内置 mihomo 内核的启动就绪与热重载等待超时提高至 30 秒，并将涉及内核重载、预设切换、订阅刷新与内核重置的 IPC 请求超时同步放宽至 90 秒（同时保持紧急解锁 8 秒快速超时不受长操作阻塞）；在重载失败时引入带指数退避的后台看门狗自动重试机制，并在回滚路径对超时、断连或畸形响应等不确定错误采取保守标记，避免大配置或远程规则集下载期间反复失败或触发高频重试。
+- **热重载失败与预设切换并发时的路由状态收敛**：统一内置内核模式与自定义分流规则变更后的后续处理流程，在热重载失败、部分保存失败或并发切换配置方案时，确保待生效的策略组选择授权失效与旧连接清理在内核配置代次更新后由手动重载或看门狗可靠补完，且不再干扰目标配置方案的待恢复选择。
+
+---
+
+### English
+
+#### Fixed
+
+- **Recursive YAML Merge Key Expansion for Profiles & Routing Templates**: Upgrades YAML merge key (`<<`) handling across subscription parsing, security hardening, DNS extraction, and routing templates to bounded bottom-up recursive expansion, fixing dropped fields, unrewritten rule-provider cache paths, and validation errors in profiles using chained or multi-source YAML anchors.
+- **Built-in Core Startup/Reload Timeouts & Watchdog Backoff**: Raises built-in mihomo startup readiness and hot-reload timeouts to 30 seconds and scopes reload-heavy IPC operations (config saves, preset switches, profile refreshes, and core resets) to 90 seconds while keeping Emergency Unlock isolated at 8 seconds. Adds exponential-backoff watchdog retries for pending reloads and fail-closed rollback error classification for ambiguous failures (timeouts, EOF, or malformed responses) to prevent reload loops during large profile or remote rule-set updates.
+- **Reliable Post-Reload Routing Convergence Across Failures & Preset Switches**: Serializes and scopes post-routing-change follow-up (pending proxy-group selection invalidation and stale connection cleanup) per preset so changes to core mode or custom routing rules converge reliably upon manual reload or watchdog recovery after failed or partial saves without clobbering another preset's pending selections.
+
+---
+
 ## [1.6.0] - 2026-12-25
 
 ### 中文说明
