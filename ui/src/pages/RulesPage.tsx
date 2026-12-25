@@ -4083,26 +4083,34 @@ export function RulesPage({
                     };
 
                     return (
-                      <div className="rule-adv-net-box rule-exit-guard-box">
+                      <div className="rule-adv-net rule-exit-guard-panel">
                         <button
                           type="button"
-                          className="rule-adv-net-trigger"
+                          className="rule-adv-net-toggle"
                           aria-expanded={showExitGuard}
+                          disabled={formDisabled}
+                          title={adminTip}
                           onClick={() => setShowExitGuard((v) => !v)}
                         >
-                          <span className="rule-adv-net-trigger-left">
+                          <span className="rule-adv-net-left">
                             <ChevronRightIcon
                               width={14}
                               height={14}
                               className={`rule-adv-net-chevron${showExitGuard ? " is-open" : ""}`}
                             />
-                            <ShieldIcon width={14} height={14} />
                             <span className="rule-adv-net-title">
                               {t("exitGuard.sectionTitle")}
                             </span>
-                            {exitGuardDraft.enabled && (
-                              <Badge tone="accent">{t("rules.summaryStateEnabled")}</Badge>
-                            )}
+                            <span className="rule-adv-net-sub">
+                              {t("exitGuard.sectionSubtitle")}
+                            </span>
+                          </span>
+                          <span className="rule-adv-net-badges">
+                            <Badge tone={exitGuardDraft.enabled ? "accent" : "neutral"}>
+                              {exitGuardDraft.enabled
+                                ? t("rules.summaryStateEnabled")
+                                : t("rules.summaryStateDisabled")}
+                            </Badge>
                           </span>
                         </button>
 

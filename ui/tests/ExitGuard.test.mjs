@@ -255,6 +255,7 @@ describe("Exit Guard UI helpers", () => {
       "settings.testNotificationBtn",
       "traffic.addToSplitLane",
       "exitGuard.sectionTitle",
+      "exitGuard.sectionSubtitle",
       "exitGuard.driftCountry",
       "exitGuard.driftExactIp",
       "exitGuard.actionFailover",
@@ -271,6 +272,46 @@ describe("Exit Guard UI helpers", () => {
         4,
         `Expected key "${key}" to appear in all 4 locales, found ${matches.length}`,
       );
+    }
+  });
+
+  it("enforces shared collapsible panel markup, flex spacing, and rounded-rectangle geometry", () => {
+    const rulesSrc = fs.readFileSync(path.join(uiRoot, "src/pages/RulesPage.tsx"), "utf8");
+    const stylesSrc = fs.readFileSync(path.join(uiRoot, "src/styles.css"), "utf8");
+
+    assert.match(rulesSrc, /className="rule-adv-net rule-exit-guard-panel"/);
+    assert.doesNotMatch(rulesSrc, /rule-adv-net-box|rule-adv-net-trigger/);
+
+    assert.doesNotMatch(
+      stylesSrc,
+      /\.rule-split-lane-panel\s*\{[^}]*margin-top\s*:/,
+    );
+    assert.match(
+      stylesSrc,
+      /\.rule-exit-guard-body\s*\{[^}]*padding:\s*12px\s+14px;/,
+    );
+
+    for (const cls of ["rule-eg-chip", "rule-exit-capsule", "rule-split-lane-chip"]) {
+      const m = stylesSrc.match(new RegExp(`\\.${cls}\\s*\\{[^}]*border-radius:\\s*([^;]+);`));
+      assert.ok(m, `Expected border-radius declaration for .${cls}`);
+      assert.equal(m[1].trim(), "6px", `Expected .${cls} to use border-radius: 6px`);
+    }
+
+    const allowedPillSelector =
+      /(::-webkit-scrollbar-thumb|-dot$|-track$|-bar$|\.dash-lane-legend\s*>\s*span::before$)/;
+    const ruleRegex = /([^{}]+)\{([^{}]*)\}/g;
+    let match;
+    while ((match = ruleRegex.exec(stylesSrc)) !== null) {
+      const rawSelectors = match[1].trim();
+      const body = match[2];
+      if (!/border-radius\s*:\s*9999?px/.test(body)) continue;
+      for (const sel of rawSelectors.split(",").map((s) => s.trim()).filter(Boolean)) {
+        assert.match(
+          sel,
+          allowedPillSelector,
+          `Unexpected pill border-radius (999px) on selector "${sel}"`,
+        );
+      }
     }
   });
 });
