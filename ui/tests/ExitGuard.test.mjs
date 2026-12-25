@@ -367,7 +367,7 @@ describe("Exit Guard UI helpers", () => {
     );
     for (const ctrl of egControls) {
       assert.ok(
-        ctrl.size === undefined || ctrl.size === "md",
+        ctrl.size === undefined || ctrl.size === "default",
         `Expected ${ctrl.ariaLabel} SegmentedControl to use default --control-height-md, got size=${JSON.stringify(ctrl.size)}`,
       );
     }
