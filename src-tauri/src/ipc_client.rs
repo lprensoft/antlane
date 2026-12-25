@@ -24,6 +24,49 @@ const ERROR_PIPE_BUSY: i32 = 231;
 const MAX_IPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STATUS_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+const IPC_LONG_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+const IPC_EMERGENCY_UNLOCK_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn timeout_for_request(req: &IpcRequest) -> Duration {
+    match req {
+        IpcRequest::EmergencyUnlock => IPC_EMERGENCY_UNLOCK_TIMEOUT,
+        IpcRequest::SaveMihomoConfig { .. }
+        | IpcRequest::SaveUserMihomoConfig { .. }
+        | IpcRequest::ReloadMihomo
+        | IpcRequest::SetMihomoMode { .. }
+        | IpcRequest::SetMihomoLogLevel { .. }
+        | IpcRequest::SetMihomoBundledBinaryName { .. }
+        | IpcRequest::ImportMihomoLocalYaml { .. }
+        | IpcRequest::ImportMihomoShareLinks { .. }
+        | IpcRequest::AddRemoteMihomoProfile { .. }
+        | IpcRequest::RefreshMihomoProfile { .. }
+        | IpcRequest::ActivateMihomoProfile { .. }
+        | IpcRequest::DeleteMihomoProfile { .. }
+        | IpcRequest::SaveRoutingTemplate { .. }
+        | IpcRequest::ApplyRoutingTemplate { .. }
+        | IpcRequest::DeleteRoutingTemplate { .. }
+        | IpcRequest::UpdateMihomoProxyProvider { .. }
+        | IpcRequest::UpdateMihomoRuleProvider { .. }
+        | IpcRequest::ResetMihomoManagedCore
+        | IpcRequest::SwitchPreset { .. }
+        | IpcRequest::SavePreset { .. }
+        | IpcRequest::ImportBackup { .. }
+        | IpcRequest::SaveRule { .. }
+        | IpcRequest::SaveRuleV2 { .. }
+        | IpcRequest::DeleteRule { .. }
+        | IpcRequest::DeleteRuleV2 { .. }
+        | IpcRequest::SaveProxy { .. }
+        | IpcRequest::SaveProxyV2 { .. }
+        | IpcRequest::DeleteProxy { .. }
+        | IpcRequest::SaveSystemUpdaterConfig { .. }
+        | IpcRequest::SaveWslProxyConfig { .. }
+        | IpcRequest::SaveCustomListeners { .. }
+        | IpcRequest::SetBlockIpv6OnProxy { .. }
+        | IpcRequest::SetDefaultAppPolicy { .. }
+        | IpcRequest::SelectMihomoProxy { .. } => IPC_LONG_REQUEST_TIMEOUT,
+        _ => IPC_REQUEST_TIMEOUT,
+    }
+}
 
 pub(crate) async fn read_bounded_response_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
@@ -109,7 +152,8 @@ pub async fn request_with_timeout(req: IpcRequest, timeout: Duration) -> Result<
 }
 
 pub async fn request(req: IpcRequest) -> Result<IpcResponse> {
-    request_with_timeout(req, IPC_REQUEST_TIMEOUT).await
+    let timeout = timeout_for_request(&req);
+    request_with_timeout(req, timeout).await
 }
 
 pub async fn get_status_for_current_privilege() -> Result<EngineStatus> {
@@ -416,5 +460,45 @@ mod tests {
         .unwrap();
         assert_eq!(val["preset_id"], "00000000-0000-0000-0000-000000000000");
         assert_eq!(val["revision"], 4);
+    }
+
+    #[test]
+    fn timeout_for_request_scopes_emergency_unlock_and_reload_operations() {
+        assert_eq!(
+            timeout_for_request(&IpcRequest::EmergencyUnlock),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            timeout_for_request(&IpcRequest::ReloadMihomo),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            timeout_for_request(&IpcRequest::SaveMihomoConfig {
+                config: antlane_common::MihomoConfig::default(),
+                apply_bundled_binary_name: false,
+                expected_preset_id: None,
+                expected_revision: None,
+            }),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            timeout_for_request(&IpcRequest::SwitchPreset {
+                preset_id: Uuid::nil(),
+            }),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            timeout_for_request(&IpcRequest::ImportMihomoLocalYaml {
+                name: "test.yaml".into(),
+                yaml_content: String::new(),
+                expected_preset_id: None,
+                expected_revision: None,
+            }),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            timeout_for_request(&IpcRequest::GetStatus),
+            Duration::from_secs(45)
+        );
     }
 }

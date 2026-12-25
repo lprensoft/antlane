@@ -1619,7 +1619,7 @@ async fn start_mihomo_core_update(
 async fn reset_mihomo_managed_core() -> Result<(), String> {
     match ipc_client::request_with_timeout(
         IpcRequest::ResetMihomoManagedCore,
-        std::time::Duration::from_secs(45),
+        std::time::Duration::from_secs(90),
     )
     .await
     .map_err(map_err)?
@@ -1696,7 +1696,7 @@ async fn pick_and_set_custom_mihomo_binary(app: tauri::AppHandle) -> Result<Opti
         service_bootstrap::run_elevated_service_args_and_wait(
             &args,
             locale,
-            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(90),
         )
     })
     .await

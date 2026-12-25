@@ -660,7 +660,7 @@ fn execute_preset_use(target: &str) -> i32 {
         }
     };
 
-    let switch_timeout = Duration::from_secs(30);
+    let switch_timeout = Duration::from_secs(90);
     let resp = match ipc::send_request_with_timeout(
         &IpcRequest::SwitchPreset {
             preset_id: matched.id,

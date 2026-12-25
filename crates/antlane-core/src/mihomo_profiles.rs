@@ -850,8 +850,7 @@ pub fn parse_remote_subscription_content(raw_body: &str) -> Result<String> {
 
     let mut yaml_result = serde_yaml::from_str::<serde_yaml::Value>(normalized);
     if let Ok(ref mut yaml_val) = yaml_result {
-        let merged_map = yaml_val
-            .apply_merge()
+        let merged_map = crate::mihomo::apply_yaml_merge_recursive(yaml_val)
             .ok()
             .and_then(|()| yaml_val.as_mapping());
         if let Some(map) = merged_map {
