@@ -1017,12 +1017,19 @@ pub(crate) fn match_geosite_cn_private_file(
 }
 
 #[cfg(test)]
+pub(crate) const REAL_GEOSITE_CN_SUB_CANDIDATE_PARENTS: [&str; 4] = [
+    "microsoft.com",
+    "bing.com",
+    "windowsupdate.com",
+    "live.com",
+];
+
+#[cfg(test)]
 pub(crate) fn find_real_geosite_cn_root_override(
     geosite_path: &Path,
-    candidate_parents: &[&str],
     mut accept_sub: impl FnMut(&str, &str) -> bool,
 ) -> Option<(String, String)> {
-    let queries: Vec<GeositeQuery> = candidate_parents
+    let queries: Vec<GeositeQuery> = REAL_GEOSITE_CN_SUB_CANDIDATE_PARENTS
         .iter()
         .map(|parent| GeositeQuery {
             domain_lower: parent.to_ascii_lowercase(),
@@ -1825,40 +1832,47 @@ mod tests {
             .join("x64")
             .join("geosite.dat");
         if geosite_path.is_file() {
-            let (cn_parent, cn_sub) = find_real_geosite_cn_root_override(
-                &geosite_path,
-                &["microsoft.com", "bing.com", "windowsupdate.com", "live.com"],
-                |_, _| true,
-            )
-            .expect(
-                "real geosite.dat must contain a CN subdomain override under a foreign .com parent",
-            );
-            let real_res = match_geosite_cn_private_file(
-                &geosite_path,
-                &[
-                    GeositeQuery {
-                        domain_lower: cn_parent.clone(),
-                        is_suffix: true,
-                        direct_child_only: false,
-                    },
-                    GeositeQuery {
-                        domain_lower: "in-addr.arpa".into(),
-                        is_suffix: true,
-                        direct_child_only: false,
-                    },
-                ],
-            );
-            assert!(!real_res[0].matched);
-            assert!(real_res[0]
-                .sub_overrides
-                .contains(&GeositeSubOverride::RootDomain(cn_sub)));
-            assert!(real_res[0].sub_overrides.iter().all(|ov| match ov {
-                GeositeSubOverride::RootDomain(d) | GeositeSubOverride::Full(d) => {
-                    is_strict_subdomain_of(d, &cn_parent)
+            let mut real_queries: Vec<GeositeQuery> = REAL_GEOSITE_CN_SUB_CANDIDATE_PARENTS
+                .iter()
+                .map(|parent| GeositeQuery {
+                    domain_lower: parent.to_ascii_lowercase(),
+                    is_suffix: true,
+                    direct_child_only: false,
+                })
+                .collect();
+            real_queries.push(GeositeQuery {
+                domain_lower: "in-addr.arpa".into(),
+                is_suffix: true,
+                direct_child_only: false,
+            });
+            let real_res = match_geosite_cn_private_file(&geosite_path, &real_queries);
+            let (in_addr_res, parent_res) = real_res.split_last().unwrap();
+            let mut found_cn_root_override = false;
+            for (parent, res) in REAL_GEOSITE_CN_SUB_CANDIDATE_PARENTS
+                .iter()
+                .zip(parent_res.iter())
+            {
+                if !res.matched && !res.sub_overrides.is_empty() {
+                    assert!(res.sub_overrides.iter().all(|ov| match ov {
+                        GeositeSubOverride::RootDomain(d) | GeositeSubOverride::Full(d) => {
+                            is_strict_subdomain_of(d, parent)
+                        }
+                    }));
+                    if res
+                        .sub_overrides
+                        .iter()
+                        .any(|ov| matches!(ov, GeositeSubOverride::RootDomain(_)))
+                    {
+                        found_cn_root_override = true;
+                    }
                 }
-            }));
-            assert!(!real_res[1].matched);
-            assert!(real_res[1]
+            }
+            assert!(
+                found_cn_root_override,
+                "real geosite.dat must contain a CN subdomain override under a foreign .com parent"
+            );
+            assert!(!in_addr_res.matched);
+            assert!(in_addr_res
                 .sub_overrides
                 .contains(&GeositeSubOverride::RootDomain("10.in-addr.arpa".into())));
         }

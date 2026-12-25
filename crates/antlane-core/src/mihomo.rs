@@ -37222,12 +37222,8 @@ rules:
             servers: vec!["10.77.0.1".into()],
         }];
         let cn_override_pair = geosite_opt.map(|path| {
-            crate::dns_policy::find_real_geosite_cn_root_override(
-                path,
-                &["microsoft.com", "bing.com", "windowsupdate.com", "live.com"],
-                |_, _| true,
-            )
-            .expect("real geosite.dat must contain a CN subdomain override under a foreign .com parent")
+            crate::dns_policy::find_real_geosite_cn_root_override(path, |_, _| true)
+                .expect("real geosite.dat must contain a CN subdomain override under a foreign .com parent")
         });
         let exemption_parent = cn_override_pair
             .as_ref()
@@ -37369,7 +37365,6 @@ rules:
         }
         let (cn_parent, cn_sub) = crate::dns_policy::find_real_geosite_cn_root_override(
             &geosite_src,
-            &["microsoft.com", "bing.com", "windowsupdate.com", "live.com"],
             |_, sub| !sub.split('.').any(|lbl| lbl == "svc"),
         )
         .expect(
