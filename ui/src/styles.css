@@ -6289,10 +6289,6 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   padding: 11px 14px;
 }
 
-.rule-split-lane-panel {
-  margin-top: 10px;
-}
-
 .rule-split-lane-body {
   padding: 12px 14px;
   display: flex;
@@ -6403,7 +6399,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 .rule-split-lane-chip {
   font-size: 11.5px;
   padding: 3px 8px;
-  border-radius: 999px;
+  border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--card-bg);
   color: var(--text);
@@ -8350,7 +8346,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   gap: 5px;
   height: 20px;
   padding: 0 7px;
-  border-radius: 999px;
+  border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--pane-bg);
   color: var(--text-secondary);
@@ -8459,6 +8455,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 .rule-exit-guard-body {
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -8501,7 +8498,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   gap: 4px;
   height: 24px;
   padding: 0 9px;
-  border-radius: 999px;
+  border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--card-bg);
   color: var(--text-secondary);

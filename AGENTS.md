@@ -90,6 +90,18 @@ Strictly use only the 6 canonical Keep a Changelog 1.1.0 categories in this orde
 - **Concise Title**: Description of the resolved issue and impact.
 ```
 
+## UI Design & Geometry Conventions
+
+1. **Rounded-Rectangle Geometry (No Pill/Capsule Controls)**: All interactive controls, chips, tags, badges, buttons, toggle switches, segmented controls, and status containers MUST use rounded rectangles rather than full-pill/capsule shapes (`border-radius: 999px` / `9999px`). Follow the established radius scale in `ui/src/styles.css`:
+   - `4px`: micro inline tags (e.g., risk/feature/mode tags).
+   - `6px`: badges, filter/preset chips, compact buttons, toggle tracks, segmented buttons, status chips.
+   - `7px`: small controls (`--control-radius-sm`) and tooltips (`--tooltip-radius`).
+   - `8px`: standard inputs, selects, buttons (`--control-radius-md`), and nested sub-panels.
+   - `10px`: collapsible form panels and inline banners.
+   - `12px`: cards and dialogs (`--radius-card`).
+   - **Allowed exceptions for `999px` / `50%`**: tiny circular indicator dots (6–9px), thin linear progress/quota bars and scrollbar thumbs (6–7px tall), and small circular icon-only help triggers (18×18px).
+2. **Consistent Collapsible Form Panels & Flex Spacing**: Collapsible sections inside `.rule-form-section` MUST reuse the shared `.rule-adv-net` / `.rule-adv-net-toggle` / `.rule-adv-net-left` / `.rule-adv-net-badges` / `.rule-adv-net-body` classes (adding `padding: 12px 14px` on custom body containers that do not use `SettingRow`), and rely on the parent container's `gap` (`.rule-form-section { gap: 10px; }`) rather than per-panel `margin-top` overrides.
+
 ## Release & Build Cache Hygiene
 
 Cargo does not automatically garbage-collect stale build artifacts when crate metadata hashes change. Because all workspace members inherit `[workspace.package].version`, every version bump creates a new set of `incremental/`, `deps/`, and `build/` artifacts on disk.
