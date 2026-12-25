@@ -9267,8 +9267,16 @@ async fn controller_http_request_with_limits(
     let addr = format!("127.0.0.1:{port}");
     let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
         .await
-        .map_err(|_| anyhow!("连接 mihomo 控制接口超时 ({addr})"))?
-        .with_context(|| format!("无法连接 mihomo 控制接口 ({addr})"))?;
+        .map_err(|_| {
+            anyhow::Error::new(ControllerConnectError(format!(
+                "连接 mihomo 控制接口超时 ({addr})"
+            )))
+        })?
+        .map_err(|e| {
+            anyhow::Error::new(ControllerConnectError(format!(
+                "无法连接 mihomo 控制接口 ({addr}): {e}"
+            )))
+        })?;
     let _ = stream.set_nodelay(true);
 
     controller_http_request_on_stream_with_limits(
@@ -9350,6 +9358,45 @@ impl std::error::Error for ControllerResponseTimeoutError {}
 fn is_controller_response_timeout(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|cause| cause.is::<ControllerResponseTimeoutError>())
+}
+
+#[derive(Debug)]
+struct ControllerConnectError(String);
+
+impl std::fmt::Display for ControllerConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ControllerConnectError {}
+
+fn is_controller_connect_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.is::<ControllerConnectError>())
+}
+
+#[derive(Debug)]
+struct ControllerReloadRejectedError {
+    status: u16,
+    detail: String,
+}
+
+impl std::fmt::Display for ControllerReloadRejectedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "mihomo 热重载失败 (HTTP {}): {}",
+            self.status, self.detail
+        )
+    }
+}
+
+impl std::error::Error for ControllerReloadRejectedError {}
+
+fn is_controller_reload_rejected(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.is::<ControllerReloadRejectedError>())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10481,11 +10528,10 @@ async fn read_telemetry_ndjson_stream(
 
 fn parse_reload_response(status: u16, body: &[u8]) -> Result<()> {
     if !(200..300).contains(&status) {
-        bail!(
-            "mihomo 热重载失败 (HTTP {}): {}",
+        return Err(anyhow::Error::new(ControllerReloadRejectedError {
             status,
-            String::from_utf8_lossy(body).trim()
-        );
+            detail: String::from_utf8_lossy(body).trim().to_string(),
+        }));
     }
     Ok(())
 }
@@ -13500,9 +13546,19 @@ impl MihomoManager {
         delay
     }
 
-    pub(crate) fn take_routing_change_followup(&self) -> bool {
+    pub(crate) fn has_routing_change_followup(&self) -> bool {
         self.routing_change_applied_pending_followup
-            .swap(false, Ordering::AcqRel)
+            .load(Ordering::Acquire)
+    }
+
+    pub(crate) fn clear_routing_change_followup(&self) {
+        self.routing_change_applied_pending_followup
+            .store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_full_reload_pending_for_test(&self) -> bool {
+        self.full_reload_pending.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -16867,6 +16923,20 @@ impl MihomoManager {
         Ok(false)
     }
 
+    pub async fn reload_if_running_rollback_on_err(
+        &self,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<bool> {
+        let _life = self.lifecycle_lock.lock().await;
+        let enabled = self.config.read().unwrap().enabled;
+        if enabled && self.is_sidecar_running_locked().await {
+            self.reload_candidate_rollback_on_err(block_ipv6_on_proxy)
+                .await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Resets Mihomo's pre-suspend connections, DNS resolver, and outbound HTTP/2 transports
     /// after system sleep/hibernate resume without discarding active proxy group selections.
     pub async fn recover_after_system_resume(&self, block_ipv6_on_proxy: bool) -> Result<bool> {
@@ -17921,17 +17991,19 @@ impl MihomoManager {
         {
             Ok(_) => Ok(()),
             Err(err) => {
-                // When the caller rolls back to the previously applied state:
-                // - If the sidecar was not stopped and the controller was either never contacted
-                //   (e.g. YAML validation or port allocation failed) or explicitly rejected the
-                //   request (non-timeout error), Mihomo still runs the previous config -> restore
-                //   prior pending/backoff state to avoid a redundant full reload.
-                // - If the sidecar was stopped or the controller timed out, runtime state is
-                //   uncertain -> keep `full_reload_pending = true` & backoff so watchdog reconciles
-                //   Mihomo back to the rolled-back state.
-                let outcome_uncertain = runtime_stopped
-                    || (controller_attempted && is_controller_response_timeout(&err));
-                if !outcome_uncertain {
+                // When the caller rolls back to the previously applied state, fail closed:
+                // only restore prior pending/backoff state when runtime state is GUARANTEED
+                // unchanged (sidecar was not stopped, and either the controller was never
+                // contacted, TCP connect failed before sending bytes, or Mihomo explicitly
+                // rejected the request with a non-2xx HTTP status). Any other post-attempt
+                // error (timeout, EOF, connection reset, malformed/truncated HTTP response,
+                // write failure, oversized response) leaves runtime outcome uncertain, so keep
+                // `full_reload_pending = true` & backoff for watchdog reconciliation.
+                let runtime_guaranteed_unchanged = !runtime_stopped
+                    && (!controller_attempted
+                        || is_controller_connect_error(&err)
+                        || is_controller_reload_rejected(&err));
+                if runtime_guaranteed_unchanged {
                     self.full_reload_pending
                         .store(prev_full_pending, Ordering::Release);
                     self.dns_alignment_pending
@@ -79717,6 +79789,200 @@ target:
         delay_put_ms.store(1, Ordering::SeqCst);
         manager.advance_watchdog_reload_backoff_for_test();
         assert!(manager.reconcile_watchdog(true).await);
+        assert!(!manager.full_reload_pending.load(Ordering::Acquire));
+        assert_eq!(*manager.watchdog_reload_failures.lock().unwrap(), 0);
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rollback_candidate_reload_failure_treats_eof_and_malformed_http_as_uncertain() {
+        let bin = repo_bundled_mihomo_path();
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-rollback-uncertain-io-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_id = Uuid::new_v4();
+        let yaml = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n";
+        write_profile_yaml(manager.home_dir(), profile_id, yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_id);
+            reg.profiles.push(MihomoProfile {
+                id: profile_id,
+                name: "UncertainIO".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg;
+        manager.mark_current_profile_applied_for_test();
+
+        // mode: 0 = EOF, 1 = truncated/invalid HTTP, 2 = explicit HTTP 500
+        let mode = Arc::new(AtomicU8::new(0));
+        let mode_srv = Arc::clone(&mode);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let m = Arc::clone(&mode_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                match m.load(Ordering::SeqCst) {
+                    0 => {
+                        let _ = sock.shutdown().await;
+                    }
+                    1 => {
+                        let _ = sock.write_all(b"HTTP/1.1 200").await;
+                        let _ = sock.shutdown().await;
+                    }
+                    _ => {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                            )
+                            .await;
+                        let _ = sock.shutdown().await;
+                    }
+                }
+            });
+        });
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            quic_rules_port: None,
+            ks_rules_port: None,
+            ks_quic_rules_port: None,
+            ks_target_ports: HashMap::new(),
+            system_updater_port: None,
+        });
+
+        let candidate = vec![ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Cand".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.56".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        }];
+
+        // 1) Immediate EOF after request sent -> uncertain -> keep pending & backoff.
+        mode.store(0, Ordering::SeqCst);
+        assert!(manager
+            .set_custom_proxies(candidate.clone(), true)
+            .await
+            .is_err());
+        assert!(manager.full_reload_pending.load(Ordering::Acquire));
+        assert_eq!(*manager.watchdog_reload_failures.lock().unwrap(), 1);
+
+        // 2) Truncated/malformed HTTP response -> uncertain -> keep pending & backoff.
+        manager.full_reload_pending.store(false, Ordering::Release);
+        manager.reset_watchdog_reload_backoff();
+        mode.store(1, Ordering::SeqCst);
+        assert!(manager
+            .set_custom_proxies(candidate.clone(), true)
+            .await
+            .is_err());
+        assert!(manager.full_reload_pending.load(Ordering::Acquire));
+        assert_eq!(*manager.watchdog_reload_failures.lock().unwrap(), 1);
+
+        // 3) Explicit HTTP 500 rejection -> guaranteed unchanged -> restore pending & backoff.
+        manager.full_reload_pending.store(false, Ordering::Release);
+        manager.reset_watchdog_reload_backoff();
+        mode.store(2, Ordering::SeqCst);
+        let rej_err = manager
+            .set_custom_proxies(candidate.clone(), true)
+            .await
+            .unwrap_err();
+        assert!(is_controller_reload_rejected(&rej_err));
+        assert!(!manager.full_reload_pending.load(Ordering::Acquire));
+        assert_eq!(*manager.watchdog_reload_failures.lock().unwrap(), 0);
+
+        // 4) Unreachable port (TCP connect failure before sending request) -> guaranteed unchanged.
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        *manager.published_controller.write().unwrap() = Some((dead_port, "secret".to_string()));
+        if let Some(rt) = manager.runtime.lock().await.as_mut() {
+            rt.controller_port = dead_port;
+        }
+        let conn_err = manager
+            .set_custom_proxies(candidate, true)
+            .await
+            .unwrap_err();
+        assert!(
+            is_controller_connect_error(&conn_err),
+            "expected ControllerConnectError, got: {conn_err:#}"
+        );
         assert!(!manager.full_reload_pending.load(Ordering::Acquire));
         assert_eq!(*manager.watchdog_reload_failures.lock().unwrap(), 0);
 
