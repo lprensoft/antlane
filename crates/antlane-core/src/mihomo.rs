@@ -12827,6 +12827,10 @@ pub struct MihomoManager {
     watchdog_reload_failures: Mutex<u32>,
     next_watchdog_reload_at: Mutex<Option<Instant>>,
     full_reload_pending: AtomicBool,
+    pending_routing_change_on_reload: AtomicBool,
+    routing_change_applied_pending_followup: AtomicBool,
+    #[cfg(test)]
+    hot_reload_timeout_override: Mutex<Option<Duration>>,
     rule_bindings: RwLock<Vec<RuleTargetBinding>>,
     kill_switch_rules: RwLock<Vec<KillSwitchRulePolicy>>,
     non_ks_allow_quic_auto: RwLock<bool>,
@@ -13317,6 +13321,10 @@ impl MihomoManager {
             watchdog_reload_failures: Mutex::new(0),
             next_watchdog_reload_at: Mutex::new(None),
             full_reload_pending: AtomicBool::new(false),
+            pending_routing_change_on_reload: AtomicBool::new(false),
+            routing_change_applied_pending_followup: AtomicBool::new(false),
+            #[cfg(test)]
+            hot_reload_timeout_override: Mutex::new(None),
             rule_bindings: RwLock::new(Vec::new()),
             kill_switch_rules: RwLock::new(Vec::new()),
             non_ks_allow_quic_auto: RwLock::new(false),
@@ -13490,6 +13498,17 @@ impl MihomoManager {
         let delay = watchdog_reload_backoff_duration(*fails);
         *self.next_watchdog_reload_at.lock().unwrap() = Some(Instant::now() + delay);
         delay
+    }
+
+    pub(crate) fn take_routing_change_followup(&self) -> bool {
+        self.routing_change_applied_pending_followup
+            .swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_watchdog_reload_backoff_for_test(&self) {
+        *self.next_watchdog_reload_at.lock().unwrap() =
+            Some(Instant::now() - Duration::from_millis(1));
     }
 
     #[cfg(test)]
@@ -15122,7 +15141,10 @@ impl MihomoManager {
         let cfg = cfg_snapshot;
         let is_running = self.is_sidecar_running_locked().await;
         if cfg.enabled && is_running {
-            if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
+            if let Err(e) = self
+                .reload_candidate_rollback_on_err(block_ipv6_on_proxy)
+                .await
+            {
                 *self.wsl_proxy.write().unwrap() = prev_cfg;
                 *self.wsl_listen_ips.write().unwrap() = prev_ips;
                 *self.wsl_detected_mode.write().unwrap() = prev_mode;
@@ -16574,7 +16596,10 @@ impl MihomoManager {
         let cfg = self.config.read().unwrap().clone();
         let is_running = self.is_sidecar_running_locked().await;
         if cfg.enabled && is_running {
-            if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
+            if let Err(e) = self
+                .reload_candidate_rollback_on_err(block_ipv6_on_proxy)
+                .await
+            {
                 *self.system_updater.write().unwrap() = prev_updater.0;
                 *self.default_proxy_id.write().unwrap() = prev_updater.1;
                 return Err(e);
@@ -16696,7 +16721,10 @@ impl MihomoManager {
         };
         let is_running = self.is_sidecar_running_locked().await;
         if cfg.enabled && is_running {
-            if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
+            if let Err(e) = self
+                .reload_candidate_rollback_on_err(block_ipv6_on_proxy)
+                .await
+            {
                 *self.custom_proxies.write().unwrap() = prev;
                 return Err(e);
             }
@@ -16805,7 +16833,10 @@ impl MihomoManager {
         let enabled = self.config.read().unwrap().enabled;
         let is_running = self.is_sidecar_running_locked().await;
         if enabled && is_running {
-            if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
+            if let Err(e) = self
+                .reload_candidate_rollback_on_err(block_ipv6_on_proxy)
+                .await
+            {
                 *self.rule_bindings.write().unwrap() = prev_bindings;
                 *self.kill_switch_rules.write().unwrap() = prev_ks;
                 *self.non_ks_allow_quic_auto.write().unwrap() = prev_non_ks_quic;
@@ -17745,6 +17776,13 @@ impl MihomoManager {
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
         self.full_reload_pending.store(false, Ordering::Release);
+        if self
+            .pending_routing_change_on_reload
+            .swap(false, Ordering::AcqRel)
+        {
+            self.routing_change_applied_pending_followup
+                .store(true, Ordering::Release);
+        }
         self.reset_watchdog_reload_backoff();
         self.spawn_telemetry_streams(controller_port, &controller_secret);
 
@@ -17864,11 +17902,73 @@ impl MihomoManager {
             .map(|_| ())
     }
 
+    async fn reload_candidate_rollback_on_err(&self, block_ipv6_on_proxy: bool) -> Result<()> {
+        let prev_full_pending = self.full_reload_pending.load(Ordering::Acquire);
+        let prev_dns_pending = self.dns_alignment_pending.load(Ordering::Acquire);
+        let prev_failures = *self.watchdog_reload_failures.lock().unwrap();
+        let prev_next_at = *self.next_watchdog_reload_at.lock().unwrap();
+        let mut controller_attempted = false;
+        let mut runtime_stopped = false;
+        match self
+            .reload_locked_internal_tracked(
+                block_ipv6_on_proxy,
+                None,
+                false,
+                &mut controller_attempted,
+                &mut runtime_stopped,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                // When the caller rolls back to the previously applied state:
+                // - If the sidecar was not stopped and the controller was either never contacted
+                //   (e.g. YAML validation or port allocation failed) or explicitly rejected the
+                //   request (non-timeout error), Mihomo still runs the previous config -> restore
+                //   prior pending/backoff state to avoid a redundant full reload.
+                // - If the sidecar was stopped or the controller timed out, runtime state is
+                //   uncertain -> keep `full_reload_pending = true` & backoff so watchdog reconciles
+                //   Mihomo back to the rolled-back state.
+                let outcome_uncertain = runtime_stopped
+                    || (controller_attempted && is_controller_response_timeout(&err));
+                if !outcome_uncertain {
+                    self.full_reload_pending
+                        .store(prev_full_pending, Ordering::Release);
+                    self.dns_alignment_pending
+                        .store(prev_dns_pending, Ordering::Release);
+                    *self.watchdog_reload_failures.lock().unwrap() = prev_failures;
+                    *self.next_watchdog_reload_at.lock().unwrap() = prev_next_at;
+                }
+                Err(err)
+            }
+        }
+    }
+
     async fn reload_locked_internal(
         &self,
         block_ipv6_on_proxy: bool,
         live_override: Option<&LiveProxySelections>,
         defer_post_reload_align: bool,
+    ) -> Result<bool> {
+        let mut controller_attempted = false;
+        let mut runtime_stopped = false;
+        self.reload_locked_internal_tracked(
+            block_ipv6_on_proxy,
+            live_override,
+            defer_post_reload_align,
+            &mut controller_attempted,
+            &mut runtime_stopped,
+        )
+        .await
+    }
+
+    async fn reload_locked_internal_tracked(
+        &self,
+        block_ipv6_on_proxy: bool,
+        live_override: Option<&LiveProxySelections>,
+        defer_post_reload_align: bool,
+        controller_attempted: &mut bool,
+        runtime_stopped: &mut bool,
     ) -> Result<bool> {
         #[cfg(test)]
         if let Some(err_msg) = self.fail_next_reload_error.lock().unwrap().take() {
@@ -17925,6 +18025,7 @@ impl MihomoManager {
 
         if need_restart {
             let restart_profile_changed = self.applied_profile_drifted(&cfg);
+            *runtime_stopped = true;
             self.stop_locked().await;
             self.start_locked_internal(block_ipv6_on_proxy, defer_post_reload_align)
                 .await?;
@@ -18066,11 +18167,31 @@ impl MihomoManager {
                 self.record_watchdog_reload_failure();
             })?;
 
+        let reload_timeout = {
+            #[cfg(test)]
+            {
+                self.hot_reload_timeout_override
+                    .lock()
+                    .unwrap()
+                    .unwrap_or(CONTROLLER_HOT_RELOAD_TIMEOUT)
+            }
+            #[cfg(not(test))]
+            {
+                CONTROLLER_HOT_RELOAD_TIMEOUT
+            }
+        };
         let grace_guard = ReloadGraceGuard::arm(
             &self.reload_grace_until,
-            CONTROLLER_HOT_RELOAD_TIMEOUT + Duration::from_secs(2),
+            reload_timeout + Duration::from_secs(2),
         );
-        if let Err(e) = hot_reload_controller_config(ctrl_port, &ctrl_secret, &generated.path).await
+        *controller_attempted = true;
+        if let Err(e) = hot_reload_controller_config_with_timeout(
+            ctrl_port,
+            &ctrl_secret,
+            &generated.path,
+            reload_timeout,
+        )
+        .await
         {
             drop(grace_guard);
             if live_override.is_none() || profile_changed {
@@ -18100,6 +18221,13 @@ impl MihomoManager {
 
         *self.last_applied_profile_fingerprint.write().unwrap() = current_profile_fp;
         self.full_reload_pending.store(false, Ordering::Release);
+        if self
+            .pending_routing_change_on_reload
+            .swap(false, Ordering::AcqRel)
+        {
+            self.routing_change_applied_pending_followup
+                .store(true, Ordering::Release);
+        }
         self.reset_watchdog_reload_backoff();
 
         if profile_changed {
@@ -18984,7 +19112,13 @@ impl MihomoManager {
             if remove_staged_after_stop || cleanup_bundled_alias_after_stop {
                 self.stop_locked().await;
             }
+            let routing_changed = existing_cfg.mode != new_cfg.mode
+                || existing_cfg.custom_rules != new_cfg.custom_rules;
             if let Err(reload_err) = self.reload_locked(block_ipv6_on_proxy).await {
+                if !binary_switched && routing_changed {
+                    self.pending_routing_change_on_reload
+                        .store(true, Ordering::Release);
+                }
                 if binary_switched {
                     warn!(
                         "Failed starting mihomo after binary switch ({}); rolling back to previous config",
@@ -22268,7 +22402,10 @@ impl MihomoManager {
                 }
             }
         }
-        if let Err(e) = self.reload_locked(block_ipv6_on_proxy).await {
+        if let Err(e) = self
+            .reload_candidate_rollback_on_err(block_ipv6_on_proxy)
+            .await
+        {
             let mut guard = self.config.write().unwrap();
             guard.mode = prev_mode;
             let _ = save_mihomo_config_file(&self.config_file_path, &guard);
@@ -79395,5 +79532,196 @@ target:
             remaining >= Duration::from_secs(5) && remaining <= Duration::from_secs(7),
             "expected ~6s committed grace window, got {remaining:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn rollback_candidate_reload_failure_preserves_pending_state_unless_controller_timed_out() {
+        let bin = repo_bundled_mihomo_path();
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-rollback-candidate-pending-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let manager = MihomoManager::new(&config_path, Arc::new(AtomicU32::new(0)));
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let staged_bin = manager.staged_custom_binary_path();
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_id = Uuid::new_v4();
+        let yaml = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n";
+        write_profile_yaml(manager.home_dir(), profile_id, yaml).unwrap();
+        {
+            let mut reg = manager.profiles.write().unwrap();
+            reg.active_profile_id = Some(profile_id);
+            reg.profiles.push(MihomoProfile {
+                id: profile_id,
+                name: "RollbackPending".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 1,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            save_registry(manager.home_dir(), &reg).unwrap();
+        }
+
+        let mut cfg = manager.config();
+        cfg.enabled = true;
+        cfg.mode = MihomoMode::Rule;
+        cfg.dns.scope = DnsProxyScope::Off;
+        cfg.active_profile_id = Some(profile_id);
+        cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        *manager.config.write().unwrap() = cfg;
+        manager.mark_current_profile_applied_for_test();
+
+        let put_count = Arc::new(AtomicU32::new(0));
+        let delay_put_ms = Arc::new(AtomicU64::new(0));
+        let put_srv = Arc::clone(&put_count);
+        let delay_srv = Arc::clone(&delay_put_ms);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let puts = Arc::clone(&put_srv);
+            let delay_ms = Arc::clone(&delay_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                if first_line.starts_with("PUT /configs") {
+                    puts.fetch_add(1, Ordering::SeqCst);
+                    let ms = delay_ms.load(Ordering::SeqCst);
+                    if ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        let resp =
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                } else {
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"proxies\":{}}";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        });
+
+        let job = create_kill_on_close_job().unwrap();
+        let child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assign_child_to_job(&job, &child).unwrap();
+        let pid = child.id().unwrap_or(1);
+        manager.published_pid.store(pid, Ordering::SeqCst);
+        *manager.published_controller.write().unwrap() = Some((mock.port, "secret".to_string()));
+        *manager.published_ports.write().unwrap() = (Some(19080), Some(mock.port), None);
+        *manager.runtime.lock().await = Some(MihomoRuntime {
+            child,
+            _job: job,
+            pid,
+            binary_path: staged_bin,
+            controller_port: mock.port,
+            controller_secret: "secret".to_string(),
+            internal_socks_port: 19080,
+            internal_socks_pass: "pass".to_string(),
+            internal_dns_port: None,
+            mixed_port: None,
+            target_ports: HashMap::new(),
+            quic_rules_port: None,
+            ks_rules_port: None,
+            ks_quic_rules_port: None,
+            ks_target_ports: HashMap::new(),
+            system_updater_port: None,
+        });
+
+        let candidate = vec![ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Cand".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.55".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        }];
+
+        // 1) Non-timeout 500 rejection rolled back -> must NOT set full_reload_pending or backoff.
+        assert!(manager
+            .set_custom_proxies(candidate.clone(), true)
+            .await
+            .is_err());
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+        assert!(manager.custom_proxies.read().unwrap().is_empty());
+        assert!(!manager.full_reload_pending.load(Ordering::Acquire));
+        assert_eq!(*manager.watchdog_reload_failures.lock().unwrap(), 0);
+        assert!(!manager.reconcile_watchdog(true).await);
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+
+        // 2) Pre-existing full_reload_pending is preserved across a rolled-back candidate rejection.
+        manager.full_reload_pending.store(true, Ordering::Release);
+        *manager.watchdog_reload_failures.lock().unwrap() = 2;
+        assert!(manager
+            .set_custom_proxies(candidate.clone(), true)
+            .await
+            .is_err());
+        assert_eq!(put_count.load(Ordering::SeqCst), 2);
+        assert!(manager.full_reload_pending.load(Ordering::Acquire));
+        assert_eq!(*manager.watchdog_reload_failures.lock().unwrap(), 2);
+
+        // 3) Uncertain controller timeout rolled back -> MUST keep full_reload_pending & record backoff.
+        manager.full_reload_pending.store(false, Ordering::Release);
+        manager.reset_watchdog_reload_backoff();
+        delay_put_ms.store(250, Ordering::SeqCst);
+        *manager.hot_reload_timeout_override.lock().unwrap() = Some(Duration::from_millis(80));
+        let err = manager
+            .set_custom_proxies(candidate, true)
+            .await
+            .unwrap_err();
+        assert!(is_controller_response_timeout(&err), "expected timeout err: {err:#}");
+        assert!(manager.custom_proxies.read().unwrap().is_empty());
+        assert!(manager.full_reload_pending.load(Ordering::Acquire));
+        assert_eq!(*manager.watchdog_reload_failures.lock().unwrap(), 1);
+
+        // Controller recovers; watchdog reconciles back to rolled-back state.
+        delay_put_ms.store(1, Ordering::SeqCst);
+        manager.advance_watchdog_reload_backoff_for_test();
+        assert!(manager.reconcile_watchdog(true).await);
+        assert!(!manager.full_reload_pending.load(Ordering::Acquire));
+        assert_eq!(*manager.watchdog_reload_failures.lock().unwrap(), 0);
+
+        manager.stop().await;
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
