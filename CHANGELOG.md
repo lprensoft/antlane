@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **应用图标**：桌面应用、安装程序和后台服务换用深蓝底、薄荷绿弧线的新图标，并加宽小尺寸图标的笔画和留白，方便在系统托盘和标题栏中辨认。
 - **直连绕过流缓存与拦截器热路径优化**：为未命中或直连绕过的 UDP 与 IPv6 流量引入受容量限制且校验应用包身份的直连流缓存，并优化进程溯源与配置快照读取热路径，降低高并发直连流量场景下的拦截器 CPU 开销。
 - **系统日志可点击日志级别徽标**：将系统日志页头部冗余的设置跳转按钮整合为可点击的当前日志级别徽标，点击即可直接跳转并定位至设置页的日志级别选项，精简头部操作区布局。
+- **界面文案精简与术语统一**：移除规则表单、设置页、状态横幅、连接日志及订阅集合中标题与提示文案的冗余英文括注，并将中文界面中的「网络锁」及内核更新渠道（正式版 / 预览版）相关术语统一规范，减少界面干扰并提升可读性。
 
 #### 修复
 
@@ -45,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **App Icon**: The desktop app, installer, and background service now use a navy icon with a mint curve. Bolder strokes and wider gaps make the small icon easier to recognize in the system tray and title bar.
 - **Direct Bypass Flow Caching & Interceptor Hot-Path Optimization**: Adds capacity-bounded, package-verified direct bypass flow caching for unmatched and direct UDP/IPv6 traffic alongside PID attribution and config snapshot hot-path optimizations to reduce interceptor CPU overhead under heavy direct traffic.
 - **Clickable Log-Level Badge in System Logs**: Replaces the redundant settings jump button in the **System Logs** header with a clickable log-level badge that navigates directly to the log-level setting, streamlining the header layout.
+- **Streamlined UI Copy & Consistent Terminology**: Removes redundant parenthetical glosses from feature titles and helper messages across rules, settings, status banners, connection logs, and providers, and aligns localized terminology for Kill Switch and core update channels to keep the interface cleaner and easier to read.
 
 #### Fixed
 
