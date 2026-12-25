@@ -12873,8 +12873,6 @@ pub struct MihomoManager {
     watchdog_reload_failures: Mutex<u32>,
     next_watchdog_reload_at: Mutex<Option<Instant>>,
     full_reload_pending: AtomicBool,
-    pending_routing_change_on_reload: AtomicBool,
-    routing_change_applied_pending_followup: AtomicBool,
     #[cfg(test)]
     hot_reload_timeout_override: Mutex<Option<Duration>>,
     rule_bindings: RwLock<Vec<RuleTargetBinding>>,
@@ -13367,8 +13365,6 @@ impl MihomoManager {
             watchdog_reload_failures: Mutex::new(0),
             next_watchdog_reload_at: Mutex::new(None),
             full_reload_pending: AtomicBool::new(false),
-            pending_routing_change_on_reload: AtomicBool::new(false),
-            routing_change_applied_pending_followup: AtomicBool::new(false),
             #[cfg(test)]
             hot_reload_timeout_override: Mutex::new(None),
             rule_bindings: RwLock::new(Vec::new()),
@@ -13544,16 +13540,6 @@ impl MihomoManager {
         let delay = watchdog_reload_backoff_duration(*fails);
         *self.next_watchdog_reload_at.lock().unwrap() = Some(Instant::now() + delay);
         delay
-    }
-
-    pub(crate) fn has_routing_change_followup(&self) -> bool {
-        self.routing_change_applied_pending_followup
-            .load(Ordering::Acquire)
-    }
-
-    pub(crate) fn clear_routing_change_followup(&self) {
-        self.routing_change_applied_pending_followup
-            .store(false, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -17846,13 +17832,6 @@ impl MihomoManager {
         *self.consecutive_failures.lock().unwrap() = 0;
         *self.next_restart_at.lock().unwrap() = None;
         self.full_reload_pending.store(false, Ordering::Release);
-        if self
-            .pending_routing_change_on_reload
-            .swap(false, Ordering::AcqRel)
-        {
-            self.routing_change_applied_pending_followup
-                .store(true, Ordering::Release);
-        }
         self.reset_watchdog_reload_backoff();
         self.spawn_telemetry_streams(controller_port, &controller_secret);
 
@@ -18293,13 +18272,6 @@ impl MihomoManager {
 
         *self.last_applied_profile_fingerprint.write().unwrap() = current_profile_fp;
         self.full_reload_pending.store(false, Ordering::Release);
-        if self
-            .pending_routing_change_on_reload
-            .swap(false, Ordering::AcqRel)
-        {
-            self.routing_change_applied_pending_followup
-                .store(true, Ordering::Release);
-        }
         self.reset_watchdog_reload_backoff();
 
         if profile_changed {
@@ -19184,13 +19156,7 @@ impl MihomoManager {
             if remove_staged_after_stop || cleanup_bundled_alias_after_stop {
                 self.stop_locked().await;
             }
-            let routing_changed = existing_cfg.mode != new_cfg.mode
-                || existing_cfg.custom_rules != new_cfg.custom_rules;
             if let Err(reload_err) = self.reload_locked(block_ipv6_on_proxy).await {
-                if !binary_switched && routing_changed {
-                    self.pending_routing_change_on_reload
-                        .store(true, Ordering::Release);
-                }
                 if binary_switched {
                     warn!(
                         "Failed starting mihomo after binary switch ({}); rolling back to previous config",
