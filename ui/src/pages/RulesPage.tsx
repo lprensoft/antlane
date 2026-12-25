@@ -4238,7 +4238,6 @@ export function RulesPage({
                               <div className="field">
                                 <label>{t("exitGuard.driftModeLabel")}</label>
                                 <SegmentedControl<"off" | "country" | "exact_ip">
-                                  size="sm"
                                   disabled={formDisabled}
                                   ariaLabel={t("exitGuard.driftModeLabel")}
                                   value={exitGuardDraft.driftMode}
@@ -4293,7 +4292,6 @@ export function RulesPage({
                               <div className="field">
                                 <label>{t("exitGuard.intervalLabel")}</label>
                                 <SegmentedControl<string>
-                                  size="sm"
                                   disabled={formDisabled}
                                   ariaLabel={t("exitGuard.intervalLabel")}
                                   value={String(exitGuardDraft.checkIntervalMinutes)}
@@ -4333,7 +4331,6 @@ export function RulesPage({
                             <div className="field">
                               <label>{t("exitGuard.actionLabel")}</label>
                               <SegmentedControl<"alert_only" | "block" | "failover">
-                                size="sm"
                                 disabled={formDisabled}
                                 ariaLabel={t("exitGuard.actionLabel")}
                                 value={exitGuardDraft.actionType}

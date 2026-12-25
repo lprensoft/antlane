@@ -282,6 +282,17 @@ describe("Exit Guard UI helpers", () => {
     assert.match(rulesSrc, /className="rule-adv-net rule-exit-guard-panel"/);
     assert.doesNotMatch(rulesSrc, /rule-adv-net-box|rule-adv-net-trigger/);
 
+    const egBodyStart = rulesSrc.indexOf("rule-exit-guard-body");
+    assert.ok(egBodyStart > 0, "Expected rule-exit-guard-body in RulesPage.tsx");
+    const egBodyEnd = rulesSrc.indexOf('className="form-footer"', egBodyStart);
+    assert.ok(egBodyEnd > egBodyStart, "Expected form-footer after Exit Guard body");
+    const egBodySlice = rulesSrc.slice(egBodyStart, egBodyEnd);
+    assert.doesNotMatch(
+      egBodySlice,
+      /<SegmentedControl\b[^>]*\bsize="sm"/,
+      "Exit Guard SegmentedControls should use default --control-height-md to match sibling inputs/selects",
+    );
+
     assert.doesNotMatch(
       stylesSrc,
       /\.rule-split-lane-panel\s*\{[^}]*margin-top\s*:/,
