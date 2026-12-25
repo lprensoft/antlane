@@ -19251,6 +19251,10 @@ impl MihomoManager {
                     }
                     return Err(reload_err);
                 }
+                self.full_reload_pending.store(true, Ordering::Release);
+                if self.watchdog_reload_backoff_due() {
+                    self.record_watchdog_reload_failure();
+                }
                 let generation = self.runtime_config_generation();
                 return Err(anyhow::Error::new(PersistedConfigAtGenerationError {
                     generation,

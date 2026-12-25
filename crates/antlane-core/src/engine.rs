@@ -33942,11 +33942,15 @@ rules:
         let put_count = Arc::new(AtomicU32::new(0));
         let delete_count = Arc::new(AtomicU32::new(0));
         let fail_put = Arc::new(AtomicBool::new(true));
-        let delay_put_ms = Arc::new(AtomicU64::new(0));
+        let paused_once = Arc::new(AtomicBool::new(false));
+        let at_post_reload_get = Arc::new(tokio::sync::Notify::new());
+        let release_post_reload_get = Arc::new(tokio::sync::Notify::new());
         let pc = Arc::clone(&put_count);
         let dc = Arc::clone(&delete_count);
         let fp = Arc::clone(&fail_put);
-        let dp = Arc::clone(&delay_put_ms);
+        let po = Arc::clone(&paused_once);
+        let at_get = Arc::clone(&at_post_reload_get);
+        let rel_get = Arc::clone(&release_post_reload_get);
         let srv = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -33967,22 +33971,31 @@ rules:
                 }
                 let head = String::from_utf8_lossy(&req_buf);
                 let first = head.lines().next().unwrap_or("");
-                let resp = if first.starts_with("PUT /configs") {
+                let resp: String = if first.starts_with("PUT /configs") {
                     pc.fetch_add(1, Ordering::SeqCst);
-                    let ms = dp.load(Ordering::SeqCst);
-                    if ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(ms)).await;
-                    }
                     if fp.load(Ordering::SeqCst) {
-                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_string()
                     } else {
-                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
                     }
+                } else if first.starts_with("GET /proxies") {
+                    if !fp.load(Ordering::SeqCst)
+                        && pc.load(Ordering::SeqCst) >= 2
+                        && !po.swap(true, Ordering::SeqCst)
+                    {
+                        at_get.notify_one();
+                        rel_get.notified().await;
+                    }
+                    let body = r#"{"proxies":{"Proxy":{"type":"Selector","now":"NodeA","all":["NodeA"]}}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
                 } else if first.starts_with("DELETE /connections") {
                     dc.fetch_add(1, Ordering::SeqCst);
-                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
                 } else {
-                    "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"proxies\":{}}"
+                    "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"proxies\":{}}".to_string()
                 };
                 let _ = sock.write_all(resp.as_bytes()).await;
                 let _ = sock.shutdown().await;
@@ -33995,7 +34008,20 @@ rules:
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let profile_id = Uuid::new_v4();
-        let yaml = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n";
+        let yaml = r#"
+proxies:
+  - name: "NodeA"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "NodeA"
+rules:
+  - MATCH,Proxy
+"#;
         let mihomo_home = dir.join("mihomo");
         crate::mihomo_profiles::write_profile_yaml(&mihomo_home, profile_id, yaml).unwrap();
         let profile_reg = crate::mihomo_profiles::MihomoProfileRegistry {
@@ -34057,6 +34083,8 @@ rules:
             pb.name = "PresetB".into();
             pb.pending_selection_caller_elevated = None;
             pb.pending_unverified_groups.clear();
+            pb.group_selections_state = GroupSelectionsState::LegacyMigratedPendingCapture;
+            pb.group_selections.clear();
             reg.presets.push(pb);
             crate::presets::save_presets_registry(&presets_file, &reg).unwrap();
         }
@@ -34066,26 +34094,40 @@ rules:
         next_cfg.custom_rules = vec!["DOMAIN-SUFFIX,a.example.com,DIRECT".into()];
         assert!(engine.save_mihomo_config(next_cfg, false).await.is_err());
         assert!(engine.has_pending_routing_followup_for_test());
+        let gen_after_failed_save = engine.mihomo.runtime_config_generation();
 
-        // Real switch_preset_for_caller overlaps with concurrent flush_pending_routing_change_followup.
+        // Pause switch_preset_for_caller on post-reload GET /proxies strictly AFTER generation
+        // has incremented and strictly BEFORE presets.json is committed.
         fail_put.store(false, Ordering::SeqCst);
-        delay_put_ms.store(120, Ordering::SeqCst);
         let eng_switch = Arc::clone(&engine);
-        let eng_flush = Arc::clone(&engine);
-        let (switch_res, flush_res) = tokio::join!(
-            eng_switch.switch_preset_for_caller(preset_b_id, true, None),
-            async move {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                eng_flush
-                    .flush_pending_routing_change_followup("concurrent watchdog")
-                    .await
-            }
+        let switch_task =
+            tokio::spawn(async move { eng_switch.switch_preset_for_caller(preset_b_id, true, None).await });
+
+        tokio::time::timeout(Duration::from_secs(5), at_post_reload_get.notified())
+            .await
+            .expect("switch_preset_for_caller must reach post-reload GET /proxies");
+        assert!(
+            engine.mihomo.runtime_config_generation() > gen_after_failed_save,
+            "runtime_config_generation must already have advanced while presets.json is uncommitted"
         );
 
-        let switch_out = switch_res.unwrap();
+        let eng_flush = Arc::clone(&engine);
+        let flush_task = tokio::spawn(async move {
+            eng_flush
+                .flush_pending_routing_change_followup("concurrent watchdog")
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !flush_task.is_finished(),
+            "flush_pending_routing_change_followup must stay blocked on routing_followup_exec_lock until switch_preset commits"
+        );
+
+        release_post_reload_get.notify_one();
+        let switch_out = switch_task.await.unwrap().unwrap();
         assert!(switch_out.committed);
         assert_eq!(switch_out.active_preset_id, preset_b_id);
-        let flushed = flush_res.unwrap();
+        let flushed = flush_task.await.unwrap().unwrap();
         assert!(
             !flushed,
             "concurrent flush must wait for switch_preset lock and see Preset A's task already cleared"
@@ -34106,6 +34148,155 @@ rules:
         let disk_pa = disk_reg.presets.iter().find(|p| p.id == preset_a_id).unwrap();
         assert!(disk_pa.pending_selection_caller_elevated.is_none());
         assert!(disk_pa.pending_unverified_groups.is_empty());
+
+        engine.mihomo.stop().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn early_reload_precheck_failure_sets_full_reload_pending_and_recovers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP: bundled mihomo.exe not present");
+            return;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let put_count = Arc::new(AtomicU32::new(0));
+        let delete_count = Arc::new(AtomicU32::new(0));
+        let pc = Arc::clone(&put_count);
+        let dc = Arc::clone(&delete_count);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&req_buf);
+                let first = head.lines().next().unwrap_or("");
+                let resp = if first.starts_with("PUT /configs") {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if first.starts_with("DELETE /connections") {
+                    dc.fetch_add(1, Ordering::SeqCst);
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"proxies\":{}}"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-early-reload-precheck-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(dir.join("config.json"));
+        engine.set_mock_wfp_sync_error_for_test(None);
+        std::fs::create_dir_all(engine.mihomo.home_dir()).unwrap();
+        let staged_bin = dir.join("mihomo-test.exe");
+        std::fs::copy(&bin, &staged_bin).unwrap();
+
+        let profile_id = Uuid::new_v4();
+        let yaml = "proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n";
+        crate::mihomo_profiles::write_profile_yaml(engine.mihomo.home_dir(), profile_id, yaml)
+            .unwrap();
+        let mut base_cfg = engine.mihomo.config();
+        base_cfg.enabled = true;
+        base_cfg.mode = MihomoMode::Rule;
+        base_cfg.dns.scope = DnsProxyScope::Off;
+        base_cfg.active_profile_id = Some(profile_id);
+        base_cfg.custom_binary_path = Some(staged_bin.to_string_lossy().into_owned());
+        crate::mihomo::save_mihomo_config_file(
+            &crate::mihomo::mihomo_config_path(&engine.config_path),
+            &base_cfg,
+        )
+        .unwrap();
+        engine.mihomo.set_test_config(base_cfg.clone());
+        engine
+            .mihomo
+            .attach_mock_runtime_for_test(&staged_bin, port, profile_id)
+            .await;
+        engine
+            .mihomo
+            .set_published_controller_for_test(Some((port, String::new())));
+        engine.mihomo.mark_current_profile_applied_for_test();
+
+        let presets_file = crate::presets::presets_path(&engine.config_path);
+        {
+            let mut reg = engine.presets.write().unwrap();
+            let active_id = reg.active_preset_id;
+            let preset = reg.presets.iter_mut().find(|p| p.id == active_id).unwrap();
+            preset.pending_selection_caller_elevated = Some(false);
+            preset.pending_unverified_groups = vec!["GroupA".into()];
+            crate::presets::save_presets_registry(&presets_file, &reg).unwrap();
+        }
+
+        // Simulate an early reload pre-check failure (e.g. alias manifest read error) before controller call.
+        engine
+            .mihomo
+            .inject_next_reload_failure("simulated alias manifest read error");
+        let mut next_cfg = base_cfg.clone();
+        next_cfg.custom_rules = vec!["DOMAIN-SUFFIX,precheck.example,DIRECT".into()];
+        assert!(engine.save_mihomo_config(next_cfg, false).await.is_err());
+        assert_eq!(put_count.load(Ordering::SeqCst), 0);
+        assert!(engine.mihomo.is_full_reload_pending_for_test());
+        assert!(engine.has_pending_routing_followup_for_test());
+
+        // Once pre-check recovers and backoff elapses, watchdog completes reload & routing follow-up.
+        engine.mihomo.advance_watchdog_reload_backoff_for_test();
+        let mut last_pid = engine.mihomo.runtime_pid();
+        let mut backoff_idx = 0usize;
+        let mut next_reconcile = None;
+        let mut last_preset_rev = None;
+        engine
+            .run_mihomo_watchdog_tick(
+                &mut last_pid,
+                &mut backoff_idx,
+                &mut next_reconcile,
+                &mut last_preset_rev,
+            )
+            .await;
+
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+        assert_eq!(delete_count.load(Ordering::SeqCst), 1);
+        assert!(!engine.mihomo.is_full_reload_pending_for_test());
+        assert!(!engine.has_pending_routing_followup_for_test());
+        {
+            let reg = engine.presets.read().unwrap();
+            let active = reg
+                .presets
+                .iter()
+                .find(|p| p.id == reg.active_preset_id)
+                .unwrap();
+            assert!(active.pending_selection_caller_elevated.is_none());
+            assert!(active.pending_unverified_groups.is_empty());
+        }
 
         engine.mihomo.stop().await;
         srv.abort();
