@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### 修复
 
-- **界面按钮样式与主题配色变量修复**：修复 Mihomo 内核更新弹窗外链按钮缺失样式导致显示为系统默认按钮的问题，统一分流规则表复制与重置筛选、副通道预设预览与域名芯片、下拉清除及仪表盘出口 IP 按钮的悬停、圆角与键盘焦点样式，并补全多处未定义的主题 CSS 变量。
+- **界面按钮样式与主题配色变量修复**：修复 Mihomo 内核更新弹窗外链按钮缺失样式导致显示为系统默认按钮的问题，统一分流规则表复制与重置筛选、副通道预设预览与子进程快捷标签、下拉清除及仪表盘出口 IP 按钮的悬停、圆角与键盘焦点样式，并补全多处未定义的主题 CSS 变量。
 
 ---
 
@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Fixed
 
-- **UI Button Styling & Undefined Theme Variables**: Fixed the unstyled external release-page button in the Mihomo Core Update modal, unified hover, rounded-rectangle, and keyboard focus-visible states across routing-rule copy/reset actions, split-lane preset/chip buttons, select clear button, and the Dashboard exit-IP copy button, and restored undefined CSS theme variables across DNS, Automation, and inbound connection icon styles.
+- **UI Button Styling & Undefined Theme Variables**: Fixed the unstyled external release-page button in the Mihomo Core Update modal, unified hover, rounded-rectangle, and keyboard focus-visible states across routing-rule copy/reset actions, split-lane preset preview and child-process quick chips, select clear button, and the Dashboard exit-IP copy button, and restored undefined CSS theme variables across DNS, Automation, and inbound connection icon styles.
 
 ## [1.6.1] - 2026-12-25
 

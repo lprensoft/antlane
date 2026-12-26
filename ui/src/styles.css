@@ -3753,11 +3753,6 @@ tbody tr:hover td {
   color: var(--text);
 }
 
-.cselect-search-clear:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
 .cselect-options-list {
   flex: 1;
   min-height: 0;
