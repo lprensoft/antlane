@@ -1,11 +1,14 @@
 use crate::exit_guard::RuleExitGuardRuntimeEffect;
 use crate::mihomo::{is_direct_like_outbound, SystemUpdaterRuntimeRoute};
 use crate::nat_table::{
-    rewrite_ipv4_tcp_packet, rewrite_wsl_forward_ipv4_tcp_to_relay, rewrite_wsl_relay_reply_ipv4_tcp,
-    FlowLifecycleState, NatFlowEntry, NatKey, NatTable, PacketRewriteOutcome, WslForwardNatKey,
-    WslForwardRewriteOutcome, WslNatFlowEntry, WslNatKey, WslNatTable, WslRelayNatKey,
-    WslReplyRewriteOutcome,
+    rewrite_ipv4_tcp_packet_without_checksum,
+    rewrite_wsl_forward_ipv4_tcp_to_relay_without_checksum,
+    rewrite_wsl_relay_reply_ipv4_tcp_without_checksum, FlowLifecycleState, NatFlowEntry, NatKey,
+    NatTable, PacketRewriteOutcome, WslForwardNatKey, WslForwardRewriteOutcome, WslNatFlowEntry,
+    WslNatKey, WslNatTable, WslRelayNatKey, WslReplyRewriteOutcome,
 };
+#[cfg(test)]
+use crate::nat_table::rewrite_ipv4_tcp_packet;
 use crate::process_tree::{
     query_live_process, ActiveRunProtection, ProcessTreeTracker, ResolvedProcess,
 };
@@ -21,12 +24,13 @@ use crate::sniffer::{
 use crate::traffic_stats::{FlowByteCounters, FlowProto, TrafficStatsCollector};
 use crate::windivert_ffi::{
     host_u32x4_to_ip, recalc_ipv4_checksums_in_place, recalc_ipv6_tcp_checksum_in_place,
-    WinDivertAddress, WinDivertApi, WinDivertHandle, WINDIVERT_EVENT_FLOW_DELETED,
-    WINDIVERT_EVENT_FLOW_ESTABLISHED, WINDIVERT_EVENT_SOCKET_ACCEPT, WINDIVERT_EVENT_SOCKET_BIND,
-    WINDIVERT_EVENT_SOCKET_CLOSE, WINDIVERT_EVENT_SOCKET_CONNECT, WINDIVERT_FLAG_RECV_ONLY,
-    WINDIVERT_FLAG_SNIFF, WINDIVERT_LAYER_FLOW, WINDIVERT_LAYER_NETWORK,
-    WINDIVERT_LAYER_NETWORK_FORWARD, WINDIVERT_LAYER_SOCKET, WINDIVERT_MTU_MAX,
-    WINDIVERT_PARAM_QUEUE_LENGTH, WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
+    split_windivert_packet_ranges, WinDivertAddress, WinDivertApi, WinDivertHandle,
+    WINDIVERT_BATCH_MAX, WINDIVERT_EVENT_FLOW_DELETED, WINDIVERT_EVENT_FLOW_ESTABLISHED,
+    WINDIVERT_EVENT_SOCKET_ACCEPT, WINDIVERT_EVENT_SOCKET_BIND, WINDIVERT_EVENT_SOCKET_CLOSE,
+    WINDIVERT_EVENT_SOCKET_CONNECT, WINDIVERT_FLAG_RECV_ONLY, WINDIVERT_FLAG_SNIFF,
+    WINDIVERT_LAYER_FLOW, WINDIVERT_LAYER_NETWORK, WINDIVERT_LAYER_NETWORK_FORWARD,
+    WINDIVERT_LAYER_SOCKET, WINDIVERT_MTU_MAX, WINDIVERT_PARAM_QUEUE_LENGTH,
+    WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_PARAM_QUEUE_TIME,
 };
 use antlane_common::{
     custom_proxy_mihomo_name, exit_guard_failover_binding_id, is_run_session_id, is_tailscale_ipv4,
@@ -68,6 +72,17 @@ pub const FLOW_LAYER_FILTER: &str = "outbound and !loopback and udp";
 pub const NETWORK_LAYER_FILTER: &str =
     "!loopback and ((ip and ((outbound and (tcp or udp)) or (!outbound and (tcp.DstPort == 19081 or tcp.DstPort == 53 or udp.DstPort == 53)))) or (ipv6 and outbound and (tcp or udp)))";
 pub const FORWARD_LAYER_FILTER: &str = "(ip and (tcp or udp)) or (ipv6 and (tcp or udp))";
+
+const NETWORK_RECV_BATCH_MAX: usize = 64;
+const NETWORK_RECV_BUF_LEN: usize = 256 * 1024;
+const META_RECV_BATCH_MAX: usize = 128;
+const WINDIVERT_QUEUE_SIZE_BYTES: u64 = 32 * 1024 * 1024;
+
+const _: () = {
+    assert!(NETWORK_RECV_BATCH_MAX <= WINDIVERT_BATCH_MAX);
+    assert!(META_RECV_BATCH_MAX <= WINDIVERT_BATCH_MAX);
+    assert!(NETWORK_RECV_BUF_LEN >= WINDIVERT_MTU_MAX * 3);
+};
 
 pub fn build_network_layer_filter(relay_port: u16) -> String {
     format!(
@@ -419,6 +434,17 @@ pub struct InterceptorCounters {
     pub total_blocked: AtomicU64,
     pub total_proxied: AtomicU64,
     pub network_packets_recv: AtomicU64,
+    pub network_recv_batches: AtomicU64,
+    pub network_send_batches: AtomicU64,
+    pub network_send_batch_fallbacks: AtomicU64,
+    pub socket_recv_batches: AtomicU64,
+    pub socket_events_recv: AtomicU64,
+    pub flow_recv_batches: AtomicU64,
+    pub flow_events_recv: AtomicU64,
+    pub forward_recv_batches: AtomicU64,
+    pub forward_packets_recv: AtomicU64,
+    pub forward_send_batches: AtomicU64,
+    pub forward_send_batch_fallbacks: AtomicU64,
     pub impostor_loop_drops: AtomicU64,
     pub network_send_errors: AtomicU64,
     pub orphaned_relay_drops: AtomicU64,
@@ -434,6 +460,17 @@ impl Default for InterceptorCounters {
             total_blocked: AtomicU64::new(0),
             total_proxied: AtomicU64::new(0),
             network_packets_recv: AtomicU64::new(0),
+            network_recv_batches: AtomicU64::new(0),
+            network_send_batches: AtomicU64::new(0),
+            network_send_batch_fallbacks: AtomicU64::new(0),
+            socket_recv_batches: AtomicU64::new(0),
+            socket_events_recv: AtomicU64::new(0),
+            flow_recv_batches: AtomicU64::new(0),
+            flow_events_recv: AtomicU64::new(0),
+            forward_recv_batches: AtomicU64::new(0),
+            forward_packets_recv: AtomicU64::new(0),
+            forward_send_batches: AtomicU64::new(0),
+            forward_send_batch_fallbacks: AtomicU64::new(0),
             impostor_loop_drops: AtomicU64::new(0),
             network_send_errors: AtomicU64::new(0),
             orphaned_relay_drops: AtomicU64::new(0),
@@ -3598,7 +3635,7 @@ impl WinDivertInterceptor {
             0,
         )?);
         let _ = network_handle.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 16384);
-        let _ = network_handle.set_param(WINDIVERT_PARAM_QUEUE_SIZE, 16 * 1024 * 1024);
+        let _ = network_handle.set_param(WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_QUEUE_SIZE_BYTES);
 
         let running = Arc::new(AtomicBool::new(true));
         let rt_handle = tokio::runtime::Handle::current();
@@ -3734,7 +3771,7 @@ impl WinDivertInterceptor {
                 0,
             )?);
             let _ = forward_handle.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, 16384);
-            let _ = forward_handle.set_param(WINDIVERT_PARAM_QUEUE_SIZE, 16 * 1024 * 1024);
+            let _ = forward_handle.set_param(WINDIVERT_PARAM_QUEUE_SIZE, WINDIVERT_QUEUE_SIZE_BYTES);
             let fh = Arc::clone(&forward_handle);
             let net = Arc::clone(&self.network_handle);
             let state = Arc::clone(&self.state);
@@ -3952,18 +3989,43 @@ fn run_socket_loop(
     state: Arc<SharedInterceptorState>,
     running: Arc<AtomicBool>,
 ) {
-    let mut addr = WinDivertAddress::default();
+    let mut addrs = vec![WinDivertAddress::default(); META_RECV_BATCH_MAX];
+    let mut last_insufficient_buf_log: Option<Instant> = None;
     while running.load(Ordering::Relaxed) {
-        match handle.recv(&mut [], &mut addr) {
-            Ok(_) => {}
-            Err(e) => {
-                if running.load(Ordering::Relaxed) {
-                    warn!("WinDivert SOCKET recv exited: {}", e);
+        let count = match handle.recv_addrs_ex(&mut addrs) {
+            Ok(n) => n,
+            Err(err) => {
+                if err == ERROR_INSUFFICIENT_BUFFER && running.load(Ordering::Relaxed) {
+                    let now = Instant::now();
+                    if last_insufficient_buf_log
+                        .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
+                        .unwrap_or(true)
+                    {
+                        last_insufficient_buf_log = Some(now);
+                        warn!(
+                            "WinDivert SOCKET recv_ex buffer too small (win32={}); continuing",
+                            err
+                        );
+                    }
+                    continue;
+                }
+                if running.load(Ordering::Relaxed) && err != ERROR_NO_DATA {
+                    warn!("WinDivert SOCKET recv_ex exited: win32 error {}", err);
                 }
                 break;
             }
+        };
+        state
+            .counters
+            .socket_recv_batches
+            .fetch_add(1, Ordering::Relaxed);
+        state
+            .counters
+            .socket_events_recv
+            .fetch_add(count as u64, Ordering::Relaxed);
+        for addr in &addrs[..count] {
+            handle_socket_event(&state, addr);
         }
-        handle_socket_event(&state, &addr);
     }
 }
 
@@ -3979,50 +4041,75 @@ fn run_flow_loop(
         }
     }
     let _guard = FlowActiveGuard(&state);
-    let mut addr = WinDivertAddress::default();
+    let mut addrs = vec![WinDivertAddress::default(); META_RECV_BATCH_MAX];
+    let mut last_insufficient_buf_log: Option<Instant> = None;
     while running.load(Ordering::Relaxed) {
-        match handle.recv(&mut [], &mut addr) {
-            Ok(_) => {}
-            Err(e) => {
-                if running.load(Ordering::Relaxed) {
-                    warn!("WinDivert FLOW recv exited: {}", e);
+        let count = match handle.recv_addrs_ex(&mut addrs) {
+            Ok(n) => n,
+            Err(err) => {
+                if err == ERROR_INSUFFICIENT_BUFFER && running.load(Ordering::Relaxed) {
+                    let now = Instant::now();
+                    if last_insufficient_buf_log
+                        .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
+                        .unwrap_or(true)
+                    {
+                        last_insufficient_buf_log = Some(now);
+                        warn!(
+                            "WinDivert FLOW recv_ex buffer too small (win32={}); continuing",
+                            err
+                        );
+                    }
+                    continue;
+                }
+                if running.load(Ordering::Relaxed) && err != ERROR_NO_DATA {
+                    warn!("WinDivert FLOW recv_ex exited: win32 error {}", err);
                 }
                 break;
             }
-        }
-
-        let flow = addr.flow();
-        if flow.protocol != 17
-            || flow.process_id == 0
-            || flow.local_port == 0
-            || flow.remote_port == 0
-        {
-            continue;
-        }
-        let is_ipv6 = addr.ipv6();
-        let (IpAddr::V4(local_ip), IpAddr::V4(remote_ip)) = (
-            host_u32x4_to_ip(flow.local_addr, is_ipv6),
-            host_u32x4_to_ip(flow.remote_addr, is_ipv6),
-        ) else {
-            continue;
         };
-        let event = addr.event();
-        if event == WINDIVERT_EVENT_FLOW_ESTABLISHED {
-            state.record_ipv4_udp_flow(
-                local_ip,
-                flow.local_port,
-                remote_ip,
-                flow.remote_port,
-                flow.process_id,
-            );
-        } else if event == WINDIVERT_EVENT_FLOW_DELETED {
-            state.remove_ipv4_udp_flow(
-                local_ip,
-                flow.local_port,
-                remote_ip,
-                flow.remote_port,
-                flow.process_id,
-            );
+        state
+            .counters
+            .flow_recv_batches
+            .fetch_add(1, Ordering::Relaxed);
+        state
+            .counters
+            .flow_events_recv
+            .fetch_add(count as u64, Ordering::Relaxed);
+
+        for addr in &addrs[..count] {
+            let flow = addr.flow();
+            if flow.protocol != 17
+                || flow.process_id == 0
+                || flow.local_port == 0
+                || flow.remote_port == 0
+            {
+                continue;
+            }
+            let is_ipv6 = addr.ipv6();
+            let (IpAddr::V4(local_ip), IpAddr::V4(remote_ip)) = (
+                host_u32x4_to_ip(flow.local_addr, is_ipv6),
+                host_u32x4_to_ip(flow.remote_addr, is_ipv6),
+            ) else {
+                continue;
+            };
+            let event = addr.event();
+            if event == WINDIVERT_EVENT_FLOW_ESTABLISHED {
+                state.record_ipv4_udp_flow(
+                    local_ip,
+                    flow.local_port,
+                    remote_ip,
+                    flow.remote_port,
+                    flow.process_id,
+                );
+            } else if event == WINDIVERT_EVENT_FLOW_DELETED {
+                state.remove_ipv4_udp_flow(
+                    local_ip,
+                    flow.local_port,
+                    remote_ip,
+                    flow.remote_port,
+                    flow.process_id,
+                );
+            }
         }
     }
 }
@@ -4066,6 +4153,513 @@ impl Drop for ForwardActiveResetGuard {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PacketAction {
+    ReinjectInPlace,
+    Drop,
+    ReplaceWith {
+        packet: [u8; 60],
+        len: u8,
+        addr: WinDivertAddress,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum ForwardPacketAction {
+    PassThroughForward,
+    InjectNetworkInPlace(WinDivertAddress),
+    InjectNetworkSynthesized {
+        packet: [u8; 60],
+        len: u8,
+        addr: WinDivertAddress,
+    },
+    Drop,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FlushOutcome {
+    sent_packets: usize,
+    fallback_used: bool,
+    send_errors: u64,
+    last_err: Option<u32>,
+}
+
+/// Reusable packet batch builder with a zero-copy in-place fast path and lazy spill.
+///
+/// When every packet in a batch is kept in-place (untouched or rewritten in-place with equal
+/// length), `flush_with` passes `&recv_buf[..in_place_bytes]` and `&recv_addrs[..in_place_count]`
+/// straight to `WinDivertSendEx` with zero memcpy and zero heap allocation.
+struct SendBatch {
+    in_place_only: bool,
+    in_place_bytes: usize,
+    in_place_count: usize,
+    spill_buf: Vec<u8>,
+    spill_addrs: Vec<WinDivertAddress>,
+    pkt_lens: Vec<usize>,
+}
+
+impl SendBatch {
+    fn new(byte_cap: usize, pkt_cap: usize) -> Self {
+        Self {
+            in_place_only: true,
+            in_place_bytes: 0,
+            in_place_count: 0,
+            spill_buf: Vec::with_capacity(byte_cap),
+            spill_addrs: Vec::with_capacity(pkt_cap),
+            pkt_lens: Vec::with_capacity(pkt_cap),
+        }
+    }
+
+    fn new_standalone(byte_cap: usize, pkt_cap: usize) -> Self {
+        Self {
+            in_place_only: false,
+            in_place_bytes: 0,
+            in_place_count: 0,
+            spill_buf: Vec::with_capacity(byte_cap),
+            spill_addrs: Vec::with_capacity(pkt_cap),
+            pkt_lens: Vec::with_capacity(pkt_cap),
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.in_place_only = true;
+        self.in_place_bytes = 0;
+        self.in_place_count = 0;
+        self.spill_buf.clear();
+        self.spill_addrs.clear();
+        self.pkt_lens.clear();
+    }
+
+    #[inline]
+    fn reset_standalone(&mut self) {
+        self.in_place_only = false;
+        self.in_place_bytes = 0;
+        self.in_place_count = 0;
+        self.spill_buf.clear();
+        self.spill_addrs.clear();
+        self.pkt_lens.clear();
+    }
+
+    #[inline]
+    fn spill_prefix(&mut self, recv_buf: &[u8], recv_addrs: &[WinDivertAddress]) {
+        if self.in_place_only {
+            self.spill_buf
+                .extend_from_slice(&recv_buf[..self.in_place_bytes]);
+            self.spill_addrs
+                .extend_from_slice(&recv_addrs[..self.in_place_count]);
+            self.in_place_only = false;
+        }
+    }
+
+    #[inline]
+    fn push_in_place(
+        &mut self,
+        recv_buf: &[u8],
+        recv_addrs: &[WinDivertAddress],
+        offset: usize,
+        len: usize,
+        addr_idx: usize,
+    ) {
+        if self.in_place_only && offset == self.in_place_bytes && addr_idx == self.in_place_count {
+            self.in_place_bytes += len;
+            self.in_place_count += 1;
+        } else {
+            self.spill_prefix(recv_buf, recv_addrs);
+            self.spill_buf
+                .extend_from_slice(&recv_buf[offset..offset + len]);
+            self.spill_addrs.push(recv_addrs[addr_idx]);
+        }
+        self.pkt_lens.push(len);
+    }
+
+    #[inline]
+    fn drop_current(&mut self, recv_buf: &[u8], recv_addrs: &[WinDivertAddress]) {
+        self.spill_prefix(recv_buf, recv_addrs);
+    }
+
+    #[inline]
+    fn push_replaced(
+        &mut self,
+        recv_buf: &[u8],
+        recv_addrs: &[WinDivertAddress],
+        pkt: &[u8],
+        addr: WinDivertAddress,
+    ) {
+        self.spill_prefix(recv_buf, recv_addrs);
+        self.spill_buf.extend_from_slice(pkt);
+        self.spill_addrs.push(addr);
+        self.pkt_lens.push(pkt.len());
+    }
+
+    #[inline]
+    fn push_standalone(&mut self, pkt: &[u8], addr: WinDivertAddress) {
+        debug_assert!(!self.in_place_only);
+        self.spill_buf.extend_from_slice(pkt);
+        self.spill_addrs.push(addr);
+        self.pkt_lens.push(pkt.len());
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.pkt_lens.len()
+    }
+
+    #[inline]
+    #[cfg(test)]
+    fn is_in_place(&self) -> bool {
+        self.in_place_only
+    }
+
+    fn flush_with<FB, FS>(
+        &self,
+        recv_buf: &[u8],
+        recv_addrs: &[WinDivertAddress],
+        mut send_batch: FB,
+        mut send_single: FS,
+    ) -> FlushOutcome
+    where
+        FB: FnMut(&[u8], &[WinDivertAddress]) -> std::result::Result<usize, u32>,
+        FS: FnMut(&[u8], &WinDivertAddress) -> std::result::Result<usize, u32>,
+    {
+        let total_pkts = self.pkt_lens.len();
+        if total_pkts == 0 {
+            return FlushOutcome::default();
+        }
+        let (data, addrs): (&[u8], &[WinDivertAddress]) = if self.in_place_only {
+            (
+                &recv_buf[..self.in_place_bytes],
+                &recv_addrs[..self.in_place_count],
+            )
+        } else {
+            (&self.spill_buf, &self.spill_addrs)
+        };
+        if addrs.len() == 1 {
+            return match send_batch(data, addrs) {
+                Ok(_) => FlushOutcome {
+                    sent_packets: 1,
+                    fallback_used: false,
+                    send_errors: 0,
+                    last_err: None,
+                },
+                Err(err) => FlushOutcome {
+                    sent_packets: 0,
+                    fallback_used: false,
+                    send_errors: 1,
+                    last_err: Some(err),
+                },
+            };
+        }
+        match send_batch(data, addrs) {
+            Ok(_) => FlushOutcome {
+                sent_packets: total_pkts,
+                fallback_used: false,
+                send_errors: 0,
+                last_err: None,
+            },
+            Err(_) => {
+                let mut offset = 0usize;
+                let mut sent = 0usize;
+                let mut errors = 0u64;
+                let mut last_err = None;
+                for (&pkt_len, addr) in self.pkt_lens.iter().zip(addrs.iter()) {
+                    let slice = &data[offset..offset + pkt_len];
+                    offset += pkt_len;
+                    match send_single(slice, addr) {
+                        Ok(_) => sent += 1,
+                        Err(e) => {
+                            errors += 1;
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                FlushOutcome {
+                    sent_packets: sent,
+                    fallback_used: true,
+                    send_errors: errors,
+                    last_err,
+                }
+            }
+        }
+    }
+}
+
+fn log_send_error_rate_limited(
+    label: &str,
+    err: u32,
+    last_err_log: &mut Option<Instant>,
+) {
+    let now = Instant::now();
+    let should_log = last_err_log
+        .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
+        .unwrap_or(true);
+    if should_log {
+        *last_err_log = Some(now);
+        warn!("WinDivert {} send failed: win32 error {}", label, err);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_forward_packet(
+    pkt: &mut [u8],
+    addr: &WinDivertAddress,
+    relay_port: u16,
+    state: &Arc<SharedInterceptorState>,
+    api: &Arc<WinDivertApi>,
+    network_handle: &Arc<WinDivertHandle>,
+    rt: &tokio::runtime::Handle,
+    last_impostor_drop_log: &mut Option<Instant>,
+) -> ForwardPacketAction {
+    if should_drop_impostor_packet(pkt, addr) {
+        state
+            .counters
+            .impostor_loop_drops
+            .fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let should_log = last_impostor_drop_log
+            .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
+            .unwrap_or(true);
+        if should_log {
+            *last_impostor_drop_log = Some(now);
+            warn!(
+                "Dropped looping WinDivert FORWARD impostor packet (len={}, outbound={})",
+                pkt.len(),
+                addr.outbound()
+            );
+        }
+        return ForwardPacketAction::Drop;
+    }
+    let (engine_enabled, wsl_enabled, bypass_lan, proxy_dns, block_ipv6) = {
+        let cfg = state.config.read().unwrap();
+        (
+            cfg.engine_enabled,
+            cfg.wsl_proxy.enabled,
+            cfg.wsl_proxy.bypass_lan,
+            cfg.wsl_proxy.proxy_dns,
+            cfg.block_ipv6_on_proxy,
+        )
+    };
+    if !engine_enabled || !wsl_enabled || pkt.len() < 20 {
+        return ForwardPacketAction::PassThroughForward;
+    }
+
+    let version = pkt[0] >> 4;
+    if version == 6 {
+        // Drop global IPv6 from WSL when IPv6 blocking is enabled; keep link-local/ULA.
+        if block_ipv6 && pkt.len() >= 40 {
+            let src = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[8..24]).unwrap_or([0u8; 16]));
+            let is_wsl_source = state
+                .wsl
+                .adapters
+                .read()
+                .unwrap()
+                .iter()
+                .any(|a| a.contains_client_ipv6(src));
+            if is_wsl_source {
+                let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[24..40]).unwrap_or([0u8; 16]));
+                if !is_non_global_ipv6(dst) {
+                    return ForwardPacketAction::Drop;
+                }
+            }
+        }
+        return ForwardPacketAction::PassThroughForward;
+    }
+    if version != 4 {
+        return ForwardPacketAction::PassThroughForward;
+    }
+    let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || pkt.len() < ihl + 8 {
+        return ForwardPacketAction::PassThroughForward;
+    }
+    let proto = pkt[9];
+    let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+    let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+    let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+    let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+    let Some(adapter) = state.wsl.find_adapter_for_client(src_ip) else {
+        return ForwardPacketAction::PassThroughForward;
+    };
+
+    if proto == 6 && pkt.len() >= ihl + 20 {
+        let tcp_flags = pkt[ihl + 13];
+        let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
+        let key = WslForwardNatKey {
+            wsl_ip: src_ip,
+            wsl_port: src_port,
+            orig_dst_ip: dst_ip,
+            orig_dst_port: dst_port,
+        };
+        if is_syn {
+            state.wsl.nat_table.remove_if_closing(&key);
+        }
+    }
+
+    if should_bypass_wsl_lan(bypass_lan, dst_ip, dst_port, adapter.host_ip, proxy_dns) {
+        return ForwardPacketAction::PassThroughForward;
+    }
+
+    if proto == 6 {
+        if pkt.len() < ihl + 20 {
+            return ForwardPacketAction::PassThroughForward;
+        }
+        let tcp_flags = pkt[ihl + 13];
+        let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
+        let key = WslForwardNatKey {
+            wsl_ip: src_ip,
+            wsl_port: src_port,
+            orig_dst_ip: dst_ip,
+            orig_dst_port: dst_port,
+        };
+        let dns_state = state.dns_state.read().unwrap().clone();
+        let direct_dns_port = if dst_port == 53
+            && proxy_dns
+            && dns_state.scope != DnsProxyScope::Off
+            && dns_state.mihomo_healthy
+        {
+            dns_state.dns_port
+        } else {
+            None
+        };
+        if dst_port == 53 && proxy_dns && direct_dns_port.is_none() {
+            return ForwardPacketAction::PassThroughForward;
+        }
+        if is_syn {
+            let target_ready = direct_dns_port.is_some()
+                || (state.wsl.mihomo_port.read().unwrap().is_some()
+                    && state
+                        .health
+                        .read()
+                        .unwrap()
+                        .get(&BUILTIN_MIHOMO_PROXY_ID)
+                        .map(|h| h.healthy)
+                        .unwrap_or(false));
+            if !target_ready {
+                return ForwardPacketAction::PassThroughForward;
+            }
+            let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
+            let Some((_, reused)) = state.wsl.nat_table.allocate_or_reuse_syn(
+                key,
+                direct_dns_port,
+                adapter.host_ip,
+                adapter.if_idx,
+                0,
+                is_fake_ip_v4(dst_ip),
+                flow_id,
+            ) else {
+                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    "WSL NAT translated port pool exhausted; resetting new SYN from {}:{} to {}:{}",
+                    src_ip, src_port, dst_ip, dst_port
+                );
+                return match build_wsl_ipv4_tcp_rst_packet(pkt, adapter.if_idx) {
+                    Some((packet, len, addr)) => {
+                        ForwardPacketAction::InjectNetworkSynthesized { packet, len, addr }
+                    }
+                    None => ForwardPacketAction::Drop,
+                };
+            };
+            if !reused {
+                state
+                    .counters
+                    .total_connections
+                    .fetch_add(1, Ordering::Relaxed);
+                state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if !state.wsl.nat_table.has_forward(&key) {
+            return ForwardPacketAction::PassThroughForward;
+        }
+
+        return match rewrite_wsl_forward_ipv4_tcp_to_relay_without_checksum(
+            pkt,
+            relay_port,
+            &state.wsl.nat_table,
+        ) {
+            WslForwardRewriteOutcome::Matched { .. } => {
+                let mut inject = WinDivertAddress::default();
+                inject.set_outbound(false);
+                inject.set_impostor(true);
+                inject.set_ip_checksum(true);
+                inject.set_tcp_checksum(true);
+                inject.network_mut().if_idx = adapter.if_idx;
+                inject.network_mut().sub_if_idx = 0;
+                api.calc_checksums(pkt, Some(&mut inject), 0);
+                ForwardPacketAction::InjectNetworkInPlace(inject)
+            }
+            WslForwardRewriteOutcome::Untouched => ForwardPacketAction::PassThroughForward,
+        };
+    }
+
+    if proto == 17 {
+        if pkt.len() < ihl + 8 {
+            return ForwardPacketAction::PassThroughForward;
+        }
+        let payload = &pkt[ihl + 8..];
+        if dst_port == 53 && proxy_dns {
+            let dns_state = state.dns_state.read().unwrap().clone();
+            if dns_state.scope != DnsProxyScope::Off && dns_state.mihomo_healthy {
+                if let Some(dns_port) = dns_state.dns_port {
+                    if inject_wsl_dns_query(
+                        payload,
+                        src_ip,
+                        src_port,
+                        dst_ip,
+                        dst_port,
+                        adapter.if_idx,
+                        dns_port,
+                        state,
+                    ) {
+                        return ForwardPacketAction::Drop;
+                    }
+                }
+            }
+            return ForwardPacketAction::PassThroughForward;
+        }
+
+        let mihomo_port = *state.wsl.mihomo_port.read().unwrap();
+        let healthy = state
+            .health
+            .read()
+            .unwrap()
+            .get(&BUILTIN_MIHOMO_PROXY_ID)
+            .map(|h| h.healthy)
+            .unwrap_or(false);
+        let Some(mihomo_port) = mihomo_port.filter(|_| healthy) else {
+            return ForwardPacketAction::PassThroughForward;
+        };
+        let Some(proxy) = state.mihomo_proxy.read().unwrap().clone().map(|mut p| {
+            p.host = "127.0.0.1".to_string();
+            p.port = mihomo_port;
+            p
+        }) else {
+            return ForwardPacketAction::PassThroughForward;
+        };
+        let expected_route = *state.wsl.mihomo_route.read().unwrap();
+        let key = WslNatKey {
+            wsl_ip: src_ip,
+            wsl_port: src_port,
+        };
+        ensure_wsl_udp_relay(
+            state,
+            key,
+            adapter.host_ip,
+            adapter.if_idx,
+            proxy,
+            mihomo_port,
+            expected_route,
+            Arc::clone(network_handle),
+            Arc::clone(api),
+            rt,
+        );
+        if let Some(entry) = state.wsl.udp_relays.get(&key) {
+            let _ = entry.tx.try_send((dst_ip, dst_port, payload.to_vec()));
+            return ForwardPacketAction::Drop;
+        }
+        return ForwardPacketAction::PassThroughForward;
+    }
+
+    ForwardPacketAction::PassThroughForward
+}
+
 fn run_forward_loop(
     forward_handle: Arc<WinDivertHandle>,
     network_handle: Arc<WinDivertHandle>,
@@ -4079,295 +4673,158 @@ fn run_forward_loop(
         state: Arc::clone(&state),
         running: Arc::clone(&running),
     };
-    let mut packet = vec![0u8; WINDIVERT_MTU_MAX];
-    let mut addr = WinDivertAddress::default();
+    let mut recv_buf = vec![0u8; NETWORK_RECV_BUF_LEN];
+    let mut recv_addrs = vec![WinDivertAddress::default(); NETWORK_RECV_BATCH_MAX];
+    let mut ranges = Vec::with_capacity(NETWORK_RECV_BATCH_MAX);
+    let mut forward_batch = SendBatch::new(NETWORK_RECV_BUF_LEN, NETWORK_RECV_BATCH_MAX);
+    let mut network_batch = SendBatch::new_standalone(NETWORK_RECV_BUF_LEN, NETWORK_RECV_BATCH_MAX);
     let mut last_impostor_drop_log: Option<Instant> = None;
+    let mut last_insufficient_buf_log: Option<Instant> = None;
+    let mut last_framing_warn_log: Option<Instant> = None;
+    let mut last_fwd_send_err_log: Option<Instant> = None;
+    let mut last_net_send_err_log: Option<Instant> = None;
+
     while running.load(Ordering::Relaxed) {
-        let len = match forward_handle.recv(&mut packet, &mut addr) {
-            Ok(n) => n,
-            Err(e) => {
-                if running.load(Ordering::Relaxed) {
-                    warn!("WinDivert FORWARD recv exited: {}", e);
+        let (recv_len, addr_count) = match forward_handle.recv_ex(&mut recv_buf, &mut recv_addrs) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if err == ERROR_INSUFFICIENT_BUFFER && running.load(Ordering::Relaxed) {
+                    let now = Instant::now();
+                    if last_insufficient_buf_log
+                        .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
+                        .unwrap_or(true)
+                    {
+                        last_insufficient_buf_log = Some(now);
+                        warn!(
+                            "WinDivert FORWARD recv_ex buffer too small (win32={}); continuing",
+                            err
+                        );
+                    }
+                    continue;
+                }
+                if running.load(Ordering::Relaxed) && err != ERROR_NO_DATA {
+                    warn!("WinDivert FORWARD recv_ex exited: win32 error {}", err);
                 }
                 break;
             }
         };
-        let pkt = &mut packet[..len];
-        if should_drop_impostor_packet(pkt, &addr) {
-            state
-                .counters
-                .impostor_loop_drops
-                .fetch_add(1, Ordering::Relaxed);
+
+        state
+            .counters
+            .forward_recv_batches
+            .fetch_add(1, Ordering::Relaxed);
+        state
+            .counters
+            .forward_packets_recv
+            .fetch_add(addr_count as u64, Ordering::Relaxed);
+
+        if !split_windivert_packet_ranges(&recv_buf[..recv_len], addr_count, &mut ranges) {
             let now = Instant::now();
-            let should_log = last_impostor_drop_log
+            if last_framing_warn_log
                 .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
-                .unwrap_or(true);
-            if should_log {
-                last_impostor_drop_log = Some(now);
+                .unwrap_or(true)
+            {
+                last_framing_warn_log = Some(now);
                 warn!(
-                    "Dropped looping WinDivert FORWARD impostor packet (len={}, outbound={})",
-                    pkt.len(),
-                    addr.outbound()
+                    "Malformed WinDivert FORWARD batch framing (recv_len={}, addr_count={}, parsed={})",
+                    recv_len,
+                    addr_count,
+                    ranges.len()
                 );
             }
-            continue;
-        }
-        let (engine_enabled, wsl_enabled, bypass_lan, proxy_dns, block_ipv6) = {
-            let cfg = state.config.read().unwrap();
-            (
-                cfg.engine_enabled,
-                cfg.wsl_proxy.enabled,
-                cfg.wsl_proxy.bypass_lan,
-                cfg.wsl_proxy.proxy_dns,
-                cfg.block_ipv6_on_proxy,
-            )
-        };
-        if !engine_enabled || !wsl_enabled {
-            let _ = forward_handle.send(pkt, &addr);
-            continue;
         }
 
-        if pkt.len() < 20 {
-            let _ = forward_handle.send(pkt, &addr);
-            continue;
-        }
-        let version = pkt[0] >> 4;
-        if version == 6 {
-            // Drop global IPv6 from WSL when IPv6 blocking is enabled; keep link-local/ULA.
-            if block_ipv6 && pkt.len() >= 40 {
-                let src = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[8..24]).unwrap_or([0u8; 16]));
-                let is_wsl_source = state
-                    .wsl
-                    .adapters
-                    .read()
-                    .unwrap()
-                    .iter()
-                    .any(|a| a.contains_client_ipv6(src));
-                if is_wsl_source {
-                    let dst =
-                        Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[24..40]).unwrap_or([0u8; 16]));
-                    if !is_non_global_ipv6(dst) {
-                        continue;
-                    }
-                }
-            }
-            let _ = forward_handle.send(pkt, &addr);
-            continue;
-        }
-        if version != 4 {
-            let _ = forward_handle.send(pkt, &addr);
-            continue;
-        }
-        let ihl = ((pkt[0] & 0x0F) as usize) * 4;
-        if ihl < 20 || pkt.len() < ihl + 8 {
-            let _ = forward_handle.send(pkt, &addr);
-            continue;
-        }
-        let proto = pkt[9];
-        let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
-        let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
-        let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
-        let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
-        let Some(adapter) = state.wsl.find_adapter_for_client(src_ip) else {
-            let _ = forward_handle.send(pkt, &addr);
-            continue;
-        };
+        forward_batch.reset();
+        network_batch.reset_standalone();
 
-        if proto == 6 && pkt.len() >= ihl + 20 {
-            let tcp_flags = pkt[ihl + 13];
-            let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
-            let key = WslForwardNatKey {
-                wsl_ip: src_ip,
-                wsl_port: src_port,
-                orig_dst_ip: dst_ip,
-                orig_dst_port: dst_port,
+        for (idx, &(offset, len)) in ranges.iter().enumerate() {
+            let action = {
+                let pkt = &mut recv_buf[offset..offset + len];
+                let addr = &recv_addrs[idx];
+                handle_forward_packet(
+                    pkt,
+                    addr,
+                    relay_port,
+                    &state,
+                    &api,
+                    &network_handle,
+                    &rt,
+                    &mut last_impostor_drop_log,
+                )
             };
-            if is_syn {
-                state.wsl.nat_table.remove_if_closing(&key);
-            }
-        }
-
-        if should_bypass_wsl_lan(
-            bypass_lan,
-            dst_ip,
-            dst_port,
-            adapter.host_ip,
-            proxy_dns,
-        ) {
-            let _ = forward_handle.send(pkt, &addr);
-            continue;
-        }
-
-        if proto == 6 {
-            if pkt.len() < ihl + 20 {
-                let _ = forward_handle.send(pkt, &addr);
-                continue;
-            }
-            let tcp_flags = pkt[ihl + 13];
-            let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
-            let key = WslForwardNatKey {
-                wsl_ip: src_ip,
-                wsl_port: src_port,
-                orig_dst_ip: dst_ip,
-                orig_dst_port: dst_port,
-            };
-            let dns_state = state.dns_state.read().unwrap().clone();
-            let direct_dns_port = if dst_port == 53
-                && proxy_dns
-                && dns_state.scope != DnsProxyScope::Off
-                && dns_state.mihomo_healthy
-            {
-                dns_state.dns_port
-            } else {
-                None
-            };
-            if dst_port == 53 && proxy_dns && direct_dns_port.is_none() {
-                let _ = forward_handle.send(pkt, &addr);
-                continue;
-            }
-            if is_syn {
-                let target_ready = direct_dns_port.is_some()
-                    || (state.wsl.mihomo_port.read().unwrap().is_some()
-                        && state
-                            .health
-                            .read()
-                            .unwrap()
-                            .get(&BUILTIN_MIHOMO_PROXY_ID)
-                            .map(|h| h.healthy)
-                            .unwrap_or(false));
-                if !target_ready {
-                    let _ = forward_handle.send(pkt, &addr);
-                    continue;
+            match action {
+                ForwardPacketAction::PassThroughForward => {
+                    forward_batch.push_in_place(&recv_buf, &recv_addrs, offset, len, idx);
                 }
-                let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
-                let Some((_, reused)) = state.wsl.nat_table.allocate_or_reuse_syn(
-                    key,
-                    direct_dns_port,
-                    adapter.host_ip,
-                    adapter.if_idx,
-                    0,
-                    is_fake_ip_v4(dst_ip),
-                    flow_id,
-                ) else {
-                    state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                    warn!(
-                        "WSL NAT translated port pool exhausted; resetting new SYN from {}:{} to {}:{}",
-                        src_ip, src_port, dst_ip, dst_port
-                    );
-                    inject_wsl_ipv4_tcp_rst(pkt, adapter.if_idx, &api, &network_handle);
-                    continue;
-                };
-                if !reused {
-                    state
-                        .counters
-                        .total_connections
-                        .fetch_add(1, Ordering::Relaxed);
-                    state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
+                ForwardPacketAction::Drop => {
+                    forward_batch.drop_current(&recv_buf, &recv_addrs);
                 }
-            } else if state.wsl.nat_table.get_forward(&key).is_none() {
-                let _ = forward_handle.send(pkt, &addr);
-                continue;
-            }
-
-            match rewrite_wsl_forward_ipv4_tcp_to_relay(pkt, relay_port, &state.wsl.nat_table) {
-                WslForwardRewriteOutcome::Matched { .. } => {
-                    let mut inject = WinDivertAddress::default();
-                    inject.set_outbound(false);
-                    inject.set_impostor(true);
-                    inject.set_ip_checksum(true);
-                    inject.set_tcp_checksum(true);
-                    inject.network_mut().if_idx = adapter.if_idx;
-                    inject.network_mut().sub_if_idx = 0;
-                    api.calc_checksums(pkt, Some(&mut inject), 0);
-                    if network_handle.send(pkt, &inject).is_err() {
-                        state
-                            .counters
-                            .network_send_errors
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    continue;
+                ForwardPacketAction::InjectNetworkInPlace(inject_addr) => {
+                    forward_batch.drop_current(&recv_buf, &recv_addrs);
+                    network_batch.push_standalone(&recv_buf[offset..offset + len], inject_addr);
                 }
-                WslForwardRewriteOutcome::Untouched => {
-                    let _ = forward_handle.send(pkt, &addr);
-                    continue;
+                ForwardPacketAction::InjectNetworkSynthesized { packet, len, addr } => {
+                    forward_batch.drop_current(&recv_buf, &recv_addrs);
+                    network_batch.push_standalone(&packet[..len as usize], addr);
                 }
             }
         }
 
-        if proto == 17 {
-            if pkt.len() < ihl + 8 {
-                let _ = forward_handle.send(pkt, &addr);
-                continue;
-            }
-            let payload = &pkt[ihl + 8..];
-            if dst_port == 53 && proxy_dns {
-                let dns_state = state.dns_state.read().unwrap().clone();
-                if dns_state.scope != DnsProxyScope::Off && dns_state.mihomo_healthy {
-                    if let Some(dns_port) = dns_state.dns_port {
-                        if inject_wsl_dns_query(
-                            payload,
-                            src_ip,
-                            src_port,
-                            dst_ip,
-                            dst_port,
-                            adapter.if_idx,
-                            dns_port,
-                            &state,
-                        ) {
-                            continue;
-                        }
-                    }
-                }
-                let _ = forward_handle.send(pkt, &addr);
-                continue;
-            }
-
-            let mihomo_port = *state.wsl.mihomo_port.read().unwrap();
-            let healthy = state
-                .health
-                .read()
-                .unwrap()
-                .get(&BUILTIN_MIHOMO_PROXY_ID)
-                .map(|h| h.healthy)
-                .unwrap_or(false);
-            let Some(mihomo_port) = mihomo_port.filter(|_| healthy) else {
-                let _ = forward_handle.send(pkt, &addr);
-                continue;
-            };
-            let Some(proxy) = state.mihomo_proxy.read().unwrap().clone().map(|mut p| {
-                p.host = "127.0.0.1".to_string();
-                p.port = mihomo_port;
-                p
-            }) else {
-                let _ = forward_handle.send(pkt, &addr);
-                continue;
-            };
-            let expected_route = *state.wsl.mihomo_route.read().unwrap();
-            let key = WslNatKey {
-                wsl_ip: src_ip,
-                wsl_port: src_port,
-            };
-            ensure_wsl_udp_relay(
-                &state,
-                key,
-                adapter.host_ip,
-                adapter.if_idx,
-                proxy,
-                mihomo_port,
-                expected_route,
-                Arc::clone(&network_handle),
-                Arc::clone(&api),
-                &rt,
+        if network_batch.len() > 0 {
+            let outcome = network_batch.flush_with(
+                &recv_buf,
+                &recv_addrs,
+                |data, addrs| network_handle.send_ex(data, addrs),
+                |pkt, addr| network_handle.send_raw_err(pkt, addr),
             );
-            if let Some(entry) = state.wsl.udp_relays.get(&key) {
-                let _ = entry.tx.try_send((dst_ip, dst_port, payload.to_vec()));
-                continue;
+            state
+                .counters
+                .network_send_batches
+                .fetch_add(1, Ordering::Relaxed);
+            if outcome.fallback_used {
+                state
+                    .counters
+                    .network_send_batch_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
             }
-            let _ = forward_handle.send(pkt, &addr);
-            continue;
+            if outcome.send_errors > 0 {
+                state
+                    .counters
+                    .network_send_errors
+                    .fetch_add(outcome.send_errors, Ordering::Relaxed);
+                if let Some(err) = outcome.last_err {
+                    log_send_error_rate_limited("NETWORK (WSL inject)", err, &mut last_net_send_err_log);
+                }
+            }
         }
 
-        let _ = forward_handle.send(pkt, &addr);
+        if forward_batch.len() > 0 {
+            let outcome = forward_batch.flush_with(
+                &recv_buf,
+                &recv_addrs,
+                |data, addrs| forward_handle.send_ex(data, addrs),
+                |pkt, addr| forward_handle.send_raw_err(pkt, addr),
+            );
+            state
+                .counters
+                .forward_send_batches
+                .fetch_add(1, Ordering::Relaxed);
+            if outcome.fallback_used {
+                state
+                    .counters
+                    .forward_send_batch_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if outcome.send_errors > 0 {
+                state
+                    .counters
+                    .network_send_errors
+                    .fetch_add(outcome.send_errors, Ordering::Relaxed);
+                if let Some(err) = outcome.last_err {
+                    log_send_error_rate_limited("FORWARD", err, &mut last_fwd_send_err_log);
+                }
+            }
+        }
     }
 }
 
@@ -4574,6 +5031,7 @@ fn prepare_wsl_udp_reply(
     (raw, inject)
 }
 
+#[cfg(test)]
 fn wsl_flow_tuple_matches(
     entry: &crate::nat_table::WslNatFlowEntry,
     dst_ip: Ipv4Addr,
@@ -4609,26 +5067,6 @@ fn should_drop_impostor_packet(pkt: &[u8], addr: &WinDivertAddress) -> bool {
     true
 }
 
-fn send_network_packet(
-    handle: &WinDivertHandle,
-    pkt: &[u8],
-    addr: &WinDivertAddress,
-    counters: &InterceptorCounters,
-    last_err_log: &mut Option<Instant>,
-) {
-    if let Err(e) = handle.send(pkt, addr) {
-        counters.network_send_errors.fetch_add(1, Ordering::Relaxed);
-        let now = Instant::now();
-        let should_log = last_err_log
-            .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
-            .unwrap_or(true);
-        if should_log {
-            *last_err_log = Some(now);
-            warn!("WinDivert NETWORK send failed: {}", e);
-        }
-    }
-}
-
 fn run_network_loop(
     api: Arc<WinDivertApi>,
     handle: Arc<WinDivertHandle>,
@@ -4637,17 +5075,35 @@ fn run_network_loop(
     running: Arc<AtomicBool>,
     rt: tokio::runtime::Handle,
 ) {
-    let mut packet = vec![0u8; WINDIVERT_MTU_MAX];
-    let mut addr = WinDivertAddress::default();
+    let mut recv_buf = vec![0u8; NETWORK_RECV_BUF_LEN];
+    let mut recv_addrs = vec![WinDivertAddress::default(); NETWORK_RECV_BATCH_MAX];
+    let mut ranges = Vec::with_capacity(NETWORK_RECV_BATCH_MAX);
+    let mut send_batch = SendBatch::new(NETWORK_RECV_BUF_LEN, NETWORK_RECV_BATCH_MAX);
     let mut last_send_err_log: Option<Instant> = None;
     let mut last_impostor_drop_log: Option<Instant> = None;
+    let mut last_insufficient_buf_log: Option<Instant> = None;
+    let mut last_framing_warn_log: Option<Instant> = None;
 
     while running.load(Ordering::Relaxed) {
-        let len = match handle.recv(&mut packet, &mut addr) {
-            Ok(n) => n,
-            Err(e) => {
-                if running.load(Ordering::Relaxed) {
-                    warn!("WinDivert NETWORK recv exited: {}", e);
+        let (recv_len, addr_count) = match handle.recv_ex(&mut recv_buf, &mut recv_addrs) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if err == ERROR_INSUFFICIENT_BUFFER && running.load(Ordering::Relaxed) {
+                    let now = Instant::now();
+                    if last_insufficient_buf_log
+                        .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
+                        .unwrap_or(true)
+                    {
+                        last_insufficient_buf_log = Some(now);
+                        warn!(
+                            "WinDivert NETWORK recv_ex buffer too small (win32={}); continuing",
+                            err
+                        );
+                    }
+                    continue;
+                }
+                if running.load(Ordering::Relaxed) && err != ERROR_NO_DATA {
+                    warn!("WinDivert NETWORK recv_ex exited: win32 error {}", err);
                 }
                 break;
             }
@@ -4655,75 +5111,137 @@ fn run_network_loop(
 
         state
             .counters
-            .network_packets_recv
+            .network_recv_batches
             .fetch_add(1, Ordering::Relaxed);
-        let pkt_slice = &mut packet[..len];
-        if should_drop_impostor_packet(pkt_slice, &addr) {
-            state
-                .counters
-                .impostor_loop_drops
-                .fetch_add(1, Ordering::Relaxed);
+        state
+            .counters
+            .network_packets_recv
+            .fetch_add(addr_count as u64, Ordering::Relaxed);
+
+        if !split_windivert_packet_ranges(&recv_buf[..recv_len], addr_count, &mut ranges) {
             let now = Instant::now();
-            let should_log = last_impostor_drop_log
+            if last_framing_warn_log
                 .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
-                .unwrap_or(true);
-            if should_log {
-                last_impostor_drop_log = Some(now);
+                .unwrap_or(true)
+            {
+                last_framing_warn_log = Some(now);
                 warn!(
-                    "Dropped looping WinDivert impostor packet (len={}, outbound={})",
-                    pkt_slice.len(),
-                    addr.outbound()
+                    "Malformed WinDivert NETWORK batch framing (recv_len={}, addr_count={}, parsed={})",
+                    recv_len,
+                    addr_count,
+                    ranges.len()
                 );
             }
-            continue;
         }
 
-        if pkt_slice.len() >= 20 {
-            let version = pkt_slice[0] >> 4;
-            if version == 4 {
-                let proto = pkt_slice[9];
-                if proto == 6 {
-                    if handle_ipv4_tcp_packet(
-                        pkt_slice,
-                        &mut addr,
-                        relay_port,
-                        &api,
-                        &handle,
-                        &state,
-                    ) {
-                        continue;
+        send_batch.reset();
+
+        for (idx, &(offset, len)) in ranges.iter().enumerate() {
+            let action = {
+                let pkt_slice = &mut recv_buf[offset..offset + len];
+                let addr = &mut recv_addrs[idx];
+                if should_drop_impostor_packet(pkt_slice, addr) {
+                    state
+                        .counters
+                        .impostor_loop_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                    let now = Instant::now();
+                    let should_log = last_impostor_drop_log
+                        .map(|prev| now.duration_since(prev) >= Duration::from_secs(30))
+                        .unwrap_or(true);
+                    if should_log {
+                        last_impostor_drop_log = Some(now);
+                        warn!(
+                            "Dropped looping WinDivert impostor packet (len={}, outbound={})",
+                            pkt_slice.len(),
+                            addr.outbound()
+                        );
                     }
-                } else if proto == 17 && addr.outbound() {
-                    if handle_outbound_ipv4_udp(
-                        pkt_slice,
-                        &addr,
-                        &handle,
-                        &api,
-                        &state,
-                        &rt,
-                    ) {
-                        continue;
+                    PacketAction::Drop
+                } else if pkt_slice.len() >= 20 {
+                    let version = pkt_slice[0] >> 4;
+                    if version == 4 {
+                        let proto = pkt_slice[9];
+                        if proto == 6 {
+                            handle_ipv4_tcp_packet(
+                                pkt_slice,
+                                addr,
+                                relay_port,
+                                &api,
+                                &state,
+                            )
+                        } else if proto == 17 && addr.outbound() {
+                            if handle_outbound_ipv4_udp(
+                                pkt_slice,
+                                addr,
+                                &handle,
+                                &api,
+                                &state,
+                                &rt,
+                            ) {
+                                PacketAction::Drop
+                            } else {
+                                PacketAction::ReinjectInPlace
+                            }
+                        } else if proto == 17 && !addr.outbound() {
+                            if handle_inbound_wsl_udp(pkt_slice, addr, &state) {
+                                PacketAction::Drop
+                            } else {
+                                PacketAction::ReinjectInPlace
+                            }
+                        } else {
+                            PacketAction::ReinjectInPlace
+                        }
+                    } else if version == 6 && addr.outbound() {
+                        handle_outbound_ipv6_packet(pkt_slice, addr, &state)
+                    } else {
+                        PacketAction::ReinjectInPlace
                     }
-                } else if proto == 17 && !addr.outbound() {
-                    if handle_inbound_wsl_udp(pkt_slice, &addr, &state) {
-                        continue;
-                    }
+                } else {
+                    PacketAction::ReinjectInPlace
                 }
-            } else if version == 6
-                && addr.outbound()
-                && handle_outbound_ipv6_packet(pkt_slice, &addr, &api, &handle, &state)
-            {
-                continue;
+            };
+
+            match action {
+                PacketAction::ReinjectInPlace => {
+                    send_batch.push_in_place(&recv_buf, &recv_addrs, offset, len, idx);
+                }
+                PacketAction::Drop => {
+                    send_batch.drop_current(&recv_buf, &recv_addrs);
+                }
+                PacketAction::ReplaceWith { packet, len, addr } => {
+                    send_batch.push_replaced(&recv_buf, &recv_addrs, &packet[..len as usize], addr);
+                }
             }
         }
 
-        send_network_packet(
-            &handle,
-            pkt_slice,
-            &addr,
-            &state.counters,
-            &mut last_send_err_log,
-        );
+        if send_batch.len() > 0 {
+            let outcome = send_batch.flush_with(
+                &recv_buf,
+                &recv_addrs,
+                |data, addrs| handle.send_ex(data, addrs),
+                |pkt, addr| handle.send_raw_err(pkt, addr),
+            );
+            state
+                .counters
+                .network_send_batches
+                .fetch_add(1, Ordering::Relaxed);
+            if outcome.fallback_used {
+                state
+                    .counters
+                    .network_send_batch_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if outcome.send_errors > 0 {
+                state
+                    .counters
+                    .network_send_errors
+                    .fetch_add(outcome.send_errors, Ordering::Relaxed);
+                if let Some(err) = outcome.last_err {
+                    log_send_error_rate_limited("NETWORK", err, &mut last_send_err_log);
+                }
+            }
+        }
     }
 }
 
@@ -4941,33 +5459,25 @@ fn insert_and_reflect_ipv4_tcp_syn(
     addr: &mut WinDivertAddress,
     relay_port: u16,
     api: &Arc<WinDivertApi>,
-    handle: &Arc<WinDivertHandle>,
     state: &SharedInterceptorState,
     key: NatKey,
     entry: NatFlowEntry,
-) -> bool {
+) -> PacketAction {
     if !state.nat_table.try_insert_flow(key, entry) {
         state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-        inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
-        return true;
+        return build_ipv4_tcp_rst_action(pkt_slice, addr);
     }
     state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
-    match rewrite_ipv4_tcp_packet(pkt_slice, true, relay_port, &state.nat_table) {
+    match rewrite_ipv4_tcp_packet_without_checksum(pkt_slice, true, relay_port, &state.nat_table) {
         PacketRewriteOutcome::ReflectedToRelay => {
             addr.set_outbound(false);
             addr.set_impostor(true);
             addr.set_ip_checksum(true);
             addr.set_tcp_checksum(true);
             let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
-            if handle.send(pkt_slice, addr).is_err() {
-                state
-                    .counters
-                    .network_send_errors
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            true
+            PacketAction::ReinjectInPlace
         }
-        _ => false,
+        _ => PacketAction::ReinjectInPlace,
     }
 }
 
@@ -4976,9 +5486,8 @@ fn handle_ipv4_tcp_packet(
     addr: &mut WinDivertAddress,
     relay_port: u16,
     api: &Arc<WinDivertApi>,
-    handle: &Arc<WinDivertHandle>,
     state: &SharedInterceptorState,
-) -> bool {
+) -> PacketAction {
     // WSL 2 relay reply reflection: outbound host_ip:relay_port -> wsl_ip:wsl_port.
     if state.wsl.forward_active.load(Ordering::Acquire)
         && addr.outbound()
@@ -4991,7 +5500,11 @@ fn handle_ipv4_tcp_packet(
             let src_port = u16::from_be_bytes([pkt_slice[ihl], pkt_slice[ihl + 1]]);
             if src_port == relay_port {
                 if let WslReplyRewriteOutcome::ReflectedToWsl { if_idx, sub_if_idx } =
-                    rewrite_wsl_relay_reply_ipv4_tcp(pkt_slice, relay_port, &state.wsl.nat_table)
+                    rewrite_wsl_relay_reply_ipv4_tcp_without_checksum(
+                        pkt_slice,
+                        relay_port,
+                        &state.wsl.nat_table,
+                    )
                 {
                     addr.set_outbound(true);
                     addr.set_impostor(true);
@@ -5000,13 +5513,7 @@ fn handle_ipv4_tcp_packet(
                     addr.network_mut().if_idx = if_idx;
                     addr.network_mut().sub_if_idx = sub_if_idx;
                     let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
-                    if handle.send(pkt_slice, addr).is_err() {
-                        state
-                            .counters
-                            .network_send_errors
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    return true;
+                    return PacketAction::ReinjectInPlace;
                 }
             }
         }
@@ -5018,26 +5525,28 @@ fn handle_ipv4_tcp_packet(
         && pkt_slice.len() >= 40
         && (pkt_slice[0] >> 4) == 4
         && pkt_slice[9] == 6
-        && try_handle_wsl_inbound_tcp_dns(pkt_slice, addr, relay_port, api, handle, state)
     {
-        return true;
+        if let Some(action) =
+            try_handle_wsl_inbound_tcp_dns(pkt_slice, addr, relay_port, api, state)
+        {
+            return action;
+        }
     }
 
-    match rewrite_ipv4_tcp_packet(pkt_slice, addr.outbound(), relay_port, &state.nat_table) {
-        PacketRewriteOutcome::DropInboundToRelay => return true,
+    match rewrite_ipv4_tcp_packet_without_checksum(
+        pkt_slice,
+        addr.outbound(),
+        relay_port,
+        &state.nat_table,
+    ) {
+        PacketRewriteOutcome::DropInboundToRelay => return PacketAction::Drop,
         PacketRewriteOutcome::ReflectedToRelay => {
             addr.set_outbound(false);
             addr.set_impostor(true);
             addr.set_ip_checksum(true);
             addr.set_tcp_checksum(true);
             let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
-            if handle.send(pkt_slice, addr).is_err() {
-                state
-                    .counters
-                    .network_send_errors
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            return true;
+            return PacketAction::ReinjectInPlace;
         }
         PacketRewriteOutcome::ReflectedToClient { if_idx, sub_if_idx } => {
             addr.set_outbound(false);
@@ -5047,24 +5556,18 @@ fn handle_ipv4_tcp_packet(
             addr.network_mut().if_idx = if_idx;
             addr.network_mut().sub_if_idx = sub_if_idx;
             let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
-            if handle.send(pkt_slice, addr).is_err() {
-                state
-                    .counters
-                    .network_send_errors
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            return true;
+            return PacketAction::ReinjectInPlace;
         }
         PacketRewriteOutcome::Untouched => {}
     }
 
     if !addr.outbound() {
-        return false;
+        return PacketAction::ReinjectInPlace;
     }
 
     let ihl = ((pkt_slice[0] & 0x0F) as usize) * 4;
     if ihl < 20 || pkt_slice.len() < ihl + 20 {
-        return false;
+        return PacketAction::ReinjectInPlace;
     }
 
     let src_ip = Ipv4Addr::new(pkt_slice[12], pkt_slice[13], pkt_slice[14], pkt_slice[15]);
@@ -5077,11 +5580,11 @@ fn handle_ipv4_tcp_packet(
             .counters
             .orphaned_relay_drops
             .fetch_add(1, Ordering::Relaxed);
-        return true;
+        return PacketAction::Drop;
     }
 
     if dst_ip.is_loopback() || dst_ip.is_unspecified() {
-        return false;
+        return PacketAction::ReinjectInPlace;
     }
 
     let tcp_flags = pkt_slice[ihl + 13];
@@ -5103,12 +5606,12 @@ fn handle_ipv4_tcp_packet(
 
     let bypass_key = (IpAddr::V4(src_ip), src_port, IpAddr::V4(dst_ip), dst_port);
     if state.check_or_clear_tcp_bypass(bypass_key, has_syn_flag) {
-        return false;
+        return PacketAction::ReinjectInPlace;
     }
 
     let cfg = state.config.read().unwrap();
     if !cfg.engine_enabled {
-        return false;
+        return PacketAction::ReinjectInPlace;
     }
 
     let pid = match state.resolve_ipv4_tcp_pid(src_ip, src_port, dst_ip, dst_port, is_syn) {
@@ -5124,11 +5627,11 @@ fn handle_ipv4_tcp_packet(
             );
             if action != UnresolvedTcpAction::PassThrough {
                 if action != UnresolvedTcpAction::DropStrictNotFound {
-                    inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
+                    return build_ipv4_tcp_rst_action(pkt_slice, addr);
                 }
-                return true;
+                return PacketAction::Drop;
             }
-            return false;
+            return PacketAction::ReinjectInPlace;
         }
     };
 
@@ -5136,7 +5639,7 @@ fn handle_ipv4_tcp_packet(
         if !is_syn {
             state.insert_tcp_bypass(bypass_key);
         }
-        return false;
+        return PacketAction::ReinjectInPlace;
     }
 
     let dns_state = state.dns_state.read().unwrap();
@@ -5208,8 +5711,7 @@ fn handle_ipv4_tcp_packet(
                 rule_name,
                 Some(reason.into()),
             );
-            inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
-            return true;
+            return build_ipv4_tcp_rst_action(pkt_slice, addr);
         }
     }
 
@@ -5253,8 +5755,7 @@ fn handle_ipv4_tcp_packet(
                     rule_name,
                     Some("TCP/53 DNS blocked by Fail-Closed DNS Kill Switch".into()),
                 );
-                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
-                return true;
+                return build_ipv4_tcp_rst_action(pkt_slice, addr);
             }
             DnsPort53Decision::Proxy(dns_port) => {
                 let (
@@ -5309,7 +5810,6 @@ fn handle_ipv4_tcp_packet(
                     addr,
                     relay_port,
                     api,
-                    handle,
                     state,
                     NatKey {
                         client_ip: src_ip,
@@ -5394,7 +5894,6 @@ fn handle_ipv4_tcp_packet(
                     addr,
                     relay_port,
                     api,
-                    handle,
                     state,
                     NatKey {
                         client_ip: src_ip,
@@ -5435,7 +5934,7 @@ fn handle_ipv4_tcp_packet(
                 if !is_syn {
                     state.insert_tcp_bypass_for_pid(pid, bypass_key);
                 }
-                return false;
+                return PacketAction::ReinjectInPlace;
             }
             UnmatchedTcpDecision::DefaultBlock => {
                 let id = state.process_tree.get_cached_process_identity(pid);
@@ -5457,8 +5956,7 @@ fn handle_ipv4_tcp_packet(
                     Some(DEFAULT_POLICY_RULE_NAME.to_string()),
                     Some("Blocked by default application policy".into()),
                 );
-                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
-                return true;
+                return build_ipv4_tcp_rst_action(pkt_slice, addr);
             }
             UnmatchedTcpDecision::DefaultProxyFailOpen { reason } => {
                 let id = state.process_tree.get_cached_process_identity(pid);
@@ -5480,7 +5978,7 @@ fn handle_ipv4_tcp_packet(
                     Some(DEFAULT_POLICY_RULE_NAME.to_string()),
                     Some(reason),
                 );
-                return false;
+                return PacketAction::ReinjectInPlace;
             }
             UnmatchedTcpDecision::DefaultProxyResetStaleDirect => {
                 let id = state.process_tree.get_cached_process_identity(pid);
@@ -5496,8 +5994,7 @@ fn handle_ipv4_tcp_packet(
                     Some(DEFAULT_POLICY_RULE_NAME.to_string()),
                     Some("Reset pre-existing direct connection to enforce default proxy policy".into()),
                 );
-                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
-                return true;
+                return build_ipv4_tcp_rst_action(pkt_slice, addr);
             }
             UnmatchedTcpDecision::DefaultProxyRelay {
                 proxy,
@@ -5534,7 +6031,6 @@ fn handle_ipv4_tcp_packet(
                     addr,
                     relay_port,
                     api,
-                    handle,
                     state,
                     NatKey {
                         client_ip: src_ip,
@@ -5574,12 +6070,12 @@ fn handle_ipv4_tcp_packet(
     if !is_syn {
         if resolved.rule.id == SYSTEM_UPDATER_RULE_ID {
             state.insert_tcp_bypass_for_pid(pid, bypass_key);
-            return false;
+            return PacketAction::ReinjectInPlace;
         }
         match resolved.rule.action {
             RuleAction::Direct => {
                 state.insert_tcp_bypass_for_pid(pid, bypass_key);
-                return false;
+                return PacketAction::ReinjectInPlace;
             }
             RuleAction::Block | RuleAction::Proxy { .. } => {
                 if let RuleAction::Proxy { proxy_id } = resolved.rule.action {
@@ -5597,8 +6093,7 @@ fn handle_ipv4_tcp_packet(
                             Some(resolved.rule.name),
                             eg_reason,
                         );
-                        inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
-                        return true;
+                        return build_ipv4_tcp_rst_action(pkt_slice, addr);
                     }
                     let rule_direct_blocked = resolved.rule.kill_switch
                         && state.effective_direct_block_reason(resolved.rule.id).is_some();
@@ -5626,7 +6121,7 @@ fn handle_ipv4_tcp_packet(
                             rule_direct_blocked,
                         ) {
                             state.insert_tcp_bypass_for_pid(pid, bypass_key);
-                            return false;
+                            return PacketAction::ReinjectInPlace;
                         }
                     }
                     if !rule_direct_blocked {
@@ -5640,7 +6135,7 @@ fn handle_ipv4_tcp_packet(
                         ) {
                             if state.is_proxy_endpoint(&proxy, dst_ip, dst_port) {
                                 state.insert_tcp_bypass_for_pid(pid, bypass_key);
-                                return false;
+                                return PacketAction::ReinjectInPlace;
                             }
                         }
                     }
@@ -5659,8 +6154,7 @@ fn handle_ipv4_tcp_packet(
                     Some(resolved.rule.name),
                     Some("Reset pre-existing direct connection to enforce rule".into()),
                 );
-                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
-                return true;
+                return build_ipv4_tcp_rst_action(pkt_slice, addr);
             }
         }
     }
@@ -5683,7 +6177,7 @@ fn handle_ipv4_tcp_packet(
                 Some(resolved.rule.name),
                 None,
             );
-            false
+            PacketAction::ReinjectInPlace
         }
         RuleAction::Block => {
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
@@ -5700,8 +6194,7 @@ fn handle_ipv4_tcp_packet(
                 Some(resolved.rule.name),
                 None,
             );
-            inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
-            true
+            build_ipv4_tcp_rst_action(pkt_slice, addr)
         }
         RuleAction::Proxy { proxy_id } => {
             if let Some(eg_reason) = state.exit_guard_block_reason(resolved.rule.id) {
@@ -5718,8 +6211,7 @@ fn handle_ipv4_tcp_packet(
                     Some(resolved.rule.name),
                     eg_reason,
                 );
-                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
-                return true;
+                return build_ipv4_tcp_rst_action(pkt_slice, addr);
             }
             let direct_reason = if resolved.rule.kill_switch {
                 state.effective_direct_block_reason(resolved.rule.id)
@@ -5761,7 +6253,7 @@ fn handle_ipv4_tcp_packet(
                             Some(resolved.rule.name),
                             Some(direct_bypass_reason(matched).into()),
                         );
-                        return false;
+                        return PacketAction::ReinjectInPlace;
                     }
                 }
             }
@@ -5780,8 +6272,7 @@ fn handle_ipv4_tcp_packet(
                     Some(resolved.rule.name),
                     Some(direct_reason),
                 );
-                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
-                return true;
+                return build_ipv4_tcp_rst_action(pkt_slice, addr);
             }
             let Some(proxy) = state.resolve_proxy_for_rule(
                 *proxy_id,
@@ -5813,8 +6304,7 @@ fn handle_ipv4_tcp_packet(
                     Some(resolved.rule.name),
                     Some(msg.into()),
                 );
-                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
-                return true;
+                return build_ipv4_tcp_rst_action(pkt_slice, addr);
             };
 
             if !is_healthy && resolved.rule.kill_switch {
@@ -5832,18 +6322,17 @@ fn handle_ipv4_tcp_packet(
                     Some(resolved.rule.name),
                     Some("Upstream proxy unhealthy with Kill Switch enabled".into()),
                 );
-                inject_ipv4_tcp_rst_to_client(pkt_slice, addr, api, handle);
-                return true;
+                return build_ipv4_tcp_rst_action(pkt_slice, addr);
             }
 
             if resolved.rule.id == SYSTEM_UPDATER_RULE_ID && is_non_global_ipv4(dst_ip) {
                 state.insert_tcp_bypass_for_pid(pid, bypass_key);
-                return false;
+                return PacketAction::ReinjectInPlace;
             }
 
             if state.is_proxy_endpoint(&proxy, dst_ip, dst_port) {
                 state.insert_tcp_bypass_for_pid(pid, bypass_key);
-                return false;
+                return PacketAction::ReinjectInPlace;
             }
 
             let effective_rule_target = state
@@ -5868,7 +6357,6 @@ fn handle_ipv4_tcp_packet(
                 addr,
                 relay_port,
                 api,
-                handle,
                 state,
                 NatKey {
                     client_ip: src_ip,
@@ -5911,12 +6399,11 @@ fn try_handle_wsl_inbound_tcp_dns(
     addr: &mut WinDivertAddress,
     relay_port: u16,
     api: &Arc<WinDivertApi>,
-    handle: &Arc<WinDivertHandle>,
     state: &SharedInterceptorState,
-) -> bool {
+) -> Option<PacketAction> {
     let ihl = ((pkt_slice[0] & 0x0F) as usize) * 4;
     if ihl < 20 || pkt_slice.len() < ihl + 20 {
-        return false;
+        return None;
     }
     let src_ip = Ipv4Addr::new(pkt_slice[12], pkt_slice[13], pkt_slice[14], pkt_slice[15]);
     let dst_ip = Ipv4Addr::new(pkt_slice[16], pkt_slice[17], pkt_slice[18], pkt_slice[19]);
@@ -5926,7 +6413,7 @@ fn try_handle_wsl_inbound_tcp_dns(
         || dst_port != 53
         || state.wsl.adapters.read().unwrap().is_empty()
     {
-        return false;
+        return None;
     }
     let (engine_enabled, wsl_enabled, proxy_dns) = {
         let cfg = state.config.read().unwrap();
@@ -5937,21 +6424,16 @@ fn try_handle_wsl_inbound_tcp_dns(
         )
     };
     if !engine_enabled || !wsl_enabled || !proxy_dns {
-        return false;
+        return None;
     }
-    let Some(adapter) = state.wsl.find_adapter_for_client(src_ip) else {
-        return false;
-    };
+    let adapter = state.wsl.find_adapter_for_client(src_ip)?;
     if dst_ip != adapter.host_ip && !is_fake_ip_v4(dst_ip) {
-        return false;
+        return None;
     }
     let dns_state = state.dns_state.read().unwrap().clone();
-    let Some(dns_port) = dns_state
+    let dns_port = dns_state
         .dns_port
-        .filter(|_| dns_state.scope != DnsProxyScope::Off && dns_state.mihomo_healthy)
-    else {
-        return false;
-    };
+        .filter(|_| dns_state.scope != DnsProxyScope::Off && dns_state.mihomo_healthy)?;
     let tcp_flags = pkt_slice[ihl + 13];
     let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
     let key = WslForwardNatKey {
@@ -5976,8 +6458,10 @@ fn try_handle_wsl_inbound_tcp_dns(
                 "WSL NAT translated port pool exhausted; resetting DNS SYN from {}:{}",
                 src_ip, src_port
             );
-            inject_wsl_ipv4_tcp_rst(pkt_slice, adapter.if_idx, api, handle);
-            return true;
+            return Some(match build_wsl_ipv4_tcp_rst_packet(pkt_slice, adapter.if_idx) {
+                Some((packet, len, addr)) => PacketAction::ReplaceWith { packet, len, addr },
+                None => PacketAction::Drop,
+            });
         };
         if !reused {
             state
@@ -5986,15 +6470,18 @@ fn try_handle_wsl_inbound_tcp_dns(
                 .fetch_add(1, Ordering::Relaxed);
             state.counters.total_proxied.fetch_add(1, Ordering::Relaxed);
         }
-    } else {
-        let Some(entry) = state.wsl.nat_table.get_forward(&key) else {
-            return false;
-        };
-        if !wsl_flow_tuple_matches(&entry, dst_ip, dst_port, true) {
-            return false;
-        }
+    } else if !state
+        .wsl
+        .nat_table
+        .forward_matches_tuple(&key, dst_ip, dst_port, true)
+    {
+        return None;
     }
-    match rewrite_wsl_forward_ipv4_tcp_to_relay(pkt_slice, relay_port, &state.wsl.nat_table) {
+    match rewrite_wsl_forward_ipv4_tcp_to_relay_without_checksum(
+        pkt_slice,
+        relay_port,
+        &state.wsl.nat_table,
+    ) {
         WslForwardRewriteOutcome::Matched { .. } => {
             addr.set_outbound(false);
             addr.set_impostor(true);
@@ -6003,32 +6490,24 @@ fn try_handle_wsl_inbound_tcp_dns(
             addr.network_mut().if_idx = adapter.if_idx;
             addr.network_mut().sub_if_idx = 0;
             let _ = api.calc_checksums(pkt_slice, Some(addr), 0);
-            if handle.send(pkt_slice, addr).is_err() {
-                state
-                    .counters
-                    .network_send_errors
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            true
+            Some(PacketAction::ReinjectInPlace)
         }
-        WslForwardRewriteOutcome::Untouched => false,
+        WslForwardRewriteOutcome::Untouched => None,
     }
 }
 
-fn inject_wsl_ipv4_tcp_rst(
+fn build_wsl_ipv4_tcp_rst_packet(
     pkt: &[u8],
     if_idx: u32,
-    api: &WinDivertApi,
-    network_handle: &WinDivertHandle,
-) {
+) -> Option<([u8; 60], u8, WinDivertAddress)> {
     let ihl = ((pkt[0] & 0x0F) as usize) * 4;
     if ihl < 20 || pkt.len() < ihl + 20 {
-        return;
+        return None;
     }
     let tcp_flags = pkt[ihl + 13];
     let is_ack = (tcp_flags & 0x10) != 0;
 
-    let mut rst = vec![0u8; 40];
+    let mut rst = [0u8; 60];
     rst[0] = 0x45;
     rst[2..4].copy_from_slice(&40u16.to_be_bytes());
     rst[8] = 64;
@@ -6049,33 +6528,32 @@ fn inject_wsl_ipv4_tcp_rst(
         rst[33] = 0x14;
     }
 
+    recalc_ipv4_checksums_in_place(&mut rst[..40]);
     let mut reply_addr = WinDivertAddress::default();
     reply_addr.set_outbound(true);
     reply_addr.set_impostor(true);
+    reply_addr.set_ip_checksum(true);
+    reply_addr.set_tcp_checksum(true);
     reply_addr.network_mut().if_idx = if_idx;
     reply_addr.network_mut().sub_if_idx = 0;
-    recalc_ipv4_checksums_in_place(&mut rst);
-    api.calc_checksums(&mut rst, Some(&mut reply_addr), 0);
-    let _ = network_handle.send(&rst, &reply_addr);
+    Some((rst, 40, reply_addr))
 }
 
-fn inject_ipv4_tcp_rst_to_client(
-    pkt: &[u8],
-    orig_addr: &WinDivertAddress,
-    api: &WinDivertApi,
-    handle: &WinDivertHandle,
-) {
+fn build_ipv4_tcp_rst_action(pkt: &[u8], orig_addr: &WinDivertAddress) -> PacketAction {
+    if pkt.len() < 20 {
+        return PacketAction::Drop;
+    }
     let ihl = ((pkt[0] & 0x0F) as usize) * 4;
     if ihl < 20 || pkt.len() < ihl + 20 {
-        return;
+        return PacketAction::Drop;
     }
     let tcp_flags = pkt[ihl + 13];
     if (tcp_flags & 0x04) != 0 {
-        return;
+        return PacketAction::Drop;
     }
     let is_ack = (tcp_flags & 0x10) != 0;
 
-    let mut rst = vec![0u8; 40];
+    let mut rst = [0u8; 60];
     rst[0] = 0x45;
     rst[2..4].copy_from_slice(&40u16.to_be_bytes());
     rst[8] = 64;
@@ -6099,12 +6577,17 @@ fn inject_ipv4_tcp_rst_to_client(
         rst[33] = 0x14;
     }
 
+    recalc_ipv4_checksums_in_place(&mut rst[..40]);
     let mut reply_addr = *orig_addr;
     reply_addr.set_outbound(false);
     reply_addr.set_impostor(true);
-    recalc_ipv4_checksums_in_place(&mut rst);
-    api.calc_checksums(&mut rst, Some(&mut reply_addr), 0);
-    let _ = handle.send(&rst, &reply_addr);
+    reply_addr.set_ip_checksum(true);
+    reply_addr.set_tcp_checksum(true);
+    PacketAction::ReplaceWith {
+        packet: rst,
+        len: 40,
+        addr: reply_addr,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6189,7 +6672,7 @@ fn parse_ipv6_transport(pkt: &[u8]) -> Ipv6ParseOutcome {
     Ipv6ParseOutcome::MalformedOrExcessive
 }
 
-pub fn build_ipv6_tcp_rst_packet(pkt: &[u8], transport_offset: usize) -> Option<Vec<u8>> {
+fn build_ipv6_tcp_rst_array(pkt: &[u8], transport_offset: usize) -> Option<[u8; 60]> {
     if pkt.len() < 40 || (pkt[0] >> 4) != 6 || pkt.len() < transport_offset + 20 {
         return None;
     }
@@ -6199,7 +6682,7 @@ pub fn build_ipv6_tcp_rst_packet(pkt: &[u8], transport_offset: usize) -> Option<
     }
     let is_ack = (tcp_flags & 0x10) != 0;
 
-    let mut rst = vec![0u8; 60];
+    let mut rst = [0u8; 60];
     rst[0] = 0x60;
     rst[4..6].copy_from_slice(&20u16.to_be_bytes());
     rst[6] = 6; // Next Header = TCP
@@ -6231,21 +6714,28 @@ pub fn build_ipv6_tcp_rst_packet(pkt: &[u8], transport_offset: usize) -> Option<
     Some(rst)
 }
 
-fn inject_ipv6_tcp_rst_to_client(
+#[cfg(test)]
+pub fn build_ipv6_tcp_rst_packet(pkt: &[u8], transport_offset: usize) -> Option<Vec<u8>> {
+    build_ipv6_tcp_rst_array(pkt, transport_offset).map(|arr| arr.to_vec())
+}
+
+fn build_ipv6_tcp_rst_action(
     pkt: &[u8],
     transport_offset: usize,
     orig_addr: &WinDivertAddress,
-    api: &WinDivertApi,
-    handle: &WinDivertHandle,
-) {
-    let Some(mut rst) = build_ipv6_tcp_rst_packet(pkt, transport_offset) else {
-        return;
+) -> PacketAction {
+    let Some(rst) = build_ipv6_tcp_rst_array(pkt, transport_offset) else {
+        return PacketAction::Drop;
     };
     let mut reply_addr = *orig_addr;
     reply_addr.set_outbound(false);
     reply_addr.set_impostor(true);
-    api.calc_checksums(&mut rst, Some(&mut reply_addr), 0);
-    let _ = handle.send(&rst, &reply_addr);
+    reply_addr.set_tcp_checksum(true);
+    PacketAction::ReplaceWith {
+        packet: rst,
+        len: 60,
+        addr: reply_addr,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6507,10 +6997,8 @@ fn handle_unresolved_ipv6_resolution(
 fn handle_outbound_ipv6_packet(
     pkt_slice: &[u8],
     addr: &WinDivertAddress,
-    api: &WinDivertApi,
-    handle: &WinDivertHandle,
     state: &SharedInterceptorState,
-) -> bool {
+) -> PacketAction {
     let (next_hdr, src_port, dst_port, transport_offset) = match parse_ipv6_transport(pkt_slice) {
         Ipv6ParseOutcome::Transport {
             proto,
@@ -6521,7 +7009,7 @@ fn handle_outbound_ipv6_packet(
         Ipv6ParseOutcome::NonInitialFragment | Ipv6ParseOutcome::MalformedOrExcessive => {
             let cfg = state.config.read().unwrap();
             let run_prot = state.process_tree.active_run_protection();
-            return cfg.engine_enabled
+            let should_drop = cfg.engine_enabled
                 && (run_prot.has_strict
                     || (cfg.block_ipv6_on_proxy && run_prot.has_proxy)
                     || matches!(cfg.default_app_policy, DefaultAppPolicy::Block)
@@ -6533,13 +7021,18 @@ fn handle_outbound_ipv6_packet(
                                 || (cfg.block_ipv6_on_proxy
                                     && matches!(r.action, RuleAction::Proxy { .. })))
                     }));
+            return if should_drop {
+                PacketAction::Drop
+            } else {
+                PacketAction::ReinjectInPlace
+            };
         }
     };
 
     let src_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt_slice[8..24]).unwrap_or([0; 16]));
     let dst_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt_slice[24..40]).unwrap_or([0; 16]));
     if dst_ip.is_loopback() || dst_ip.is_unspecified() {
-        return false;
+        return PacketAction::ReinjectInPlace;
     }
 
     let tcp_flags_opt = (next_hdr == 6 && pkt_slice.len() >= transport_offset + 14)
@@ -6551,18 +7044,18 @@ fn handle_outbound_ipv6_packet(
     if next_hdr == 6 {
         let tcp_bypass_key = (IpAddr::V6(src_ip), src_port, IpAddr::V6(dst_ip), dst_port);
         if state.check_or_clear_tcp_bypass(tcp_bypass_key, has_tcp_syn_flag) {
-            return false;
+            return PacketAction::ReinjectInPlace;
         }
     } else if next_hdr == 17 && !matches!(dst_port, 53 | 853) {
         let roots_epoch = crate::process_tree::registered_windowsapps_roots_epoch();
         if state.check_ipv6_udp_bypass(src_ip, src_port, dst_ip, dst_port, roots_epoch) {
-            return false;
+            return PacketAction::ReinjectInPlace;
         }
     }
 
     let cfg = state.config.read().unwrap();
     if !cfg.engine_enabled {
-        return false;
+        return PacketAction::ReinjectInPlace;
     }
 
     let proto_label = if next_hdr == 6 { "TCP" } else { "UDP" };
@@ -6608,11 +7101,11 @@ fn handle_outbound_ipv6_packet(
                 other,
             ) {
                 if next_hdr == 6 {
-                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
+                    return build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr);
                 }
-                return true;
+                return PacketAction::Drop;
             }
-            return false;
+            return PacketAction::ReinjectInPlace;
         }
     };
     let cache_ipv6_direct = |allow_tcp_syn: bool, allow_udp: bool| {
@@ -6649,13 +7142,13 @@ fn handle_outbound_ipv6_packet(
     };
     if state.is_ignored_pid(pid) {
         cache_ipv6_direct(false, true);
-        return false;
+        return PacketAction::ReinjectInPlace;
     }
     if next_hdr == 17 && !matches!(dst_port, 53 | 853) {
         let roots_epoch = crate::process_tree::registered_windowsapps_roots_epoch();
         if state.confirm_ipv6_udp_bypass_for_pid(src_ip, src_port, dst_ip, dst_port, pid, roots_epoch)
         {
-            return false;
+            return PacketAction::ReinjectInPlace;
         }
     }
     let tcp_hint = if next_hdr == 6 {
@@ -6682,9 +7175,6 @@ fn handle_outbound_ipv6_packet(
                 eff_dns.rule_direct_blocked,
             ) {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                if next_hdr == 6 {
-                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
-                }
                 let (exe_name, exe_path, root_proc, rule_name) = match &resolved_opt {
                     Some(r) => (
                         r.exe_name.clone(),
@@ -6721,7 +7211,11 @@ fn handle_outbound_ipv6_packet(
                     rule_name,
                     Some(reason.into()),
                 );
-                return true;
+                return if next_hdr == 6 {
+                    build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
+                } else {
+                    PacketAction::Drop
+                };
             }
         }
         if dst_port == 53 {
@@ -6732,9 +7226,6 @@ fn handle_outbound_ipv6_packet(
                 eff_dns.rule_direct_blocked,
             ) {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                if next_hdr == 6 {
-                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
-                }
                 let (exe_name, exe_path, root_proc, rule_name) = match &resolved_opt {
                     Some(r) => (
                         r.exe_name.clone(),
@@ -6771,7 +7262,11 @@ fn handle_outbound_ipv6_packet(
                     rule_name,
                     Some(reason.into()),
                 );
-                return true;
+                return if next_hdr == 6 {
+                    build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
+                } else {
+                    PacketAction::Drop
+                };
             }
         }
     }
@@ -6780,14 +7275,11 @@ fn handle_outbound_ipv6_packet(
         match evaluate_unmatched_ipv6_decision(state, &cfg, pid, dst_ip, dst_port) {
             UnmatchedIpv6Decision::AllowDirect => {
                 cache_ipv6_direct(false, true);
-                return false;
+                return PacketAction::ReinjectInPlace;
             }
             UnmatchedIpv6Decision::DefaultBlock => {
                 let id = state.process_tree.get_cached_process_identity(pid);
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                if next_hdr == 6 {
-                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
-                }
                 emit_ipv6_block_event_rate_limited(
                     state,
                     pid,
@@ -6801,14 +7293,15 @@ fn handle_outbound_ipv6_packet(
                     DEFAULT_POLICY_RULE_NAME.to_string(),
                     Some("Blocked by default application policy".into()),
                 );
-                return true;
+                return if next_hdr == 6 {
+                    build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
+                } else {
+                    PacketAction::Drop
+                };
             }
             UnmatchedIpv6Decision::ProxyIpv6Block => {
                 let id = state.process_tree.get_cached_process_identity(pid);
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                if next_hdr == 6 {
-                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
-                }
                 emit_ipv6_block_event_rate_limited(
                     state,
                     pid,
@@ -6822,26 +7315,27 @@ fn handle_outbound_ipv6_packet(
                     DEFAULT_POLICY_RULE_NAME.to_string(),
                     Some("IPv6 blocked to force IPv4 proxy fallback".into()),
                 );
-                return true;
+                return if next_hdr == 6 {
+                    build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
+                } else {
+                    PacketAction::Drop
+                };
             }
         }
     };
 
     if resolved.rule.id == SYSTEM_UPDATER_RULE_ID && is_non_global_ipv6(dst_ip) {
         cache_ipv6_direct(false, true);
-        return false;
+        return PacketAction::ReinjectInPlace;
     }
 
     match &resolved.rule.action {
         RuleAction::Direct => {
             cache_ipv6_direct(true, true);
-            false
+            PacketAction::ReinjectInPlace
         }
         RuleAction::Block => {
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-            if next_hdr == 6 {
-                inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
-            }
             emit_ipv6_block_event_rate_limited(
                 state,
                 pid,
@@ -6855,14 +7349,15 @@ fn handle_outbound_ipv6_packet(
                 resolved.rule.name,
                 None,
             );
-            true
+            if next_hdr == 6 {
+                build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
+            } else {
+                PacketAction::Drop
+            }
         }
         RuleAction::Proxy { proxy_id } => {
             if let Some(eg_reason) = state.exit_guard_block_reason(resolved.rule.id) {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                if next_hdr == 6 {
-                    inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
-                }
                 state.emit_exit_guard_block_event_rate_limited(
                     pid,
                     resolved.exe_name,
@@ -6875,7 +7370,11 @@ fn handle_outbound_ipv6_packet(
                     Some(resolved.rule.name),
                     eg_reason,
                 );
-                return true;
+                return if next_hdr == 6 {
+                    build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
+                } else {
+                    PacketAction::Drop
+                };
             }
             let direct_reason = if resolved.rule.kill_switch {
                 state.effective_direct_block_reason(resolved.rule.id)
@@ -6912,7 +7411,7 @@ fn handle_outbound_ipv6_packet(
             ) {
                 Ipv6ProxyRuleAction::Allow => {
                     cache_ipv6_direct(false, false);
-                    false
+                    PacketAction::ReinjectInPlace
                 }
                 Ipv6ProxyRuleAction::DirectBypass(matched) => {
                     cache_ipv6_direct(false, false);
@@ -6927,13 +7426,10 @@ fn handle_outbound_ipv6_packet(
                         Some(resolved.rule.name),
                         Some(direct_bypass_reason(matched).into()),
                     );
-                    false
+                    PacketAction::ReinjectInPlace
                 }
                 Ipv6ProxyRuleAction::DropKillSwitch(reason) => {
                     state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                    if next_hdr == 6 {
-                        inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
-                    }
                     emit_ipv6_block_event_rate_limited(
                         state,
                         pid,
@@ -6947,14 +7443,15 @@ fn handle_outbound_ipv6_packet(
                         resolved.rule.name,
                         Some(reason),
                     );
-                    true
+                    if next_hdr == 6 {
+                        build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
+                    } else {
+                        PacketAction::Drop
+                    }
                 }
                 Ipv6ProxyRuleAction::DropIpv6Block(reason) => {
                     state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                     // Fast RST so Happy Eyeballs falls back immediately to IPv4 transparent proxy
-                    if next_hdr == 6 {
-                        inject_ipv6_tcp_rst_to_client(pkt_slice, transport_offset, addr, api, handle);
-                    }
                     emit_ipv6_block_event_rate_limited(
                         state,
                         pid,
@@ -6968,7 +7465,11 @@ fn handle_outbound_ipv6_packet(
                         resolved.rule.name,
                         Some(reason.into()),
                     );
-                    true
+                    if next_hdr == 6 {
+                        build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
+                    } else {
+                        PacketAction::Drop
+                    }
                 }
             }
         }
@@ -21621,5 +22122,167 @@ mod tests {
             assert!(rx_full.try_recv().is_err());
             assert!(state.active_udp_relay_tasks.is_empty());
         }
+    }
+
+    #[test]
+    fn send_batch_fast_path_lazy_spill_replace_and_fallback() {
+        let mut recv_buf = Vec::new();
+        let make_pkt = |tag: u8, len: usize| -> Vec<u8> {
+            let mut p = vec![tag; len];
+            p[0] = 0x45;
+            p[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+            p
+        };
+        let p0 = make_pkt(0xA0, 40);
+        let p1 = make_pkt(0xB1, 48);
+        let p2 = make_pkt(0xC2, 44);
+        recv_buf.extend_from_slice(&p0);
+        recv_buf.extend_from_slice(&p1);
+        recv_buf.extend_from_slice(&p2);
+        let mut addrs = [WinDivertAddress::default(); 3];
+        addrs[0].network_mut().if_idx = 10;
+        addrs[1].network_mut().if_idx = 11;
+        addrs[2].network_mut().if_idx = 12;
+
+        // 1. All in-place -> zero copy fast path, spill_buf remains empty
+        let mut batch = SendBatch::new(256, 8);
+        batch.push_in_place(&recv_buf, &addrs, 0, 40, 0);
+        batch.push_in_place(&recv_buf, &addrs, 40, 48, 1);
+        batch.push_in_place(&recv_buf, &addrs, 88, 44, 2);
+        assert!(batch.is_in_place());
+        assert!(batch.spill_buf.is_empty());
+        let mut sent_data = Vec::new();
+        let mut sent_if = Vec::new();
+        let out = batch.flush_with(
+            &recv_buf,
+            &addrs,
+            |data, a| {
+                sent_data.extend_from_slice(data);
+                sent_if.extend(a.iter().map(|x| x.network().if_idx));
+                Ok(data.len())
+            },
+            |_, _| panic!("single fallback must not run"),
+        );
+        assert_eq!(out.sent_packets, 3);
+        assert!(!out.fallback_used);
+        assert_eq!(out.send_errors, 0);
+        assert_eq!(sent_data, recv_buf);
+        assert_eq!(sent_if, vec![10, 11, 12]);
+
+        // 2. Drop middle packet -> spills prefix once and omits dropped packet
+        batch.reset();
+        batch.push_in_place(&recv_buf, &addrs, 0, 40, 0);
+        batch.drop_current(&recv_buf, &addrs);
+        batch.push_in_place(&recv_buf, &addrs, 88, 44, 2);
+        assert!(!batch.is_in_place());
+        sent_data.clear();
+        sent_if.clear();
+        let out = batch.flush_with(
+            &recv_buf,
+            &addrs,
+            |data, a| {
+                sent_data.extend_from_slice(data);
+                sent_if.extend(a.iter().map(|x| x.network().if_idx));
+                Ok(data.len())
+            },
+            |_, _| panic!("single fallback must not run"),
+        );
+        assert_eq!(out.sent_packets, 2);
+        assert_eq!(sent_data.len(), 84);
+        assert_eq!(&sent_data[..40], p0.as_slice());
+        assert_eq!(&sent_data[40..], p2.as_slice());
+        assert_eq!(sent_if, vec![10, 12]);
+
+        // 3. Drop first packet, replace second with RST, keep third in-place
+        batch.reset();
+        batch.drop_current(&recv_buf, &addrs);
+        let rst = make_pkt(0xEE, 40);
+        let mut rst_addr = WinDivertAddress::default();
+        rst_addr.network_mut().if_idx = 99;
+        batch.push_replaced(&recv_buf, &addrs, &rst, rst_addr);
+        batch.push_in_place(&recv_buf, &addrs, 88, 44, 2);
+        let mut single_seen = Vec::new();
+        let out = batch.flush_with(
+            &recv_buf,
+            &addrs,
+            |_, _| Err(1214), // force per-packet fallback
+            |pkt, a| {
+                single_seen.push((pkt.len(), a.network().if_idx));
+                if a.network().if_idx == 99 {
+                    Err(1214) // only RST fails; sibling packet still succeeds
+                } else {
+                    Ok(pkt.len())
+                }
+            },
+        );
+        assert!(out.fallback_used);
+        assert_eq!(out.sent_packets, 1);
+        assert_eq!(out.send_errors, 1);
+        assert_eq!(out.last_err, Some(1214));
+        assert_eq!(single_seen, vec![(40, 99), (44, 12)]);
+
+        // 4. All dropped -> flush_with never invokes send_batch or send_single
+        batch.reset();
+        batch.drop_current(&recv_buf, &addrs);
+        let out = batch.flush_with(
+            &recv_buf,
+            &addrs,
+            |_, _| panic!("empty batch must not send"),
+            |_, _| panic!("empty batch must not send"),
+        );
+        assert_eq!(out, FlushOutcome::default());
+    }
+
+    #[test]
+    fn stack_rst_builders_set_checksums_and_flags() {
+        let mut syn = vec![0u8; 40];
+        syn[0] = 0x45;
+        syn[2..4].copy_from_slice(&40u16.to_be_bytes());
+        syn[8] = 64;
+        syn[9] = 6;
+        syn[12..16].copy_from_slice(&[192, 168, 1, 10]);
+        syn[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        syn[20..22].copy_from_slice(&50000u16.to_be_bytes());
+        syn[22..24].copy_from_slice(&443u16.to_be_bytes());
+        syn[24..28].copy_from_slice(&100u32.to_be_bytes());
+        syn[32] = 0x50;
+        syn[33] = 0x02; // SYN
+
+        let mut addr = WinDivertAddress::default();
+        addr.set_outbound(true);
+        addr.network_mut().if_idx = 5;
+
+        match build_ipv4_tcp_rst_action(&syn, &addr) {
+            PacketAction::ReplaceWith { packet, len, addr } => {
+                assert_eq!(len, 40);
+                assert!(!addr.outbound());
+                assert!(addr.impostor());
+                assert_eq!(packet[33], 0x14); // RST | ACK
+                assert_eq!(u32::from_be_bytes(packet[28..32].try_into().unwrap()), 101);
+                assert_eq!(&packet[12..16], &[1, 1, 1, 1]);
+                assert_eq!(&packet[16..20], &[192, 168, 1, 10]);
+                // Checksum is already populated and non-zero
+                assert_ne!(&packet[10..12], &[0, 0]);
+                assert_ne!(&packet[36..38], &[0, 0]);
+            }
+            _ => panic!("expected ReplaceWith for IPv4 SYN"),
+        }
+
+        // Already-RST packet drops instead of synthesizing RST loop
+        let mut already_rst = syn.clone();
+        already_rst[33] = 0x04;
+        assert!(matches!(
+            build_ipv4_tcp_rst_action(&already_rst, &addr),
+            PacketAction::Drop
+        ));
+
+        // WSL RST targets outbound on the specified interface
+        let (wsl_rst, wsl_len, wsl_addr) = build_wsl_ipv4_tcp_rst_packet(&syn, 17).unwrap();
+        assert_eq!(wsl_len, 40);
+        assert!(wsl_addr.outbound());
+        assert!(wsl_addr.impostor());
+        assert_eq!(wsl_addr.network().if_idx, 17);
+        assert_eq!(wsl_rst[33], 0x14);
+        assert_ne!(&wsl_rst[10..12], &[0, 0]);
     }
 }

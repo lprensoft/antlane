@@ -208,6 +208,33 @@ impl NatFlowEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NatRewriteMeta {
+    pub orig_dst_port: u16,
+    pub if_idx: u32,
+    pub sub_if_idx: u32,
+    pub is_closing: bool,
+    pub is_forward_disabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WslForwardRewriteMeta {
+    pub translated_src_port: u16,
+    pub wsl_host_ip: Ipv4Addr,
+    pub wsl_if_idx: u32,
+    pub wsl_sub_if_idx: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WslReplyRewriteMeta {
+    pub orig_dst_ip: Ipv4Addr,
+    pub orig_dst_port: u16,
+    pub orig_wsl_port: u16,
+    pub wsl_host_ip: Ipv4Addr,
+    pub wsl_if_idx: u32,
+    pub wsl_sub_if_idx: u32,
+}
+
 pub struct NatTable {
     flows: DashMap<NatKey, NatFlowEntry>,
 }
@@ -253,6 +280,9 @@ impl NatTable {
     }
 
     pub fn get(&self, key: &NatKey) -> Option<NatFlowEntry> {
+        if self.flows.is_empty() {
+            return None;
+        }
         if let Some(v) = self.flows.get(key) {
             return Some(v.clone());
         }
@@ -264,6 +294,34 @@ impl NatTable {
             };
             if let Some(v) = self.flows.get(&fallback) {
                 return Some(v.clone());
+            }
+        }
+        None
+    }
+
+    /// Zero-clone lookup returning only the fields needed for packet NAT rewriting.
+    pub fn get_rewrite_meta(&self, key: &NatKey) -> Option<NatRewriteMeta> {
+        if self.flows.is_empty() {
+            return None;
+        }
+        let extract = |v: &NatFlowEntry| NatRewriteMeta {
+            orig_dst_port: v.orig_dst_port,
+            if_idx: v.if_idx,
+            sub_if_idx: v.sub_if_idx,
+            is_closing: v.is_closing(),
+            is_forward_disabled: v.is_forward_disabled(),
+        };
+        if let Some(v) = self.flows.get(key) {
+            return Some(extract(&v));
+        }
+        if !key.client_ip.is_unspecified() {
+            let fallback = NatKey {
+                client_ip: Ipv4Addr::UNSPECIFIED,
+                client_port: key.client_port,
+                orig_dst_ip: key.orig_dst_ip,
+            };
+            if let Some(v) = self.flows.get(&fallback) {
+                return Some(extract(&v));
             }
         }
         None
@@ -349,6 +407,10 @@ impl NatTable {
 
     pub fn len(&self) -> usize {
         self.flows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.flows.is_empty()
     }
 
     pub fn prune_expired(&self, max_age: Duration) {
@@ -517,8 +579,58 @@ impl WslNatTable {
         self.forward.get(key).map(|v| v.clone())
     }
 
+    pub fn has_forward(&self, key: &WslForwardNatKey) -> bool {
+        !self.forward.is_empty() && self.forward.contains_key(key)
+    }
+
+    pub fn forward_matches_tuple(
+        &self,
+        key: &WslForwardNatKey,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        require_dns: bool,
+    ) -> bool {
+        if self.forward.is_empty() {
+            return false;
+        }
+        self.forward.get(key).is_some_and(|entry| {
+            entry.orig_dst_ip == dst_ip
+                && entry.orig_dst_port == dst_port
+                && (!require_dns || entry.direct_dns_port.is_some())
+        })
+    }
+
+    pub fn get_forward_rewrite_meta(
+        &self,
+        key: &WslForwardNatKey,
+    ) -> Option<WslForwardRewriteMeta> {
+        if self.forward.is_empty() {
+            return None;
+        }
+        self.forward.get(key).map(|v| WslForwardRewriteMeta {
+            translated_src_port: v.translated_src_port,
+            wsl_host_ip: v.wsl_host_ip,
+            wsl_if_idx: v.wsl_if_idx,
+            wsl_sub_if_idx: v.wsl_sub_if_idx,
+        })
+    }
+
     pub fn get_by_relay(&self, key: &WslRelayNatKey) -> Option<WslNatFlowEntry> {
         self.reverse.get(key).map(|v| v.clone())
+    }
+
+    pub fn get_reply_rewrite_meta(&self, key: &WslRelayNatKey) -> Option<WslReplyRewriteMeta> {
+        if self.reverse.is_empty() {
+            return None;
+        }
+        self.reverse.get(key).map(|v| WslReplyRewriteMeta {
+            orig_dst_ip: v.orig_dst_ip,
+            orig_dst_port: v.orig_dst_port,
+            orig_wsl_port: v.orig_wsl_port,
+            wsl_host_ip: v.wsl_host_ip,
+            wsl_if_idx: v.wsl_if_idx,
+            wsl_sub_if_idx: v.wsl_sub_if_idx,
+        })
     }
 
     pub fn remove_if_flow_id(&self, flow: &WslNatFlowEntry) {
@@ -617,6 +729,25 @@ pub fn rewrite_wsl_forward_ipv4_tcp_to_relay(
     relay_port: u16,
     wsl_nat: &WslNatTable,
 ) -> WslForwardRewriteOutcome {
+    rewrite_wsl_forward_ipv4_tcp_to_relay_inner(packet, relay_port, wsl_nat, true)
+}
+
+/// Hot-path variant skipping pure-Rust checksum calculation so the caller can invoke
+/// `WinDivertHelperCalcChecksums` once (handles NIC TX offload cleanly).
+pub fn rewrite_wsl_forward_ipv4_tcp_to_relay_without_checksum(
+    packet: &mut [u8],
+    relay_port: u16,
+    wsl_nat: &WslNatTable,
+) -> WslForwardRewriteOutcome {
+    rewrite_wsl_forward_ipv4_tcp_to_relay_inner(packet, relay_port, wsl_nat, false)
+}
+
+fn rewrite_wsl_forward_ipv4_tcp_to_relay_inner(
+    packet: &mut [u8],
+    relay_port: u16,
+    wsl_nat: &WslNatTable,
+    recalc_checksums: bool,
+) -> WslForwardRewriteOutcome {
     if packet.len() < 20 || (packet[0] >> 4) != 4 || packet[9] != 6 {
         return WslForwardRewriteOutcome::Untouched;
     }
@@ -634,13 +765,15 @@ pub fn rewrite_wsl_forward_ipv4_tcp_to_relay(
         orig_dst_ip: dst_ip,
         orig_dst_port: dst_port,
     };
-    let Some(entry) = wsl_nat.get_forward(&key) else {
+    let Some(entry) = wsl_nat.get_forward_rewrite_meta(&key) else {
         return WslForwardRewriteOutcome::Untouched;
     };
     packet[ihl..ihl + 2].copy_from_slice(&entry.translated_src_port.to_be_bytes());
     packet[16..20].copy_from_slice(&entry.wsl_host_ip.octets());
     packet[ihl + 2..ihl + 4].copy_from_slice(&relay_port.to_be_bytes());
-    recalc_ipv4_checksums_in_place(packet);
+    if recalc_checksums {
+        recalc_ipv4_checksums_in_place(packet);
+    }
     WslForwardRewriteOutcome::Matched {
         wsl_if_idx: entry.wsl_if_idx,
         wsl_sub_if_idx: entry.wsl_sub_if_idx,
@@ -653,6 +786,25 @@ pub fn rewrite_wsl_relay_reply_ipv4_tcp(
     packet: &mut [u8],
     relay_port: u16,
     wsl_nat: &WslNatTable,
+) -> WslReplyRewriteOutcome {
+    rewrite_wsl_relay_reply_ipv4_tcp_inner(packet, relay_port, wsl_nat, true)
+}
+
+/// Hot-path variant skipping pure-Rust checksum calculation so the caller can invoke
+/// `WinDivertHelperCalcChecksums` once.
+pub fn rewrite_wsl_relay_reply_ipv4_tcp_without_checksum(
+    packet: &mut [u8],
+    relay_port: u16,
+    wsl_nat: &WslNatTable,
+) -> WslReplyRewriteOutcome {
+    rewrite_wsl_relay_reply_ipv4_tcp_inner(packet, relay_port, wsl_nat, false)
+}
+
+fn rewrite_wsl_relay_reply_ipv4_tcp_inner(
+    packet: &mut [u8],
+    relay_port: u16,
+    wsl_nat: &WslNatTable,
+    recalc_checksums: bool,
 ) -> WslReplyRewriteOutcome {
     if packet.len() < 20 || (packet[0] >> 4) != 4 || packet[9] != 6 {
         return WslReplyRewriteOutcome::Untouched;
@@ -672,7 +824,7 @@ pub fn rewrite_wsl_relay_reply_ipv4_tcp(
         wsl_ip: dst_ip,
         translated_src_port: dst_port,
     };
-    let Some(entry) = wsl_nat.get_by_relay(&key) else {
+    let Some(entry) = wsl_nat.get_reply_rewrite_meta(&key) else {
         return WslReplyRewriteOutcome::Untouched;
     };
     if src_ip != entry.wsl_host_ip {
@@ -681,7 +833,9 @@ pub fn rewrite_wsl_relay_reply_ipv4_tcp(
     packet[12..16].copy_from_slice(&entry.orig_dst_ip.octets());
     packet[ihl..ihl + 2].copy_from_slice(&entry.orig_dst_port.to_be_bytes());
     packet[ihl + 2..ihl + 4].copy_from_slice(&entry.orig_wsl_port.to_be_bytes());
-    recalc_ipv4_checksums_in_place(packet);
+    if recalc_checksums {
+        recalc_ipv4_checksums_in_place(packet);
+    }
     WslReplyRewriteOutcome::ReflectedToWsl {
         if_idx: entry.wsl_if_idx,
         sub_if_idx: entry.wsl_sub_if_idx,
@@ -708,6 +862,27 @@ pub fn rewrite_ipv4_tcp_packet(
     outbound: bool,
     relay_port: u16,
     nat: &NatTable,
+) -> PacketRewriteOutcome {
+    rewrite_ipv4_tcp_packet_inner(packet, outbound, relay_port, nat, true)
+}
+
+/// Hot-path variant skipping pure-Rust checksum calculation so the caller can invoke
+/// `WinDivertHelperCalcChecksums` once.
+pub fn rewrite_ipv4_tcp_packet_without_checksum(
+    packet: &mut [u8],
+    outbound: bool,
+    relay_port: u16,
+    nat: &NatTable,
+) -> PacketRewriteOutcome {
+    rewrite_ipv4_tcp_packet_inner(packet, outbound, relay_port, nat, false)
+}
+
+fn rewrite_ipv4_tcp_packet_inner(
+    packet: &mut [u8],
+    outbound: bool,
+    relay_port: u16,
+    nat: &NatTable,
+    recalc_checksums: bool,
 ) -> PacketRewriteOutcome {
     if packet.len() < 20 || (packet[0] >> 4) != 4 || packet[9] != 6 {
         return PacketRewriteOutcome::Untouched;
@@ -736,15 +911,17 @@ pub fn rewrite_ipv4_tcp_packet(
             client_port: dst_port,
             orig_dst_ip: dst_ip,
         };
-        if let Some(entry) = nat.get(&key) {
-            if entry.is_forward_disabled() {
+        if let Some(entry) = nat.get_rewrite_meta(&key) {
+            if entry.is_forward_disabled {
                 return PacketRewriteOutcome::Untouched;
             }
             // Swap IPv4 src <-> dst and restore original server port
             packet[12..16].copy_from_slice(&dst_ip.octets());
             packet[16..20].copy_from_slice(&src_ip.octets());
             packet[ihl..ihl + 2].copy_from_slice(&entry.orig_dst_port.to_be_bytes());
-            recalc_ipv4_checksums_in_place(packet);
+            if recalc_checksums {
+                recalc_ipv4_checksums_in_place(packet);
+            }
             return PacketRewriteOutcome::ReflectedToClient {
                 if_idx: entry.if_idx,
                 sub_if_idx: entry.sub_if_idx,
@@ -759,19 +936,21 @@ pub fn rewrite_ipv4_tcp_packet(
         client_port: src_port,
         orig_dst_ip: dst_ip,
     };
-    if let Some(entry) = nat.get(&key) {
+    if let Some(entry) = nat.get_rewrite_meta(&key) {
         let tcp_flags = packet[ihl + 13];
         let is_syn = (tcp_flags & 0x02) != 0 && (tcp_flags & 0x10) == 0;
         if entry.orig_dst_port != dst_port
-            || entry.is_forward_disabled()
-            || (is_syn && entry.is_closing())
+            || entry.is_forward_disabled
+            || (is_syn && entry.is_closing)
         {
             return PacketRewriteOutcome::Untouched;
         }
         packet[12..16].copy_from_slice(&dst_ip.octets());
         packet[16..20].copy_from_slice(&src_ip.octets());
         packet[ihl + 2..ihl + 4].copy_from_slice(&relay_port.to_be_bytes());
-        recalc_ipv4_checksums_in_place(packet);
+        if recalc_checksums {
+            recalc_ipv4_checksums_in_place(packet);
+        }
         return PacketRewriteOutcome::ReflectedToRelay;
     }
 
@@ -1749,5 +1928,112 @@ mod tests {
         assert!(!reused2);
         assert_eq!(second.flow_id, 3);
         assert_ne!(second.translated_src_port, first.translated_src_port);
+    }
+
+    #[test]
+    fn zero_clone_rewrite_meta_and_without_checksum_helpers_match_semantics() {
+        let nat = NatTable::new();
+        assert!(nat.is_empty());
+        let client_ip = Ipv4Addr::new(192, 168, 1, 20);
+        let orig_dst_ip = Ipv4Addr::new(1, 1, 1, 1);
+        let key = NatKey {
+            client_ip,
+            client_port: 50000,
+            orig_dst_ip,
+        };
+        assert_eq!(nat.get_rewrite_meta(&key), None);
+
+        // Fallback to UNSPECIFIED client_ip works
+        let fallback_key = NatKey {
+            client_ip: Ipv4Addr::UNSPECIFIED,
+            client_port: 50000,
+            orig_dst_ip,
+        };
+        nat.insert(fallback_key, make_test_nat_entry(7, 443));
+        assert!(!nat.is_empty());
+        let meta = nat.get_rewrite_meta(&key).expect("fallback meta expected");
+        assert_eq!(meta.orig_dst_port, 443);
+        assert!(!meta.is_closing);
+        assert!(!meta.is_forward_disabled);
+
+        // Without-checksum rewrite mutates IP/port identically while leaving checksum untouched
+        let mut pkt_no_csum = make_ipv4_tcp_syn(client_ip.octets(), orig_dst_ip.octets(), 50000, 443);
+        let orig_ip_csum = [pkt_no_csum[10], pkt_no_csum[11]];
+        let orig_tcp_csum = [pkt_no_csum[36], pkt_no_csum[37]];
+        assert_eq!(
+            rewrite_ipv4_tcp_packet_without_checksum(&mut pkt_no_csum, true, 19081, &nat),
+            PacketRewriteOutcome::ReflectedToRelay
+        );
+        assert_eq!(&pkt_no_csum[12..16], &orig_dst_ip.octets());
+        assert_eq!(&pkt_no_csum[16..20], &client_ip.octets());
+        assert_eq!(u16::from_be_bytes([pkt_no_csum[22], pkt_no_csum[23]]), 19081);
+        assert_eq!([pkt_no_csum[10], pkt_no_csum[11]], orig_ip_csum);
+        assert_eq!([pkt_no_csum[36], pkt_no_csum[37]], orig_tcp_csum);
+
+        // Closing + forward_disabled semantics match
+        nat.disable_closing_forward_for_dst_port(&key, 443); // not closing yet
+        assert!(!nat.get_rewrite_meta(&key).unwrap().is_forward_disabled);
+        let e = nat.get(&fallback_key).unwrap();
+        e.lifecycle.set_closing(true);
+        assert!(nat.get_rewrite_meta(&key).unwrap().is_closing);
+        assert!(nat.disable_closing_forward_for_dst_port(&key, 443));
+        assert!(nat.get_rewrite_meta(&key).unwrap().is_forward_disabled);
+
+        // WSL helpers
+        let wsl_table = WslNatTable::new();
+        let wsl_key = WslForwardNatKey {
+            wsl_ip: Ipv4Addr::new(172, 20, 10, 2),
+            wsl_port: 51111,
+            orig_dst_ip: Ipv4Addr::new(8, 8, 8, 8),
+            orig_dst_port: 53,
+        };
+        assert!(!wsl_table.has_forward(&wsl_key));
+        let (wsl_entry, _) = wsl_table
+            .allocate_or_reuse_syn(
+                wsl_key,
+                Some(1053),
+                Ipv4Addr::new(172, 20, 10, 1),
+                9,
+                0,
+                false,
+                42,
+            )
+            .unwrap();
+        assert!(wsl_table.has_forward(&wsl_key));
+        assert!(wsl_table.forward_matches_tuple(&wsl_key, wsl_key.orig_dst_ip, 53, true));
+        assert!(!wsl_table.forward_matches_tuple(&wsl_key, wsl_key.orig_dst_ip, 443, true));
+        let mut wsl_pkt =
+            make_ipv4_tcp_syn(wsl_key.wsl_ip.octets(), wsl_key.orig_dst_ip.octets(), 51111, 53);
+        let wsl_orig_ip_csum = [wsl_pkt[10], wsl_pkt[11]];
+        assert_eq!(
+            rewrite_wsl_forward_ipv4_tcp_to_relay_without_checksum(&mut wsl_pkt, 19081, &wsl_table),
+            WslForwardRewriteOutcome::Matched {
+                wsl_if_idx: 9,
+                wsl_sub_if_idx: 0,
+            }
+        );
+        assert_eq!(
+            u16::from_be_bytes([wsl_pkt[20], wsl_pkt[21]]),
+            wsl_entry.translated_src_port
+        );
+        assert_eq!(u16::from_be_bytes([wsl_pkt[22], wsl_pkt[23]]), 19081);
+        assert_eq!([wsl_pkt[10], wsl_pkt[11]], wsl_orig_ip_csum);
+
+        let mut wsl_reply = make_ipv4_tcp_syn(
+            Ipv4Addr::new(172, 20, 10, 1).octets(),
+            wsl_key.wsl_ip.octets(),
+            19081,
+            wsl_entry.translated_src_port,
+        );
+        assert_eq!(
+            rewrite_wsl_relay_reply_ipv4_tcp_without_checksum(&mut wsl_reply, 19081, &wsl_table),
+            WslReplyRewriteOutcome::ReflectedToWsl {
+                if_idx: 9,
+                sub_if_idx: 0,
+            }
+        );
+        assert_eq!(&wsl_reply[12..16], &wsl_key.orig_dst_ip.octets());
+        assert_eq!(u16::from_be_bytes([wsl_reply[20], wsl_reply[21]]), 53);
+        assert_eq!(u16::from_be_bytes([wsl_reply[22], wsl_reply[23]]), 51111);
     }
 }

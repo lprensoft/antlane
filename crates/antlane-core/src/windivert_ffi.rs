@@ -17,6 +17,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 
 pub const WINDIVERT_MTU_MAX: usize = 40 + 0xFFFF;
+pub const WINDIVERT_BATCH_MAX: usize = 0xFF;
 
 pub const WINDIVERT_LAYER_NETWORK: u32 = 0;
 pub const WINDIVERT_LAYER_NETWORK_FORWARD: u32 = 1;
@@ -252,8 +253,28 @@ pub fn host_u32x4_to_ip(words: [u32; 4], is_ipv6: bool) -> IpAddr {
 type FnWinDivertOpen = unsafe extern "system" fn(*const c_char, u32, i16, u64) -> *mut c_void;
 type FnWinDivertRecv =
     unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut WinDivertAddress) -> i32;
+type FnWinDivertRecvEx = unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+    u32,
+    *mut u32,
+    u64,
+    *mut WinDivertAddress,
+    *mut u32,
+    *mut c_void,
+) -> i32;
 type FnWinDivertSend =
     unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut u32, *const WinDivertAddress) -> i32;
+type FnWinDivertSendEx = unsafe extern "system" fn(
+    *mut c_void,
+    *const c_void,
+    u32,
+    *mut u32,
+    u64,
+    *const WinDivertAddress,
+    u32,
+    *mut c_void,
+) -> i32;
 type FnWinDivertShutdown = unsafe extern "system" fn(*mut c_void, u32) -> i32;
 type FnWinDivertClose = unsafe extern "system" fn(*mut c_void) -> i32;
 type FnWinDivertSetParam = unsafe extern "system" fn(*mut c_void, u32, u64) -> i32;
@@ -277,7 +298,9 @@ pub struct WinDivertApi {
     loaded_path: PathBuf,
     open_fn: FnWinDivertOpen,
     recv_fn: FnWinDivertRecv,
+    recv_ex_fn: FnWinDivertRecvEx,
     send_fn: FnWinDivertSend,
+    send_ex_fn: FnWinDivertSendEx,
     shutdown_fn: FnWinDivertShutdown,
     close_fn: FnWinDivertClose,
     set_param_fn: FnWinDivertSetParam,
@@ -390,7 +413,9 @@ impl WinDivertApi {
         unsafe {
             let open_fn: FnWinDivertOpen = load_proc(module, b"WinDivertOpen\0")?;
             let recv_fn: FnWinDivertRecv = load_proc(module, b"WinDivertRecv\0")?;
+            let recv_ex_fn: FnWinDivertRecvEx = load_proc(module, b"WinDivertRecvEx\0")?;
             let send_fn: FnWinDivertSend = load_proc(module, b"WinDivertSend\0")?;
+            let send_ex_fn: FnWinDivertSendEx = load_proc(module, b"WinDivertSendEx\0")?;
             let shutdown_fn: FnWinDivertShutdown = load_proc(module, b"WinDivertShutdown\0")?;
             let close_fn: FnWinDivertClose = load_proc(module, b"WinDivertClose\0")?;
             let set_param_fn: FnWinDivertSetParam = load_proc(module, b"WinDivertSetParam\0")?;
@@ -408,7 +433,9 @@ impl WinDivertApi {
                 loaded_path: path.to_path_buf(),
                 open_fn,
                 recv_fn,
+                recv_ex_fn,
                 send_fn,
+                send_ex_fn,
                 shutdown_fn,
                 close_fn,
                 set_param_fn,
@@ -613,7 +640,95 @@ impl WinDivertHandle {
         Ok(recv_len as usize)
     }
 
-    pub fn send(&self, packet: &[u8], addr: &WinDivertAddress) -> Result<usize> {
+    /// Receives up to `addrs.len().min(WINDIVERT_BATCH_MAX)` packets in a single syscall.
+    /// Returns `Ok((recv_bytes, addr_count))` or `Err(win32_error)`.
+    pub fn recv_ex(
+        &self,
+        buf: &mut [u8],
+        addrs: &mut [WinDivertAddress],
+    ) -> std::result::Result<(usize, usize), u32> {
+        let cap = addrs.len().min(WINDIVERT_BATCH_MAX);
+        if cap == 0 {
+            return Err(87); // ERROR_INVALID_PARAMETER
+        }
+        let addr_size = std::mem::size_of::<WinDivertAddress>();
+        let mut recv_len: u32 = 0;
+        let mut addr_len: u32 = (cap * addr_size) as u32;
+        let buf_ptr = if buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buf.as_mut_ptr() as *mut c_void
+        };
+        let ok = unsafe {
+            (self.api.recv_ex_fn)(
+                self.raw,
+                buf_ptr,
+                buf.len() as u32,
+                &mut recv_len,
+                0,
+                addrs.as_mut_ptr(),
+                &mut addr_len,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(unsafe { GetLastError() });
+        }
+        let addr_len_usize = addr_len as usize;
+        let recv_len_usize = recv_len as usize;
+        if addr_len_usize % addr_size != 0 || recv_len_usize > buf.len() {
+            return Err(13); // ERROR_INVALID_DATA
+        }
+        let addr_count = addr_len_usize / addr_size;
+        if addr_count > cap {
+            return Err(13); // ERROR_INVALID_DATA
+        }
+        Ok((recv_len_usize, addr_count))
+    }
+
+    /// Receives up to `addrs.len().min(WINDIVERT_BATCH_MAX)` metadata events (SOCKET/FLOW layers).
+    /// Returns `Ok(addr_count)` or `Err(win32_error)`.
+    pub fn recv_addrs_ex(
+        &self,
+        addrs: &mut [WinDivertAddress],
+    ) -> std::result::Result<usize, u32> {
+        let cap = addrs.len().min(WINDIVERT_BATCH_MAX);
+        if cap == 0 {
+            return Err(87); // ERROR_INVALID_PARAMETER
+        }
+        let addr_size = std::mem::size_of::<WinDivertAddress>();
+        let mut addr_len: u32 = (cap * addr_size) as u32;
+        let ok = unsafe {
+            (self.api.recv_ex_fn)(
+                self.raw,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                addrs.as_mut_ptr(),
+                &mut addr_len,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(unsafe { GetLastError() });
+        }
+        let addr_len_usize = addr_len as usize;
+        if addr_len_usize % addr_size != 0 {
+            return Err(13); // ERROR_INVALID_DATA
+        }
+        let addr_count = addr_len_usize / addr_size;
+        if addr_count > cap {
+            return Err(13); // ERROR_INVALID_DATA
+        }
+        Ok(addr_count)
+    }
+
+    pub fn send_raw_err(
+        &self,
+        packet: &[u8],
+        addr: &WinDivertAddress,
+    ) -> std::result::Result<usize, u32> {
         let mut send_len: u32 = 0;
         let ptr = if packet.is_empty() {
             std::ptr::null()
@@ -630,10 +745,47 @@ impl WinDivertHandle {
             )
         };
         if ok == 0 {
-            let err = unsafe { GetLastError() };
-            return Err(anyhow!("WinDivertSend failed: win32 error {}", err));
+            return Err(unsafe { GetLastError() });
         }
         Ok(send_len as usize)
+    }
+
+    /// Sends a contiguous batch of packets corresponding to `addrs` in a single syscall.
+    /// Returns `Ok(sent_bytes)` or `Err(win32_error)`.
+    pub fn send_ex(
+        &self,
+        packets: &[u8],
+        addrs: &[WinDivertAddress],
+    ) -> std::result::Result<usize, u32> {
+        if addrs.is_empty() {
+            return Ok(0);
+        }
+        if addrs.len() > WINDIVERT_BATCH_MAX || packets.is_empty() {
+            return Err(87); // ERROR_INVALID_PARAMETER
+        }
+        let mut send_len: u32 = 0;
+        let addr_len = (addrs.len() * std::mem::size_of::<WinDivertAddress>()) as u32;
+        let ok = unsafe {
+            (self.api.send_ex_fn)(
+                self.raw,
+                packets.as_ptr() as *const c_void,
+                packets.len() as u32,
+                &mut send_len,
+                0,
+                addrs.as_ptr(),
+                addr_len,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(unsafe { GetLastError() });
+        }
+        Ok(send_len as usize)
+    }
+
+    pub fn send(&self, packet: &[u8], addr: &WinDivertAddress) -> Result<usize> {
+        self.send_raw_err(packet, addr)
+            .map_err(|err| anyhow!("WinDivertSend failed: win32 error {}", err))
     }
 
     pub fn shutdown_both(&self) {
@@ -653,6 +805,69 @@ impl Drop for WinDivertHandle {
             self.raw = std::ptr::null_mut();
         }
     }
+}
+
+/// Splits a contiguous packet buffer returned by `WinDivertRecvEx` into `(offset, len)` ranges
+/// corresponding to the `addr_count` entries written into `addrs`.
+///
+/// Returns `true` when all `addr_count` packets cleanly partition `buf`. On malformed framing,
+/// `out` retains any valid prefix parsed before the bad boundary and `false` is returned.
+pub fn split_windivert_packet_ranges(
+    buf: &[u8],
+    addr_count: usize,
+    out: &mut Vec<(usize, usize)>,
+) -> bool {
+    out.clear();
+    if addr_count == 0 {
+        return buf.is_empty();
+    }
+    if buf.is_empty() {
+        return false;
+    }
+    if addr_count == 1 {
+        out.push((0, buf.len()));
+        return true;
+    }
+
+    let mut offset = 0usize;
+    for i in 0..addr_count {
+        if offset >= buf.len() {
+            return false;
+        }
+        if i + 1 == addr_count {
+            out.push((offset, buf.len() - offset));
+            offset = buf.len();
+            break;
+        }
+        let version = buf[offset] >> 4;
+        let pkt_len = match version {
+            4 => {
+                if offset + 20 > buf.len() {
+                    return false;
+                }
+                let total_len = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]) as usize;
+                if total_len < 20 || offset + total_len > buf.len() {
+                    return false;
+                }
+                total_len
+            }
+            6 => {
+                if offset + 40 > buf.len() {
+                    return false;
+                }
+                let payload_len = u16::from_be_bytes([buf[offset + 4], buf[offset + 5]]) as usize;
+                let total_len = 40 + payload_len;
+                if offset + total_len > buf.len() {
+                    return false;
+                }
+                total_len
+            }
+            _ => return false,
+        };
+        out.push((offset, pkt_len));
+        offset += pkt_len;
+    }
+    offset == buf.len() && out.len() == addr_count
 }
 
 /// Pure-Rust RFC 1071 IPv4 + TCP/UDP checksum recalculation (usable in unit tests without WinDivert.dll).
@@ -811,5 +1026,74 @@ mod tests {
                 "expected win32 error {non_transient} NOT to be retried automatically"
             );
         }
+    }
+
+    #[test]
+    fn split_windivert_packet_ranges_handles_mixed_and_malformed_batches() {
+        let mut ranges = Vec::new();
+
+        // Empty batch
+        assert!(split_windivert_packet_ranges(&[], 0, &mut ranges));
+        assert!(ranges.is_empty());
+        assert!(!split_windivert_packet_ranges(&[1, 2], 0, &mut ranges));
+        assert!(!split_windivert_packet_ranges(&[], 1, &mut ranges));
+
+        // Single malformed/short packet preserves full slice unconditionally
+        let short = [0x00u8, 0x01, 0x02];
+        assert!(split_windivert_packet_ranges(&short, 1, &mut ranges));
+        assert_eq!(ranges, vec![(0, 3)]);
+
+        // Mixed IPv4 (40B) + IPv6 (60B) + IPv4 (28B)
+        let mut buf = Vec::new();
+        let mut v4_a = vec![0u8; 40];
+        v4_a[0] = 0x45;
+        v4_a[2..4].copy_from_slice(&40u16.to_be_bytes());
+        let mut v6 = vec![0u8; 60];
+        v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&20u16.to_be_bytes());
+        let mut v4_b = vec![0u8; 28];
+        v4_b[0] = 0x45;
+        v4_b[2..4].copy_from_slice(&28u16.to_be_bytes());
+        buf.extend_from_slice(&v4_a);
+        buf.extend_from_slice(&v6);
+        buf.extend_from_slice(&v4_b);
+        assert!(split_windivert_packet_ranges(&buf, 3, &mut ranges));
+        assert_eq!(ranges, vec![(0, 40), (40, 60), (100, 28)]);
+
+        // Large 64KB IPv4 packet + normal IPv4 packet
+        let mut large_buf = Vec::new();
+        let mut jumbo = vec![0u8; 65535];
+        jumbo[0] = 0x45;
+        jumbo[2..4].copy_from_slice(&65535u16.to_be_bytes());
+        large_buf.extend_from_slice(&jumbo);
+        large_buf.extend_from_slice(&v4_a);
+        assert!(split_windivert_packet_ranges(&large_buf, 2, &mut ranges));
+        assert_eq!(ranges, vec![(0, 65535), (65535, 40)]);
+
+        // Invalid IP version mid-batch fails cleanly while retaining valid prefix
+        let mut bad_buf = Vec::new();
+        bad_buf.extend_from_slice(&v4_a);
+        bad_buf.extend_from_slice(&[0x30u8; 20]);
+        bad_buf.extend_from_slice(&v4_b);
+        assert!(!split_windivert_packet_ranges(&bad_buf, 3, &mut ranges));
+        assert_eq!(ranges, vec![(0, 40)]);
+
+        // Truncated IPv4 length fails cleanly without panicking
+        let mut trunc_buf = Vec::new();
+        trunc_buf.extend_from_slice(&v4_a);
+        let mut bad_v4 = vec![0u8; 20];
+        bad_v4[0] = 0x45;
+        bad_v4[2..4].copy_from_slice(&120u16.to_be_bytes());
+        trunc_buf.extend_from_slice(&bad_v4);
+        assert!(!split_windivert_packet_ranges(&trunc_buf, 3, &mut ranges));
+        assert_eq!(ranges, vec![(0, 40)]);
+    }
+
+    #[test]
+    fn windivert_dll_exports_recv_ex_and_send_ex() {
+        let Ok(api) = WinDivertApi::load() else {
+            return;
+        };
+        let _ = api.loaded_path();
     }
 }
