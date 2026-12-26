@@ -1144,6 +1144,10 @@ impl CompiledRuleSet {
         Some((idx, &self.entries[idx]))
     }
 
+    fn get_entry_by_id(&self, id: Uuid) -> Option<&ActiveRuleEntry> {
+        self.get_by_id(id).map(|(_, entry)| entry)
+    }
+
     fn find_direct_match_no_runtime(
         &self,
         exe_path: &str,
@@ -2673,7 +2677,7 @@ impl ProcessTreeTracker {
         sup: &BroadJobSuppression,
         broad_id: Uuid,
         broad_gen: u64,
-        rule_map: &HashMap<Uuid, ActiveRuleEntry>,
+        compiled: &CompiledRuleSet,
     ) -> bool {
         if !self
             .jobs
@@ -2683,15 +2687,15 @@ impl ProcessTreeTracker {
             return false;
         }
         match sup.kind {
-            BroadJobSuppressionKind::Owned { .. } => rule_map
-                .get(&broad_id)
+            BroadJobSuppressionKind::Owned { .. } => compiled
+                .get_entry_by_id(broad_id)
                 .is_some_and(|e| e.rule.enabled && e.rule.include_children),
             BroadJobSuppressionKind::Disqualified | BroadJobSuppressionKind::UpgradedTo(_) => sup
                 .filtered_rule_id
-                .and_then(|fid| rule_map.get(&fid))
+                .and_then(|fid| compiled.get_entry_by_id(fid))
                 .is_some_and(|e| {
                     e.rule.enabled
-                        && rule_base_target(&e.rule) == sup.filtered_base
+                        && e.base_target() == (sup.filtered_base.0, sup.filtered_base.1.as_str())
                         && e.rule.process_filter == sup.filtered_filter
                         && e.rule.include_children == sup.filtered_include_children
                 }),
@@ -3630,11 +3634,6 @@ impl ProcessTreeTracker {
             self.insert_record(unmatched);
             return None;
         }
-        let rule_map: HashMap<Uuid, ActiveRuleEntry> = rules
-            .iter()
-            .cloned()
-            .map(|entry| (entry.rule.id, entry))
-            .collect();
         let rule_index_map = &compiled.id_to_index;
         let ordered_rule_ids = &compiled.ordered_rule_ids;
         let session_map: HashMap<Uuid, &ActiveRunSessionEntry> = sessions
@@ -3651,7 +3650,7 @@ impl ProcessTreeTracker {
                 && cached.package_family_name == live.package_family_name
             {
                 if let Some(rule_id) = cached.matched_rule_id {
-                    if let Some(entry) = rule_map.get(&rule_id) {
+                    if let Some(entry) = compiled.get_entry_by_id(rule_id) {
                         let effective_rule = if cached.strict_conflict_blocked {
                             synthesize_strict_conflict_block_rule(&entry.rule)
                         } else {
@@ -3713,7 +3712,7 @@ impl ProcessTreeTracker {
             let filtered_direct_base = direct_match
                 .as_ref()
                 .filter(|(_, entry)| entry.rule.has_process_filter())
-                .map(|(_, entry)| rule_base_target(&entry.rule));
+                .map(|(_, entry)| entry.base_target());
 
             let mut best_job_winner: Option<(usize, ActiveRuleEntry, bool)> = None;
             let mut cursor = 0usize;
@@ -3730,13 +3729,11 @@ impl ProcessTreeTracker {
                     .iter()
                     .copied()
                     .filter(|rule_id| {
-                        let Some(entry) = rule_map.get(rule_id) else {
+                        let Some(entry) = compiled.get_entry_by_id(*rule_id) else {
                             return false;
                         };
-                        if let Some(ref base) = filtered_direct_base {
-                            if !entry.rule.has_process_filter()
-                                && rule_base_target(&entry.rule) == *base
-                            {
+                        if let Some(base) = filtered_direct_base {
+                            if !entry.rule.has_process_filter() && entry.base_target() == base {
                                 return false;
                             }
                         }
@@ -3751,19 +3748,16 @@ impl ProcessTreeTracker {
                 else {
                     break;
                 };
-                let Some(&cand_idx) = rule_index_map.get(&cand_rule_id) else {
-                    break;
-                };
-                let Some(cand_entry) = rule_map.get(&cand_rule_id) else {
+                let Some((cand_idx, cand_entry)) = compiled.get_by_id(cand_rule_id) else {
                     break;
                 };
                 cursor = cand_idx + 1;
 
-                if !Self::rule_has_potential_superseding_rule(&rules, cand_idx, &cand_entry.rule) {
+                if !Self::rule_has_potential_superseding_rule(rules, cand_idx, &cand_entry.rule) {
                     best_job_winner = Some((cand_idx, cand_entry.clone(), false));
                     break;
                 }
-                let broad_base = rule_base_target(&cand_entry.rule);
+                let broad_base = cand_entry.base_target();
 
                 // Check persisted ownership/suppression for (pid, creation_time, cand_id, cand_gen)
                 // FIRST so parent exit or rule reloads never lose ownership or re-activate a superseded Job.
@@ -3780,7 +3774,7 @@ impl ProcessTreeTracker {
                             &sup,
                             cand_entry.rule.id,
                             cand_entry.job_generation,
-                            &rule_map,
+                            &compiled,
                         ) {
                             match sup.kind {
                                 BroadJobSuppressionKind::Owned { .. } => {
@@ -3791,9 +3785,7 @@ impl ProcessTreeTracker {
                                     continue;
                                 }
                                 BroadJobSuppressionKind::UpgradedTo(filt_id) => {
-                                    if let (Some(&f_idx), Some(f_entry)) =
-                                        (rule_index_map.get(&filt_id), rule_map.get(&filt_id))
-                                    {
+                                    if let Some((f_idx, f_entry)) = compiled.get_by_id(filt_id) {
                                         let beats_direct =
                                             direct_idx_opt.map_or(true, |d_idx| f_idx < d_idx);
                                         if beats_direct
@@ -3829,7 +3821,7 @@ impl ProcessTreeTracker {
                     live.parent_pid,
                     live.creation_time,
                     cand_entry,
-                    &rules,
+                    rules,
                     &mut query_runtime,
                 ) {
                     NearestBroadOwner::OwnedByBroad {
@@ -3853,12 +3845,12 @@ impl ProcessTreeTracker {
                                 .iter()
                                 .copied()
                                 .filter(|id| {
-                                    let Some(e) = rule_map.get(id) else {
+                                    let Some(e) = compiled.get_entry_by_id(*id) else {
                                         return false;
                                     };
                                     if !e.rule.include_children
                                         || !e.rule.has_process_filter()
-                                        || rule_base_target(&e.rule) != broad_base
+                                        || e.base_target() != broad_base
                                     {
                                         return false;
                                     }
@@ -3873,7 +3865,7 @@ impl ProcessTreeTracker {
                                                 sup.value(),
                                                 e.rule.id,
                                                 e.job_generation,
-                                                &rule_map,
+                                                &compiled,
                                             ) && matches!(
                                                 sup.value().kind,
                                                 BroadJobSuppressionKind::Disqualified
@@ -3903,7 +3895,7 @@ impl ProcessTreeTracker {
                             &sup,
                             cand_entry.rule.id,
                             cand_entry.job_generation,
-                            &rule_map,
+                            &compiled,
                         ) {
                             best_job_winner = Some((cand_idx, cand_entry.clone(), false));
                             break;
@@ -3921,9 +3913,7 @@ impl ProcessTreeTracker {
                             }
                             BroadJobSuppressionKind::Disqualified => continue,
                             BroadJobSuppressionKind::UpgradedTo(filt_id) => {
-                                if let (Some(&f_idx), Some(f_entry)) =
-                                    (rule_index_map.get(&filt_id), rule_map.get(&filt_id))
-                                {
+                                if let Some((f_idx, f_entry)) = compiled.get_by_id(filt_id) {
                                     let beats_direct =
                                         direct_idx_opt.map_or(true, |d_idx| f_idx < d_idx);
                                     if beats_direct
@@ -4072,7 +4062,7 @@ impl ProcessTreeTracker {
                 let parent_superseded_broad_base = parent_direct_raw
                     .as_ref()
                     .filter(|(_, e)| e.rule.has_process_filter() && !e.rule.include_children)
-                    .map(|(_, e)| rule_base_target(&e.rule));
+                    .map(|(_, e)| e.base_target());
                 let parent_direct = parent_direct_raw
                     .as_ref()
                     .filter(|(_, e)| e.rule.include_children)
@@ -4089,7 +4079,7 @@ impl ProcessTreeTracker {
                             .iter()
                             .copied()
                             .filter(|id| {
-                                let Some(entry) = rule_map.get(id) else {
+                                let Some(entry) = compiled.get_entry_by_id(*id) else {
                                     return false;
                                 };
                                 match self.suppressed_broad_jobs.get(&(
@@ -4106,7 +4096,7 @@ impl ProcessTreeTracker {
                                                 sup.value(),
                                                 entry.rule.id,
                                                 entry.job_generation,
-                                                &rule_map,
+                                                &compiled,
                                             )
                                     }
                                     None => true,
@@ -4125,12 +4115,12 @@ impl ProcessTreeTracker {
                     .matched_rule_id
                     .filter(|id| {
                         parent_rec.evaluated_epoch == epoch
-                            && rule_map.get(id).is_some_and(|e| {
+                            && compiled.get_entry_by_id(*id).is_some_and(|e| {
                                 e.rule.include_children
-                                    && match &parent_superseded_broad_base {
+                                    && match parent_superseded_broad_base {
                                         Some(base) => {
                                             e.rule.has_process_filter()
-                                                || rule_base_target(&e.rule) != *base
+                                                || e.base_target() != base
                                         }
                                         None => true,
                                     }
@@ -4149,7 +4139,7 @@ impl ProcessTreeTracker {
                                                         sup.value(),
                                                         e.rule.id,
                                                         e.job_generation,
-                                                        &rule_map,
+                                                        &compiled,
                                                     )
                                             }
                                             None => true,
@@ -4168,7 +4158,7 @@ impl ProcessTreeTracker {
                                 self.find_rule_job_for_pid_respecting_filter(
                                     parent_rec.pid,
                                     &parent_job_slice,
-                                    &rule_map,
+                                    &compiled,
                                     parent_job_ref,
                                 )
                             })
@@ -4176,7 +4166,9 @@ impl ProcessTreeTracker {
                     });
 
                 if let Some(rule_id) = parent_inherited_rule_id {
-                    if let Some(entry) = rule_map.get(&rule_id).filter(|e| e.rule.include_children) {
+                    if let Some(entry) =
+                        compiled.get_entry_by_id(rule_id).filter(|e| e.rule.include_children)
+                    {
                         let root_name = parent_rec
                             .root_process_name
                             .clone()
@@ -5092,7 +5084,7 @@ impl ProcessTreeTracker {
         &self,
         pid: u32,
         ordered_rule_ids: &[Uuid],
-        rule_map: &HashMap<Uuid, ActiveRuleEntry>,
+        compiled: &CompiledRuleSet,
         direct_match: Option<&(usize, ActiveRuleEntry)>,
     ) -> Option<Uuid> {
         if self.jobs.is_empty() || ordered_rule_ids.is_empty() {
@@ -5100,17 +5092,17 @@ impl ProcessTreeTracker {
         }
         let filtered_direct_base = direct_match
             .filter(|(_, entry)| entry.rule.has_process_filter())
-            .map(|(_, entry)| rule_base_target(&entry.rule));
+            .map(|(_, entry)| entry.base_target());
 
         let candidates: Vec<Uuid> = match filtered_direct_base {
-            Some(ref base) => ordered_rule_ids
+            Some(base) => ordered_rule_ids
                 .iter()
                 .copied()
                 .filter(|rule_id| {
-                    let Some(entry) = rule_map.get(rule_id) else {
+                    let Some(entry) = compiled.get_entry_by_id(*rule_id) else {
                         return false;
                     };
-                    if !entry.rule.has_process_filter() && rule_base_target(&entry.rule) == *base {
+                    if !entry.rule.has_process_filter() && entry.base_target() == base {
                         return false;
                     }
                     true
@@ -5123,7 +5115,7 @@ impl ProcessTreeTracker {
         }
 
         let matched_id = self.find_job_in_map_for_pid(&self.jobs, pid, &candidates)?;
-        let Some(matched_entry) = rule_map.get(&matched_id) else {
+        let Some(matched_entry) = compiled.get_entry_by_id(matched_id) else {
             return Some(matched_id);
         };
         if matched_entry.rule.has_process_filter() {
@@ -5131,7 +5123,7 @@ impl ProcessTreeTracker {
         }
         // If an unfiltered broad Job matched, prefer a later filtered sibling Job sharing the
         // exact same normalized base target when the PID belongs to it too.
-        let matched_base = rule_base_target(&matched_entry.rule);
+        let matched_base = matched_entry.base_target();
         let Some(pos) = candidates.iter().position(|id| *id == matched_id) else {
             return Some(matched_id);
         };
@@ -5139,8 +5131,8 @@ impl ProcessTreeTracker {
             .iter()
             .copied()
             .filter(|id| {
-                rule_map.get(id).is_some_and(|e| {
-                    e.rule.has_process_filter() && rule_base_target(&e.rule) == matched_base
+                compiled.get_entry_by_id(*id).is_some_and(|e| {
+                    e.rule.has_process_filter() && e.base_target() == matched_base
                 })
             })
             .collect();
