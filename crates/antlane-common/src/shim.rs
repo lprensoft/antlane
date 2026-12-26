@@ -216,6 +216,12 @@ pub fn validate_shim_config(config: &ShimConfig) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOrphanCleanup {
+    pub name: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShimManifest {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
@@ -225,6 +231,8 @@ pub struct ShimManifest {
     pub cli_sha256: Option<String>,
     #[serde(default)]
     pub shims: Vec<ShimConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_orphan_cleanups: Vec<PendingOrphanCleanup>,
 }
 
 impl Default for ShimManifest {
@@ -234,6 +242,7 @@ impl Default for ShimManifest {
             cli_version: String::new(),
             cli_sha256: None,
             shims: Vec::new(),
+            pending_orphan_cleanups: Vec::new(),
         }
     }
 }
@@ -249,6 +258,13 @@ impl ShimManifest {
         self.shims
             .iter_mut()
             .find(|s| s.name.eq_ignore_ascii_case(&lower))
+    }
+
+    pub fn is_pending_orphan(&self, name: &str, sha256: &str) -> bool {
+        let lower_name = name.trim().to_ascii_lowercase();
+        self.pending_orphan_cleanups
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&lower_name) && p.sha256.eq_ignore_ascii_case(sha256))
     }
 }
 
@@ -455,6 +471,10 @@ mod tests {
                 cwd: Some(r"D:\work".to_string()),
                 created_at_ms: 1,
                 updated_at_ms: 2,
+            }],
+            pending_orphan_cleanups: vec![PendingOrphanCleanup {
+                name: "oldtool".to_string(),
+                sha256: "deadbeef".to_string(),
             }],
         };
         let encoded = serde_json::to_string_pretty(&manifest).unwrap();

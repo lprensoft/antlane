@@ -1,10 +1,10 @@
 use crate::args::{RunOptions, ShimAction, ShimAddOptions, ShimEditOptions, ShimPathSubAction};
 use crate::spawn;
 use antlane_common::{
-    normalize_shim_name, validate_shim_config, DiscoveredCliTool, ShimCommandCandidate, ShimConfig,
-    ShimDiagnosticIssue, ShimDoctorReport, ShimIssueSeverity, ShimManifest, ShimPathStatus,
-    ShimSaveInput, ShimSnapshot, MAX_SHIM_CHAIN_DEPTH, SHIM_CHAIN_ENV, SHIM_DEBUG_ENV,
-    SHIM_MANIFEST_SCHEMA_VERSION,
+    normalize_shim_name, validate_shim_config, DiscoveredCliTool, PendingOrphanCleanup,
+    ShimCommandCandidate, ShimConfig, ShimDiagnosticIssue, ShimDoctorReport, ShimIssueSeverity,
+    ShimManifest, ShimPathStatus, ShimSaveInput, ShimSnapshot, MAX_SHIM_CHAIN_DEPTH,
+    SHIM_CHAIN_ENV, SHIM_DEBUG_ENV, SHIM_MANIFEST_SCHEMA_VERSION,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -477,6 +477,7 @@ pub fn load_manifest_from(shims_dir: &Path) -> Result<ShimManifest, String> {
             cli_version: env!("CARGO_PKG_VERSION").to_string(),
             cli_sha256: None,
             shims: Vec::new(),
+            pending_orphan_cleanups: Vec::new(),
         });
     }
     let text = fs::read_to_string(&path)
@@ -1287,6 +1288,20 @@ pub fn delete_shim_in_dir(shims_dir: &Path, name: &str) -> Result<ShimManifest, 
     Ok(manifest)
 }
 
+fn is_verified_antlane_orphan(
+    stem_lower: &str,
+    hash: &str,
+    source_sha: Option<&str>,
+    prev_cli_sha: Option<&str>,
+    pending_cleanups: &[PendingOrphanCleanup],
+) -> bool {
+    source_sha.is_some_and(|s| hash.eq_ignore_ascii_case(s))
+        || prev_cli_sha.is_some_and(|p| hash.eq_ignore_ascii_case(p))
+        || pending_cleanups
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(stem_lower) && p.sha256.eq_ignore_ascii_case(hash))
+}
+
 pub fn sync_shims_in_dir(
     shims_dir: &Path,
     source_binary_override: Option<&Path>,
@@ -1311,35 +1326,72 @@ pub fn sync_shims_in_dir(
         }
     }
 
-    manifest.schema_version = SHIM_MANIFEST_SCHEMA_VERSION;
-    manifest.cli_version = env!("CARGO_PKG_VERSION").to_string();
-    manifest.cli_sha256 = Some(source_sha.clone());
-    save_manifest_to(shims_dir, &manifest)?;
+    // Prune stale pending cleanup entries whose binary is already gone or re-added to shims.
+    let active_shims = &manifest.shims;
+    manifest.pending_orphan_cleanups.retain(|entry| {
+        let lower = entry.name.trim().to_ascii_lowercase();
+        !active_shims.iter().any(|s| s.name.eq_ignore_ascii_case(&lower))
+            && shim_binary_path(shims_dir, &lower).is_file()
+    });
 
     // ONLY auto-delete unreferenced *.exe when shims.json existed on disk AND the file's
-    // SHA-256 matches a known Antlane shim binary hash (source_sha or previous cli_sha256).
+    // SHA-256 matches source_sha, prev_cli_sha, or a persisted pending_orphan_cleanups entry.
     let mut locked_orphans = Vec::new();
     if manifest_existed {
+        let prior_pending = manifest.pending_orphan_cleanups.clone();
         for orphan in find_orphan_shim_binaries(shims_dir, &manifest) {
-            let is_known_antlane_bin = compute_file_sha256(&orphan)
-                .map(|h| {
-                    h.eq_ignore_ascii_case(&source_sha)
-                        || prev_cli_sha
-                            .as_deref()
-                            .is_some_and(|p| h.eq_ignore_ascii_case(p))
-                })
-                .unwrap_or(false);
-            if !is_known_antlane_bin {
+            let Some(stem_lower) = orphan
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+            else {
+                continue;
+            };
+            let Ok(hash) = compute_file_sha256(&orphan) else {
+                continue;
+            };
+            if !is_verified_antlane_orphan(
+                &stem_lower,
+                &hash,
+                Some(&source_sha),
+                prev_cli_sha.as_deref(),
+                &prior_pending,
+            ) {
                 continue;
             }
-            if let Err(e) = remove_file_with_retry(&orphan) {
-                locked_orphans.push(format!("{} ({e})", orphan.display()));
+            match remove_file_with_retry(&orphan) {
+                Ok(()) => {
+                    manifest.pending_orphan_cleanups.retain(|p| {
+                        !(p.name.eq_ignore_ascii_case(&stem_lower)
+                            && p.sha256.eq_ignore_ascii_case(&hash))
+                    });
+                }
+                Err(e) => {
+                    let already_tracked = manifest.pending_orphan_cleanups.iter().any(|p| {
+                        p.name.eq_ignore_ascii_case(&stem_lower)
+                            && p.sha256.eq_ignore_ascii_case(&hash)
+                    });
+                    if !already_tracked {
+                        manifest.pending_orphan_cleanups.push(PendingOrphanCleanup {
+                            name: stem_lower,
+                            sha256: hash,
+                        });
+                    }
+                    locked_orphans.push(format!("{} ({e})", orphan.display()));
+                }
             }
         }
     }
+
+    manifest.pending_orphan_cleanups.sort_by(|a, b| a.name.cmp(&b.name).then(a.sha256.cmp(&b.sha256)));
+    manifest.schema_version = SHIM_MANIFEST_SCHEMA_VERSION;
+    manifest.cli_version = env!("CARGO_PKG_VERSION").to_string();
+    manifest.cli_sha256 = Some(source_sha);
+    save_manifest_to(shims_dir, &manifest)?;
+
     if !locked_orphans.is_empty() {
         return Err(format!(
-            "已同步有效垫片，但清理以下孤立二进制文件失败（可能正被占用）: {}",
+            "已同步有效垫片并记录待清理列表，但以下孤立二进制文件当前被占用: {}",
             locked_orphans.join("; ")
         ));
     }
@@ -1489,15 +1541,17 @@ pub fn build_doctor_report_in_dir(
             .file_stem()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase());
-        let is_antlane_owned = compute_file_sha256(&orphan)
-            .map(|h| {
-                source_sha
-                    .as_deref()
-                    .is_some_and(|s| h.eq_ignore_ascii_case(s))
-                    || manifest
-                        .cli_sha256
-                        .as_deref()
-                        .is_some_and(|m| h.eq_ignore_ascii_case(m))
+        let is_antlane_owned = stem
+            .as_deref()
+            .zip(compute_file_sha256(&orphan).ok())
+            .map(|(stem_lower, h)| {
+                is_verified_antlane_orphan(
+                    stem_lower,
+                    &h,
+                    source_sha.as_deref(),
+                    manifest.cli_sha256.as_deref(),
+                    &manifest.pending_orphan_cleanups,
+                )
             })
             .unwrap_or(false);
         if is_antlane_owned {
@@ -2866,6 +2920,95 @@ mod tests {
             assert!(new2_bin.is_file(), "locked new2_bin still exists");
             drop(new_lock_guard);
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_persists_pending_orphan_cleanup_across_version_upgrade_and_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_temp_dir("pending-orphan");
+        let shims_dir = root.join("shims");
+        fs::create_dir_all(&shims_dir).unwrap();
+
+        let old_cli = root.join("antlane-old.com");
+        let new_cli = root.join("antlane-new.com");
+        fs::write(&old_cli, b"antlane-cli-v1").unwrap();
+        fs::write(&new_cli, b"antlane-cli-v2").unwrap();
+        let old_sha = compute_file_sha256(&old_cli).unwrap();
+        let new_sha = compute_file_sha256(&new_cli).unwrap();
+
+        // Manifest tracks old_sha, shims_dir has locked old.exe (matching old_sha) + unrelated-tool.exe
+        let initial_manifest = ShimManifest {
+            schema_version: SHIM_MANIFEST_SCHEMA_VERSION,
+            cli_version: "1.0.0".to_string(),
+            cli_sha256: Some(old_sha.clone()),
+            shims: Vec::new(),
+            pending_orphan_cleanups: Vec::new(),
+        };
+        save_manifest_to(&shims_dir, &initial_manifest).unwrap();
+
+        let old_orphan = shim_binary_path(&shims_dir, "oldtool");
+        let third_party = shim_binary_path(&shims_dir, "unrelated-tool");
+        fs::write(&old_orphan, b"antlane-cli-v1").unwrap();
+        fs::write(&third_party, b"third-party-exe").unwrap();
+
+        // First sync with NEW binary while oldtool.exe is held open with FILE_SHARE_READ (1)
+        // (matching a running Windows executable: readable for SHA-256 verification, undeletable)
+        {
+            let _lock_handle = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(1)
+                .open(&old_orphan)
+                .unwrap();
+
+            let err = sync_shims_in_dir(&shims_dir, Some(&new_cli)).unwrap_err();
+            assert!(err.contains("oldtool"));
+        }
+
+        // Manifest updated cli_sha256 to new_sha AND persisted pending_orphan_cleanups for oldtool
+        let mid_manifest = load_manifest_from(&shims_dir).unwrap();
+        assert_eq!(mid_manifest.cli_sha256.as_deref(), Some(new_sha.as_str()));
+        assert_eq!(
+            mid_manifest.pending_orphan_cleanups,
+            vec![PendingOrphanCleanup {
+                name: "oldtool".to_string(),
+                sha256: old_sha,
+            }]
+        );
+        assert!(third_party.is_file());
+
+        // Doctor classifies oldtool.exe as orphan_binary and unrelated-tool.exe as unverified_binary
+        let report = build_doctor_report_in_dir(
+            &shims_dir,
+            &mid_manifest,
+            Some(&new_cli),
+            &shims_dir.to_string_lossy(),
+            "",
+            &shims_dir.to_string_lossy(),
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.code == "orphan_binary" && i.shim_name.as_deref() == Some("oldtool")),
+            "expected oldtool to be classified as orphan_binary via pending_orphan_cleanups"
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.code == "unverified_binary" && i.shim_name.as_deref() == Some("unrelated-tool")),
+            "expected unrelated-tool to stay unverified_binary"
+        );
+
+        // Second sync after unlocking oldtool.exe cleans it up and clears pending_orphan_cleanups
+        let (final_manifest, _) = sync_shims_in_dir(&shims_dir, Some(&new_cli)).unwrap();
+        assert!(!old_orphan.exists(), "oldtool.exe must be deleted on retry sync");
+        assert!(final_manifest.pending_orphan_cleanups.is_empty());
+        assert!(third_party.is_file(), "unrelated-tool.exe must remain untouched");
 
         let _ = fs::remove_dir_all(&root);
     }
