@@ -4172,11 +4172,23 @@ enum ForwardPacketAction {
     Drop,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FlushOutcome {
-    sent_packets: usize,
+    /// Actual number of packets injected, or `None` when `WinDivertSendEx` returned an error
+    /// and partial injection count is unknown.
+    sent_packets: Option<usize>,
     send_errors: u64,
     last_err: Option<u32>,
+}
+
+impl Default for FlushOutcome {
+    fn default() -> Self {
+        Self {
+            sent_packets: Some(0),
+            send_errors: 0,
+            last_err: None,
+        }
+    }
 }
 
 /// Reusable packet batch builder with a zero-copy in-place fast path and lazy spill.
@@ -4329,12 +4341,12 @@ impl SendBatch {
         };
         match send_batch(data, addrs) {
             Ok(_) => FlushOutcome {
-                sent_packets: addrs.len(),
+                sent_packets: Some(addrs.len()),
                 send_errors: 0,
                 last_err: None,
             },
             Err(err) => FlushOutcome {
-                sent_packets: 0,
+                sent_packets: None,
                 send_errors: 1,
                 last_err: Some(err),
             },
@@ -22088,7 +22100,7 @@ mod tests {
             sent_if.extend(a.iter().map(|x| x.network().if_idx));
             Ok(data.len())
         });
-        assert_eq!(out.sent_packets, 3);
+        assert_eq!(out.sent_packets, Some(3));
         assert_eq!(out.send_errors, 0);
         assert_eq!(sent_data, recv_buf);
         assert_eq!(sent_if, vec![10, 11, 12]);
@@ -22106,7 +22118,7 @@ mod tests {
             sent_if.extend(a.iter().map(|x| x.network().if_idx));
             Ok(data.len())
         });
-        assert_eq!(out.sent_packets, 2);
+        assert_eq!(out.sent_packets, Some(2));
         assert_eq!(sent_data.len(), 84);
         assert_eq!(&sent_data[..40], p0.as_slice());
         assert_eq!(&sent_data[40..], p2.as_slice());
@@ -22131,7 +22143,7 @@ mod tests {
         });
         assert_eq!(call_count, 1);
         assert_eq!(injected_if, vec![10, 12]);
-        assert_eq!(out.sent_packets, 0);
+        assert_eq!(out.sent_packets, None);
         assert_eq!(out.send_errors, 1);
         assert_eq!(out.last_err, Some(1214));
 
@@ -22150,7 +22162,7 @@ mod tests {
             sent_if.extend(a.iter().map(|x| x.network().if_idx));
             Ok(data.len())
         });
-        assert_eq!(out.sent_packets, 2);
+        assert_eq!(out.sent_packets, Some(2));
         assert_eq!(&sent_data[..40], rst.as_slice());
         assert_eq!(&sent_data[40..], p2.as_slice());
         assert_eq!(sent_if, vec![99, 12]);
