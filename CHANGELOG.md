@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **内置代理内核升级至 v1.19.36**：将随安装包内置的 mihomo 代理内核与默认订阅 User-Agent 升级至 `v1.19.36`（`clash.meta/v1.19.36`）。
 
+#### 修复
+
+- **界面按钮样式与主题配色变量修复**：修复 Mihomo 内核更新弹窗外链按钮缺失样式导致显示为系统默认按钮的问题，统一分流规则表复制与重置筛选、副通道预设预览与子进程快捷标签及仪表盘出口 IP 按钮的悬停、圆角与键盘焦点样式，对齐下拉清除按钮圆角与悬停过渡，并补全多处未定义的主题 CSS 变量。
+
 ---
 
 ### English
@@ -22,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Changed
 
 - **Bundled Proxy Core Upgraded to v1.19.36**: Updated the bundled mihomo core binary and default subscription User-Agent to `v1.19.36` (`clash.meta/v1.19.36`).
+
+#### Fixed
+
+- **UI Button Styling & Undefined Theme Variables**: Fixed the unstyled external release-page button in the Mihomo Core Update modal, unified hover, rounded-rectangle, and keyboard focus-visible states across routing-rule copy/reset actions, split-lane preset preview and child-process quick chips, and the Dashboard exit-IP copy button, aligned the select clear button's corner radius and hover transition, and restored undefined CSS theme variables across DNS, Automation, and inbound connection icon styles.
 
 ## [1.6.1] - 2026-12-25
 

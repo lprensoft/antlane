@@ -668,8 +668,9 @@ export function MihomoCoreUpdateModal({
                   )}
                   <button
                     type="button"
-                    className="link-btn"
-                    title={activeCheckResult.html_url}
+                    className="mihomo-core-link-btn"
+                    title={`${t("mihomoCore.openReleasePageAria")} (${activeCheckResult.html_url})`}
+                    aria-label={t("mihomoCore.openReleasePageAria")}
                     onClick={() =>
                       void api.openExternalUrl(activeCheckResult.html_url)
                     }

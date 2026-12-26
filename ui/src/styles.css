@@ -49,6 +49,7 @@
   --toggle-knob: #0b1c13;
   --info: #53b6e8;
   --info-soft: rgba(83, 182, 232, 0.14);
+  --info-border: rgba(83, 182, 232, 0.36);
   --warn: #e5a93c;
   --warn-soft: rgba(229, 169, 60, 0.13);
   --warn-border: rgba(229, 169, 60, 0.35);
@@ -109,6 +110,7 @@
   --toggle-knob: #ffffff;
   --info: #0369a1;
   --info-soft: rgba(3, 105, 161, 0.1);
+  --info-border: rgba(3, 105, 161, 0.3);
   --warn: #b45309;
   --warn-soft: rgba(217, 119, 6, 0.1);
   --warn-border: rgba(217, 119, 6, 0.32);
@@ -1484,7 +1486,7 @@ textarea,
   padding: 0 11px;
   font-size: 12px;
   color: var(--muted);
-  background: var(--surface-subtle, var(--pane-bg));
+  background: var(--pane-bg);
   border-left: 1px solid var(--border);
   user-select: none;
 }
@@ -1603,7 +1605,7 @@ textarea,
 .dns-advanced-panel {
   padding: 12px 16px 14px;
   border-top: 1px solid var(--border);
-  background: var(--surface-subtle);
+  background: var(--pane-bg);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1627,7 +1629,7 @@ textarea,
 
 .dns-advanced-hint {
   font-size: 11px;
-  color: var(--text-muted);
+  color: var(--muted);
   line-height: 1.45;
 }
 
@@ -1654,7 +1656,7 @@ textarea,
 .dns-nrpt-preview {
   padding: 10px 16px 12px;
   border-top: 1px solid var(--border);
-  background: var(--surface-subtle);
+  background: var(--pane-bg);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1673,7 +1675,7 @@ textarea,
   max-height: 140px;
   overflow-y: auto;
   font-size: 11.5px;
-  color: var(--text-primary);
+  color: var(--text);
 }
 
 .dns-nrpt-preview-item {
@@ -1683,7 +1685,7 @@ textarea,
 
 .dns-nrpt-preview-empty {
   font-size: 11.5px;
-  color: var(--text-muted);
+  color: var(--muted);
   line-height: 1.45;
 }
 
@@ -1888,17 +1890,28 @@ textarea,
 }
 
 .routing-reset-link {
-  border: none;
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
   background: transparent;
-  padding: 0;
   font-size: 12px;
   font-weight: 500;
   color: var(--accent);
   cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
-.routing-reset-link:hover {
-  text-decoration: underline;
+.routing-reset-link:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.routing-reset-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .routing-card {
@@ -2095,13 +2108,14 @@ textarea,
   justify-content: center;
   width: 26px;
   height: 26px;
+  padding: 0;
   border-radius: 6px;
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
   cursor: pointer;
   opacity: 0;
-  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+  transition: opacity 0.12s ease, background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 .routing-row:hover .routing-copy-btn,
@@ -2110,8 +2124,14 @@ textarea,
 }
 
 .routing-copy-btn:hover {
-  background: var(--surface-subtle);
+  background: var(--icon-badge-bg);
+  border-color: var(--border);
   color: var(--text);
+}
+
+.routing-copy-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .routing-precedence-hint {
@@ -3718,13 +3738,14 @@ tbody tr:hover td {
   height: 20px;
   padding: 0;
   border: none;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
 
 .cselect-search-clear:hover {
@@ -4372,6 +4393,32 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   gap: 8px;
   font-size: 11px;
   color: var(--muted);
+}
+
+.mihomo-core-link-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.mihomo-core-link-btn:hover:not(:disabled) {
+  background: var(--icon-badge-bg);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.mihomo-core-link-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .mihomo-core-asset-line {
@@ -6397,18 +6444,41 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 .rule-split-lane-chip {
-  font-size: 11.5px;
-  padding: 3px 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--card-bg);
-  color: var(--text);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
   cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.rule-split-lane-chip:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text);
 }
 
 .rule-split-lane-chip.is-active {
-  border-color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: var(--accent-soft);
   color: var(--accent);
+  font-weight: 600;
+}
+
+.rule-split-lane-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.rule-split-lane-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .rule-split-lane-presets {
@@ -6441,12 +6511,29 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 .rule-split-lane-preset-preview-btn {
-  border: none;
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
   background: transparent;
   color: var(--accent);
   font-size: 11.5px;
+  font-weight: 500;
   cursor: pointer;
-  padding: 2px 4px;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.rule-split-lane-preset-preview-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.rule-split-lane-preset-preview-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .rule-split-lane-preset-domains {
@@ -6768,7 +6855,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 
 .automation-rule-name {
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -6802,7 +6889,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 .automation-context-key {
-  color: var(--text-muted);
+  color: var(--muted);
   font-size: 12px;
   min-width: 56px;
 }
@@ -7908,11 +7995,17 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   min-width: 0;
   padding: 0;
   border: none;
+  border-radius: 6px;
   background: transparent;
   color: var(--text);
   font-size: 19px;
   font-weight: 600;
   cursor: pointer;
+}
+
+.dash-exit-ip-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .dash-exit-ip-text {
@@ -7933,7 +8026,8 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   transition: opacity 0.14s ease, color 0.14s ease;
 }
 
-.dash-exit-ip-btn:hover .dash-exit-copy-ind {
+.dash-exit-ip-btn:hover .dash-exit-copy-ind,
+.dash-exit-ip-btn:focus-visible .dash-exit-copy-ind {
   opacity: 1;
   color: var(--text-secondary);
 }
@@ -8523,6 +8617,11 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 .rule-eg-chip:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.rule-eg-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .rule-eg-grid-2 {
