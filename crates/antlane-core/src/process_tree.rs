@@ -1032,7 +1032,8 @@ struct CompiledRuleSet {
     process_name_index: HashMap<String, Vec<usize>>,
     package_family_index: HashMap<String, Vec<usize>>,
     dir_prefix_indices: Vec<usize>,
-    same_base_filtered_after: Vec<Vec<usize>>,
+    filtered_sibling_groups: Vec<Vec<usize>>,
+    unfiltered_to_filtered_group: Vec<Option<usize>>,
     has_runtime_filter_rules: bool,
 }
 
@@ -1046,7 +1047,8 @@ impl CompiledRuleSet {
             process_name_index: HashMap::new(),
             package_family_index: HashMap::new(),
             dir_prefix_indices: Vec::new(),
-            same_base_filtered_after: Vec::new(),
+            filtered_sibling_groups: Vec::new(),
+            unfiltered_to_filtered_group: Vec::new(),
             has_runtime_filter_rules: false,
         }
     }
@@ -1067,7 +1069,8 @@ impl CompiledRuleSet {
                 MatchMode::PackageFamily => 3,
             }
         };
-        let mut filtered_by_base: HashMap<(u8, String), Vec<usize>> = HashMap::new();
+        let mut filtered_sibling_groups: Vec<Vec<usize>> = Vec::new();
+        let mut filtered_group_by_base: HashMap<(u8, String), usize> = HashMap::new();
         let mut has_runtime_filter_rules = false;
 
         for (idx, entry) in entries.iter().enumerate() {
@@ -1078,13 +1081,16 @@ impl CompiledRuleSet {
             }
             if entry.rule.has_process_filter() {
                 has_runtime_filter_rules = true;
-                filtered_by_base
-                    .entry((
-                        match_mode_key(entry.rule.match_mode),
-                        entry.normalized_pattern.clone(),
-                    ))
-                    .or_default()
-                    .push(idx);
+                let key = (
+                    match_mode_key(entry.rule.match_mode),
+                    entry.normalized_pattern.clone(),
+                );
+                let group_id = *filtered_group_by_base.entry(key).or_insert_with(|| {
+                    let id = filtered_sibling_groups.len();
+                    filtered_sibling_groups.push(Vec::new());
+                    id
+                });
+                filtered_sibling_groups[group_id].push(idx);
             }
             match entry.rule.match_mode {
                 MatchMode::ExecutablePath => exe_path_index
@@ -1103,25 +1109,25 @@ impl CompiledRuleSet {
             }
         }
 
-        let mut same_base_filtered_after = vec![Vec::new(); len];
-        for (idx, entry) in entries.iter().enumerate() {
-            if !entry.rule.enabled
-                || entry.normalized_pattern.is_empty()
-                || entry.rule.has_process_filter()
-            {
-                continue;
-            }
-            if let Some(filtered_indices) = filtered_by_base.get(&(
-                match_mode_key(entry.rule.match_mode),
-                entry.normalized_pattern.clone(),
-            )) {
-                let later: Vec<usize> = filtered_indices
-                    .iter()
-                    .copied()
-                    .filter(|&j| j > idx)
-                    .collect();
-                if !later.is_empty() {
-                    same_base_filtered_after[idx] = later;
+        let mut unfiltered_to_filtered_group = vec![None; len];
+        if !filtered_group_by_base.is_empty() {
+            for (idx, entry) in entries.iter().enumerate() {
+                if !entry.rule.enabled
+                    || entry.normalized_pattern.is_empty()
+                    || entry.rule.has_process_filter()
+                {
+                    continue;
+                }
+                if let Some(&group_id) = filtered_group_by_base.get(&(
+                    match_mode_key(entry.rule.match_mode),
+                    entry.normalized_pattern.clone(),
+                )) {
+                    if filtered_sibling_groups[group_id]
+                        .last()
+                        .is_some_and(|&last_idx| last_idx > idx)
+                    {
+                        unfiltered_to_filtered_group[idx] = Some(group_id);
+                    }
                 }
             }
         }
@@ -1134,9 +1140,24 @@ impl CompiledRuleSet {
             process_name_index,
             package_family_index,
             dir_prefix_indices,
-            same_base_filtered_after,
+            filtered_sibling_groups,
+            unfiltered_to_filtered_group,
             has_runtime_filter_rules,
         }
+    }
+
+    fn filtered_siblings_after(&self, idx: usize) -> &[usize] {
+        let Some(group_id) = self
+            .unfiltered_to_filtered_group
+            .get(idx)
+            .copied()
+            .flatten()
+        else {
+            return &[];
+        };
+        let group = &self.filtered_sibling_groups[group_id];
+        let pos = group.partition_point(|&j| j <= idx);
+        &group[pos..]
     }
 
     fn get_by_id(&self, id: Uuid) -> Option<(usize, &ActiveRuleEntry)> {
@@ -1257,7 +1278,7 @@ impl CompiledRuleSet {
                     continue;
                 }
             }
-            for &j in &self.same_base_filtered_after[idx] {
+            for &j in self.filtered_siblings_after(idx) {
                 let cand = &self.entries[j];
                 if let Some(ref cand_filter) = cand.rule.process_filter {
                     if !cand_filter.is_empty() {
@@ -13552,5 +13573,104 @@ mod tests {
         assert!(!tracker
             .job_assign_assigned
             .contains(&(fake_pid, fake_ct, kept_rule_id, kept_gen)));
+    }
+
+    #[test]
+    fn compiled_rule_set_shares_filtered_sibling_indices_in_linear_space() {
+        use antlane_common::{ProcessFilterCombineMode, RuleAction};
+
+        let mut entries = Vec::with_capacity(1000);
+        for i in 0..500usize {
+            entries.push(ActiveRuleEntry::new(
+                AppRule {
+                    id: Uuid::new_v4(),
+                    name: format!("broad-{i}"),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "node.exe".into(),
+                    include_children: false,
+                    kill_switch: false,
+                    action: RuleAction::Direct,
+                    mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
+                    exit_guard: None,
+                    process_filter: None,
+                },
+                0,
+            ));
+        }
+        let mut expected_match_id = Uuid::nil();
+        for i in 0..500usize {
+            let id = Uuid::new_v4();
+            if i == 250 {
+                expected_match_id = id;
+            }
+            entries.push(ActiveRuleEntry::new(
+                AppRule {
+                    id,
+                    name: format!("filt-{i}"),
+                    enabled: true,
+                    match_mode: MatchMode::ProcessName,
+                    pattern: "NODE.EXE".into(),
+                    include_children: false,
+                    kill_switch: false,
+                    action: RuleAction::Direct,
+                    mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
+                    exit_guard: None,
+                    process_filter: Some(ProcessRuntimeFilter {
+                        combine_mode: ProcessFilterCombineMode::All,
+                        cmdline_patterns: vec![format!("--tag={i};")],
+                        cwd_prefixes: Vec::new(),
+                    }),
+                },
+                0,
+            ));
+        }
+
+        let compiled = CompiledRuleSet::compile(entries);
+        assert_eq!(compiled.filtered_sibling_groups.len(), 1);
+        let total_stored: usize = compiled
+            .filtered_sibling_groups
+            .iter()
+            .map(|g| g.len())
+            .sum();
+        assert_eq!(total_stored, 500);
+        assert_eq!(compiled.filtered_siblings_after(0).len(), 500);
+        assert_eq!(compiled.filtered_siblings_after(499).len(), 500);
+        assert_eq!(compiled.filtered_siblings_after(0)[0], 500);
+        assert_eq!(compiled.filtered_siblings_after(499)[499], 999);
+
+        let mut rec = ProcessRecord {
+            pid: 42,
+            creation_time: 100,
+            parent_pid: 4,
+            exe_path: r"C:\Node\node.exe".into(),
+            exe_name: "node.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
+            matched_rule_id: None,
+            root_process_name: None,
+            strict_conflict_blocked: false,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        let hit = compiled
+            .find_direct_match_with_runtime(&mut rec, |_, _| {
+                (Some("node.exe --tag=250;".into()), None)
+            })
+            .expect("should match filtered sibling 250");
+        assert_eq!(hit.1.rule.id, expected_match_id);
     }
 }
