@@ -3676,7 +3676,9 @@ export default function App() {
                 onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
                 protectState={protectState}
                 profiles={mihomoProfiles}
-                proxiesSnapshot={mihomoProxiesSnap}
+                proxiesSnapshot={
+                  mihomoSnapMatchesCurrent ? mihomoProxiesSnap : null
+                }
                 trafficHistory={trafficHistory}
                 mihomoPending={mihomoPending}
                 locale={locale}
