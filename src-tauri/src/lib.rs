@@ -23,7 +23,7 @@ use antlane_common::{
     MihomoCoreUpdateCheckResult, MihomoCoreUpdateProgress, MihomoCoreUpdateTarget, MihomoLogLevel,
     MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem,
     MihomoRuleProviderInfo, MinimalEngineStatus, PresetRegistrySnapshot, PresetSaveResult,
-    PresetSwitchResult, ProfileBindableNodesEntry, ProxyHealthStatus, ProxyServerConfig,
+    PresetSwitchResult, ProfileBindableNodesEntry, ProcessLineageSnapshot, ProxyHealthStatus, ProxyServerConfig,
     RoutingTemplate,
     RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleExitGuardStatus, RuleSaveResult,
     RunningProcessInfo,
@@ -227,6 +227,18 @@ async fn get_recent_events(since_id: u64, limit: usize) -> Result<Vec<Connection
 }
 
 #[tauri::command]
+async fn get_process_lineage_snapshot() -> Result<ProcessLineageSnapshot, String> {
+    match ipc_client::request(IpcRequest::GetProcessLineageSnapshot)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::ProcessLineageSnapshot { snapshot } => Ok(snapshot),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
 async fn clear_events() -> Result<(), String> {
     match ipc_client::request(IpcRequest::ClearEvents)
         .await
@@ -361,10 +373,18 @@ async fn probe_rule_exit(rule_id: Uuid) -> Result<RuleExitGuardStatus, String> {
 }
 
 #[tauri::command]
-async fn accept_rule_exit_baseline(rule_id: Uuid) -> Result<RuleExitGuardStatus, String> {
-    match ipc_client::request(IpcRequest::AcceptRuleExitBaseline { rule_id })
-        .await
-        .map_err(map_err)?
+async fn accept_rule_exit_baseline(
+    rule_id: Uuid,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<RuleExitGuardStatus, String> {
+    match ipc_client::request(IpcRequest::AcceptRuleExitBaseline {
+        rule_id,
+        expected_preset_id,
+        expected_revision,
+    })
+    .await
+    .map_err(map_err)?
     {
         IpcResponse::RuleExitGuardStatus { data } => Ok(*data),
         IpcResponse::Error { message } => Err(message),
@@ -376,10 +396,14 @@ async fn accept_rule_exit_baseline(rule_id: Uuid) -> Result<RuleExitGuardStatus,
 async fn pause_rule_exit_guard(
     rule_id: Uuid,
     duration_minutes: u16,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
 ) -> Result<RuleExitGuardStatus, String> {
     match ipc_client::request(IpcRequest::PauseRuleExitGuard {
         rule_id,
         duration_minutes,
+        expected_preset_id,
+        expected_revision,
     })
     .await
     .map_err(map_err)?
@@ -2742,6 +2766,7 @@ pub fn run() {
             get_status,
             get_startup_state,
             get_recent_events,
+            get_process_lineage_snapshot,
             clear_events,
             get_traffic_stats,
             clear_traffic_stats,

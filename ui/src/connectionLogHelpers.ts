@@ -13,6 +13,10 @@ export function compactConnectionEvents(
   let prevKey = "";
   for (const ev of filteredEvents) {
     const key = [
+      ev.preset_id ?? "",
+      ev.rule_id ?? "",
+      ev.root_pid ?? "",
+      ev.inheritance_source ?? "",
       ev.process_name,
       ev.process_path,
       ev.root_process_name ?? "",
@@ -22,6 +26,10 @@ export function compactConnectionEvents(
       ev.dst_port,
       ev.decision,
       ev.rule_name ?? "",
+      ev.split_lane_id ?? "",
+      ev.split_lane_name ?? "",
+      ev.shim_name ?? "",
+      ev.diagnostic_code ?? "",
       ev.mihomo_outbound ?? "",
       ev.mihomo_rule ?? "",
       ev.error ?? "",

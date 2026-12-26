@@ -53,7 +53,15 @@ import {
 import {
   buildRelaunchViewState,
   sanitizeRelaunchViewState,
+  type ConnectionsSubTab,
 } from "./relaunchViewState";
+import type {
+  PendingConnLogFilter,
+  PendingLineageFocus,
+  PendingRuleCreateJump,
+  PendingRuleEditJump,
+  PendingSplitLaneJump,
+} from "./lineageHelpers";
 import {
   buildMihomoSnapContextKey,
   buildMihomoSnapToken,
@@ -227,6 +235,7 @@ function resolveSubTabKeyForView(
     routingSubTab: RoutingSubTab;
     rulesSubTab: RulesSubTab;
     logsSubTab: SystemLogsTab;
+    connectionsSubTab: ConnectionsSubTab;
     trafficTab: TrafficBreakdownTab;
     trafficRange: TrafficRange;
   },
@@ -240,6 +249,8 @@ function resolveSubTabKeyForView(
       return opts.rulesSubTab;
     case "logs":
       return opts.logsSubTab;
+    case "connections":
+      return opts.connectionsSubTab;
     case "traffic":
       return `${opts.trafficTab}:${opts.trafficRange}`;
     default:
@@ -355,11 +366,16 @@ export default function App() {
   const [lightweightPending, setLightweightPending] = useState(false);
   const [desktopNotificationsEnabled, setDesktopNotificationsEnabled] = useState(true);
   const [desktopNotificationsPending, setDesktopNotificationsPending] = useState(false);
-  const [pendingSplitLaneJump, setPendingSplitLaneJump] = useState<{
-    ruleId: string;
-    domain: string;
-    seq: number;
-  } | null>(null);
+  const [pendingSplitLaneJump, setPendingSplitLaneJump] =
+    useState<PendingSplitLaneJump | null>(null);
+  const [pendingRuleCreateJump, setPendingRuleCreateJump] =
+    useState<PendingRuleCreateJump | null>(null);
+  const [pendingRuleEditJump, setPendingRuleEditJump] =
+    useState<PendingRuleEditJump | null>(null);
+  const [pendingLineageFocus, setPendingLineageFocus] =
+    useState<PendingLineageFocus | null>(null);
+  const [pendingConnLogFilter, setPendingConnLogFilter] =
+    useState<PendingConnLogFilter | null>(null);
   const [windowsServiceState, setWindowsServiceState] =
     useState<WindowsServiceState | null>(null);
   const [serviceOpPending, setServiceOpPending] = useState<
@@ -410,6 +426,8 @@ export default function App() {
   const [logsDataReady, setLogsDataReady] = useState(false);
   const [trafficDataReady, setTrafficDataReady] = useState(false);
   const [systemLogsTab, setSystemLogsTab] = useState<SystemLogsTab>("antlane");
+  const [connectionsSubTab, setConnectionsSubTab] =
+    useState<ConnectionsSubTab>("logs");
   const [trafficTab, setTrafficTab] = useState<TrafficBreakdownTab>("rules");
   const [trafficRange, setTrafficRange] = useState<TrafficRange>("last_24h");
   const [trafficHistory, setTrafficHistory] = useState<TrafficPoint[]>(() =>
@@ -2229,6 +2247,7 @@ export default function App() {
           const nextRoutingSubTab = restored.routing_sub_tab ?? "active";
           const nextRulesSubTab = restored.rules_sub_tab ?? "apps";
           const nextLogsSubTab = restored.logs_sub_tab ?? "antlane";
+          const nextConnectionsSubTab = restored.connections_sub_tab ?? "logs";
           const nextTrafficTab = restored.traffic_tab ?? "rules";
           const nextTrafficRange = restored.traffic_range ?? "last_24h";
 
@@ -2245,6 +2264,9 @@ export default function App() {
           if (restored.logs_sub_tab) {
             setSystemLogsTab(restored.logs_sub_tab);
           }
+          if (restored.connections_sub_tab) {
+            setConnectionsSubTab(restored.connections_sub_tab);
+          }
           if (restored.traffic_tab) {
             setTrafficTab(restored.traffic_tab);
           }
@@ -2259,6 +2281,7 @@ export default function App() {
                 routingSubTab: nextRoutingSubTab,
                 rulesSubTab: nextRulesSubTab,
                 logsSubTab: nextLogsSubTab,
+                connectionsSubTab: nextConnectionsSubTab,
                 trafficTab: nextTrafficTab,
                 trafficRange: nextTrafficRange,
               }),
@@ -2687,7 +2710,7 @@ export default function App() {
   };
 
   const handleAcceptRuleExitBaseline = async (targetRuleId: string) => {
-    await api.acceptRuleExitBaseline(targetRuleId);
+    await api.acceptRuleExitBaseline(targetRuleId, getCurrentPresetToken());
     await refreshStatus(true);
   };
 
@@ -2695,7 +2718,11 @@ export default function App() {
     targetRuleId: string,
     durationMinutes: number,
   ) => {
-    await api.pauseRuleExitGuard(targetRuleId, durationMinutes);
+    await api.pauseRuleExitGuard(
+      targetRuleId,
+      durationMinutes,
+      getCurrentPresetToken(),
+    );
     await refreshStatus(true);
   };
 
@@ -2707,6 +2734,96 @@ export default function App() {
     });
     setRulesSubTab("apps");
     setPage("rules");
+  };
+
+  const verifyActivePresetRule = (
+    targetRuleId: string,
+    sourcePresetId?: string | null,
+  ): AppRule | null => {
+    const activeId = status?.active_preset_id ?? null;
+    if (!activeId || (sourcePresetId !== undefined && sourcePresetId !== activeId)) {
+      return null;
+    }
+    return (status?.config?.rules ?? []).find((r) => r.id === targetRuleId) ?? null;
+  };
+
+  const handleAddChildToSplitLane = (
+    targetRuleId: string,
+    childProcess: string,
+    sourcePresetId?: string | null,
+  ) => {
+    if (!verifyActivePresetRule(targetRuleId, sourcePresetId)) return;
+    setPendingSplitLaneJump({
+      ruleId: targetRuleId,
+      childProcess,
+      seq: Date.now(),
+    });
+    setRulesSubTab("apps");
+    setPage("rules");
+  };
+
+  const handleCreateRuleFromJump = (prefill: PendingRuleCreateJump) => {
+    setPendingRuleCreateJump(prefill);
+    setRulesSubTab("apps");
+    setPage("rules");
+  };
+
+  const handleEditRuleFromJump = (
+    jump: PendingRuleEditJump,
+    sourcePresetId?: string | null,
+  ) => {
+    if (!verifyActivePresetRule(jump.ruleId, sourcePresetId)) return;
+    setPendingRuleEditJump(jump);
+    setRulesSubTab("apps");
+    setPage("rules");
+  };
+
+  const handleQuickAllowQuic = async (
+    targetRuleId: string,
+    sourcePresetId: string,
+  ) => {
+    const targetRule = verifyActivePresetRule(targetRuleId, sourcePresetId);
+    if (!targetRule) {
+      throw new Error(t("conn.diag.crossPresetReadOnly"));
+    }
+    const updated: AppRule = { ...targetRule, allow_quic: true };
+    const token = getCurrentPresetToken();
+    const res = await api.saveRule(updated, token);
+    if (res.apply_error) {
+      throw new Error(res.apply_error);
+    }
+    await refreshStatus(true);
+  };
+
+  const handleQuickAcceptExitBaseline = async (
+    targetRuleId: string,
+    sourcePresetId: string,
+  ) => {
+    if (!verifyActivePresetRule(targetRuleId, sourcePresetId)) {
+      throw new Error(t("conn.diag.crossPresetReadOnly"));
+    }
+    await handleAcceptRuleExitBaseline(targetRuleId);
+  };
+
+  const handleQuickPauseExitGuard = async (
+    targetRuleId: string,
+    durationMinutes: number,
+    sourcePresetId: string,
+  ) => {
+    if (!verifyActivePresetRule(targetRuleId, sourcePresetId)) {
+      throw new Error(t("conn.diag.crossPresetReadOnly"));
+    }
+    await handlePauseRuleExitGuard(targetRuleId, durationMinutes);
+  };
+
+  const handleQuickDisableBlockIpv6 = async () => {
+    await api.setBlockIpv6OnProxy(false);
+    await refreshStatus(true);
+  };
+
+  const handleQuickStartMihomo = async () => {
+    await saveMihomoConfigPatch({ enabled: true });
+    await refreshStatus(true);
   };
 
   const handleOptimisticRulePatch = (updated: AppRule) => {
@@ -3064,6 +3181,7 @@ export default function App() {
     routingSubTab,
     rulesSubTab,
     logsSubTab: systemLogsTab,
+    connectionsSubTab,
     trafficTab,
     trafficRange,
   });
@@ -3081,6 +3199,7 @@ export default function App() {
         routingSubTab,
         rulesSubTab,
         logsSubTab: systemLogsTab,
+        connectionsSubTab,
         trafficTab,
         trafficRange,
         scrollTop: getActiveScrollContainer()?.scrollTop ?? 0,
@@ -3091,6 +3210,7 @@ export default function App() {
       routingSubTab,
       rulesSubTab,
       systemLogsTab,
+      connectionsSubTab,
       trafficTab,
       trafficRange,
       getActiveScrollContainer,
@@ -3779,6 +3899,13 @@ export default function App() {
                 }
                 onSetMihomoMode={(mode) => void handleSetMihomoMode(mode)}
                 onProbeRuleExit={handleProbeRuleExit}
+                onOpenLineage={(query) => {
+                  if (query) {
+                    setPendingLineageFocus({ query, seq: Date.now() });
+                  }
+                  setConnectionsSubTab("lineage");
+                  setPage("connections");
+                }}
                 onNavigate={(targetPage, opts) => {
                   setPage(targetPage);
                   if (opts?.openNewRule) {
@@ -3811,6 +3938,10 @@ export default function App() {
               onConsumeOpenNewRule={() => setOpenNewRuleSignal(0)}
               pendingSplitLaneJump={pendingSplitLaneJump}
               onConsumePendingSplitLaneJump={() => setPendingSplitLaneJump(null)}
+              pendingRuleCreateJump={pendingRuleCreateJump}
+              onConsumePendingRuleCreateJump={() => setPendingRuleCreateJump(null)}
+              pendingRuleEditJump={pendingRuleEditJump}
+              onConsumePendingRuleEditJump={() => setPendingRuleEditJump(null)}
               onProbeRuleExit={handleProbeRuleExit}
               onAcceptRuleExitBaseline={handleAcceptRuleExitBaseline}
               onPauseRuleExitGuard={handlePauseRuleExitGuard}
@@ -3983,6 +4114,22 @@ export default function App() {
               onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
               locale={locale}
               t={t}
+              subTab={connectionsSubTab}
+              onSubTabChange={setConnectionsSubTab}
+              pendingLogFilter={pendingConnLogFilter}
+              onConsumePendingLogFilter={() => setPendingConnLogFilter(null)}
+              pendingLineageFocus={pendingLineageFocus}
+              onConsumePendingLineageFocus={() => setPendingLineageFocus(null)}
+              onCreateRuleFromJump={handleCreateRuleFromJump}
+              onEditRuleFromJump={handleEditRuleFromJump}
+              onAddChildToSplitLane={handleAddChildToSplitLane}
+              onAddDomainToSplitLane={handleAddTrafficDomainToSplitLane}
+              onQuickAllowQuic={handleQuickAllowQuic}
+              onQuickDisableBlockIpv6={handleQuickDisableBlockIpv6}
+              onQuickStartMihomo={handleQuickStartMihomo}
+              onQuickAcceptExitBaseline={handleQuickAcceptExitBaseline}
+              onQuickPauseExitGuard={handleQuickPauseExitGuard}
+              onOpenSettings={() => setPage("settings")}
               onToggleRecordingLogs={setRecordingLogs}
               onClearEvents={() => {
                 pendingEnrichAttemptsRef.current.clear();

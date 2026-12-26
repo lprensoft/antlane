@@ -6,6 +6,7 @@ import type { SystemLogsTab } from "./pages/SystemLogsPage";
 import type { TrafficRange } from "./types";
 
 export type TrafficBreakdownTab = "rules" | "domains" | "proxies" | "apps";
+export type ConnectionsSubTab = "logs" | "lineage";
 
 export const MAX_RESTORE_SCROLL_TOP = 100_000;
 
@@ -15,6 +16,7 @@ export interface RelaunchViewState {
   routing_sub_tab?: RoutingSubTab;
   rules_sub_tab?: RulesSubTab;
   logs_sub_tab?: SystemLogsTab;
+  connections_sub_tab?: ConnectionsSubTab;
   traffic_tab?: TrafficBreakdownTab;
   traffic_range?: TrafficRange;
   scroll_top?: number;
@@ -26,6 +28,7 @@ export interface BuildRelaunchViewStateInput {
   routingSubTab?: RoutingSubTab;
   rulesSubTab?: RulesSubTab;
   logsSubTab?: SystemLogsTab;
+  connectionsSubTab?: ConnectionsSubTab;
   trafficTab?: TrafficBreakdownTab;
   trafficRange?: TrafficRange;
   scrollTop?: number;
@@ -61,6 +64,8 @@ const ALLOWED_ROUTING_SUB_TABS = new Set<RoutingSubTab>([
 const ALLOWED_RULES_SUB_TABS = new Set<RulesSubTab>(["apps", "shims", "inbounds"]);
 
 const ALLOWED_LOGS_SUB_TABS = new Set<SystemLogsTab>(["antlane", "mihomo"]);
+
+const ALLOWED_CONNECTIONS_SUB_TABS = new Set<ConnectionsSubTab>(["logs", "lineage"]);
 
 const ALLOWED_TRAFFIC_TABS = new Set<TrafficBreakdownTab>([
   "rules",
@@ -120,6 +125,12 @@ export function buildRelaunchViewState(
     ALLOWED_LOGS_SUB_TABS.has(input.logsSubTab)
   ) {
     result.logs_sub_tab = input.logsSubTab;
+  } else if (
+    input.page === "connections" &&
+    input.connectionsSubTab &&
+    ALLOWED_CONNECTIONS_SUB_TABS.has(input.connectionsSubTab)
+  ) {
+    result.connections_sub_tab = input.connectionsSubTab;
   } else if (input.page === "traffic") {
     if (input.trafficTab && ALLOWED_TRAFFIC_TABS.has(input.trafficTab)) {
       result.traffic_tab = input.trafficTab;
@@ -173,6 +184,11 @@ export function sanitizeRelaunchViewState(
       typeof candidate.logs_sub_tab === "string" &&
       ALLOWED_LOGS_SUB_TABS.has(candidate.logs_sub_tab as SystemLogsTab)
         ? (candidate.logs_sub_tab as SystemLogsTab)
+        : undefined,
+    connectionsSubTab:
+      typeof candidate.connections_sub_tab === "string" &&
+      ALLOWED_CONNECTIONS_SUB_TABS.has(candidate.connections_sub_tab as ConnectionsSubTab)
+        ? (candidate.connections_sub_tab as ConnectionsSubTab)
         : undefined,
     trafficTab:
       typeof candidate.traffic_tab === "string" &&

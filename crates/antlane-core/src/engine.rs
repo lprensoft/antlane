@@ -34,7 +34,7 @@ use crate::presets::{
 use crate::process_tree::{
     find_direct_rule_for_record, is_process_alive_with_creation_time, query_live_process,
     query_process_user_sid, strict_persistent_rule_incompatibility, EphemeralRunSession,
-    ProcessTreeTracker, StrictPersistentRuleIncompatibility,
+    LineageEventSample, ProcessTreeTracker, StrictPersistentRuleIncompatibility,
 };
 use crate::proxy_client::{lookup_exit_ip_via_proxy, probe_ai_exits_via_proxy, probe_proxy};
 use crate::service_resolver::ServicePidResolver;
@@ -62,7 +62,7 @@ use antlane_common::{
     MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem, MihomoRuleProviderInfo,
     MinimalCustomListenerItem, MinimalEngineStatus, MinimalPresetItem, NetworkTriggerCondition,
     PresetRegistry, PresetRegistrySnapshot, PresetSaveResult, PresetSummary, PresetSwitchResult,
-    ProfileBindableNodesEntry, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
+    ProcessLineageSnapshot, ProfileBindableNodesEntry, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
     RedactedCustomListenerInfo, RoutingTemplate, RoutingTemplateDetail, RuleAction,
     RuleDeleteResult, RuleDirectBlockInfo, RuleExitGuardPhase, RuleExitGuardStatus, RuleSaveResult,
     RunSessionPolicy, RunningProcessInfo, SplitLaneTarget, SubscriptionRoutingSummary,
@@ -365,6 +365,10 @@ impl RingEventSink {
             items.drain(..start);
         }
         items
+    }
+
+    fn snapshot_all(&self) -> Vec<ConnectionEvent> {
+        self.events.lock().unwrap().iter().cloned().collect()
     }
 
     fn clear(&self) {
@@ -1357,7 +1361,10 @@ impl AntlaneEngine {
 
         let process_tree = Arc::new(ProcessTreeTracker::new());
         process_tree.set_block_ipv6_on_proxy(config.block_ipv6_on_proxy);
-        process_tree.update_rules(&config.rules);
+        process_tree.update_rules_with_preset(
+            &config.rules,
+            Some(startup_presets.presets.active_preset_id),
+        );
         let service_resolver = Arc::new(ServicePidResolver::new());
 
         let events = Arc::new(RingEventSink::new(1000));
@@ -1437,6 +1444,7 @@ impl AntlaneEngine {
             dns_log_last: crate::interceptor::BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: Arc::clone(&traffic_stats),
         });
@@ -1699,6 +1707,7 @@ impl AntlaneEngine {
             }
         }
 
+        state.set_active_preset_id(startup_presets.presets.active_preset_id);
         let engine = Arc::new(Self {
             config_path,
             state,
@@ -1846,7 +1855,10 @@ impl AntlaneEngine {
 
         let process_tree = Arc::new(ProcessTreeTracker::new());
         process_tree.set_block_ipv6_on_proxy(config.block_ipv6_on_proxy);
-        process_tree.update_rules(&config.rules);
+        process_tree.update_rules_with_preset(
+            &config.rules,
+            Some(startup_presets.presets.active_preset_id),
+        );
         let initial_compiled_lan_targets =
             compile_valid_lan_targets(&config.direct_bypass.lan_targets);
         let events = Arc::new(RingEventSink::new(100));
@@ -1897,6 +1909,7 @@ impl AntlaneEngine {
             dns_log_last: crate::interceptor::BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -1905,6 +1918,7 @@ impl AntlaneEngine {
         traffic_stats.update_custom_listener_names(custom_listener_names_map(
             &state.config.read().unwrap().custom_listeners,
         ));
+        state.set_active_preset_id(startup_presets.presets.active_preset_id);
         let engine = Arc::new(Self {
             config_path,
             state,
@@ -3833,7 +3847,8 @@ impl AntlaneEngine {
             let mihomo_chains =
                 sanitize_mihomo_chains(&conn.chains, custom_proxies, &profile_names);
             let admin_id = self.state.next_event_id.fetch_add(1, Ordering::Relaxed) + 1;
-            self.events.emit(ConnectionEvent {
+            let preset_id = self.state.current_active_preset_id();
+        self.events.emit(ConnectionEvent {
                 id: admin_id,
                 timestamp_ms: now_ms,
                 pid: 0,
@@ -3850,6 +3865,16 @@ impl AntlaneEngine {
                 mihomo_outbound: mihomo_outbound.clone(),
                 mihomo_rule: mihomo_rule.clone(),
                 mihomo_chains: mihomo_chains.clone(),
+                rule_id: None,
+                root_pid: None,
+                root_process_path: None,
+                split_lane_id: None,
+                split_lane_name: None,
+                shim_name: None,
+                inheritance_source: None,
+                diagnostic_code: None,
+                preset_id,
+                process_creation_time: None,
             });
 
             let mixed_id = self.next_mixed_event_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3870,6 +3895,16 @@ impl AntlaneEngine {
                 mihomo_outbound,
                 mihomo_rule,
                 mihomo_chains,
+                rule_id: None,
+                root_pid: None,
+                root_process_path: None,
+                split_lane_id: None,
+                split_lane_name: None,
+                shim_name: None,
+                inheritance_source: None,
+                diagnostic_code: None,
+                preset_id,
+                process_creation_time: None,
             });
         }
     }
@@ -3895,6 +3930,76 @@ impl AntlaneEngine {
     pub fn clear_events(&self) {
         self.events.clear();
         self.mixed_events.clear();
+    }
+
+    pub fn get_process_lineage_snapshot(&self) -> ProcessLineageSnapshot {
+        let mut active_conns_by_pid = self.state.nat_table.active_connection_counts_by_pid();
+        for (pid, count) in self.state.active_udp_connection_counts_by_pid() {
+            *active_conns_by_pid.entry(pid).or_insert(0) += count;
+        }
+
+        let mut event_samples_by_pid: HashMap<u32, Vec<LineageEventSample>> = HashMap::new();
+        let events = self.events.snapshot_all();
+        for ev in events.iter().rev() {
+            if ev.pid <= 4 {
+                continue;
+            }
+            let d = ev.decision.as_str();
+            let is_blocked = d == "BLOCK"
+                || d == "DEFAULT_BLOCK"
+                || d == "KILL_SWITCH_DROP"
+                || d == "EXIT_GUARD_BLOCK"
+                || d == "QUIC_FALLBACK_DROP"
+                || d == "IPV6_BLOCK"
+                || d == "PROXY_ERROR";
+            event_samples_by_pid
+                .entry(ev.pid)
+                .or_default()
+                .push(LineageEventSample {
+                    timestamp_ms: ev.timestamp_ms,
+                    process_path: ev.process_path.clone(),
+                    process_creation_time: ev.process_creation_time,
+                    is_blocked,
+                    domain_sni: ev.domain_sni.clone(),
+                });
+        }
+
+        let (default_policy, default_target) = {
+            let cfg = self.state.config.read().unwrap();
+            let target = match &cfg.default_app_policy {
+                DefaultAppPolicy::Proxy { mihomo_target, .. } => {
+                    if let Some(raw_target) = mihomo_target.as_deref() {
+                        if let Some(custom_id) = parse_custom_proxy_mihomo_name(raw_target) {
+                            cfg.find_proxy(custom_id)
+                                .map(|p| p.name.clone())
+                                .or_else(|| Some(raw_target.to_string()))
+                        } else {
+                            Some(raw_target.to_string())
+                        }
+                    } else {
+                        // Do NOT fall back to default_proxy_id: default proxy routes via Mihomo auto-route.
+                        None
+                    }
+                }
+                DefaultAppPolicy::Direct | DefaultAppPolicy::Block => None,
+            };
+            (cfg.default_app_policy.clone(), target)
+        };
+
+        let generated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        self.state.process_tree.build_lineage_snapshot_with_events(
+            &active_conns_by_pid,
+            &HashMap::new(),
+            &HashMap::new(),
+            &event_samples_by_pid,
+            default_policy,
+            default_target,
+            generated_at_ms,
+        )
     }
 
     pub fn get_traffic_stats(
@@ -4824,11 +4929,20 @@ impl AntlaneEngine {
         Ok(status)
     }
 
-    pub async fn accept_rule_exit_baseline(&self, rule_id: Uuid) -> Result<RuleExitGuardStatus> {
+    pub async fn accept_rule_exit_baseline(
+        &self,
+        rule_id: Uuid,
+        expected_preset_id: Option<Uuid>,
+        expected_revision: Option<u64>,
+    ) -> Result<RuleExitGuardStatus> {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         self.ensure_mutation_preconditions_locked()?;
+        {
+            let guard = self.presets.read().unwrap();
+            check_optimistic_concurrency(&guard, expected_preset_id, expected_revision)?;
+        }
 
         let (new_ip, new_cc) = self
             .exit_guard
@@ -4855,8 +4969,8 @@ impl AntlaneEngine {
         let ip_for_preset = new_ip.clone();
         let cc_for_preset = new_cc.clone();
         let (_, next_cfg, save_cfg_err) = self.commit_active_preset_and_app_config_class_a(
-            None,
-            None,
+            expected_preset_id,
+            expected_revision,
             |preset| {
                 let rule = preset
                     .rules
@@ -4912,7 +5026,14 @@ impl AntlaneEngine {
         &self,
         rule_id: Uuid,
         duration_minutes: u16,
+        expected_preset_id: Option<Uuid>,
+        expected_revision: Option<u64>,
     ) -> Result<RuleExitGuardStatus> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        {
+            let guard = self.presets.read().unwrap();
+            check_optimistic_concurrency(&guard, expected_preset_id, expected_revision)?;
+        }
         let rule = self
             .state
             .config
@@ -6741,6 +6862,7 @@ impl AntlaneEngine {
             owner_client_creation_time: client_rec.creation_time,
             owner_sid: client_sid,
             detached,
+            shim_name: policy.shim_name.clone(),
             created_at: std::time::Instant::now(),
         });
         self.state.clear_caches();
@@ -11452,12 +11574,15 @@ impl AntlaneEngine {
         self.mihomo.clear_pending_deferred_post_apply();
         let mut new_app_cfg = prev_app_cfg.clone();
         materialize_app_config_from_preset(&mut new_app_cfg, &to_preset);
-        {
+        let next_active_preset_id = {
             let mut presets_guard = self.presets.write().unwrap();
             let mut cfg_guard = self.state.config.write().unwrap();
+            let next_active_id = next_reg.active_preset_id;
             *presets_guard = next_reg;
             *cfg_guard = new_app_cfg.clone();
-        }
+            self.state.set_active_preset_id(next_active_id);
+            next_active_id
+        };
 
         journal.stage = PresetSwitchStage::Committed;
         let mut post_commit_errors = Vec::new();
@@ -11465,7 +11590,9 @@ impl AntlaneEngine {
             post_commit_errors.push(format!("更新切换日志 Stage=Committed 失败: {e}"));
         }
 
-        self.state.process_tree.update_rules(&new_app_cfg.rules);
+        self.state
+            .process_tree
+            .update_rules_with_preset(&new_app_cfg.rules, Some(next_active_preset_id));
         let mut projections_ok = true;
         if let Err(e) = save_config(&self.config_path, &new_app_cfg) {
             projections_ok = false;
@@ -13228,7 +13355,17 @@ fn commit_restored_app_state_with_presets(
     *config_error.write().unwrap() = None;
     state.update_compiled_lan_targets(compiled_lan_targets);
     state.process_tree.set_block_ipv6_on_proxy(block_ipv6);
-    state.process_tree.update_rules(&rules_snapshot);
+    let restored_preset_id = presets_commit
+        .as_ref()
+        .map(|(presets_lock, _)| presets_lock.read().unwrap().active_preset_id);
+    if let Some(pid) = restored_preset_id {
+        state
+            .process_tree
+            .update_rules_with_preset(&rules_snapshot, Some(pid));
+        state.set_active_preset_id(pid);
+    } else {
+        state.process_tree.update_rules(&rules_snapshot);
+    }
     state.clear_caches();
 }
 
@@ -15595,6 +15732,7 @@ mod tests {
             dns_log_last: crate::interceptor::BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -16639,6 +16777,7 @@ mod tests {
             dns_log_last: crate::interceptor::BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         })
@@ -16683,12 +16822,15 @@ mod tests {
             cwd: None,
             runtime_info_queried: false,
             matched_rule_id: None,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             strict_conflict_blocked: false,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
             last_seen: std::time::Instant::now(),
             exited: false,
+            exited_at_ms: None,
         };
 
         // 1. Disabling engine via restore when revoke_dynamic_permits fails:
@@ -17268,6 +17410,7 @@ mod tests {
             dns_log_last: crate::interceptor::BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -17591,6 +17734,7 @@ mod tests {
             dns_log_last: crate::interceptor::BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -17852,6 +17996,7 @@ mod tests {
             dns_log_last: crate::interceptor::BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -17996,6 +18141,7 @@ mod tests {
             dns_log_last: crate::interceptor::BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -18163,6 +18309,7 @@ mod tests {
             dns_log_last: crate::interceptor::BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -18429,6 +18576,7 @@ mod tests {
             dns_log_last: crate::interceptor::BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -18805,6 +18953,7 @@ rules:
             dns_log_last: crate::interceptor::BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -18959,6 +19108,7 @@ rules:
             dns_log_last: crate::interceptor::BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -19027,6 +19177,16 @@ rules:
             mihomo_outbound: None,
             mihomo_rule: None,
             mihomo_chains: None,
+            rule_id: None,
+            root_pid: None,
+            root_process_path: None,
+            split_lane_id: None,
+            split_lane_name: None,
+            shim_name: None,
+            inheritance_source: None,
+            diagnostic_code: None,
+            preset_id: None,
+            process_creation_time: None,
         });
         engine
             .state
@@ -19225,6 +19385,7 @@ rules:
             dns_log_last: crate::interceptor::BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -22750,6 +22911,7 @@ rules:
                 owner_client_creation_time: 1,
                 owner_sid: vec![1, 2],
                 detached: false,
+                shim_name: None,
                 created_at: std::time::Instant::now(),
             });
 
@@ -22825,6 +22987,7 @@ rules:
                 owner_client_creation_time: self_rec.creation_time,
                 owner_sid: vec![1, 2],
                 detached: false,
+                shim_name: None,
                 created_at: std::time::Instant::now(),
             });
 
@@ -23133,6 +23296,7 @@ rules:
                 owner_client_creation_time: 1,
                 owner_sid: vec![1, 2],
                 detached: false,
+                shim_name: None,
                 created_at: std::time::Instant::now(),
             });
         assert!(engine.state.process_tree.active_run_protection().has_strict);
@@ -23376,6 +23540,7 @@ rules:
                 owner_client_creation_time: 1,
                 owner_sid: vec![1, 2],
                 detached: false,
+                shim_name: None,
                 created_at: std::time::Instant::now(),
             },
         );
@@ -32255,6 +32420,16 @@ rules:
             mihomo_outbound: None,
             mihomo_rule: None,
             mihomo_chains: None,
+            rule_id: None,
+            root_pid: None,
+            root_process_path: None,
+            split_lane_id: None,
+            split_lane_name: None,
+            shim_name: None,
+            inheritance_source: None,
+            diagnostic_code: None,
+            preset_id: None,
+            process_creation_time: None,
         };
 
         sink.emit(mk_ev(1, Some("cloudflare-ech.com")));
@@ -32367,6 +32542,16 @@ rules:
             mihomo_outbound: None,
             mihomo_rule: None,
             mihomo_chains: None,
+            rule_id: None,
+            root_pid: None,
+            root_process_path: None,
+            split_lane_id: None,
+            split_lane_name: None,
+            shim_name: None,
+            inheritance_source: None,
+            diagnostic_code: None,
+            preset_id: None,
+            process_creation_time: None,
         };
         sink.emit(ev);
         sink.register_mihomo_flow_event("tcp", 51001, 19080, 1);
@@ -32487,6 +32672,16 @@ rules:
             mihomo_outbound: None,
             mihomo_rule: None,
             mihomo_chains: None,
+            rule_id: None,
+            root_pid: None,
+            root_process_path: None,
+            split_lane_id: None,
+            split_lane_name: None,
+            shim_name: None,
+            inheritance_source: None,
+            diagnostic_code: None,
+            preset_id: None,
+            process_creation_time: None,
         });
         sink.emit(ConnectionEvent {
             id: 3,
@@ -32505,6 +32700,16 @@ rules:
             mihomo_outbound: None,
             mihomo_rule: None,
             mihomo_chains: None,
+            rule_id: None,
+            root_pid: None,
+            root_process_path: None,
+            split_lane_id: None,
+            split_lane_name: None,
+            shim_name: None,
+            inheritance_source: None,
+            diagnostic_code: None,
+            preset_id: None,
+            process_creation_time: None,
         });
         sink.register_mihomo_flow_event("tcp", 52000, 19080, 2);
         sink.register_mihomo_flow_event("tcp", 52000, 31001, 3);
@@ -35543,6 +35748,154 @@ rules:
         assert!(
             e9 > e8,
             "deleting active routing template must bump exit_guard_route_epoch ({e8} -> {e9})"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn exit_guard_actions_reject_stale_preset_token_and_default_proxy_target_is_none() {
+        let tmp_dir = std::env::temp_dir().join(format!("antlane-r2-eg-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.json");
+        let rule_id = Uuid::new_v4();
+        let proxy_id = Uuid::new_v4();
+        let rule = AppRule {
+            id: rule_id,
+            name: "AI".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "ai.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("US".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: Some(antlane_common::RuleExitGuardConfig {
+                enabled: true,
+                pinned_ip: Some("1.2.3.4".into()),
+                ..Default::default()
+            }),
+            process_filter: None,
+        };
+        let cfg = AppConfig {
+            rules: vec![rule.clone()],
+            proxies: vec![ProxyServerConfig {
+                id: proxy_id,
+                name: "UnrelatedCustomProxy".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "127.0.0.1".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+                tls: false,
+                tls_server_name: None,
+            }],
+            default_proxy_id: Some(proxy_id),
+            default_app_policy: DefaultAppPolicy::Proxy {
+                mihomo_target: None,
+                allow_quic: false,
+            },
+            ..AppConfig::default()
+        };
+        save_config(&cfg_path, &cfg).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let stale_preset_id = Uuid::new_v4();
+        let err_accept = engine
+            .accept_rule_exit_baseline(rule_id, Some(stale_preset_id), Some(1))
+            .await
+            .expect_err("stale preset token must be rejected");
+        assert!(
+            antlane_common::is_preset_changed_conflict(&err_accept.to_string()),
+            "expected PRESET_CHANGED_CONFLICT, got: {err_accept}"
+        );
+
+        let err_pause = engine
+            .pause_rule_exit_guard(rule_id, 30, Some(stale_preset_id), Some(1))
+            .await
+            .expect_err("stale preset token must be rejected");
+        assert!(
+            antlane_common::is_preset_changed_conflict(&err_pause.to_string()),
+            "expected PRESET_CHANGED_CONFLICT, got: {err_pause}"
+        );
+
+        // Round 2 P2-8: DefaultAppPolicy::Proxy { mihomo_target: None } must NOT fall back to default_proxy_id
+        engine.state.process_tree.seed_process_for_test(
+            crate::process_tree::ProcessRecord {
+                pid: 8123,
+                creation_time: 500,
+                parent_pid: 4,
+                exe_path: r"C:\Apps\unmatched.exe".into(),
+                exe_name: "unmatched.exe".into(),
+                package_family_name: None,
+                kernel_package_family: false,
+                cmdline: None,
+                cwd: None,
+                runtime_info_queried: false,
+                matched_rule_id: None,
+                matched_preset_id: None,
+                matched_rules_epoch: 0,
+                strict_conflict_blocked: false,
+                root_process_name: None,
+                evaluated_epoch: 0,
+                evaluated_roots_epoch: 0,
+                last_seen: std::time::Instant::now(),
+                exited: false,
+                exited_at_ms: None,
+            },
+        );
+        engine
+            .state
+            .nat_table
+            .insert(
+                crate::nat_table::NatKey {
+                    client_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+                    client_port: 50001,
+                    orig_dst_ip: std::net::Ipv4Addr::new(1, 1, 1, 1),
+                },
+                crate::nat_table::NatFlowEntry {
+                    flow_id: 1,
+                    orig_dst_port: 443,
+                    if_idx: 0,
+                    sub_if_idx: 0,
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    rule_id: DEFAULT_POLICY_RULE_ID,
+                    rule_name: "Default".into(),
+                    mihomo_target: None,
+                    kill_switch: false,
+                    ks_strict_epoch: 0,
+                    upstream_fingerprint: None,
+                    rule_match_mode: MatchMode::ProcessName,
+                    rule_pattern: String::new(),
+                    pid: 8123,
+                    process_name: "unmatched.exe".into(),
+                    process_path: r"C:\Apps\unmatched.exe".into(),
+                    root_process_name: None,
+                    direct_dns_port: None,
+                    is_fake_ip_fallback: false,
+                    preset_id: None,
+                    process_creation_time: 500,
+                    created_at: std::time::Instant::now(),
+                    lifecycle: Arc::new(crate::nat_table::FlowLifecycleState::new_attached()),
+                },
+            );
+        let snap = engine.get_process_lineage_snapshot();
+        let def_tree = snap
+            .trees
+            .iter()
+            .find(|t| t.kind == antlane_common::ProcessLineageTreeKind::DefaultPolicy)
+            .expect("expected DefaultPolicy tree");
+        assert_eq!(
+            def_tree.effective_target, None,
+            "DefaultAppPolicy::Proxy with mihomo_target=None must not fall back to default_proxy_id"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

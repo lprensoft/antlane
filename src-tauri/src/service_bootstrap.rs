@@ -2399,6 +2399,7 @@ mod tests {
             rules_sub_tab: None,
             routing_sub_tab: None,
             logs_sub_tab: None,
+            connections_sub_tab: None,
             traffic_tab: None,
             traffic_range: None,
             scroll_top: Some(420),
