@@ -1299,6 +1299,700 @@ pub fn classify_connection_diagnostic_code_ctx(
     }
 }
 
+const UDP_CACHE_PORT_LOCK_SHARDS: usize = 64;
+
+#[inline]
+fn udp_cache_port_shard(local_port: u16) -> usize {
+    (local_port as usize) & (UDP_CACHE_PORT_LOCK_SHARDS - 1)
+}
+
+type PortReverseShard<K> =
+    std::sync::Mutex<std::collections::HashMap<(u32, u16), std::collections::HashSet<K>>>;
+
+fn new_port_reverse_shards<K>() -> Box<[PortReverseShard<K>; UDP_CACHE_PORT_LOCK_SHARDS]> {
+    Box::new(std::array::from_fn(|_| {
+        std::sync::Mutex::new(std::collections::HashMap::new())
+    }))
+}
+
+fn reverse_shard_insert<K: Eq + std::hash::Hash>(
+    shard: &mut std::collections::HashMap<(u32, u16), std::collections::HashSet<K>>,
+    pid: u32,
+    local_port: u16,
+    key: K,
+) {
+    shard.entry((pid, local_port)).or_default().insert(key);
+}
+
+fn reverse_shard_remove<K: Eq + std::hash::Hash>(
+    shard: &mut std::collections::HashMap<(u32, u16), std::collections::HashSet<K>>,
+    pid: u32,
+    local_port: u16,
+    key: &K,
+) {
+    let bucket_key = (pid, local_port);
+    let remove_bucket = if let Some(bucket) = shard.get_mut(&bucket_key) {
+        bucket.remove(key);
+        bucket.is_empty()
+    } else {
+        false
+    };
+    if remove_bucket {
+        shard.remove(&bucket_key);
+    }
+}
+
+pub struct UdpPolicyCache {
+    entries: DashMap<UdpPolicyKey, UdpBindPolicy>,
+    by_pid_port_shards: Box<[PortReverseShard<UdpPolicyKey>; UDP_CACHE_PORT_LOCK_SHARDS]>,
+}
+
+impl Default for UdpPolicyCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UdpPolicyCache {
+    pub fn new() -> Self {
+        Self {
+            entries: DashMap::new(),
+            by_pid_port_shards: new_port_reverse_shards(),
+        }
+    }
+
+    #[inline]
+    fn lock_port_shard(
+        &self,
+        local_port: u16,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<(u32, u16), std::collections::HashSet<UdpPolicyKey>>,
+    > {
+        self.by_pid_port_shards[udp_cache_port_shard(local_port)]
+            .lock()
+            .unwrap()
+    }
+
+    pub fn get(
+        &self,
+        key: &UdpPolicyKey,
+    ) -> Option<dashmap::mapref::one::Ref<'_, UdpPolicyKey, UdpBindPolicy>> {
+        self.entries.get(key)
+    }
+
+    pub fn get_mut(
+        &self,
+        key: &UdpPolicyKey,
+    ) -> Option<dashmap::mapref::one::RefMut<'_, UdpPolicyKey, UdpBindPolicy>> {
+        self.entries.get_mut(key)
+    }
+
+    pub fn contains_key(&self, key: &UdpPolicyKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn insert(&self, key: UdpPolicyKey, policy: UdpBindPolicy) -> Option<UdpBindPolicy> {
+        let new_pid = policy.pid;
+        let mut rev = self.lock_port_shard(key.local_port);
+        let prev = self.entries.insert(key, policy);
+        let prev_pid = prev.as_ref().map(|p| p.pid);
+        if let Some(old_pid) = prev_pid {
+            if old_pid != new_pid {
+                reverse_shard_remove(&mut rev, old_pid, key.local_port, &key);
+            }
+        }
+        if prev_pid != Some(new_pid) {
+            reverse_shard_insert(&mut rev, new_pid, key.local_port, key);
+        }
+        drop(rev);
+        prev
+    }
+
+    pub fn remove(&self, key: &UdpPolicyKey) -> Option<(UdpPolicyKey, UdpBindPolicy)> {
+        let mut rev = self.lock_port_shard(key.local_port);
+        let removed = self.entries.remove(key);
+        if let Some((k, p)) = removed.as_ref() {
+            reverse_shard_remove(&mut rev, p.pid, k.local_port, k);
+        }
+        drop(rev);
+        removed
+    }
+
+    pub fn remove_if<F>(&self, key: &UdpPolicyKey, pred: F) -> Option<(UdpPolicyKey, UdpBindPolicy)>
+    where
+        F: FnOnce(&UdpPolicyKey, &UdpBindPolicy) -> bool,
+    {
+        let mut rev = self.lock_port_shard(key.local_port);
+        let removed = self.entries.remove_if(key, pred);
+        if let Some((k, p)) = removed.as_ref() {
+            reverse_shard_remove(&mut rev, p.pid, k.local_port, k);
+        }
+        drop(rev);
+        removed
+    }
+
+    pub fn remove_for_socket(&self, pid: u32, local_port: u16, local_v4_filter: Option<Ipv4Addr>) {
+        let bucket_key = (pid, local_port);
+        let mut rev = self.lock_port_shard(local_port);
+        let keys: Vec<UdpPolicyKey> = if let Some(ip) = local_v4_filter {
+            let remove_bucket = if let Some(bucket) = rev.get_mut(&bucket_key) {
+                let matched: Vec<UdpPolicyKey> =
+                    bucket.iter().copied().filter(|k| k.local_ip == ip).collect();
+                for k in &matched {
+                    bucket.remove(k);
+                }
+                if bucket.is_empty() {
+                    Some(matched)
+                } else {
+                    if matched.is_empty() {
+                        return;
+                    }
+                    let mut removed = Vec::with_capacity(matched.len());
+                    for key in matched {
+                        if let Some(val) = self.entries.remove_if(&key, |_, p| p.pid == pid) {
+                            removed.push(val);
+                        }
+                    }
+                    drop(rev);
+                    drop(removed);
+                    return;
+                }
+            } else {
+                return;
+            };
+            let matched = remove_bucket.unwrap();
+            rev.remove(&bucket_key);
+            matched
+        } else {
+            let Some(set) = rev.remove(&bucket_key) else {
+                return;
+            };
+            set.into_iter().collect()
+        };
+        let mut removed = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(val) = self.entries.remove_if(&key, |_, p| p.pid == pid) {
+                removed.push(val);
+            }
+        }
+        drop(rev);
+        drop(removed);
+    }
+
+    pub fn retain<F>(&self, mut f: F)
+    where
+        F: FnMut(&UdpPolicyKey, &mut UdpBindPolicy) -> bool,
+    {
+        let mut guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
+        let mut removed_keys: Vec<(u32, u16, UdpPolicyKey)> = Vec::new();
+        self.entries.retain(|k, p| {
+            let keep = f(k, p);
+            if !keep {
+                removed_keys.push((p.pid, k.local_port, *k));
+            }
+            keep
+        });
+        for (pid, local_port, key) in removed_keys {
+            reverse_shard_remove(
+                &mut guards[udp_cache_port_shard(local_port)],
+                pid,
+                local_port,
+                &key,
+            );
+        }
+        drop(guards);
+    }
+
+    pub fn clear(&self) {
+        let mut guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
+        self.entries.clear();
+        for guard in &mut guards {
+            guard.clear();
+        }
+        drop(guards);
+    }
+
+    #[cfg(test)]
+    fn reverse_index_len(&self) -> usize {
+        let guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
+        guards
+            .iter()
+            .flat_map(|g| g.values())
+            .map(|s| s.len())
+            .sum()
+    }
+}
+
+type Ipv6UdpBypassKey = (Ipv6Addr, u16, Ipv6Addr, u16);
+type Ipv6UdpBypassVal = (u32, u64, u64);
+
+pub struct Ipv6UdpBypassCache {
+    entries: DashMap<Ipv6UdpBypassKey, Ipv6UdpBypassVal>,
+    by_pid_port_shards: Box<[PortReverseShard<Ipv6UdpBypassKey>; UDP_CACHE_PORT_LOCK_SHARDS]>,
+}
+
+impl Default for Ipv6UdpBypassCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ipv6UdpBypassCache {
+    pub fn new() -> Self {
+        Self {
+            entries: DashMap::new(),
+            by_pid_port_shards: new_port_reverse_shards(),
+        }
+    }
+
+    #[inline]
+    fn lock_port_shard(
+        &self,
+        local_port: u16,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<(u32, u16), std::collections::HashSet<Ipv6UdpBypassKey>>,
+    > {
+        self.by_pid_port_shards[udp_cache_port_shard(local_port)]
+            .lock()
+            .unwrap()
+    }
+
+    pub fn get(
+        &self,
+        key: &Ipv6UdpBypassKey,
+    ) -> Option<dashmap::mapref::one::Ref<'_, Ipv6UdpBypassKey, Ipv6UdpBypassVal>> {
+        self.entries.get(key)
+    }
+
+    pub fn get_mut(
+        &self,
+        key: &Ipv6UdpBypassKey,
+    ) -> Option<dashmap::mapref::one::RefMut<'_, Ipv6UdpBypassKey, Ipv6UdpBypassVal>> {
+        self.entries.get_mut(key)
+    }
+
+    pub fn contains_key(&self, key: &Ipv6UdpBypassKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn insert(
+        &self,
+        key: Ipv6UdpBypassKey,
+        val: Ipv6UdpBypassVal,
+    ) -> Option<Ipv6UdpBypassVal> {
+        let new_pid = val.0;
+        let mut rev = self.lock_port_shard(key.1);
+        let prev = self.entries.insert(key, val);
+        let prev_pid = prev.map(|v| v.0);
+        if let Some(old_pid) = prev_pid {
+            if old_pid != new_pid {
+                reverse_shard_remove(&mut rev, old_pid, key.1, &key);
+            }
+        }
+        if prev_pid != Some(new_pid) {
+            reverse_shard_insert(&mut rev, new_pid, key.1, key);
+        }
+        drop(rev);
+        prev
+    }
+
+    pub fn remove(&self, key: &Ipv6UdpBypassKey) -> Option<(Ipv6UdpBypassKey, Ipv6UdpBypassVal)> {
+        let mut rev = self.lock_port_shard(key.1);
+        let removed = self.entries.remove(key);
+        if let Some((k, v)) = removed.as_ref() {
+            reverse_shard_remove(&mut rev, v.0, k.1, k);
+        }
+        drop(rev);
+        removed
+    }
+
+    pub fn remove_for_socket(&self, pid: u32, local_port: u16, local_ip: IpAddr) {
+        if matches!(local_ip, IpAddr::V4(v4) if !v4.is_unspecified()) {
+            return;
+        }
+        let bucket_key = (pid, local_port);
+        let mut rev = self.lock_port_shard(local_port);
+        let (matched, remove_bucket) = if let Some(bucket) = rev.get_mut(&bucket_key) {
+            let matched: Vec<Ipv6UdpBypassKey> = bucket
+                .iter()
+                .copied()
+                .filter(|k| match local_ip {
+                    IpAddr::V6(v6) => v6.is_unspecified() || k.0 == v6,
+                    IpAddr::V4(v4) => v4.is_unspecified(),
+                })
+                .collect();
+            for k in &matched {
+                bucket.remove(k);
+            }
+            (matched, bucket.is_empty())
+        } else {
+            return;
+        };
+        if remove_bucket {
+            rev.remove(&bucket_key);
+        }
+        for key in matched {
+            self.entries.remove_if(&key, |_, v| v.0 == pid);
+        }
+        drop(rev);
+    }
+
+    pub fn retain<F>(&self, mut f: F)
+    where
+        F: FnMut(&Ipv6UdpBypassKey, &mut Ipv6UdpBypassVal) -> bool,
+    {
+        let mut guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
+        let mut removed_keys: Vec<(u32, u16, Ipv6UdpBypassKey)> = Vec::new();
+        self.entries.retain(|k, v| {
+            let keep = f(k, v);
+            if !keep {
+                removed_keys.push((v.0, k.1, *k));
+            }
+            keep
+        });
+        for (pid, local_port, key) in removed_keys {
+            reverse_shard_remove(
+                &mut guards[udp_cache_port_shard(local_port)],
+                pid,
+                local_port,
+                &key,
+            );
+        }
+        drop(guards);
+    }
+
+    pub fn clear(&self) {
+        let mut guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
+        self.entries.clear();
+        for guard in &mut guards {
+            guard.clear();
+        }
+        drop(guards);
+    }
+
+    #[cfg(test)]
+    fn reverse_index_len(&self) -> usize {
+        let guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
+        guards
+            .iter()
+            .flat_map(|g| g.values())
+            .map(|s| s.len())
+            .sum()
+    }
+}
+
+type UdpRelayLaneMap = std::collections::HashMap<UdpOutboundLaneKey, UdpRelayChannel>;
+
+pub struct UdpRelayCache {
+    entries: DashMap<UdpSocketKey, UdpRelayLaneMap>,
+    by_pid_port_shards: Box<[PortReverseShard<UdpSocketKey>; UDP_CACHE_PORT_LOCK_SHARDS]>,
+}
+
+impl Default for UdpRelayCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UdpRelayCache {
+    pub fn new() -> Self {
+        Self {
+            entries: DashMap::new(),
+            by_pid_port_shards: new_port_reverse_shards(),
+        }
+    }
+
+    #[inline]
+    fn lock_port_shard(
+        &self,
+        local_port: u16,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<(u32, u16), std::collections::HashSet<UdpSocketKey>>,
+    > {
+        self.by_pid_port_shards[udp_cache_port_shard(local_port)]
+            .lock()
+            .unwrap()
+    }
+
+    pub fn contains_key(&self, key: &UdpSocketKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub fn get(
+        &self,
+        key: &UdpSocketKey,
+    ) -> Option<dashmap::mapref::one::Ref<'_, UdpSocketKey, UdpRelayLaneMap>> {
+        self.entries.get(key)
+    }
+
+    #[cfg(test)]
+    pub fn get_mut(
+        &self,
+        key: &UdpSocketKey,
+    ) -> Option<dashmap::mapref::one::RefMut<'_, UdpSocketKey, UdpRelayLaneMap>> {
+        self.entries.get_mut(key)
+    }
+
+    pub fn iter(&self) -> dashmap::iter::Iter<'_, UdpSocketKey, UdpRelayLaneMap> {
+        self.entries.iter()
+    }
+
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn insert(&self, key: UdpSocketKey, lanes: UdpRelayLaneMap) -> Option<UdpRelayLaneMap> {
+        let mut rev = self.lock_port_shard(key.client_port);
+        let prev = self.entries.insert(key, lanes);
+        if prev.is_none() {
+            reverse_shard_insert(&mut rev, key.pid, key.client_port, key);
+        }
+        drop(rev);
+        prev
+    }
+
+    pub fn insert_lane(
+        &self,
+        key: UdpSessionKey,
+        channel: UdpRelayChannel,
+    ) -> Option<UdpRelayChannel> {
+        let mut rev = self.lock_port_shard(key.socket.client_port);
+        let prev = {
+            let mut entry = self.entries.entry(key.socket).or_default();
+            let was_empty = entry.is_empty();
+            let prev = entry.insert(key.lane, channel);
+            if was_empty && prev.is_none() {
+                reverse_shard_insert(&mut rev, key.socket.pid, key.socket.client_port, key.socket);
+            }
+            prev
+        };
+        drop(rev);
+        prev
+    }
+
+    fn try_reuse(
+        &self,
+        key: &UdpSessionKey,
+        expected_route: &UdpRelayRouteKey,
+        pkt: (Ipv4Addr, u16, Vec<u8>),
+    ) -> std::result::Result<(), (Ipv4Addr, u16, Vec<u8>)> {
+        // Fast path: reuse an active lane without acquiring the reverse-index shard lock.
+        let dead_pkt = {
+            let Some(mut entry) = self.entries.get_mut(&key.socket) else {
+                return Err(pkt);
+            };
+            let Some(existing) = entry.get_mut(&key.lane) else {
+                return Err(pkt);
+            };
+            if existing.is_cancelled() {
+                pkt
+            } else if existing.route == *expected_route {
+                match existing.tx.try_send(pkt) {
+                    Ok(()) => {
+                        existing.last_active = Instant::now();
+                        return Ok(());
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        existing.last_active = Instant::now();
+                        return Ok(());
+                    }
+                    Err(mpsc::error::TrySendError::Closed(returned_pkt)) => returned_pkt,
+                }
+            } else {
+                return Err(pkt);
+            }
+        };
+        // Slow path: drop the `entries` guard first, then lock the port shard before removing.
+        let mut rev = self.lock_port_shard(key.socket.client_port);
+        let mut removed_channel = None;
+        if let Entry::Occupied(mut entry) = self.entries.entry(key.socket) {
+            let lanes = entry.get_mut();
+            if lanes
+                .get(&key.lane)
+                .is_some_and(|ch| ch.is_cancelled() || ch.tx.is_closed())
+            {
+                removed_channel = lanes.remove(&key.lane);
+                if lanes.is_empty() {
+                    entry.remove();
+                    reverse_shard_remove(
+                        &mut rev,
+                        key.socket.pid,
+                        key.socket.client_port,
+                        &key.socket,
+                    );
+                }
+            }
+        }
+        drop(rev);
+        drop(removed_channel);
+        Err(dead_pkt)
+    }
+
+    pub fn remove_lane_if_matching(&self, key: &UdpSessionKey, relay_id: u64) {
+        let mut rev = self.lock_port_shard(key.socket.client_port);
+        let mut removed_channel = None;
+        if let Entry::Occupied(mut entry) = self.entries.entry(key.socket) {
+            let lanes = entry.get_mut();
+            if lanes
+                .get(&key.lane)
+                .is_some_and(|ch| ch.relay_id == relay_id)
+            {
+                removed_channel = lanes.remove(&key.lane);
+                if lanes.is_empty() {
+                    entry.remove();
+                    reverse_shard_remove(
+                        &mut rev,
+                        key.socket.pid,
+                        key.socket.client_port,
+                        &key.socket,
+                    );
+                }
+            }
+        }
+        drop(rev);
+        drop(removed_channel);
+    }
+
+    pub fn remove(&self, key: &UdpSocketKey) -> Option<(UdpSocketKey, UdpRelayLaneMap)> {
+        let mut rev = self.lock_port_shard(key.client_port);
+        let removed = self.entries.remove(key);
+        if let Some((k, _)) = removed.as_ref() {
+            reverse_shard_remove(&mut rev, k.pid, k.client_port, k);
+        }
+        drop(rev);
+        removed
+    }
+
+    pub fn remove_for_pid_port(&self, pid: u32, local_port: u16) {
+        let mut rev = self.lock_port_shard(local_port);
+        let Some(keys) = rev.remove(&(pid, local_port)) else {
+            return;
+        };
+        let mut removed = Vec::with_capacity(keys.len());
+        for key in keys {
+            // Graceful close: drop lanes without calling `cancel()` so queued outbound drains.
+            if let Some(val) = self.entries.remove(&key) {
+                removed.push(val);
+            }
+        }
+        drop(rev);
+        drop(removed);
+    }
+
+    pub fn prune_lanes_for_socket<F>(&self, socket_key: &UdpSocketKey, mut keep_fn: F)
+    where
+        F: FnMut(&UdpOutboundLaneKey, &mut UdpRelayChannel) -> bool,
+    {
+        if !self.entries.contains_key(socket_key) {
+            return;
+        }
+        let mut rev = self.lock_port_shard(socket_key.client_port);
+        if let Entry::Occupied(mut entry) = self.entries.entry(*socket_key) {
+            let lanes = entry.get_mut();
+            lanes.retain(|lane_key, ch| keep_fn(lane_key, ch));
+            if lanes.is_empty() {
+                entry.remove();
+                reverse_shard_remove(&mut rev, socket_key.pid, socket_key.client_port, socket_key);
+            }
+        }
+        drop(rev);
+    }
+
+    pub fn retain<F>(&self, mut f: F)
+    where
+        F: FnMut(&UdpSocketKey, &mut UdpRelayLaneMap) -> bool,
+    {
+        let mut guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
+        let mut removed_keys: Vec<UdpSocketKey> = Vec::new();
+        self.entries.retain(|k, lanes| {
+            let keep = f(k, lanes);
+            if !keep {
+                removed_keys.push(*k);
+            }
+            keep
+        });
+        for key in removed_keys {
+            reverse_shard_remove(
+                &mut guards[udp_cache_port_shard(key.client_port)],
+                key.pid,
+                key.client_port,
+                &key,
+            );
+        }
+        drop(guards);
+    }
+
+    #[cfg(test)]
+    fn reverse_index_len(&self) -> usize {
+        let guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
+        guards
+            .iter()
+            .flat_map(|g| g.values())
+            .map(|s| s.len())
+            .sum()
+    }
+}
+
 pub struct SharedInterceptorState {
     pub config: RwLock<AppConfig>,
     pub health: RwLock<std::collections::HashMap<Uuid, ProxyHealthStatus>>,
@@ -1309,10 +2003,9 @@ pub struct SharedInterceptorState {
     pub udp_flow_pids: DashMap<u16, Vec<UdpFlowPidEntry>>,
     pub flow_layer_active: AtomicBool,
     pub tcp_bypass: DashMap<(IpAddr, u16, IpAddr, u16), Instant>,
-    pub ipv6_udp_bypass: DashMap<(Ipv6Addr, u16, Ipv6Addr, u16), (u32, u64, u64)>,
-    pub udp_policies: DashMap<UdpPolicyKey, UdpBindPolicy>,
-    pub udp_relays:
-        DashMap<UdpSocketKey, std::collections::HashMap<UdpOutboundLaneKey, UdpRelayChannel>>,
+    pub ipv6_udp_bypass: Ipv6UdpBypassCache,
+    pub udp_policies: UdpPolicyCache,
+    pub udp_relays: UdpRelayCache,
     pub policy_tx: tokio::sync::watch::Sender<u64>,
     pub counters: InterceptorCounters,
     pub event_sink: Arc<dyn EventSink>,
@@ -2879,18 +3572,10 @@ impl SharedInterceptorState {
                     .remove_if(&local_port, |_, entries| entries.is_empty());
             }
         }
-        self.udp_policies.retain(|k, p| {
-            !(k.local_port == local_port
-                && p.pid == pid
-                && local_v4_filter.map_or(true, |ip| k.local_ip == ip))
-        });
-        self.ipv6_udp_bypass.retain(|k, v| {
-            let ip_matches = match local_ip {
-                IpAddr::V6(v6) => v6.is_unspecified() || k.0 == v6,
-                IpAddr::V4(v4) => v4.is_unspecified(),
-            };
-            !(k.1 == local_port && v.0 == pid && ip_matches)
-        });
+        self.udp_policies
+            .remove_for_socket(pid, local_port, local_v4_filter);
+        self.ipv6_udp_bypass
+            .remove_for_socket(pid, local_port, local_ip);
         if let Some(client_ip) = local_v4_filter {
             self.udp_relays.remove(&UdpSocketKey {
                 client_ip,
@@ -2898,8 +3583,7 @@ impl SharedInterceptorState {
                 pid,
             });
         } else {
-            self.udp_relays
-                .retain(|k, _| !(k.client_port == local_port && k.pid == pid));
+            self.udp_relays.remove_for_pid_port(pid, local_port);
         }
     }
 
@@ -8407,12 +9091,7 @@ fn insert_udp_relay(
     key: UdpSessionKey,
     channel: UdpRelayChannel,
 ) {
-    if let Some(prev) = state
-        .udp_relays
-        .entry(key.socket)
-        .or_default()
-        .insert(key.lane, channel)
-    {
+    if let Some(prev) = state.udp_relays.insert_lane(key, channel) {
         prev.cancel();
     }
 }
@@ -8423,39 +9102,7 @@ fn try_reuse_udp_relay(
     expected_route: &UdpRelayRouteKey,
     pkt: (Ipv4Addr, u16, Vec<u8>),
 ) -> std::result::Result<(), (Ipv4Addr, u16, Vec<u8>)> {
-    if let Entry::Occupied(mut entry) = state.udp_relays.entry(key.socket) {
-        let lanes = entry.get_mut();
-        if let Some(existing) = lanes.get_mut(&key.lane) {
-            if existing.is_cancelled() {
-                lanes.remove(&key.lane);
-                if lanes.is_empty() {
-                    entry.remove();
-                }
-                return Err(pkt);
-            }
-            if existing.route == *expected_route {
-                match existing.tx.try_send(pkt) {
-                    Ok(()) => {
-                        existing.last_active = Instant::now();
-                        return Ok(());
-                    }
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        // Queue backpressure: drop this datagram cleanly without spawning a duplicate relay.
-                        existing.last_active = Instant::now();
-                        return Ok(());
-                    }
-                    Err(mpsc::error::TrySendError::Closed(returned_pkt)) => {
-                        lanes.remove(&key.lane);
-                        if lanes.is_empty() {
-                            entry.remove();
-                        }
-                        return Err(returned_pkt);
-                    }
-                }
-            }
-        }
-    }
-    Err(pkt)
+    state.udp_relays.try_reuse(key, expected_route, pkt)
 }
 
 fn remove_udp_relay_if_matching(
@@ -8463,18 +9110,7 @@ fn remove_udp_relay_if_matching(
     key: &UdpSessionKey,
     relay_id: u64,
 ) {
-    if let Entry::Occupied(mut entry) = state.udp_relays.entry(key.socket) {
-        let lanes = entry.get_mut();
-        if lanes
-            .get(&key.lane)
-            .is_some_and(|ch| ch.relay_id == relay_id)
-        {
-            lanes.remove(&key.lane);
-            if lanes.is_empty() {
-                entry.remove();
-            }
-        }
-    }
+    state.udp_relays.remove_lane_if_matching(key, relay_id);
 }
 
 fn remove_udp_relays_for_socket(
@@ -8494,24 +9130,15 @@ fn prune_udp_relay_for_direct_packet(
     rule_id: Uuid,
     roots_epoch: u64,
 ) {
-    if !state.udp_relays.contains_key(socket_key) {
-        return;
-    }
-    if let Entry::Occupied(mut entry) = state.udp_relays.entry(*socket_key) {
-        let lanes = entry.get_mut();
-        lanes.retain(|_, ch| {
-            let keep = ch.route.is_fake_ip
-                && ch.route.rule_id == rule_id
-                && ch.route.roots_epoch == roots_epoch;
-            if !keep {
-                ch.cancel();
-            }
-            keep
-        });
-        if lanes.is_empty() {
-            entry.remove();
+    state.udp_relays.prune_lanes_for_socket(socket_key, |_, ch| {
+        let keep = ch.route.is_fake_ip
+            && ch.route.rule_id == rule_id
+            && ch.route.roots_epoch == roots_epoch;
+        if !keep {
+            ch.cancel();
         }
-    }
+        keep
+    });
 }
 
 fn handle_inbound_wsl_udp(
@@ -12470,9 +13097,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(DummySink),
@@ -13252,9 +13879,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(DummySink),
@@ -13410,9 +14037,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(DummySink),
@@ -13588,9 +14215,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(DummySink),
@@ -13763,9 +14390,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(DummySink),
@@ -14031,9 +14658,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -14140,9 +14767,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -14272,9 +14899,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -14403,9 +15030,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -14599,9 +15226,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -14699,9 +15326,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -15549,9 +16176,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -15760,9 +16387,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: sink.clone(),
@@ -16060,9 +16687,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(true),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -16214,9 +16841,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -16333,9 +16960,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -16408,9 +17035,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -16585,9 +17212,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -16729,9 +17356,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -16883,9 +17510,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -17074,9 +17701,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(CountingSink(Arc::clone(&count))),
@@ -17237,9 +17864,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -17457,9 +18084,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -18430,9 +19057,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(RecordingSink(Arc::clone(&emitted))),
@@ -19363,9 +19990,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(true),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(CaptureSink(emitted)),
@@ -22050,9 +22677,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(LocalNoopSink),
@@ -22706,9 +23333,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(true),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -23318,9 +23945,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(true),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(NoopSink),
@@ -24007,9 +24634,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx: tokio::sync::watch::channel(0).0,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(Capture(Arc::clone(&emitted))),
@@ -24293,9 +24920,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx: tokio::sync::watch::channel(0).0,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(Capture(Arc::clone(&emitted))),
@@ -24564,9 +25191,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx: tokio::sync::watch::channel(0).0,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(Capture(Arc::clone(&emitted))),
@@ -24882,9 +25509,9 @@ mod tests {
             udp_flow_pids: DashMap::new(),
             flow_layer_active: AtomicBool::new(false),
             tcp_bypass: DashMap::new(),
-            ipv6_udp_bypass: DashMap::new(),
-            udp_policies: DashMap::new(),
-            udp_relays: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
             policy_tx: tokio::sync::watch::channel(0).0,
             counters: InterceptorCounters::default(),
             event_sink: Arc::new(Capture(Arc::clone(&emitted))),
@@ -25006,5 +25633,341 @@ mod tests {
             list[0].diagnostic_code,
             Some(ConnectionDiagnosticCode::ExitGuardTripped)
         );
+    }
+
+    #[test]
+    fn udp_socket_close_reverse_index_removes_targeted_entries_without_leaks() {
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(true),
+            tcp_bypass: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(NoopSink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: 1,
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(None),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: BoundedLogDedupCache::new(),
+            dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+            active_preset_id: RwLock::new(None),
+        };
+
+        let make_policy = |pid: u32, last_ms: u64| UdpBindPolicy {
+            pid,
+            process_name: "app.exe".into(),
+            process_path: String::new(),
+            root_process_name: None,
+            rule_id: Uuid::new_v4(),
+            rule_name: "r".into(),
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            kill_switch: false,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            target_exempt_direct: false,
+            preset_id: None,
+            process_creation_time: 0,
+            event_logged: false,
+            roots_epoch: 1,
+            created_at: Instant::now(),
+            last_active_ms: last_ms,
+        };
+        let make_channel = move |id: u64, pid: u32| {
+            let (tx, _rx) = mpsc::channel(4);
+            UdpRelayChannel::new(
+                id,
+                UdpRelayRouteKey {
+                    pid,
+                    is_fake_ip: false,
+                    rule_id: Uuid::new_v4(),
+                    roots_epoch: 1,
+                    ks_strict_epoch: 1,
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_host: "127.0.0.1".into(),
+                    proxy_port: 17890,
+                    proxy_username: None,
+                    proxy_password: None,
+                },
+                tx,
+            )
+            .0
+        };
+
+        let now_ms = monotonic_now_ms();
+        // Seed 1,000 unrelated entries
+        for i in 0..1000u32 {
+            let port = 20000 + (i % 1000) as u16;
+            let k = UdpPolicyKey {
+                local_ip: Ipv4Addr::new(10, 0, (i / 256) as u8, (i % 256) as u8),
+                local_port: port,
+                remote_ip: Ipv4Addr::new(1, 1, 1, 1),
+                remote_port: 443,
+            };
+            state.udp_policies.insert(k, make_policy(10_000 + i, now_ms));
+        }
+
+        let ip1 = Ipv4Addr::new(192, 168, 1, 10);
+        let ip2 = Ipv4Addr::new(192, 168, 1, 20);
+        let v6_a = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
+        let v6_b = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2);
+
+        let pk1 = UdpPolicyKey { local_ip: ip1, local_port: 55000, remote_ip: Ipv4Addr::new(8, 8, 8, 8), remote_port: 53 };
+        let pk2 = UdpPolicyKey { local_ip: ip2, local_port: 55000, remote_ip: Ipv4Addr::new(8, 8, 8, 8), remote_port: 53 };
+        state.udp_policies.insert(pk1, make_policy(5001, now_ms));
+        state.udp_policies.insert(pk2, make_policy(5001, now_ms));
+
+        let bk_a = (v6_a, 55000, Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1), 443);
+        let bk_b = (v6_b, 55000, Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1), 443);
+        state.ipv6_udp_bypass.insert(bk_a, (5001, 1, now_ms));
+        state.ipv6_udp_bypass.insert(bk_b, (5001, 1, now_ms));
+
+        let sk1 = UdpSocketKey { client_ip: ip1, client_port: 55000, pid: 5001 };
+        let sk2 = UdpSocketKey { client_ip: ip2, client_port: 55000, pid: 5001 };
+        let lane = UdpOutboundLaneKey { proxy_id: BUILTIN_MIHOMO_PROXY_ID, proxy_port: 17890 };
+        state.udp_relays.insert_lane(UdpSessionKey { socket: sk1, lane }, make_channel(1, 5001));
+        state.udp_relays.insert_lane(UdpSessionKey { socket: sk2, lane }, make_channel(2, 5001));
+
+        assert_eq!(state.udp_policies.len(), state.udp_policies.reverse_index_len());
+        assert_eq!(state.ipv6_udp_bypass.len(), state.ipv6_udp_bypass.reverse_index_len());
+        assert_eq!(state.udp_relays.len(), state.udp_relays.reverse_index_len());
+
+        // Closing unrelated socket removes nothing
+        state.remove_udp_flows_for_socket(59999, IpAddr::V4(ip1), 9999);
+        assert_eq!(state.udp_policies.len(), 1002);
+        assert_eq!(state.ipv6_udp_bypass.len(), 2);
+        assert_eq!(state.udp_relays.len(), 2);
+
+        // Specific IPv4 close removes ONLY ip1 policy and relay; leaves ip2 and IPv6 bypasses intact
+        state.remove_udp_flows_for_socket(55000, IpAddr::V4(ip1), 5001);
+        assert!(!state.udp_policies.contains_key(&pk1));
+        assert!(state.udp_policies.contains_key(&pk2));
+        assert!(state.ipv6_udp_bypass.contains_key(&bk_a));
+        assert!(state.ipv6_udp_bypass.contains_key(&bk_b));
+        assert!(!state.udp_relays.contains_key(&sk1));
+        assert!(state.udp_relays.contains_key(&sk2));
+
+        // Specific IPv6 close removes ONLY bk_a among IPv6 bypasses (leaving bk_b intact),
+        // and treats local_v4_filter as None (dual-stack) so pk2 and sk2 are removed too.
+        state.remove_udp_flows_for_socket(55000, IpAddr::V6(v6_a), 5001);
+        assert!(!state.ipv6_udp_bypass.contains_key(&bk_a));
+        assert!(state.ipv6_udp_bypass.contains_key(&bk_b));
+        assert!(!state.udp_policies.contains_key(&pk2));
+        assert!(!state.udp_relays.contains_key(&sk2));
+
+        // Wildcard :: close removes remaining bk_b
+        state.remove_udp_flows_for_socket(55000, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 5001);
+        assert!(!state.ipv6_udp_bypass.contains_key(&bk_b));
+        assert_eq!(state.udp_policies.len(), state.udp_policies.reverse_index_len());
+        assert_eq!(state.ipv6_udp_bypass.reverse_index_len(), 0);
+        assert_eq!(state.udp_relays.reverse_index_len(), 0);
+
+        // prune_idle_udp_flows_at cleans reverse indexes without leaks
+        state.prune_idle_udp_flows_at(now_ms + 5000, 100);
+        assert_eq!(state.udp_policies.len(), 0);
+        assert_eq!(state.udp_policies.reverse_index_len(), 0);
+
+        // clear_caches cleans everything cleanly
+        state.udp_policies.insert(pk1, make_policy(5001, now_ms));
+        state.ipv6_udp_bypass.insert(bk_a, (5001, 1, now_ms));
+        state.udp_relays.insert_lane(UdpSessionKey { socket: sk1, lane }, make_channel(3, 5001));
+        state.clear_caches();
+        assert_eq!(state.udp_policies.len(), 0);
+        assert_eq!(state.udp_policies.reverse_index_len(), 0);
+        assert_eq!(state.ipv6_udp_bypass.len(), 0);
+        assert_eq!(state.ipv6_udp_bypass.reverse_index_len(), 0);
+        assert_eq!(state.udp_relays.len(), 0);
+        assert_eq!(state.udp_relays.reverse_index_len(), 0);
+    }
+
+    #[test]
+    fn udp_reverse_index_concurrent_insert_remove_and_port_reuse_stays_consistent() {
+        let policy_cache = Arc::new(UdpPolicyCache::new());
+        let bypass_cache = Arc::new(Ipv6UdpBypassCache::new());
+        let relay_cache = Arc::new(UdpRelayCache::new());
+        let ports: [u16; 4] = [40000, 40001, 40002, 40003];
+        let pids: [u32; 4] = [1001, 1002, 1003, 1004];
+        let now_ms = monotonic_now_ms();
+        let rule_id = Uuid::new_v4();
+
+        let make_policy = move |pid: u32| UdpBindPolicy {
+            pid,
+            process_name: "app.exe".into(),
+            process_path: "C:\\app.exe".into(),
+            root_process_name: None,
+            rule_id,
+            rule_name: "r".into(),
+            mihomo_target: None,
+            action: RuleAction::Direct,
+            kill_switch: false,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            target_exempt_direct: false,
+            preset_id: None,
+            process_creation_time: 0,
+            event_logged: false,
+            roots_epoch: 1,
+            created_at: Instant::now(),
+            last_active_ms: now_ms,
+        };
+        let make_channel = move |id: u64, pid: u32| {
+            let (tx, _rx) = mpsc::channel(2);
+            UdpRelayChannel::new(
+                id,
+                UdpRelayRouteKey {
+                    pid,
+                    is_fake_ip: false,
+                    rule_id,
+                    roots_epoch: 1,
+                    ks_strict_epoch: 1,
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_host: "127.0.0.1".into(),
+                    proxy_port: 17890,
+                    proxy_username: None,
+                    proxy_password: None,
+                },
+                tx,
+            )
+            .0
+        };
+
+        let mut handles = Vec::new();
+        for tid in 0..6u32 {
+            let p_cache = Arc::clone(&policy_cache);
+            let b_cache = Arc::clone(&bypass_cache);
+            let r_cache = Arc::clone(&relay_cache);
+            handles.push(std::thread::spawn(move || {
+                let v4_a = Ipv4Addr::new(192, 168, 1, 10);
+                let v4_b = Ipv4Addr::new(192, 168, 1, 20);
+                let v6_a = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
+                let v6_b = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2);
+                let remote_v4 = Ipv4Addr::new(8, 8, 8, 8);
+                let remote_v6 = Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1);
+                let lane = UdpOutboundLaneKey {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_port: 17890,
+                };
+                for iter in 0..4000u32 {
+                    let seed = iter.wrapping_mul(31).wrapping_add(tid.wrapping_mul(97));
+                    let port = ports[(seed as usize) % ports.len()];
+                    let pid = pids[((seed >> 2) as usize) % pids.len()];
+                    let local_v4 = if (seed & 16) == 0 { v4_a } else { v4_b };
+                    let local_v6 = if (seed & 16) == 0 { v6_a } else { v6_b };
+
+                    let pk = UdpPolicyKey {
+                        local_ip: local_v4,
+                        local_port: port,
+                        remote_ip: remote_v4,
+                        remote_port: 443,
+                    };
+                    let bk = (local_v6, port, remote_v6, 443);
+                    let sk = UdpSocketKey {
+                        client_ip: local_v4,
+                        client_port: port,
+                        pid,
+                    };
+                    let session_key = UdpSessionKey { socket: sk, lane };
+
+                    match (seed >> 5) % 10 {
+                        0..=3 => {
+                            p_cache.insert(pk, make_policy(pid));
+                            b_cache.insert(bk, (pid, 1, now_ms));
+                            r_cache.insert_lane(
+                                session_key,
+                                make_channel((tid as u64) << 32 | iter as u64, pid),
+                            );
+                        }
+                        4..=5 => {
+                            p_cache.remove(&pk);
+                            b_cache.remove(&bk);
+                            r_cache.remove(&sk);
+                        }
+                        6..=7 => {
+                            p_cache.remove_for_socket(pid, port, Some(local_v4));
+                            b_cache.remove_for_socket(pid, port, IpAddr::V6(local_v6));
+                            r_cache.remove_for_pid_port(pid, port);
+                        }
+                        8 => {
+                            let target_pid = pids[(iter as usize) % pids.len()];
+                            p_cache.retain(|_, p| p.pid != target_pid);
+                            b_cache.retain(|_, v| v.0 != target_pid);
+                            r_cache.retain(|k, _| k.pid != target_pid);
+                        }
+                        _ => {
+                            if iter % 40 == 0 {
+                                p_cache.clear();
+                                b_cache.clear();
+                            }
+                            let _ = r_cache.remove_lane_if_matching(
+                                &session_key,
+                                (tid as u64) << 32 | iter as u64,
+                            );
+                        }
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker thread panicked");
+        }
+
+        assert_eq!(policy_cache.len(), policy_cache.reverse_index_len());
+        assert_eq!(bypass_cache.len(), bypass_cache.reverse_index_len());
+        assert_eq!(relay_cache.len(), relay_cache.reverse_index_len());
+
+        for &pid in &pids {
+            for &port in &ports {
+                policy_cache.remove_for_socket(pid, port, None);
+                bypass_cache.remove_for_socket(pid, port, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+                relay_cache.remove_for_pid_port(pid, port);
+            }
+        }
+        assert_eq!(policy_cache.len(), 0);
+        assert_eq!(policy_cache.reverse_index_len(), 0);
+        assert_eq!(bypass_cache.len(), 0);
+        assert_eq!(bypass_cache.reverse_index_len(), 0);
+        assert_eq!(relay_cache.len(), 0);
+        assert_eq!(relay_cache.reverse_index_len(), 0);
     }
 }
