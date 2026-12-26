@@ -8689,3 +8689,377 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---- CLI Command Shims Tab (rounded-rectangle geometry, no pills) ---- */
+.shims-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.shims-banner-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.shims-dir-text {
+  font-size: 12px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.shims-banner-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.shims-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+}
+
+.shims-notice svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.shims-discover-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+}
+
+.shims-discover-label {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.shims-discover-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.shims-discover-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.shims-discover-chip svg {
+  width: 12px;
+  height: 12px;
+  color: var(--muted);
+}
+
+.shims-discover-chip:hover {
+  background: var(--card-hover);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.shims-discover-chip:hover svg {
+  color: var(--accent);
+}
+
+.shims-discover-chip.is-warn {
+  border-color: var(--warn-border);
+}
+
+.shims-discover-chip.is-warn svg:last-child {
+  color: var(--warn);
+}
+
+.shims-form-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 12px;
+}
+
+.shims-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.shims-target-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.shims-target-row .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.shims-candidate-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.shims-candidate-chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--pane-bg);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.shims-candidate-chip.is-active,
+.shims-candidate-chip:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.shims-adv-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-top: 1px solid var(--divider);
+}
+
+.shims-extra-args {
+  resize: vertical;
+  min-height: 54px;
+  font-family: var(--font-mono);
+}
+
+.shims-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.shims-loading {
+  padding: 28px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.shims-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.shim-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  box-shadow: var(--shadow-card);
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.shim-card:hover {
+  border-color: var(--border-strong);
+}
+
+.shim-card.is-passthrough {
+  opacity: 0.78;
+}
+
+.shim-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.shim-card-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.shim-card-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.shim-card-target {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shim-card-tags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.shim-micro-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--border);
+  background: var(--pane-bg);
+  color: var(--text-secondary);
+}
+
+.shim-micro-tag.is-strict {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.shim-micro-tag.is-root_only {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.shim-micro-tag.is-quic {
+  border-color: var(--info-border);
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+.shim-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.shims-modal-text {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.shims-doctor-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.shims-doctor-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--pane-bg);
+  font-size: 12.5px;
+}
+
+.shims-doctor-label {
+  color: var(--muted);
+}
+
+.shims-doctor-ok {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 13px;
+}
+
+.shims-doctor-issues {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.shims-doctor-issue {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+}
+
+.shims-doctor-issue-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.shims-doctor-issue-msg {
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.shims-issue-name {
+  font-weight: 600;
+}
+
+.shims-doctor-issue-detail {
+  font-size: 11.5px;
+  color: var(--muted);
+  word-break: break-all;
+}
+
+@media (max-width: 720px) {
+  .shims-form-grid {
+    grid-template-columns: 1fr;
+  }
+}

@@ -76,6 +76,7 @@ dependencies = [
  "antlane-common",
  "anyhow",
  "serde_json",
+ "sha2 0.10.9",
  "static_vcruntime",
  "tauri-winres",
  "uuid",

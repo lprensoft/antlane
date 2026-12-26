@@ -112,6 +112,7 @@ import {
   type ExitGuardDraft,
 } from "../exitGuardHelpers";
 import { RuleAppIcon } from "../components/RuleAppIcon";
+import { ShimsTabPanel } from "../components/ShimsTabPanel";
 import {
   Badge,
   Banner,
@@ -222,7 +223,7 @@ function formatPickerAliases(aliases: string[] | undefined, query: string): stri
   return extra > 0 ? `${head} (+${extra})` : head;
 }
 
-export type RulesSubTab = "apps" | "inbounds";
+export type RulesSubTab = "apps" | "shims" | "inbounds";
 
 interface RulesPageProps {
   status: EngineStatus | null;
@@ -420,6 +421,7 @@ export function RulesPage({
   const [inboundCopyLanNote, setInboundCopyLanNote] = useState<string | null>(null);
   const [deleteInboundTarget, setDeleteInboundTarget] = useState<CustomListenerConfig | null>(null);
   const [inboundDeleting, setInboundDeleting] = useState(false);
+  const [shimsCount, setShimsCount] = useState<number | undefined>(undefined);
   const inboundSavedNoticeTimerRef = useRef<number | null>(null);
   const inboundCopyLanNoteTimerRef = useRef<number | null>(null);
 
@@ -2332,12 +2334,29 @@ export function RulesPage({
       ? t("rules.inboundLimitReachedTip", { max: MAX_CUSTOM_LISTENERS })
       : undefined;
 
+  useEffect(() => {
+    let active = true;
+    api
+      .getShimsSnapshot()
+      .then((snap) => {
+        if (active) setShimsCount(snap.manifest.shims.length);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
   return (
     <>
       <PageHeader
         title={t("rules.title")}
         subtitle={
-          rulesSubTab === "apps" ? rulesHeaderSubtitle : inboundsHeaderSubtitle
+          rulesSubTab === "apps"
+            ? rulesHeaderSubtitle
+            : rulesSubTab === "shims"
+              ? t("shims.headerSubtitle")
+              : inboundsHeaderSubtitle
         }
         actions={
           rulesSubTab === "apps" ? (
@@ -2363,7 +2382,7 @@ export function RulesPage({
                   : t("rules.newRule")}
               </span>
             </Button>
-          ) : (
+          ) : rulesSubTab === "inbounds" ? (
             <Button
               size="sm"
               variant="primary"
@@ -2374,7 +2393,7 @@ export function RulesPage({
               <PlusIcon />
               <span>{t("rules.inboundAddBtn")}</span>
             </Button>
-          )
+          ) : undefined
         }
       />
 
@@ -2388,12 +2407,29 @@ export function RulesPage({
             count: totalRulesCount,
           },
           {
+            value: "shims",
+            label: t("rules.tabShims"),
+            count: shimsCount,
+          },
+          {
             value: "inbounds",
             label: t("rules.tabInbounds"),
             count: activeInboundsCount,
           },
         ]}
       />
+
+      {rulesSubTab === "shims" && (
+        <ShimsTabPanel
+          status={status}
+          mihomoProxiesSnap={mihomoProxiesSnap}
+          profileBindableNodes={profileBindableNodes}
+          t={t}
+          onError={onError}
+          onScrollTop={onScrollTop}
+          onCountChange={setShimsCount}
+        />
+      )}
 
       {rulesSubTab === "apps" && (
       <>

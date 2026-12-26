@@ -1560,6 +1560,8 @@ pub struct RunSessionPolicy {
     pub bypass_tailscale: bool,
     #[serde(default)]
     pub bypass_lan_direct: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_name: Option<String>,
 }
 
 impl Default for RunSessionPolicy {
@@ -1572,6 +1574,7 @@ impl Default for RunSessionPolicy {
             allow_quic: false,
             bypass_tailscale: false,
             bypass_lan_direct: false,
+            shim_name: None,
         }
     }
 }
@@ -2732,6 +2735,7 @@ mod tests {
                 allow_quic: true,
                 bypass_tailscale: true,
                 bypass_lan_direct: false,
+                shim_name: Some("claude".to_string()),
             },
             detached: true,
         };

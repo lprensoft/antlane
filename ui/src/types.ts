@@ -1464,3 +1464,95 @@ export interface CliEntrypointStatus {
   cli_exists: boolean;
   install_dir: string;
 }
+
+export type ShimIssueSeverity = "error" | "warning" | "info";
+
+export interface ShimConfig {
+  name: string;
+  enabled: boolean;
+  target_command: string;
+  mihomo_target?: string | null;
+  proxy_selector?: string | null;
+  fail_closed: boolean;
+  include_children: boolean;
+  allow_quic: boolean;
+  bypass_tailscale: boolean;
+  bypass_lan_direct: boolean;
+  extra_args: string[];
+  cwd?: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface ShimManifest {
+  schema_version: number;
+  cli_version: string;
+  cli_sha256?: string | null;
+  shims: ShimConfig[];
+}
+
+export interface ShimPathStatus {
+  shims_dir: string;
+  hkcu_enabled: boolean;
+  effective_in_process_path: boolean;
+  shims_dir_exists: boolean;
+  hkcu_position?: number | null;
+  shadowed_by_system_path_shims: string[];
+}
+
+export interface ShimDiagnosticIssue {
+  severity: ShimIssueSeverity;
+  code: string;
+  shim_name?: string | null;
+  message: string;
+  detail?: string | null;
+}
+
+export interface ShimDoctorReport {
+  shims_dir: string;
+  cli_source_path?: string | null;
+  cli_source_sha256?: string | null;
+  cli_source_version: string;
+  path_status: ShimPathStatus;
+  healthy: boolean;
+  outdated_shims: string[];
+  missing_binary_shims: string[];
+  missing_target_shims: string[];
+  shadowed_shims: string[];
+  resolved_targets: Record<string, string | null>;
+  issues: ShimDiagnosticIssue[];
+}
+
+export interface DiscoveredCliTool {
+  name: string;
+  display_name: string;
+  command_path: string;
+  extension: string;
+  is_batch: boolean;
+  shadowed_by_system_path: boolean;
+  system_path_hit?: string | null;
+  already_shimmed: boolean;
+}
+
+export interface ShimCommandCandidate {
+  command_path: string;
+  extension: string;
+  is_batch: boolean;
+  source: string;
+  shadowed_by_system_path: boolean;
+}
+
+export interface ShimSaveInput {
+  original_name?: string | null;
+  overwrite?: boolean;
+  expected_updated_at_ms?: number | null;
+  config: ShimConfig;
+  auto_detect_target: boolean;
+}
+
+export interface ShimSnapshot {
+  manifest: ShimManifest;
+  path_status: ShimPathStatus;
+  doctor: ShimDoctorReport;
+  discovered_tools: DiscoveredCliTool[];
+}

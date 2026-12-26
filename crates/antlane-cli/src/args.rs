@@ -18,8 +18,63 @@ pub struct RunOptions {
     pub quiet: bool,
     pub dry_run: bool,
     pub show_args: bool,
+    pub shim_name: Option<String>,
     pub command: OsString,
     pub command_args: Vec<OsString>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShimAddOptions {
+    pub name: String,
+    pub command: Option<String>,
+    pub target: Option<String>,
+    pub proxy: Option<String>,
+    pub fail_closed: bool,
+    pub include_children: bool,
+    pub allow_quic: bool,
+    pub bypass_tailscale: bool,
+    pub bypass_lan: bool,
+    pub cwd: Option<PathBuf>,
+    pub extra_args: Vec<String>,
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShimEditOptions {
+    pub name: String,
+    pub command: Option<String>,
+    pub target: Option<String>,
+    pub proxy: Option<String>,
+    pub clear_route: bool,
+    pub fail_closed: Option<bool>,
+    pub include_children: Option<bool>,
+    pub allow_quic: Option<bool>,
+    pub bypass_tailscale: Option<bool>,
+    pub bypass_lan: Option<bool>,
+    pub cwd: Option<PathBuf>,
+    pub clear_cwd: bool,
+    pub extra_args: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShimPathSubAction {
+    Status,
+    Enable,
+    Disable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShimAction {
+    Add(ShimAddOptions),
+    Edit(ShimEditOptions),
+    Enable { name: String },
+    Disable { name: String },
+    Remove { name: String },
+    List { json: bool },
+    Path { action: ShimPathSubAction },
+    Sync,
+    Doctor { json: bool },
+    Help,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +95,7 @@ pub enum InboundAction {
 pub enum TopLevelAction {
     LaunchGui(Vec<OsString>),
     Run(RunOptions),
+    Shim(ShimAction),
     Preset(PresetAction),
     Inbound(InboundAction),
     Help { run_subcommand: bool },
@@ -71,7 +127,7 @@ pub fn should_dispatch_gui_args_to_cli(args: &[OsString]) -> bool {
     };
     matches!(
         first,
-        "run" | "preset" | "inbound" | "help" | "version" | "-h" | "--help" | "-V" | "--version"
+        "run" | "shim" | "preset" | "inbound" | "help" | "version" | "-h" | "--help" | "-V" | "--version"
     )
 }
 
@@ -95,6 +151,7 @@ pub fn parse_top_level(args: &[OsString]) -> Result<TopLevelAction, ParseError> 
                 run_subcommand: true,
             }),
         },
+        "shim" => Ok(TopLevelAction::Shim(parse_shim_args(&args[1..])?)),
         "preset" => Ok(TopLevelAction::Preset(parse_preset_args(&args[1..])?)),
         "inbound" => Ok(TopLevelAction::Inbound(parse_inbound_args(&args[1..])?)),
         "-h" | "--help" => Ok(TopLevelAction::Help {
@@ -107,10 +164,11 @@ pub fn parse_top_level(args: &[OsString]) -> Result<TopLevelAction, ParseError> 
             Some("run") if args.len() == 2 => Ok(TopLevelAction::Help {
                 run_subcommand: true,
             }),
+            Some("shim") if args.len() == 2 => Ok(TopLevelAction::Shim(ShimAction::Help)),
             Some("preset") if args.len() == 2 => Ok(TopLevelAction::Preset(PresetAction::Help)),
             Some("inbound") if args.len() == 2 => Ok(TopLevelAction::Inbound(InboundAction::Help)),
             Some(other) => Err(ParseError(format!(
-                "未知帮助主题 '{other}'。用法: `antlane --help`、`antlane run --help`、`antlane preset --help` 或 `antlane inbound --help`。"
+                "未知帮助主题 '{other}'。用法: `antlane --help`、`antlane run --help`、`antlane shim --help`、`antlane preset --help` 或 `antlane inbound --help`。"
             ))),
         },
         "version" | "-V" | "--version" => Ok(TopLevelAction::Version),
@@ -428,8 +486,314 @@ pub fn parse_run_args(args: &[OsString]) -> Result<RunParseOutcome, ParseError> 
         quiet,
         dry_run,
         show_args,
+        shim_name: None,
         command: cmd,
         command_args,
+    }))
+}
+
+pub fn parse_shim_args(args: &[OsString]) -> Result<ShimAction, ParseError> {
+    let Some(first_os) = args.first() else {
+        return Ok(ShimAction::Help);
+    };
+    let Some(sub) = first_os.to_str() else {
+        return Err(ParseError(
+            "无效的 shim 子命令参数。运行 `antlane shim --help` 查看用法。".to_string(),
+        ));
+    };
+    match sub {
+        "-h" | "--help" | "help" => Ok(ShimAction::Help),
+        "list" | "ls" => {
+            let mut json = false;
+            for arg in &args[1..] {
+                match arg.to_str() {
+                    Some("--json") => json = true,
+                    Some("-h" | "--help") => return Ok(ShimAction::Help),
+                    _ => {
+                        return Err(ParseError(format!(
+                            "`antlane shim list` 不支持参数 '{}'。",
+                            arg.to_string_lossy()
+                        )));
+                    }
+                }
+            }
+            Ok(ShimAction::List { json })
+        }
+        "sync" => {
+            if args.len() > 1 {
+                if matches!(args[1].to_str(), Some("-h" | "--help")) && args.len() == 2 {
+                    return Ok(ShimAction::Help);
+                }
+                return Err(ParseError(format!(
+                    "`antlane shim sync` 不接受额外参数 '{}'。",
+                    args[1].to_string_lossy()
+                )));
+            }
+            Ok(ShimAction::Sync)
+        }
+        "doctor" => {
+            let mut json = false;
+            for arg in &args[1..] {
+                match arg.to_str() {
+                    Some("--json") => json = true,
+                    Some("-h" | "--help") => return Ok(ShimAction::Help),
+                    _ => {
+                        return Err(ParseError(format!(
+                            "`antlane shim doctor` 不支持参数 '{}'。",
+                            arg.to_string_lossy()
+                        )));
+                    }
+                }
+            }
+            Ok(ShimAction::Doctor { json })
+        }
+        "path" => {
+            let action = match args.get(1).and_then(|s| s.to_str()) {
+                None | Some("status") => ShimPathSubAction::Status,
+                Some("enable") => ShimPathSubAction::Enable,
+                Some("disable") => ShimPathSubAction::Disable,
+                Some("-h" | "--help") => return Ok(ShimAction::Help),
+                Some(other) => {
+                    return Err(ParseError(format!(
+                        "未知 `shim path` 子命令 '{other}'。可用: status, enable, disable。"
+                    )));
+                }
+            };
+            if args.len() > 2 {
+                return Err(ParseError(format!(
+                    "`antlane shim path` 不接受多余参数 '{}'。",
+                    args[2].to_string_lossy()
+                )));
+            }
+            Ok(ShimAction::Path { action })
+        }
+        "enable" | "disable" | "remove" | "rm" | "delete" => {
+            let Some(name_os) = args.get(1) else {
+                return Err(ParseError(format!(
+                    "缺少垫片名称。用法: `antlane shim {sub} <名称>`"
+                )));
+            };
+            if matches!(name_os.to_str(), Some("-h" | "--help")) {
+                return Ok(ShimAction::Help);
+            }
+            if args.len() > 2 {
+                return Err(ParseError(format!(
+                    "`antlane shim {sub}` 只接受单个垫片名称。"
+                )));
+            }
+            let name = name_os
+                .to_str()
+                .ok_or_else(|| ParseError("垫片名称包含无效字符".to_string()))?
+                .to_string();
+            match sub {
+                "enable" => Ok(ShimAction::Enable { name }),
+                "disable" => Ok(ShimAction::Disable { name }),
+                _ => Ok(ShimAction::Remove { name }),
+            }
+        }
+        "add" => parse_shim_add_args(&args[1..]),
+        "edit" => parse_shim_edit_args(&args[1..]),
+        other => Err(ParseError(format!(
+            "未知 shim 子命令 '{other}'。可用: add, edit, enable, disable, remove, list, path, sync, doctor。"
+        ))),
+    }
+}
+
+fn parse_shim_add_args(args: &[OsString]) -> Result<ShimAction, ParseError> {
+    if args.is_empty() {
+        return Err(ParseError(
+            "缺少垫片名称。用法: `antlane shim add <名称> [选项]`".to_string(),
+        ));
+    }
+    let mut name: Option<String> = None;
+    let mut command: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut proxy: Option<String> = None;
+    let mut fail_closed = false;
+    let mut include_children = true;
+    let mut allow_quic = false;
+    let mut bypass_tailscale = false;
+    let mut bypass_lan = false;
+    let mut cwd: Option<PathBuf> = None;
+    let mut extra_args: Vec<String> = Vec::new();
+    let mut force = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            return Err(ParseError("垫片参数包含无效字符".to_string()));
+        };
+        if s == "-h" || s == "--help" {
+            return Ok(ShimAction::Help);
+        }
+        if !s.starts_with('-') {
+            if name.is_none() {
+                name = Some(s.to_string());
+                i += 1;
+                continue;
+            }
+            return Err(ParseError(format!(
+                "`antlane shim add` 遇到多余的位置参数 '{s}'。"
+            )));
+        }
+        let (flag, inline_val) = match s.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (s, None),
+        };
+        let take_val = |idx: &mut usize, fl: &str, inline: Option<&str>| -> Result<String, ParseError> {
+            match inline {
+                Some(v) if !v.trim().is_empty() => Ok(v.to_string()),
+                Some(_) => Err(ParseError(format!("参数 {fl} 的值不能为空"))),
+                None => next_str_value(args, idx, fl),
+            }
+        };
+        match flag {
+            "--command" => command = Some(take_val(&mut i, flag, inline_val)?),
+            "-t" | "--target" => target = Some(take_val(&mut i, flag, inline_val)?),
+            "-p" | "--proxy" => proxy = Some(take_val(&mut i, flag, inline_val)?),
+            "--cwd" | "-C" => cwd = Some(PathBuf::from(take_val(&mut i, flag, inline_val)?)),
+            "--extra-arg" => extra_args.push(take_val(&mut i, flag, inline_val)?),
+            "--strict" | "--fail-closed" => fail_closed = true,
+            "--no-children" => include_children = false,
+            "--allow-quic" => allow_quic = true,
+            "--bypass-tailscale" => bypass_tailscale = true,
+            "--bypass-lan" => bypass_lan = true,
+            "--force" => force = true,
+            other => {
+                return Err(ParseError(format!(
+                    "未知 `shim add` 选项 '{other}'。运行 `antlane shim --help` 查看支持的参数。"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let Some(name) = name else {
+        return Err(ParseError(
+            "缺少垫片名称。用法: `antlane shim add <名称> [选项]`".to_string(),
+        ));
+    };
+    if target.is_some() && proxy.is_some() {
+        return Err(ParseError("-t/--target 与 -p/--proxy 不能同时使用".to_string()));
+    }
+    Ok(ShimAction::Add(ShimAddOptions {
+        name,
+        command,
+        target,
+        proxy,
+        fail_closed,
+        include_children,
+        allow_quic,
+        bypass_tailscale,
+        bypass_lan,
+        cwd,
+        extra_args,
+        force,
+    }))
+}
+
+fn parse_shim_edit_args(args: &[OsString]) -> Result<ShimAction, ParseError> {
+    if args.is_empty() {
+        return Err(ParseError(
+            "缺少垫片名称。用法: `antlane shim edit <名称> [选项]`".to_string(),
+        ));
+    }
+    let mut name: Option<String> = None;
+    let mut command: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut proxy: Option<String> = None;
+    let mut clear_route = false;
+    let mut fail_closed: Option<bool> = None;
+    let mut include_children: Option<bool> = None;
+    let mut allow_quic: Option<bool> = None;
+    let mut bypass_tailscale: Option<bool> = None;
+    let mut bypass_lan: Option<bool> = None;
+    let mut cwd: Option<PathBuf> = None;
+    let mut clear_cwd = false;
+    let mut extra_args: Option<Vec<String>> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            return Err(ParseError("垫片参数包含无效字符".to_string()));
+        };
+        if s == "-h" || s == "--help" {
+            return Ok(ShimAction::Help);
+        }
+        if !s.starts_with('-') {
+            if name.is_none() {
+                name = Some(s.to_string());
+                i += 1;
+                continue;
+            }
+            return Err(ParseError(format!(
+                "`antlane shim edit` 遇到多余的位置参数 '{s}'。"
+            )));
+        }
+        let (flag, inline_val) = match s.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (s, None),
+        };
+        let take_val = |idx: &mut usize, fl: &str, inline: Option<&str>| -> Result<String, ParseError> {
+            match inline {
+                Some(v) if !v.trim().is_empty() => Ok(v.to_string()),
+                Some(_) => Err(ParseError(format!("参数 {fl} 的值不能为空"))),
+                None => next_str_value(args, idx, fl),
+            }
+        };
+        match flag {
+            "--command" => command = Some(take_val(&mut i, flag, inline_val)?),
+            "-t" | "--target" => target = Some(take_val(&mut i, flag, inline_val)?),
+            "-p" | "--proxy" => proxy = Some(take_val(&mut i, flag, inline_val)?),
+            "--clear-route" => clear_route = true,
+            "--cwd" | "-C" => cwd = Some(PathBuf::from(take_val(&mut i, flag, inline_val)?)),
+            "--clear-cwd" => clear_cwd = true,
+            "--strict" | "--fail-closed" => fail_closed = Some(true),
+            "--no-strict" | "--no-fail-closed" => fail_closed = Some(false),
+            "--children" => include_children = Some(true),
+            "--no-children" => include_children = Some(false),
+            "--allow-quic" => allow_quic = Some(true),
+            "--no-allow-quic" => allow_quic = Some(false),
+            "--bypass-tailscale" => bypass_tailscale = Some(true),
+            "--no-bypass-tailscale" => bypass_tailscale = Some(false),
+            "--bypass-lan" => bypass_lan = Some(true),
+            "--no-bypass-lan" => bypass_lan = Some(false),
+            "--extra-arg" => {
+                let v = take_val(&mut i, flag, inline_val)?;
+                extra_args.get_or_insert_with(Vec::new).push(v);
+            }
+            "--clear-extra-args" => extra_args = Some(Vec::new()),
+            other => {
+                return Err(ParseError(format!(
+                    "未知 `shim edit` 选项 '{other}'。运行 `antlane shim --help` 查看支持的参数。"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let Some(name) = name else {
+        return Err(ParseError(
+            "缺少垫片名称。用法: `antlane shim edit <名称> [选项]`".to_string(),
+        ));
+    };
+    if target.is_some() && proxy.is_some() {
+        return Err(ParseError("-t/--target 与 -p/--proxy 不能同时使用".to_string()));
+    }
+    Ok(ShimAction::Edit(ShimEditOptions {
+        name,
+        command,
+        target,
+        proxy,
+        clear_route,
+        fail_closed,
+        include_children,
+        allow_quic,
+        bypass_tailscale,
+        bypass_lan,
+        cwd,
+        clear_cwd,
+        extra_args,
     }))
 }
 
@@ -656,11 +1020,13 @@ Antlane CLI v{version} — Windows 透明分应用代理命令行启动器
   antlane                            启动 Antlane 桌面端界面
   antlane run [选项] [--] <命令> [命令参数...]
                                      通过 Antlane 代理通道无感运行目标程序及其子进程
+  antlane shim <子命令>              管理透明 CLI 命令垫片（免输入 `antlane run`）
   antlane preset list                列出所有配置方案及当前激活状态
   antlane preset use <名称或UUID>     切换当前激活的配置方案
   antlane inbound list [--json]      列出所有入站监听（含主 Mixed、WSL 2 与自定义监听）
   antlane inbound url <名称或UUID>    输出指定入站监听的本地代理 URL
-  antlane help [run|preset|inbound]  显示帮助信息
+  antlane help [run|shim|preset|inbound]
+                                     显示帮助信息
   antlane --version                  显示版本号
 
 参数划分规则:
@@ -680,6 +1046,37 @@ Antlane CLI v{version} — Windows 透明分应用代理命令行启动器
 运行 `antlane run --help`、`antlane preset --help` 或 `antlane inbound --help` 查看对应子命令完整说明。",
         version = env!("CARGO_PKG_VERSION")
     )
+}
+
+pub fn shim_help_text() -> &'static str {
+    "\
+antlane shim — 管理透明 CLI 命令垫片（普通用户与管理员均可使用）
+
+用法:
+  antlane shim add <名称> [选项]        创建垫片并生成 <名称>.exe
+  antlane shim edit <名称> [选项]       修改已有垫片配置
+  antlane shim enable <名称>            启用垫片（通过 Antlane 代理运行）
+  antlane shim disable <名称>           停用垫片（直通模式，不经过 Antlane）
+  antlane shim remove <名称>            移除垫片及其二进制文件
+  antlane shim list [--json]            列出所有已配置的垫片
+  antlane shim path [status|enable|disable]
+                                        管理用户 PATH (HKCU\\Environment\\Path)
+  antlane shim sync                     将所有垫片二进制同步到当前 Antlane CLI 版本
+  antlane shim doctor [--json]          检查 PATH、系统遮蔽、目标命令与哈希一致性
+
+add / edit 常用选项:
+      --command <CMD_OR_PATH>           目标命令或绝对路径（add 时省略则自动检测）
+  -t, --target <GROUP_OR_NODE>          绑定内置内核策略组或代理节点
+  -p, --proxy <NAME_OR_ID>              绑定独立代理服务器名称或 UUID
+      --clear-route                     （edit）清除显式路由绑定，回到默认分流
+      --strict, --fail-closed           开启严格防泄漏模式
+      --no-children                     不继承代理到子进程
+      --allow-quic                      允许 QUIC (UDP 443)
+      --bypass-tailscale                放行 Tailscale 网段直连
+      --bypass-lan                      放行局域网白名单直连
+  -C, --cwd <DIR>                       指定默认工作目录
+      --extra-arg <ARG>                 附加前置参数（可重复传入）
+      --force                           （add）覆盖已存在的同名垫片"
 }
 
 pub fn inbound_help_text() -> &'static str {
@@ -1125,5 +1522,137 @@ mod tests {
         assert!(top_level_help_text().contains("antlane inbound url"));
         assert!(inbound_help_text().contains("antlane inbound list"));
         assert!(inbound_help_text().contains("antlane inbound url"));
+    }
+
+    #[test]
+    fn parse_shim_subcommands_cover_add_edit_path_sync_doctor() {
+        assert!(should_dispatch_gui_args_to_cli(&os_vec(&["shim", "list"])));
+        assert_eq!(
+            parse_top_level(&os_vec(&["help", "shim"])).unwrap(),
+            TopLevelAction::Shim(ShimAction::Help)
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["shim", "list", "--json"])).unwrap(),
+            TopLevelAction::Shim(ShimAction::List { json: true })
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["shim", "doctor", "--json"])).unwrap(),
+            TopLevelAction::Shim(ShimAction::Doctor { json: true })
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["shim", "sync"])).unwrap(),
+            TopLevelAction::Shim(ShimAction::Sync)
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["shim", "path"])).unwrap(),
+            TopLevelAction::Shim(ShimAction::Path {
+                action: ShimPathSubAction::Status
+            })
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["shim", "path", "enable"])).unwrap(),
+            TopLevelAction::Shim(ShimAction::Path {
+                action: ShimPathSubAction::Enable
+            })
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["shim", "path", "disable"])).unwrap(),
+            TopLevelAction::Shim(ShimAction::Path {
+                action: ShimPathSubAction::Disable
+            })
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["shim", "enable", "claude"])).unwrap(),
+            TopLevelAction::Shim(ShimAction::Enable {
+                name: "claude".to_string()
+            })
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["shim", "disable", "claude"])).unwrap(),
+            TopLevelAction::Shim(ShimAction::Disable {
+                name: "claude".to_string()
+            })
+        );
+        assert_eq!(
+            parse_top_level(&os_vec(&["shim", "remove", "claude"])).unwrap(),
+            TopLevelAction::Shim(ShimAction::Remove {
+                name: "claude".to_string()
+            })
+        );
+
+        let add = parse_top_level(&os_vec(&[
+            "shim",
+            "add",
+            "claude",
+            "--command",
+            r"C:\bin\claude.exe",
+            "-t",
+            "Japan",
+            "--strict",
+            "--no-children",
+            "--allow-quic",
+            "--bypass-tailscale",
+            "--bypass-lan",
+            "--cwd",
+            r"D:\work",
+            "--extra-arg",
+            "--verbose",
+            "--force",
+        ]))
+        .unwrap();
+        assert_eq!(
+            add,
+            TopLevelAction::Shim(ShimAction::Add(ShimAddOptions {
+                name: "claude".to_string(),
+                command: Some(r"C:\bin\claude.exe".to_string()),
+                target: Some("Japan".to_string()),
+                proxy: None,
+                fail_closed: true,
+                include_children: false,
+                allow_quic: true,
+                bypass_tailscale: true,
+                bypass_lan: true,
+                cwd: Some(PathBuf::from(r"D:\work")),
+                extra_args: vec!["--verbose".to_string()],
+                force: true,
+            }))
+        );
+
+        let edit = parse_top_level(&os_vec(&[
+            "shim",
+            "edit",
+            "claude",
+            "--no-strict",
+            "--children",
+            "--clear-route",
+            "--clear-cwd",
+        ]))
+        .unwrap();
+        assert_eq!(
+            edit,
+            TopLevelAction::Shim(ShimAction::Edit(ShimEditOptions {
+                name: "claude".to_string(),
+                command: None,
+                target: None,
+                proxy: None,
+                clear_route: true,
+                fail_closed: Some(false),
+                include_children: Some(true),
+                allow_quic: None,
+                bypass_tailscale: None,
+                bypass_lan: None,
+                cwd: None,
+                clear_cwd: true,
+                extra_args: None,
+            }))
+        );
+
+        // Mutually exclusive -t and -p rejected
+        assert!(
+            parse_top_level(&os_vec(&["shim", "add", "claude", "-t", "JP", "-p", "S1"])).is_err()
+        );
+        assert!(
+            parse_top_level(&os_vec(&["shim", "edit", "claude", "-t", "JP", "-p", "S1"])).is_err()
+        );
     }
 }

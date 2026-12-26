@@ -73,7 +73,7 @@ fn is_batch_file(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
 }
 
-fn pathext_extensions() -> Vec<String> {
+pub(crate) fn pathext_extensions() -> Vec<String> {
     let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
     let mut exts: Vec<String> = raw
         .split(';')
@@ -110,7 +110,7 @@ fn has_file_extension(name: &OsStr) -> bool {
     Path::new(name).extension().is_some()
 }
 
-fn try_resolve_in_dir(
+pub(crate) fn try_resolve_in_dir(
     dir: &Path,
     name: &OsStr,
     has_ext: bool,
@@ -168,11 +168,52 @@ fn clean_lexical_path(path: &Path) -> PathBuf {
     }
 }
 
+fn normalize_dir_for_compare(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+        .unwrap_or(raw.as_ref());
+    stripped
+        .trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
 pub fn resolve_command(cmd: &OsStr, cwd: Option<&Path>) -> Result<ResolvedCommand, SpawnError> {
+    resolve_command_excluding_dirs(cmd, cwd, &[])
+}
+
+pub fn resolve_command_excluding_dirs(
+    cmd: &OsStr,
+    cwd: Option<&Path>,
+    exclude_dirs: &[PathBuf],
+) -> Result<ResolvedCommand, SpawnError> {
     if cmd.is_empty() {
         return Err(SpawnError::NotFound("命令不能为空".to_string()));
     }
     let pathext = pathext_extensions();
+    let excluded_norm: Vec<String> = exclude_dirs
+        .iter()
+        .map(|d| normalize_dir_for_compare(d))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_excluded_dir = |dir: &Path| {
+        if excluded_norm.is_empty() {
+            return false;
+        }
+        let norm = normalize_dir_for_compare(dir);
+        excluded_norm.iter().any(|ex| ex == &norm)
+    };
+    let is_excluded_file = |file: &Path| {
+        if excluded_norm.is_empty() {
+            return false;
+        }
+        file.parent().is_some_and(is_excluded_dir)
+    };
+
     let base_dir = match cwd {
         Some(dir) => dir.to_path_buf(),
         None => std::env::current_dir().map_err(|e| {
@@ -194,6 +235,12 @@ pub fn resolve_command(cmd: &OsStr, cwd: Option<&Path>) -> Result<ResolvedComman
             )));
         }
         if candidate.is_file() {
+            if is_excluded_file(&candidate) {
+                return Err(SpawnError::NotExec(format!(
+                    "拒绝递归调用 Antlane 垫片目录中的文件 '{}'",
+                    candidate.display()
+                )));
+            }
             return Ok(classify_resolved_path(candidate));
         }
         if candidate.extension().is_none() {
@@ -202,6 +249,12 @@ pub fn resolve_command(cmd: &OsStr, cwd: Option<&Path>) -> Result<ResolvedComman
                 os.push(ext);
                 let with_ext = PathBuf::from(os);
                 if with_ext.is_file() {
+                    if is_excluded_file(&with_ext) {
+                        return Err(SpawnError::NotExec(format!(
+                            "拒绝递归调用 Antlane 垫片目录中的文件 '{}'",
+                            with_ext.display()
+                        )));
+                    }
                     return Ok(classify_resolved_path(with_ext));
                 }
             }
@@ -220,24 +273,30 @@ pub fn resolve_command(cmd: &OsStr, cwd: Option<&Path>) -> Result<ResolvedComman
             if clean_dir.is_empty() {
                 continue;
             }
-            if let Some(found) =
-                try_resolve_in_dir(Path::new(clean_dir), cmd, has_ext, &pathext)
-            {
+            let dir_path = Path::new(clean_dir);
+            if is_excluded_dir(dir_path) {
+                continue;
+            }
+            if let Some(found) = try_resolve_in_dir(dir_path, cmd, has_ext, &pathext) {
                 return Ok(found);
             }
         }
     }
 
-    if let Some(found) = try_resolve_in_dir(&base_dir, cmd, has_ext, &pathext) {
-        return Ok(found);
+    if !is_excluded_dir(&base_dir) {
+        if let Some(found) = try_resolve_in_dir(&base_dir, cmd, has_ext, &pathext) {
+            return Ok(found);
+        }
     }
 
     let sys32 = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
         .join("System32");
-    if let Some(found) = try_resolve_in_dir(&sys32, cmd, has_ext, &pathext) {
-        return Ok(found);
+    if !is_excluded_dir(&sys32) {
+        if let Some(found) = try_resolve_in_dir(&sys32, cmd, has_ext, &pathext) {
+            return Ok(found);
+        }
     }
 
     Err(SpawnError::NotFound(format!(
@@ -469,6 +528,102 @@ impl Drop for SuspendedChild {
             }
         }
     }
+}
+
+pub fn spawn_passthrough(
+    resolved: &ResolvedCommand,
+    args: &[OsString],
+    cwd: Option<&Path>,
+) -> Result<i32, SpawnError> {
+    let (app_path, mut cmd_line) = match resolved {
+        ResolvedCommand::Executable(exe) => (
+            exe.clone(),
+            build_windows_command_line(exe.as_os_str(), args),
+        ),
+        ResolvedCommand::BatchScript(script) => {
+            let cmd_exe = default_cmd_exe_path();
+            if !cmd_exe.is_file() {
+                return Err(SpawnError::NotExec(format!(
+                    "找不到用于执行批处理脚本的 cmd.exe: {}",
+                    cmd_exe.display()
+                )));
+            }
+            let line = build_batch_command_line(&cmd_exe, script, args)?;
+            (cmd_exe, line)
+        }
+    };
+
+    let app_w: Vec<u16> = app_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let cwd_w: Option<Vec<u16>> = cwd.map(|dir| {
+        dir.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    });
+    let cwd_ptr = cwd_w
+        .as_ref()
+        .map(|w| w.as_ptr())
+        .unwrap_or(std::ptr::null());
+
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+    let ok = unsafe {
+        CreateProcessW(
+            app_w.as_ptr(),
+            cmd_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // inherit stdin/stdout/stderr
+            0,
+            std::ptr::null(),
+            cwd_ptr,
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        let win_err = unsafe { GetLastError() };
+        let io_err = std::io::Error::from_raw_os_error(win_err as i32);
+        let msg = format!("启动目标程序 '{}' 失败: {io_err}", app_path.display());
+        if win_err == ERROR_FILE_NOT_FOUND || win_err == ERROR_PATH_NOT_FOUND {
+            return Err(SpawnError::NotFound(msg));
+        }
+        return Err(SpawnError::NotExec(msg));
+    }
+
+    unsafe {
+        CloseHandle(pi.hThread);
+    }
+
+    let ctrl_guard = ConsoleCtrlGuard::install();
+    let wait_rc = unsafe { WaitForSingleObject(pi.hProcess, INFINITE) };
+    let result = if wait_rc != WAIT_OBJECT_0 {
+        Err(SpawnError::NotExec(format!(
+            "等待目标进程退出失败 (rc={wait_rc}): {}",
+            std::io::Error::last_os_error()
+        )))
+    } else {
+        let mut exit_code: u32 = 1;
+        if unsafe { GetExitCodeProcess(pi.hProcess, &mut exit_code) } == 0 {
+            Err(SpawnError::NotExec(format!(
+                "获取目标进程退出码失败: {}",
+                std::io::Error::last_os_error()
+            )))
+        } else {
+            Ok(exit_code as i32)
+        }
+    };
+    drop(ctrl_guard);
+    unsafe {
+        CloseHandle(pi.hProcess);
+    }
+    result
 }
 
 pub fn spawn_suspended(
