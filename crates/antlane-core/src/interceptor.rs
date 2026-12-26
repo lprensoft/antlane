@@ -436,7 +436,6 @@ pub struct InterceptorCounters {
     pub network_packets_recv: AtomicU64,
     pub network_recv_batches: AtomicU64,
     pub network_send_batches: AtomicU64,
-    pub network_send_batch_fallbacks: AtomicU64,
     pub socket_recv_batches: AtomicU64,
     pub socket_events_recv: AtomicU64,
     pub flow_recv_batches: AtomicU64,
@@ -444,7 +443,6 @@ pub struct InterceptorCounters {
     pub forward_recv_batches: AtomicU64,
     pub forward_packets_recv: AtomicU64,
     pub forward_send_batches: AtomicU64,
-    pub forward_send_batch_fallbacks: AtomicU64,
     pub impostor_loop_drops: AtomicU64,
     pub network_send_errors: AtomicU64,
     pub orphaned_relay_drops: AtomicU64,
@@ -462,7 +460,6 @@ impl Default for InterceptorCounters {
             network_packets_recv: AtomicU64::new(0),
             network_recv_batches: AtomicU64::new(0),
             network_send_batches: AtomicU64::new(0),
-            network_send_batch_fallbacks: AtomicU64::new(0),
             socket_recv_batches: AtomicU64::new(0),
             socket_events_recv: AtomicU64::new(0),
             flow_recv_batches: AtomicU64::new(0),
@@ -470,7 +467,6 @@ impl Default for InterceptorCounters {
             forward_recv_batches: AtomicU64::new(0),
             forward_packets_recv: AtomicU64::new(0),
             forward_send_batches: AtomicU64::new(0),
-            forward_send_batch_fallbacks: AtomicU64::new(0),
             impostor_loop_drops: AtomicU64::new(0),
             network_send_errors: AtomicU64::new(0),
             orphaned_relay_drops: AtomicU64::new(0),
@@ -4179,7 +4175,6 @@ enum ForwardPacketAction {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct FlushOutcome {
     sent_packets: usize,
-    fallback_used: bool,
     send_errors: u64,
     last_err: Option<u32>,
 }
@@ -4195,7 +4190,6 @@ struct SendBatch {
     in_place_count: usize,
     spill_buf: Vec<u8>,
     spill_addrs: Vec<WinDivertAddress>,
-    pkt_lens: Vec<usize>,
 }
 
 impl SendBatch {
@@ -4206,7 +4200,6 @@ impl SendBatch {
             in_place_count: 0,
             spill_buf: Vec::with_capacity(byte_cap),
             spill_addrs: Vec::with_capacity(pkt_cap),
-            pkt_lens: Vec::with_capacity(pkt_cap),
         }
     }
 
@@ -4217,7 +4210,6 @@ impl SendBatch {
             in_place_count: 0,
             spill_buf: Vec::with_capacity(byte_cap),
             spill_addrs: Vec::with_capacity(pkt_cap),
-            pkt_lens: Vec::with_capacity(pkt_cap),
         }
     }
 
@@ -4228,7 +4220,6 @@ impl SendBatch {
         self.in_place_count = 0;
         self.spill_buf.clear();
         self.spill_addrs.clear();
-        self.pkt_lens.clear();
     }
 
     #[inline]
@@ -4238,7 +4229,6 @@ impl SendBatch {
         self.in_place_count = 0;
         self.spill_buf.clear();
         self.spill_addrs.clear();
-        self.pkt_lens.clear();
     }
 
     #[inline]
@@ -4270,7 +4260,6 @@ impl SendBatch {
                 .extend_from_slice(&recv_buf[offset..offset + len]);
             self.spill_addrs.push(recv_addrs[addr_idx]);
         }
-        self.pkt_lens.push(len);
     }
 
     #[inline]
@@ -4289,7 +4278,6 @@ impl SendBatch {
         self.spill_prefix(recv_buf, recv_addrs);
         self.spill_buf.extend_from_slice(pkt);
         self.spill_addrs.push(addr);
-        self.pkt_lens.push(pkt.len());
     }
 
     #[inline]
@@ -4297,12 +4285,15 @@ impl SendBatch {
         debug_assert!(!self.in_place_only);
         self.spill_buf.extend_from_slice(pkt);
         self.spill_addrs.push(addr);
-        self.pkt_lens.push(pkt.len());
     }
 
     #[inline]
     fn len(&self) -> usize {
-        self.pkt_lens.len()
+        if self.in_place_only {
+            self.in_place_count
+        } else {
+            self.spill_addrs.len()
+        }
     }
 
     #[inline]
@@ -4311,19 +4302,21 @@ impl SendBatch {
         self.in_place_only
     }
 
-    fn flush_with<FB, FS>(
+    /// Flushes the queued packets in a single `WinDivertSendEx` call.
+    ///
+    /// Does NOT retry packets individually on error: WinDivert 2.2.2 continues injecting the
+    /// remaining packets in a batch after a per-packet failure and then returns an error, so
+    /// re-sending the batch would duplicate already-injected packets.
+    fn flush_with<FB>(
         &self,
         recv_buf: &[u8],
         recv_addrs: &[WinDivertAddress],
         mut send_batch: FB,
-        mut send_single: FS,
     ) -> FlushOutcome
     where
         FB: FnMut(&[u8], &[WinDivertAddress]) -> std::result::Result<usize, u32>,
-        FS: FnMut(&[u8], &WinDivertAddress) -> std::result::Result<usize, u32>,
     {
-        let total_pkts = self.pkt_lens.len();
-        if total_pkts == 0 {
+        if self.len() == 0 {
             return FlushOutcome::default();
         }
         let (data, addrs): (&[u8], &[WinDivertAddress]) = if self.in_place_only {
@@ -4334,52 +4327,17 @@ impl SendBatch {
         } else {
             (&self.spill_buf, &self.spill_addrs)
         };
-        if addrs.len() == 1 {
-            return match send_batch(data, addrs) {
-                Ok(_) => FlushOutcome {
-                    sent_packets: 1,
-                    fallback_used: false,
-                    send_errors: 0,
-                    last_err: None,
-                },
-                Err(err) => FlushOutcome {
-                    sent_packets: 0,
-                    fallback_used: false,
-                    send_errors: 1,
-                    last_err: Some(err),
-                },
-            };
-        }
         match send_batch(data, addrs) {
             Ok(_) => FlushOutcome {
-                sent_packets: total_pkts,
-                fallback_used: false,
+                sent_packets: addrs.len(),
                 send_errors: 0,
                 last_err: None,
             },
-            Err(_) => {
-                let mut offset = 0usize;
-                let mut sent = 0usize;
-                let mut errors = 0u64;
-                let mut last_err = None;
-                for (&pkt_len, addr) in self.pkt_lens.iter().zip(addrs.iter()) {
-                    let slice = &data[offset..offset + pkt_len];
-                    offset += pkt_len;
-                    match send_single(slice, addr) {
-                        Ok(_) => sent += 1,
-                        Err(e) => {
-                            errors += 1;
-                            last_err = Some(e);
-                        }
-                    }
-                }
-                FlushOutcome {
-                    sent_packets: sent,
-                    fallback_used: true,
-                    send_errors: errors,
-                    last_err,
-                }
-            }
+            Err(err) => FlushOutcome {
+                sent_packets: 0,
+                send_errors: 1,
+                last_err: Some(err),
+            },
         }
     }
 }
@@ -4771,22 +4729,13 @@ fn run_forward_loop(
         }
 
         if network_batch.len() > 0 {
-            let outcome = network_batch.flush_with(
-                &recv_buf,
-                &recv_addrs,
-                |data, addrs| network_handle.send_ex(data, addrs),
-                |pkt, addr| network_handle.send_raw_err(pkt, addr),
-            );
+            let outcome = network_batch.flush_with(&recv_buf, &recv_addrs, |data, addrs| {
+                network_handle.send_ex(data, addrs)
+            });
             state
                 .counters
                 .network_send_batches
                 .fetch_add(1, Ordering::Relaxed);
-            if outcome.fallback_used {
-                state
-                    .counters
-                    .network_send_batch_fallbacks
-                    .fetch_add(1, Ordering::Relaxed);
-            }
             if outcome.send_errors > 0 {
                 state
                     .counters
@@ -4799,22 +4748,13 @@ fn run_forward_loop(
         }
 
         if forward_batch.len() > 0 {
-            let outcome = forward_batch.flush_with(
-                &recv_buf,
-                &recv_addrs,
-                |data, addrs| forward_handle.send_ex(data, addrs),
-                |pkt, addr| forward_handle.send_raw_err(pkt, addr),
-            );
+            let outcome = forward_batch.flush_with(&recv_buf, &recv_addrs, |data, addrs| {
+                forward_handle.send_ex(data, addrs)
+            });
             state
                 .counters
                 .forward_send_batches
                 .fetch_add(1, Ordering::Relaxed);
-            if outcome.fallback_used {
-                state
-                    .counters
-                    .forward_send_batch_fallbacks
-                    .fetch_add(1, Ordering::Relaxed);
-            }
             if outcome.send_errors > 0 {
                 state
                     .counters
@@ -5216,22 +5156,13 @@ fn run_network_loop(
         }
 
         if send_batch.len() > 0 {
-            let outcome = send_batch.flush_with(
-                &recv_buf,
-                &recv_addrs,
-                |data, addrs| handle.send_ex(data, addrs),
-                |pkt, addr| handle.send_raw_err(pkt, addr),
-            );
+            let outcome = send_batch.flush_with(&recv_buf, &recv_addrs, |data, addrs| {
+                handle.send_ex(data, addrs)
+            });
             state
                 .counters
                 .network_send_batches
                 .fetch_add(1, Ordering::Relaxed);
-            if outcome.fallback_used {
-                state
-                    .counters
-                    .network_send_batch_fallbacks
-                    .fetch_add(1, Ordering::Relaxed);
-            }
             if outcome.send_errors > 0 {
                 state
                     .counters
@@ -6714,7 +6645,6 @@ fn build_ipv6_tcp_rst_array(pkt: &[u8], transport_offset: usize) -> Option<[u8; 
     Some(rst)
 }
 
-#[cfg(test)]
 pub fn build_ipv6_tcp_rst_packet(pkt: &[u8], transport_offset: usize) -> Option<Vec<u8>> {
     build_ipv6_tcp_rst_array(pkt, transport_offset).map(|arr| arr.to_vec())
 }
@@ -22125,7 +22055,7 @@ mod tests {
     }
 
     #[test]
-    fn send_batch_fast_path_lazy_spill_replace_and_fallback() {
+    fn send_batch_fast_path_lazy_spill_replace_and_no_duplicate_retry() {
         let mut recv_buf = Vec::new();
         let make_pkt = |tag: u8, len: usize| -> Vec<u8> {
             let mut p = vec![tag; len];
@@ -22153,18 +22083,12 @@ mod tests {
         assert!(batch.spill_buf.is_empty());
         let mut sent_data = Vec::new();
         let mut sent_if = Vec::new();
-        let out = batch.flush_with(
-            &recv_buf,
-            &addrs,
-            |data, a| {
-                sent_data.extend_from_slice(data);
-                sent_if.extend(a.iter().map(|x| x.network().if_idx));
-                Ok(data.len())
-            },
-            |_, _| panic!("single fallback must not run"),
-        );
+        let out = batch.flush_with(&recv_buf, &addrs, |data, a| {
+            sent_data.extend_from_slice(data);
+            sent_if.extend(a.iter().map(|x| x.network().if_idx));
+            Ok(data.len())
+        });
         assert_eq!(out.sent_packets, 3);
-        assert!(!out.fallback_used);
         assert_eq!(out.send_errors, 0);
         assert_eq!(sent_data, recv_buf);
         assert_eq!(sent_if, vec![10, 11, 12]);
@@ -22177,23 +22101,41 @@ mod tests {
         assert!(!batch.is_in_place());
         sent_data.clear();
         sent_if.clear();
-        let out = batch.flush_with(
-            &recv_buf,
-            &addrs,
-            |data, a| {
-                sent_data.extend_from_slice(data);
-                sent_if.extend(a.iter().map(|x| x.network().if_idx));
-                Ok(data.len())
-            },
-            |_, _| panic!("single fallback must not run"),
-        );
+        let out = batch.flush_with(&recv_buf, &addrs, |data, a| {
+            sent_data.extend_from_slice(data);
+            sent_if.extend(a.iter().map(|x| x.network().if_idx));
+            Ok(data.len())
+        });
         assert_eq!(out.sent_packets, 2);
         assert_eq!(sent_data.len(), 84);
         assert_eq!(&sent_data[..40], p0.as_slice());
         assert_eq!(&sent_data[40..], p2.as_slice());
         assert_eq!(sent_if, vec![10, 12]);
 
-        // 3. Drop first packet, replace second with RST, keep third in-place
+        // 3. Partial batch failure (WinDivert 2.2.2 injects A & C, fails B, returns Err):
+        //    must NOT retry the batch and duplicate A or C.
+        batch.reset();
+        batch.push_in_place(&recv_buf, &addrs, 0, 40, 0);
+        batch.push_in_place(&recv_buf, &addrs, 40, 48, 1);
+        batch.push_in_place(&recv_buf, &addrs, 88, 44, 2);
+        let mut call_count = 0usize;
+        let mut injected_if = Vec::new();
+        let out = batch.flush_with(&recv_buf, &addrs, |_data, a| {
+            call_count += 1;
+            for addr in a {
+                if addr.network().if_idx != 11 {
+                    injected_if.push(addr.network().if_idx);
+                }
+            }
+            Err(1214)
+        });
+        assert_eq!(call_count, 1);
+        assert_eq!(injected_if, vec![10, 12]);
+        assert_eq!(out.sent_packets, 0);
+        assert_eq!(out.send_errors, 1);
+        assert_eq!(out.last_err, Some(1214));
+
+        // 4. Drop first packet, replace second with RST, keep third in-place
         batch.reset();
         batch.drop_current(&recv_buf, &addrs);
         let rst = make_pkt(0xEE, 40);
@@ -22201,35 +22143,22 @@ mod tests {
         rst_addr.network_mut().if_idx = 99;
         batch.push_replaced(&recv_buf, &addrs, &rst, rst_addr);
         batch.push_in_place(&recv_buf, &addrs, 88, 44, 2);
-        let mut single_seen = Vec::new();
-        let out = batch.flush_with(
-            &recv_buf,
-            &addrs,
-            |_, _| Err(1214), // force per-packet fallback
-            |pkt, a| {
-                single_seen.push((pkt.len(), a.network().if_idx));
-                if a.network().if_idx == 99 {
-                    Err(1214) // only RST fails; sibling packet still succeeds
-                } else {
-                    Ok(pkt.len())
-                }
-            },
-        );
-        assert!(out.fallback_used);
-        assert_eq!(out.sent_packets, 1);
-        assert_eq!(out.send_errors, 1);
-        assert_eq!(out.last_err, Some(1214));
-        assert_eq!(single_seen, vec![(40, 99), (44, 12)]);
+        sent_data.clear();
+        sent_if.clear();
+        let out = batch.flush_with(&recv_buf, &addrs, |data, a| {
+            sent_data.extend_from_slice(data);
+            sent_if.extend(a.iter().map(|x| x.network().if_idx));
+            Ok(data.len())
+        });
+        assert_eq!(out.sent_packets, 2);
+        assert_eq!(&sent_data[..40], rst.as_slice());
+        assert_eq!(&sent_data[40..], p2.as_slice());
+        assert_eq!(sent_if, vec![99, 12]);
 
-        // 4. All dropped -> flush_with never invokes send_batch or send_single
+        // 5. All dropped -> flush_with never invokes send_batch
         batch.reset();
         batch.drop_current(&recv_buf, &addrs);
-        let out = batch.flush_with(
-            &recv_buf,
-            &addrs,
-            |_, _| panic!("empty batch must not send"),
-            |_, _| panic!("empty batch must not send"),
-        );
+        let out = batch.flush_with(&recv_buf, &addrs, |_, _| panic!("empty batch must not send"));
         assert_eq!(out, FlushOutcome::default());
     }
 

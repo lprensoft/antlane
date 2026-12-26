@@ -280,9 +280,6 @@ impl NatTable {
     }
 
     pub fn get(&self, key: &NatKey) -> Option<NatFlowEntry> {
-        if self.flows.is_empty() {
-            return None;
-        }
         if let Some(v) = self.flows.get(key) {
             return Some(v.clone());
         }
@@ -301,9 +298,6 @@ impl NatTable {
 
     /// Zero-clone lookup returning only the fields needed for packet NAT rewriting.
     pub fn get_rewrite_meta(&self, key: &NatKey) -> Option<NatRewriteMeta> {
-        if self.flows.is_empty() {
-            return None;
-        }
         let extract = |v: &NatFlowEntry| NatRewriteMeta {
             orig_dst_port: v.orig_dst_port,
             if_idx: v.if_idx,
@@ -580,7 +574,7 @@ impl WslNatTable {
     }
 
     pub fn has_forward(&self, key: &WslForwardNatKey) -> bool {
-        !self.forward.is_empty() && self.forward.contains_key(key)
+        self.forward.contains_key(key)
     }
 
     pub fn forward_matches_tuple(
@@ -590,9 +584,6 @@ impl WslNatTable {
         dst_port: u16,
         require_dns: bool,
     ) -> bool {
-        if self.forward.is_empty() {
-            return false;
-        }
         self.forward.get(key).is_some_and(|entry| {
             entry.orig_dst_ip == dst_ip
                 && entry.orig_dst_port == dst_port
@@ -604,9 +595,6 @@ impl WslNatTable {
         &self,
         key: &WslForwardNatKey,
     ) -> Option<WslForwardRewriteMeta> {
-        if self.forward.is_empty() {
-            return None;
-        }
         self.forward.get(key).map(|v| WslForwardRewriteMeta {
             translated_src_port: v.translated_src_port,
             wsl_host_ip: v.wsl_host_ip,
@@ -620,9 +608,6 @@ impl WslNatTable {
     }
 
     pub fn get_reply_rewrite_meta(&self, key: &WslRelayNatKey) -> Option<WslReplyRewriteMeta> {
-        if self.reverse.is_empty() {
-            return None;
-        }
         self.reverse.get(key).map(|v| WslReplyRewriteMeta {
             orig_dst_ip: v.orig_dst_ip,
             orig_dst_port: v.orig_dst_port,

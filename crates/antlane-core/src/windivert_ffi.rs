@@ -724,11 +724,7 @@ impl WinDivertHandle {
         Ok(addr_count)
     }
 
-    pub fn send_raw_err(
-        &self,
-        packet: &[u8],
-        addr: &WinDivertAddress,
-    ) -> std::result::Result<usize, u32> {
+    pub fn send(&self, packet: &[u8], addr: &WinDivertAddress) -> Result<usize> {
         let mut send_len: u32 = 0;
         let ptr = if packet.is_empty() {
             std::ptr::null()
@@ -745,7 +741,8 @@ impl WinDivertHandle {
             )
         };
         if ok == 0 {
-            return Err(unsafe { GetLastError() });
+            let err = unsafe { GetLastError() };
+            return Err(anyhow!("WinDivertSend failed: win32 error {}", err));
         }
         Ok(send_len as usize)
     }
@@ -781,11 +778,6 @@ impl WinDivertHandle {
             return Err(unsafe { GetLastError() });
         }
         Ok(send_len as usize)
-    }
-
-    pub fn send(&self, packet: &[u8], addr: &WinDivertAddress) -> Result<usize> {
-        self.send_raw_err(packet, addr)
-            .map_err(|err| anyhow!("WinDivertSend failed: win32 error {}", err))
     }
 
     pub fn shutdown_both(&self) {
@@ -1091,9 +1083,16 @@ mod tests {
 
     #[test]
     fn windivert_dll_exports_recv_ex_and_send_ex() {
-        let Ok(api) = WinDivertApi::load() else {
+        let Some(dll_path) = WinDivertApi::candidate_dll_paths()
+            .into_iter()
+            .find(|p| p.exists())
+        else {
+            // Skip DLL export check only when WinDivert.dll is not present in this environment
             return;
         };
-        let _ = api.loaded_path();
+        let api = WinDivertApi::load_from_path(&dll_path).expect(
+            "WinDivert.dll exists on disk, so loading WinDivertRecvEx/WinDivertSendEx must succeed",
+        );
+        assert_eq!(api.loaded_path(), dll_path.as_path());
     }
 }
