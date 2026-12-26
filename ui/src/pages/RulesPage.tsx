@@ -1547,11 +1547,12 @@ export function RulesPage({
             {
               action: { type: "proxy", proxy_id: "" },
               mihomo_target: ruleMihomoTarget,
+              split_lanes: splitLanes,
             },
             proxies,
           )
         : null,
-    [actionType, ruleMihomoTarget, proxies],
+    [actionType, ruleMihomoTarget, splitLanes, proxies],
   );
   const quicDisabled = quicUnsupportedReason !== null;
 

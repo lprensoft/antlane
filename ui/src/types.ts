@@ -1365,6 +1365,7 @@ export interface ConnectionEvent {
   rule_id?: string | null;
   root_pid?: number | null;
   root_process_path?: string | null;
+  split_lane_id?: string | null;
   split_lane_name?: string | null;
   shim_name?: string | null;
   inheritance_source?: LineageInheritanceSource | null;

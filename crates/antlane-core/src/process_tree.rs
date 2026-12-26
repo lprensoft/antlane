@@ -856,6 +856,8 @@ pub struct ProcessRecord {
     pub cwd: Option<String>,
     pub runtime_info_queried: bool,
     pub matched_rule_id: Option<Uuid>,
+    pub matched_preset_id: Option<Uuid>,
+    pub matched_rules_epoch: u64,
     pub strict_conflict_blocked: bool,
     pub root_process_name: Option<String>,
     pub evaluated_epoch: u64,
@@ -1042,6 +1044,7 @@ pub struct ProcessTreeTracker {
     active_run_proxy_count: AtomicUsize,
     active_run_strict_count: AtomicUsize,
     policy_epoch: AtomicU64,
+    rules_epoch: AtomicU64,
     next_job_generation: AtomicU64,
     jobs: DashMap<Uuid, RuleJobGroup>,
     session_jobs: DashMap<Uuid, RuleJobGroup>,
@@ -1060,6 +1063,7 @@ pub struct ProcessTreeTracker {
 
 struct RuleSnapshot {
     epoch: u64,
+    rules_epoch: u64,
     preset_id: Option<Uuid>,
     entries: Vec<ActiveRuleEntry>,
 }
@@ -1098,6 +1102,7 @@ impl ProcessTreeTracker {
             tombstone_lineage_meta: DashMap::new(),
             rules: Mutex::new(RuleSnapshot {
                 epoch: 1,
+                rules_epoch: 1,
                 preset_id: None,
                 entries: Vec::new(),
             }),
@@ -1105,6 +1110,7 @@ impl ProcessTreeTracker {
             active_run_proxy_count: AtomicUsize::new(0),
             active_run_strict_count: AtomicUsize::new(0),
             policy_epoch: AtomicU64::new(1),
+            rules_epoch: AtomicU64::new(1),
             next_job_generation: AtomicU64::new(1),
             jobs: DashMap::new(),
             session_jobs: DashMap::new(),
@@ -1218,6 +1224,10 @@ impl ProcessTreeTracker {
             if let Some(pid_opt) = new_preset_id {
                 rules_guard.preset_id = pid_opt;
             }
+            rules_guard.rules_epoch = self
+                .rules_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
             rules_guard.epoch = self
                 .policy_epoch
                 .fetch_add(1, Ordering::AcqRel)
@@ -1232,6 +1242,8 @@ impl ProcessTreeTracker {
         // in time for `scan_kept_jobs_for_superseding_rules` to propagate suppressions.
         for mut rec in self.records.iter_mut() {
             rec.matched_rule_id = None;
+            rec.matched_preset_id = None;
+            rec.matched_rules_epoch = 0;
             rec.strict_conflict_blocked = false;
             rec.root_process_name = None;
             rec.evaluated_epoch = 0;
@@ -1368,6 +1380,8 @@ impl ProcessTreeTracker {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -2274,15 +2288,17 @@ impl ProcessTreeTracker {
             return (None, None, None, None, None, None);
         };
         let rec_ct = rec.creation_time;
+        let rec_preset_id = rec.matched_preset_id;
+        let rec_rules_epoch = rec.matched_rules_epoch;
         drop(rec);
 
         let is_session = is_run_session_id(rule_id);
         let preset_id = if is_session {
             None
         } else {
-            let rules_guard = self.rules.lock().unwrap();
-            if rules_guard.epoch == current_epoch {
-                rules_guard.preset_id
+            let current_rules_epoch = self.rules_epoch.load(Ordering::Acquire);
+            if rec_rules_epoch == current_rules_epoch {
+                rec_preset_id
             } else {
                 return (None, None, None, None, None, None);
             }
@@ -4220,13 +4236,14 @@ impl ProcessTreeTracker {
             }
         }
 
-        let (epoch, rules_preset_id, rules, sessions) = {
+        let (epoch, rules_preset_id, rules_epoch, rules, sessions) = {
             let rules_guard = self.rules.lock().unwrap();
             let sessions_guard = self.run_sessions.lock().unwrap();
             let epoch = self.policy_epoch.load(Ordering::Acquire);
             (
                 epoch,
                 rules_guard.preset_id,
+                rules_guard.rules_epoch,
                 rules_guard.entries.clone(),
                 sessions_guard.clone(),
             )
@@ -4660,6 +4677,8 @@ impl ProcessTreeTracker {
                     src,
                     &sessions,
                     &session_map,
+                    rules_preset_id,
+                    rules_epoch,
                     epoch,
                     roots_epoch,
                 ));
@@ -4690,6 +4709,8 @@ impl ProcessTreeTracker {
                     LineageInheritanceSource::DirectMatch,
                     &sessions,
                     &session_map,
+                    rules_preset_id,
+                    rules_epoch,
                     epoch,
                     roots_epoch,
                 ));
@@ -4884,6 +4905,8 @@ impl ProcessTreeTracker {
                             src,
                             &sessions,
                             &session_map,
+                            rules_preset_id,
+                            rules_epoch,
                             epoch,
                             roots_epoch,
                         ));
@@ -4916,6 +4939,8 @@ impl ProcessTreeTracker {
                             LineageInheritanceSource::DirectMatch,
                             &sessions,
                             &session_map,
+                            rules_preset_id,
+                            rules_epoch,
                             epoch,
                             roots_epoch,
                         );
@@ -4935,6 +4960,8 @@ impl ProcessTreeTracker {
                         src,
                         &sessions,
                         &session_map,
+                        rules_preset_id,
+                        rules_epoch,
                         epoch,
                         roots_epoch,
                     ));
@@ -5001,6 +5028,8 @@ impl ProcessTreeTracker {
                     live.clone(),
                     s_entry.session.session_id,
                     None,
+                    0,
+                    None,
                     None,
                     None,
                     session_src,
@@ -5052,6 +5081,8 @@ impl ProcessTreeTracker {
                 self.save_matched_record_with_lineage(
                     live.clone(),
                     session_id,
+                    None,
+                    0,
                     root_name.clone(),
                     root_pid,
                     root_path.clone(),
@@ -5161,6 +5192,8 @@ impl ProcessTreeTracker {
                         self.save_matched_record_with_lineage(
                             parent_rec.clone(),
                             s_entry.session.session_id,
+                            None,
+                            0,
                             parent_root,
                             parent_root_pid,
                             parent_root_path,
@@ -5191,6 +5224,8 @@ impl ProcessTreeTracker {
                 self.save_matched_record_with_lineage(
                     live.clone(),
                     s_entry.session.session_id,
+                    None,
+                    0,
                     root_name.clone(),
                     root_pid,
                     root_path.clone(),
@@ -5226,6 +5261,8 @@ impl ProcessTreeTracker {
         &self,
         mut rec: ProcessRecord,
         rule_id: Uuid,
+        matched_preset_id: Option<Uuid>,
+        matched_rules_epoch: u64,
         root_process_name: Option<String>,
         root_pid: Option<u32>,
         root_process_path: Option<String>,
@@ -5237,6 +5274,8 @@ impl ProcessTreeTracker {
         let pid = rec.pid;
         let creation_time = rec.creation_time;
         rec.matched_rule_id = Some(rule_id);
+        rec.matched_preset_id = matched_preset_id;
+        rec.matched_rules_epoch = matched_rules_epoch;
         rec.root_process_name = root_process_name;
         rec.strict_conflict_blocked = strict_conflict_blocked;
         rec.evaluated_epoch = epoch;
@@ -5672,6 +5711,8 @@ impl ProcessTreeTracker {
         inheritance_source: LineageInheritanceSource,
         sessions: &[ActiveRunSessionEntry],
         session_map: &HashMap<Uuid, &ActiveRunSessionEntry>,
+        matched_preset_id: Option<Uuid>,
+        matched_rules_epoch: u64,
         epoch: u64,
         roots_epoch: u64,
     ) -> ResolvedProcess {
@@ -5707,11 +5748,13 @@ impl ProcessTreeTracker {
                 (persistent_rule, false)
             };
 
-        // Store `strict_conflict_blocked` on the same `ProcessRecord` entry so `records.insert`
-        // publishes the effective conflict verdict atomically with `matched_rule_id`.
+        // Store `strict_conflict_blocked`, `matched_preset_id`, and `matched_rules_epoch`
+        // atomically on the same `ProcessRecord` entry as `matched_rule_id`.
         self.save_matched_record_with_lineage(
             live,
             persistent_rule_id,
+            matched_preset_id,
+            matched_rules_epoch,
             root_process_name.clone(),
             root_pid,
             root_process_path.clone(),
@@ -5721,20 +5764,12 @@ impl ProcessTreeTracker {
             roots_epoch,
         );
 
-        let rule_preset_id = {
-            let rules_guard = self.rules.lock().unwrap();
-            if rules_guard.epoch == epoch {
-                rules_guard.preset_id
-            } else {
-                None
-            }
-        };
         ResolvedProcess {
             pid,
             exe_path,
             exe_name,
             rule: effective_rule,
-            preset_id: rule_preset_id,
+            preset_id: matched_preset_id,
             root_process_name,
             root_pid,
             root_process_path,
@@ -6818,6 +6853,8 @@ fn query_live_process_with_pfn_status(pid: u32) -> Option<(ProcessRecord, bool)>
                 evaluated_roots_epoch: 0,
                 last_seen: Instant::now(),
                 strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
                 exited: false,
             exited_at_ms: None,
             },
@@ -7462,6 +7499,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: true,
             exited_at_ms: Some(current_unix_ms()),
         });
@@ -7482,6 +7521,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: true,
             exited_at_ms: Some(current_unix_ms()),
         });
@@ -7503,6 +7544,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -7553,6 +7596,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -7701,6 +7746,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -7729,6 +7776,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -7788,6 +7837,8 @@ mod tests {
             evaluated_roots_epoch: roots_epoch,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         });
@@ -7833,6 +7884,8 @@ mod tests {
             evaluated_roots_epoch: roots_epoch,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         });
@@ -7869,6 +7922,8 @@ mod tests {
             evaluated_roots_epoch: roots_epoch,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         });
@@ -7961,6 +8016,8 @@ mod tests {
             evaluated_roots_epoch: roots_epoch2,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         });
@@ -8024,6 +8081,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -8094,6 +8153,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -8182,6 +8243,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -8324,6 +8387,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -8960,6 +9025,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: true,
             exited_at_ms: Some(current_unix_ms()),
         });
@@ -8981,6 +9048,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -9005,6 +9074,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: true,
             exited_at_ms: Some(current_unix_ms()),
         });
@@ -9037,6 +9108,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: true,
             exited_at_ms: Some(current_unix_ms()),
         });
@@ -9105,6 +9178,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: true,
             exited_at_ms: Some(current_unix_ms()),
         });
@@ -9126,6 +9201,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -9206,6 +9283,8 @@ mod tests {
                 evaluated_roots_epoch: 0,
                 last_seen: Instant::now(),
                 strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
                 exited: false,
             exited_at_ms: None,
             },
@@ -9228,6 +9307,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -9578,6 +9659,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -9671,6 +9754,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: true,
             exited_at_ms: Some(current_unix_ms()),
         });
@@ -9691,6 +9776,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: true,
             exited_at_ms: Some(current_unix_ms()),
         });
@@ -9712,6 +9799,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -9753,6 +9842,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: true,
             exited_at_ms: Some(current_unix_ms()),
         });
@@ -9773,6 +9864,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -10123,6 +10216,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -10149,6 +10244,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -10187,6 +10284,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -10235,6 +10334,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -10323,6 +10424,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -10488,6 +10591,8 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             exited: false,
             exited_at_ms: None,
         };
@@ -11021,6 +11126,8 @@ mod tests {
             runtime_info_queried: false,
             matched_rule_id: None,
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -11044,6 +11151,8 @@ mod tests {
             runtime_info_queried: false,
             matched_rule_id: None,
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -11092,6 +11201,8 @@ mod tests {
                 runtime_info_queried: false,
                 matched_rule_id: None,
                 strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
                 root_process_name: None,
                 evaluated_epoch: 0,
                 evaluated_roots_epoch: 0,
@@ -11147,6 +11258,8 @@ mod tests {
             runtime_info_queried: false,
             matched_rule_id: None,
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -11323,6 +11436,8 @@ mod tests {
             runtime_info_queried: false,
             matched_rule_id: None,
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -11399,6 +11514,8 @@ mod tests {
             runtime_info_queried: false,
             matched_rule_id: None,
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -11425,6 +11542,8 @@ mod tests {
             runtime_info_queried: false,
             matched_rule_id: None,
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -11454,6 +11573,8 @@ mod tests {
             runtime_info_queried: false,
             matched_rule_id: None,
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -11481,6 +11602,8 @@ mod tests {
             runtime_info_queried: false,
             matched_rule_id: None,
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -11554,6 +11677,8 @@ mod tests {
             runtime_info_queried: true,
             matched_rule_id: None,
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -11641,6 +11766,8 @@ mod tests {
             runtime_info_queried: false,
             matched_rule_id: None,
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -12608,6 +12735,8 @@ mod tests {
                 runtime_info_queried: false,
                 matched_rule_id: None,
                 strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
                 root_process_name: None,
                 evaluated_epoch: 0,
                 evaluated_roots_epoch: 0,
@@ -13486,6 +13615,8 @@ mod tests {
                 runtime_info_queried: true,
                 matched_rule_id: None,
                 strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
                 root_process_name: None,
                 evaluated_epoch: 0,
                 evaluated_roots_epoch: 0,
@@ -14075,6 +14206,8 @@ mod tests {
             runtime_info_queried: true,
             matched_rule_id: Some(rule_id),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -14095,6 +14228,8 @@ mod tests {
             runtime_info_queried: true,
             matched_rule_id: Some(rule_id),
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: Some("Code.exe".to_string()),
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -14190,6 +14325,8 @@ mod tests {
                 runtime_info_queried: false,
                 matched_rule_id: None,
                 strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
                 root_process_name: None,
                 evaluated_epoch: 0,
                 evaluated_roots_epoch: 0,
@@ -14251,6 +14388,8 @@ mod tests {
             cwd: None,
             runtime_info_queried: false,
             matched_rule_id: Some(rule_id),
+            matched_preset_id: None,
+            matched_rules_epoch: tracker.rules_epoch.load(Ordering::Acquire),
             strict_conflict_blocked: true,
             root_process_name: Some("parent.exe".to_string()),
             evaluated_epoch: epoch_1,
@@ -14365,6 +14504,8 @@ mod tests {
             runtime_info_queried: false,
             matched_rule_id: None,
             strict_conflict_blocked: false,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,

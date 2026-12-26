@@ -26,6 +26,7 @@ export function compactConnectionEvents(
       ev.dst_port,
       ev.decision,
       ev.rule_name ?? "",
+      ev.split_lane_id ?? "",
       ev.split_lane_name ?? "",
       ev.shim_name ?? "",
       ev.diagnostic_code ?? "",

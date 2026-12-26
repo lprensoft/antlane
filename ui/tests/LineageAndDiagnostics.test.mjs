@@ -164,6 +164,30 @@ describe("connectionDiagnostics", () => {
             },
           ],
         },
+        {
+          id: "rule-dup-lane-name",
+          name: "DupLaneApp",
+          allow_quic: false,
+          mihomo_target: `antlane-custom-${httpProxyId.replace(/-/g, "")}`,
+          action: { type: "proxy", proxy_id: "builtin" },
+          split_lanes: [
+            {
+              id: "lane-disabled-http",
+              name: "Shared",
+              enabled: false,
+              target: {
+                type: "proxy",
+                mihomo_target: `antlane-custom-${httpProxyId.replace(/-/g, "")}`,
+              },
+            },
+            {
+              id: "lane-enabled-auto",
+              name: "Shared",
+              enabled: true,
+              target: { type: "builtin_auto" },
+            },
+          ],
+        },
       ],
     },
     mihomo: { running: false },
@@ -424,6 +448,74 @@ describe("connectionDiagnostics", () => {
     );
     assert.ok(!splitDirect.actions.some((a) => a.kind === "allow_quic"));
     assert.equal(splitDirect.descKey, "conn.diag.quic.desc");
+
+    // Round 4 P2-4 parity: HTTP main + enabled builtin_auto split lane -> getRuleQuicUnsupportedReason returns null;
+    // disabling that lane or having only HTTP split lanes -> returns "http".
+    const httpMainWithAutoLane = baseStatus.config.rules.find((r) => r.id === "rule-http-split-auto");
+    assert.equal(diag.getRuleQuicUnsupportedReason(httpMainWithAutoLane, baseStatus.config.proxies), null);
+    assert.equal(
+      diag.getRuleQuicUnsupportedReason(
+        {
+          ...httpMainWithAutoLane,
+          split_lanes: httpMainWithAutoLane.split_lanes.map((l) => ({ ...l, enabled: false })),
+        },
+        baseStatus.config.proxies,
+      ),
+      "http",
+    );
+    assert.equal(
+      diag.getRuleQuicUnsupportedReason(
+        {
+          ...httpMainWithAutoLane,
+          split_lanes: [
+            {
+              id: "lane-http-only",
+              name: "HttpOnly",
+              enabled: true,
+              target: {
+                type: "proxy",
+                mihomo_target: `antlane-custom-${httpProxyId.replace(/-/g, "")}`,
+              },
+            },
+          ],
+        },
+        baseStatus.config.proxies,
+      ),
+      "http",
+    );
+
+    // Round 4 P2-5 duplicate lane name: disabled HTTP "Shared" placed BEFORE enabled builtin_auto "Shared"
+    const dupById = diag.diagnoseConnectionEvent(
+      {
+        ...baseEv,
+        rule_id: "rule-dup-lane-name",
+        split_lane_id: "lane-enabled-auto",
+        split_lane_name: "Shared",
+        dst_port: 443,
+        protocol: "UDP",
+        diagnostic_code: "quic_fallback_drop",
+      },
+      baseStatus,
+      activePresetId,
+    );
+    assert.ok(dupById.actions.some((a) => a.kind === "allow_quic"));
+    assert.equal(dupById.descKey, "conn.diag.quic.desc");
+
+    // Legacy fallback without split_lane_id skips disabled HTTP "Shared" and matches enabled builtin_auto "Shared"
+    const dupLegacy = diag.diagnoseConnectionEvent(
+      {
+        ...baseEv,
+        rule_id: "rule-dup-lane-name",
+        split_lane_name: "Shared",
+        dst_port: 443,
+        protocol: "UDP",
+        diagnostic_code: "quic_fallback_drop",
+      },
+      baseStatus,
+      activePresetId,
+    );
+    assert.ok(dupLegacy.actions.some((a) => a.kind === "allow_quic"));
+    assert.equal(dupLegacy.descKey, "conn.diag.quic.desc");
   });
 
   it("falls back to inferring diagnostic code for legacy events without diagnostic_code", () => {
@@ -686,16 +778,17 @@ describe("connectionLogHelpers & relaunchViewState", () => {
       rule_name: "Dev",
     };
     const rows = connLog.compactConnectionEvents([
-      { ...base, id: 1, split_lane_name: "OpenAI" },
-      { ...base, id: 2, split_lane_name: "GitHub" },
-      { ...base, id: 3, split_lane_name: "GitHub", shim_name: "git" },
-      { ...base, id: 4, split_lane_name: "GitHub", shim_name: "git", diagnostic_code: "upstream_proxy_error" },
-      { ...base, id: 5, preset_id: "preset-a", rule_id: "r1", root_pid: 100, inheritance_source: "direct_match" },
-      { ...base, id: 6, preset_id: "preset-b", rule_id: "r1", root_pid: 100, inheritance_source: "direct_match" },
-      { ...base, id: 7, preset_id: "preset-b", rule_id: "r2", root_pid: 100, inheritance_source: "direct_match" },
-      { ...base, id: 8, preset_id: "preset-b", rule_id: "r2", root_pid: 200, inheritance_source: "parent_chain" },
+      { ...base, id: 1, split_lane_id: "lane-1", split_lane_name: "OpenAI" },
+      { ...base, id: 2, split_lane_id: "lane-2", split_lane_name: "OpenAI" },
+      { ...base, id: 3, split_lane_id: "lane-2", split_lane_name: "GitHub" },
+      { ...base, id: 4, split_lane_id: "lane-2", split_lane_name: "GitHub", shim_name: "git" },
+      { ...base, id: 5, split_lane_id: "lane-2", split_lane_name: "GitHub", shim_name: "git", diagnostic_code: "upstream_proxy_error" },
+      { ...base, id: 6, preset_id: "preset-a", rule_id: "r1", root_pid: 100, inheritance_source: "direct_match" },
+      { ...base, id: 7, preset_id: "preset-b", rule_id: "r1", root_pid: 100, inheritance_source: "direct_match" },
+      { ...base, id: 8, preset_id: "preset-b", rule_id: "r2", root_pid: 100, inheritance_source: "direct_match" },
+      { ...base, id: 9, preset_id: "preset-b", rule_id: "r2", root_pid: 200, inheritance_source: "parent_chain" },
     ]);
-    assert.equal(rows.length, 8);
+    assert.equal(rows.length, 9);
   });
 
   it("preserves connections_sub_tab in relaunchViewState", () => {

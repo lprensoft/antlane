@@ -53,23 +53,49 @@ export interface ConnectionDiagnosis {
 export type RuleQuicUnsupportedReason = "http" | "udp_disabled" | null;
 
 /**
- * Shared helper matching RulesPage.tsx: checks whether a proxy rule's bound custom proxy
- * forbids UDP/QUIC (`http` protocol or `udp_enabled === false`).
+ * Checks whether a single proxy target (main rule `mihomo_target` or split-lane
+ * `target.mihomo_target`) forbids UDP/QUIC (`http` protocol or `udp_enabled === false`).
  */
-export function getRuleQuicUnsupportedReason(
-  rule: Pick<AppRule, "action" | "mihomo_target"> | null | undefined,
+export function getTargetQuicUnsupportedReason(
+  mihomoTarget: string | null | undefined,
   proxies: readonly Pick<ProxyServerConfig, "id" | "protocol" | "udp_enabled">[] | undefined,
 ): RuleQuicUnsupportedReason {
-  if (!rule || rule.action.type !== "proxy" || !proxies?.length) {
+  if (!proxies?.length) {
     return null;
   }
-  const customId = parseCustomProxyMihomoName(rule.mihomo_target);
+  const customId = parseCustomProxyMihomoName(mihomoTarget);
   if (!customId) return null;
   const proxy = proxies.find((p) => p.id.toLowerCase() === customId.toLowerCase());
   if (!proxy) return null;
   if (proxy.protocol === "http") return "http";
   if (!proxy.udp_enabled) return "udp_disabled";
   return null;
+}
+
+/**
+ * Shared helper matching RulesPage.tsx: checks whether a proxy rule supports QUIC/UDP.
+ * Checks the main target first; if unsupported, allows QUIC if at least one ENABLED split
+ * lane uses `builtin_auto` or a UDP-capable proxy target.
+ */
+export function getRuleQuicUnsupportedReason(
+  rule: Pick<AppRule, "action" | "mihomo_target" | "split_lanes"> | null | undefined,
+  proxies: readonly Pick<ProxyServerConfig, "id" | "protocol" | "udp_enabled">[] | undefined,
+): RuleQuicUnsupportedReason {
+  if (!rule || rule.action.type !== "proxy" || !proxies?.length) {
+    return null;
+  }
+  const mainReason = getTargetQuicUnsupportedReason(rule.mihomo_target, proxies);
+  if (mainReason === null) {
+    return null;
+  }
+  const hasUdpCapableEnabledLane = (rule.split_lanes ?? []).some(
+    (lane) =>
+      lane.enabled &&
+      (lane.target.type === "builtin_auto" ||
+        (lane.target.type === "proxy" &&
+          getTargetQuicUnsupportedReason(lane.target.mihomo_target, proxies) === null)),
+  );
+  return hasUdpCapableEnabledLane ? null : mainReason;
 }
 
 export function inferDiagnosticCodeFromLegacyEvent(
@@ -248,31 +274,34 @@ export function diagnoseConnectionEvent(
 
   switch (code) {
     case "quic_fallback_drop": {
-      // Check effective outbound (split lane target if split_lane_name is present, else main rule target).
-      const effectiveLane = ev.split_lane_name
-        ? matchedRule?.split_lanes?.find((l) => l.name === ev.split_lane_name)
-        : null;
-      let quicUnsupported = null;
+      // Match split lane by UUID first; for legacy events without `split_lane_id`,
+      // fall back to matching ENABLED lanes by name.
+      const effectiveLane = ev.split_lane_id
+        ? matchedRule?.split_lanes?.find((l) => l.id === ev.split_lane_id) ?? null
+        : ev.split_lane_name
+          ? matchedRule?.split_lanes?.find((l) => l.enabled && l.name === ev.split_lane_name) ?? null
+          : null;
+      let quicUnsupported: RuleQuicUnsupportedReason = null;
       let isDirectLane = false;
       if (effectiveLane) {
         if (effectiveLane.target.type === "builtin_auto") {
           quicUnsupported = null;
         } else if (effectiveLane.target.type === "proxy") {
-          quicUnsupported = getRuleQuicUnsupportedReason(
-            {
-              action: { type: "proxy", proxy_id: "builtin" },
-              mihomo_target: effectiveLane.target.mihomo_target,
-            },
+          quicUnsupported = getTargetQuicUnsupportedReason(
+            effectiveLane.target.mihomo_target,
             status?.config?.proxies,
           );
         } else if (effectiveLane.target.type === "direct") {
           isDirectLane = true;
         }
       } else {
-        quicUnsupported = getRuleQuicUnsupportedReason(
-          matchedRule,
-          status?.config?.proxies,
-        );
+        quicUnsupported =
+          matchedRule?.action.type === "proxy"
+            ? getTargetQuicUnsupportedReason(
+                matchedRule.mihomo_target,
+                status?.config?.proxies,
+              )
+            : null;
       }
       const isUdp443 =
         ev.protocol.toUpperCase() === "UDP" && ev.dst_port === 443;

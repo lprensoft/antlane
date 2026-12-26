@@ -1050,6 +1050,7 @@ pub struct ConnectionEventMeta {
     pub rule_id: Option<Uuid>,
     pub root_pid: Option<u32>,
     pub root_process_path: Option<String>,
+    pub split_lane_id: Option<Uuid>,
     pub split_lane_name: Option<String>,
     pub shim_name: Option<String>,
     pub inheritance_source: Option<LineageInheritanceSource>,
@@ -1064,6 +1065,7 @@ impl ConnectionEventMeta {
             rule_id: Some(resolved.rule.id),
             root_pid: resolved.root_pid,
             root_process_path: resolved.root_process_path.clone(),
+            split_lane_id: None,
             split_lane_name: None,
             shim_name: resolved.shim_name.clone(),
             inheritance_source: Some(resolved.inheritance_source),
@@ -3720,7 +3722,6 @@ impl SharedInterceptorState {
             cached_source,
         ) = if pid > 4
             && (meta.rule_id.is_none()
-                || meta.preset_id.is_none()
                 || meta.root_pid.is_none()
                 || meta.root_process_path.is_none()
                 || meta.shim_name.is_none()
@@ -3739,16 +3740,32 @@ impl SharedInterceptorState {
                 rule_name.as_deref(),
             )
         });
-        let effective_rule_id = meta.rule_id.or(cached_rule_id);
-        let preset_id = if effective_rule_id.is_some() {
-            // Never attribute a rule-matched event to `current_active_preset_id()` when the
-            // event lacks a verified snapshot preset_id — leave None so UI stays read-only.
-            meta.preset_id.or(cached_preset_id)
+        // P1-1: Treat (rule_id, preset_id) as an atomic pair.
+        let (effective_rule_id, preset_id, allow_cached_lineage) = if meta.rule_id.is_some() {
+            let can_borrow = cached_rule_id == meta.rule_id
+                && (meta.preset_id.is_none() || cached_preset_id == meta.preset_id);
+            (meta.rule_id, meta.preset_id, can_borrow)
+        } else if cached_rule_id.is_some() {
+            (cached_rule_id, cached_preset_id, true)
         } else {
-            meta.preset_id
-                .or_else(|| self.current_active_preset_id())
+            (
+                None,
+                meta.preset_id.or_else(|| self.current_active_preset_id()),
+                false,
+            )
         };
-        let inheritance_source = meta.inheritance_source.or(cached_source).or_else(|| {
+        let (eff_cached_root_pid, eff_cached_root_path, eff_cached_shim, eff_cached_source) =
+            if allow_cached_lineage {
+                (
+                    cached_root_pid,
+                    cached_root_path,
+                    cached_shim,
+                    cached_source,
+                )
+            } else {
+                (None, None, None, None)
+            };
+        let inheritance_source = meta.inheritance_source.or(eff_cached_source).or_else(|| {
             if decision.starts_with("DEFAULT_") {
                 Some(LineageInheritanceSource::DefaultPolicy)
             } else {
@@ -3773,10 +3790,11 @@ impl SharedInterceptorState {
             mihomo_rule: None,
             mihomo_chains: None,
             rule_id: effective_rule_id,
-            root_pid: meta.root_pid.or(cached_root_pid),
-            root_process_path: meta.root_process_path.or(cached_root_path),
+            root_pid: meta.root_pid.or(eff_cached_root_pid),
+            root_process_path: meta.root_process_path.or(eff_cached_root_path),
+            split_lane_id: meta.split_lane_id,
             split_lane_name: meta.split_lane_name,
-            shim_name: meta.shim_name.or(cached_shim),
+            shim_name: meta.shim_name.or(eff_cached_shim),
             inheritance_source,
             diagnostic_code,
             preset_id,
@@ -8015,6 +8033,7 @@ fn emit_udp_policy_event_dedup(
         error,
         None,
         None,
+        None,
     );
 }
 
@@ -8030,6 +8049,7 @@ fn emit_udp_policy_event_dedup_diag(
     rule_name: Option<String>,
     error: Option<String>,
     diagnostic_code: Option<ConnectionDiagnosticCode>,
+    split_lane_id: Option<Uuid>,
     split_lane_name: Option<String>,
 ) {
     if policy.event_logged {
@@ -8080,6 +8100,7 @@ fn emit_udp_policy_event_dedup_diag(
         error,
         ConnectionEventMeta {
             rule_id: Some(policy.rule_id),
+            split_lane_id,
             split_lane_name,
             preset_id: policy.preset_id,
             process_creation_time: policy.process_creation_time,
@@ -8830,6 +8851,7 @@ fn handle_outbound_ipv4_udp(
             }
             let mut effective_rule_name = policy.rule_name.clone();
             let mut effective_mihomo_target = policy.mihomo_target.clone();
+            let mut effective_split_lane_id: Option<Uuid> = None;
             let mut effective_split_lane_name: Option<String> = None;
             let udp_domain = if policy.rule_id != SYSTEM_UPDATER_RULE_ID
                 && policy.rule_id != DEFAULT_POLICY_RULE_ID
@@ -8908,6 +8930,7 @@ fn handle_outbound_ipv4_udp(
                 };
                 match split_res {
                     SplitLaneResolution::Matched {
+                        lane_id,
                         lane_name,
                         proxy: split_proxy,
                         traffic_target,
@@ -8915,10 +8938,12 @@ fn handle_outbound_ipv4_udp(
                     } => {
                         effective_rule_name = format!("{} · {}", policy.rule_name, lane_name);
                         effective_mihomo_target = traffic_target;
+                        effective_split_lane_id = Some(lane_id);
                         effective_split_lane_name = Some(lane_name);
                         (split_proxy, false)
                     }
                     SplitLaneResolution::Blocked {
+                        lane_id,
                         lane_name,
                         reason,
                         is_kill_switch_drop,
@@ -8942,6 +8967,7 @@ fn handle_outbound_ipv4_udp(
                                 Some(format!("{} · {}", policy.rule_name, lane_name)),
                                 Some(reason),
                                 None,
+                                Some(lane_id),
                                 Some(lane_name),
                             );
                         }
@@ -8988,6 +9014,7 @@ fn handle_outbound_ipv4_udp(
                         Some(effective_rule_name),
                         Some(reason.into()),
                         Some(diag_code),
+                        effective_split_lane_id,
                         effective_split_lane_name.clone(),
                     );
                 }
@@ -9059,7 +9086,7 @@ fn handle_outbound_ipv4_udp(
             let udp_mihomo_target = effective_mihomo_target;
             let udp_kill_switch = policy.kill_switch;
 
-            let udp_event_id = state.emit_event(
+            let udp_event_id = state.emit_event_with_meta(
                 policy.pid,
                 policy.process_name.clone(),
                 policy.process_path.clone(),
@@ -9071,6 +9098,14 @@ fn handle_outbound_ipv4_udp(
                 "PROXY",
                 Some(effective_rule_name),
                 None,
+                ConnectionEventMeta {
+                    rule_id: Some(policy.rule_id),
+                    preset_id: policy.preset_id,
+                    process_creation_time: policy.process_creation_time,
+                    split_lane_id: effective_split_lane_id,
+                    split_lane_name: effective_split_lane_name,
+                    ..Default::default()
+                },
             );
 
             rt.spawn(async move {
@@ -11361,6 +11396,7 @@ async fn handle_relayed_tcp(
             flow.mihomo_target.clone()
         };
     let mut active_split_lane: Option<ActiveSplitLaneState> = None;
+    let mut active_split_lane_id: Option<Uuid> = None;
     let mut active_split_lane_name: Option<String> = None;
 
     if flow.rule_id != DEFAULT_POLICY_RULE_ID
@@ -11402,6 +11438,7 @@ async fn handle_relayed_tcp(
                 proxy = split_proxy;
                 event_rule_name = format!("{} · {}", flow.rule_name, lane_name);
                 effective_traffic_target = traffic_target;
+                active_split_lane_id = Some(lane_id);
                 active_split_lane_name = Some(lane_name);
                 active_split_lane = Some(ActiveSplitLaneState {
                     lane_id,
@@ -11411,6 +11448,7 @@ async fn handle_relayed_tcp(
                 });
             }
             SplitLaneResolution::Blocked {
+                lane_id,
                 lane_name,
                 reason,
                 is_kill_switch_drop,
@@ -11436,6 +11474,7 @@ async fn handle_relayed_tcp(
                     Some(reason.clone()),
                     ConnectionEventMeta {
                         rule_id: Some(flow.rule_id),
+                        split_lane_id: Some(lane_id),
                         split_lane_name: Some(lane_name),
                         preset_id: flow.preset_id,
                         process_creation_time: flow.process_creation_time,
@@ -11474,6 +11513,7 @@ async fn handle_relayed_tcp(
                 None,
                 ConnectionEventMeta {
                     rule_id: Some(flow.rule_id),
+                    split_lane_id: active_split_lane_id,
                     split_lane_name: active_split_lane_name.clone(),
                     preset_id: flow.preset_id,
                     process_creation_time: flow.process_creation_time,
@@ -11548,6 +11588,7 @@ async fn handle_relayed_tcp(
                 Some(e.to_string()),
                 ConnectionEventMeta {
                     rule_id: Some(flow.rule_id),
+                    split_lane_id: active_split_lane_id,
                     split_lane_name: active_split_lane_name.clone(),
                     preset_id: flow.preset_id,
                     process_creation_time: flow.process_creation_time,
@@ -16169,6 +16210,8 @@ mod tests {
             cwd: None,
             runtime_info_queried: false,
             matched_rule_id: None,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -16611,6 +16654,8 @@ mod tests {
             cwd: None,
             runtime_info_queried: false,
             matched_rule_id: Some(direct_rule_id),
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             root_process_name: None,
             evaluated_epoch: 0,
             evaluated_roots_epoch: 0,
@@ -18965,6 +19010,8 @@ mod tests {
             cwd: None,
             runtime_info_queried: false,
             matched_rule_id: None,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             strict_conflict_blocked: false,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -19452,6 +19499,8 @@ mod tests {
             cwd: None,
             runtime_info_queried: false,
             matched_rule_id: None,
+            matched_preset_id: None,
+            matched_rules_epoch: 0,
             strict_conflict_blocked: false,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -23309,6 +23358,8 @@ mod tests {
                     cwd: None,
                     runtime_info_queried: false,
                     matched_rule_id: None,
+                    matched_preset_id: None,
+                    matched_rules_epoch: 0,
                     strict_conflict_blocked: false,
                     root_process_name: None,
                     evaluated_epoch: 0,
@@ -23354,6 +23405,8 @@ mod tests {
                     cwd: None,
                     runtime_info_queried: false,
                     matched_rule_id: None,
+                    matched_preset_id: None,
+                    matched_rules_epoch: 0,
                     strict_conflict_blocked: false,
                     root_process_name: None,
                     evaluated_epoch: 0,
@@ -23450,6 +23503,7 @@ mod tests {
             Some("RuleB · OpenAI".into()),
             Some("UDP blocked to enforce TCP fallback over proxy".into()),
             Some(ConnectionDiagnosticCode::UpstreamUdpUnsupported),
+            None,
             Some("OpenAI".into()),
         );
 
@@ -23467,5 +23521,343 @@ mod tests {
             list[3].diagnostic_code,
             Some(ConnectionDiagnosticCode::UpstreamUdpUnsupported)
         );
+    }
+
+    #[test]
+    fn round4_atomic_pair_rules_epoch_and_udp_split_lane_id() {
+        struct Capture(Arc<std::sync::Mutex<Vec<ConnectionEvent>>>);
+        impl EventSink for Capture {
+            fn emit(&self, ev: ConnectionEvent) {
+                self.0.lock().unwrap().push(ev);
+            }
+        }
+
+        let preset_a = Uuid::new_v4();
+        let preset_b = Uuid::new_v4();
+        let shared_rule_id = Uuid::new_v4();
+        let lane_id = Uuid::new_v4();
+        let emitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let process_tree = Arc::new(ProcessTreeTracker::new());
+
+        let rule = AppRule {
+            id: shared_rule_id,
+            name: "SharedApp".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "r4app.exe".into(),
+            include_children: false,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+        };
+
+        let state = SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::clone(&process_tree),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
+            tcp_bypass: DashMap::new(),
+            ipv6_udp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx: tokio::sync::watch::channel(0).0,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(Capture(Arc::clone(&emitted))),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: 0,
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(None),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+            wsl: WslState::default(),
+            active_preset_id: RwLock::new(Some(preset_a)),
+            dns_ech_cache: DnsEchCache::default(),
+        };
+
+        // P2-2: Resolve PID under Preset A, then bump policy_epoch via IPv6 toggle & CLI run session
+        // add/remove (without changing rules). Both fast-cache re-resolve AND cached lineage lookup MUST
+        // preserve preset_id == Some(preset_a)!
+        process_tree.update_rules_with_preset(std::slice::from_ref(&rule), Some(preset_a));
+        let pid = 9401u32;
+        let ct = 134_111_000_000_000_000u64;
+        let r0 = process_tree
+            .resolve_record_with_runtime_query(
+                crate::process_tree::ProcessRecord {
+                    pid,
+                    creation_time: ct,
+                    parent_pid: 4,
+                    exe_path: r"C:\Apps\r4app.exe".into(),
+                    exe_name: "r4app.exe".into(),
+                    package_family_name: None,
+                    kernel_package_family: false,
+                    cmdline: None,
+                    cwd: None,
+                    runtime_info_queried: false,
+                    matched_rule_id: None,
+                    matched_preset_id: None,
+                    matched_rules_epoch: 0,
+                    strict_conflict_blocked: false,
+                    root_process_name: None,
+                    evaluated_epoch: 0,
+                    evaluated_roots_epoch: 0,
+                    last_seen: Instant::now(),
+                    exited: false,
+                    exited_at_ms: None,
+                },
+                |_, _| (None, None),
+            )
+            .expect("initial resolve under preset A");
+        assert_eq!(r0.rule.id, shared_rule_id);
+        assert_eq!(r0.preset_id, Some(preset_a));
+
+        // Bump policy_epoch via IPv6 toggle
+        process_tree.set_block_ipv6_on_proxy(false);
+        let r_after_v6 = process_tree
+            .resolve_record_with_runtime_query(
+                crate::process_tree::ProcessRecord {
+                    pid,
+                    creation_time: ct,
+                    parent_pid: 4,
+                    exe_path: r"C:\Apps\r4app.exe".into(),
+                    exe_name: "r4app.exe".into(),
+                    package_family_name: None,
+                    kernel_package_family: false,
+                    cmdline: None,
+                    cwd: None,
+                    runtime_info_queried: false,
+                    matched_rule_id: None,
+                    matched_preset_id: None,
+                    matched_rules_epoch: 0,
+                    strict_conflict_blocked: false,
+                    root_process_name: None,
+                    evaluated_epoch: 0,
+                    evaluated_roots_epoch: 0,
+                    last_seen: Instant::now(),
+                    exited: false,
+                    exited_at_ms: None,
+                },
+                |_, _| (None, None),
+            )
+            .expect("re-resolve after IPv6 toggle");
+        assert_eq!(r_after_v6.preset_id, Some(preset_a));
+        let cached_after_v6 = process_tree.lookup_cached_lineage_for_event_with_ct(pid, ct);
+        assert_eq!(cached_after_v6.0, Some(shared_rule_id));
+        assert_eq!(cached_after_v6.1, Some(preset_a));
+
+        // Register & remove an unrelated CLI run session -> bumps policy_epoch, NOT rules_epoch
+        let sid = antlane_common::new_run_session_id();
+        process_tree.register_run_session(crate::process_tree::EphemeralRunSession {
+            session_id: sid,
+            root_pid: 9999,
+            root_creation_time: 123,
+            root_exe_path: r"C:\Windows\System32\curl.exe".into(),
+            root_exe_name: "curl.exe".into(),
+            rule: AppRule {
+                id: sid,
+                name: "run: curl.exe".into(),
+                enabled: true,
+                match_mode: MatchMode::ExecutablePath,
+                pattern: r"C:\Windows\System32\curl.exe".into(),
+                include_children: false,
+                kill_switch: false,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+                split_lanes: Vec::new(),
+                exit_guard: None,
+                process_filter: None,
+            },
+            owner_client_pid: 1,
+            owner_client_creation_time: 1,
+            owner_sid: Vec::new(),
+            detached: false,
+            shim_name: None,
+            created_at: Instant::now(),
+        });
+        assert!(process_tree
+            .unregister_run_session(sid, 1, 1, true)
+            .expect("unregister CLI run session succeeds")
+            .is_some());
+        let r_after_sess = process_tree
+            .resolve_record_with_runtime_query(
+                crate::process_tree::ProcessRecord {
+                    pid,
+                    creation_time: ct,
+                    parent_pid: 4,
+                    exe_path: r"C:\Apps\r4app.exe".into(),
+                    exe_name: "r4app.exe".into(),
+                    package_family_name: None,
+                    kernel_package_family: false,
+                    cmdline: None,
+                    cwd: None,
+                    runtime_info_queried: false,
+                    matched_rule_id: None,
+                    matched_preset_id: None,
+                    matched_rules_epoch: 0,
+                    strict_conflict_blocked: false,
+                    root_process_name: None,
+                    evaluated_epoch: 0,
+                    evaluated_roots_epoch: 0,
+                    last_seen: Instant::now(),
+                    exited: false,
+                    exited_at_ms: None,
+                },
+                |_, _| (None, None),
+            )
+            .expect("re-resolve after session add/remove");
+        assert_eq!(r_after_sess.preset_id, Some(preset_a));
+        let cached_after_sess = process_tree.lookup_cached_lineage_for_event_with_ct(pid, ct);
+        assert_eq!(cached_after_sess.0, Some(shared_rule_id));
+        assert_eq!(cached_after_sess.1, Some(preset_a));
+
+        // P1-1: Switch to Preset B with duplicate rule UUID; re-evaluate same PID under Preset B.
+        // Delayed emit_event_with_meta with meta.rule_id = Some(shared_rule_id) and meta.preset_id = None
+        // MUST emit preset_id == None (NEVER borrow Preset B from cache!).
+        process_tree.update_rules_with_preset(std::slice::from_ref(&rule), Some(preset_b));
+        state.set_active_preset_id(preset_b);
+        let r_b = process_tree
+            .resolve_record_with_runtime_query(
+                crate::process_tree::ProcessRecord {
+                    pid,
+                    creation_time: ct,
+                    parent_pid: 4,
+                    exe_path: r"C:\Apps\r4app.exe".into(),
+                    exe_name: "r4app.exe".into(),
+                    package_family_name: None,
+                    kernel_package_family: false,
+                    cmdline: None,
+                    cwd: None,
+                    runtime_info_queried: false,
+                    matched_rule_id: None,
+                    matched_preset_id: None,
+                    matched_rules_epoch: 0,
+                    strict_conflict_blocked: false,
+                    root_process_name: None,
+                    evaluated_epoch: 0,
+                    evaluated_roots_epoch: 0,
+                    last_seen: Instant::now(),
+                    exited: false,
+                    exited_at_ms: None,
+                },
+                |_, _| (None, None),
+            )
+            .expect("resolve under preset B");
+        assert_eq!(r_b.preset_id, Some(preset_b));
+
+        state.emit_event_with_meta(
+            pid,
+            "r4app.exe".into(),
+            r"C:\Apps\r4app.exe".into(),
+            None,
+            "TCP",
+            "1.1.1.1".into(),
+            443,
+            None,
+            "PROXY_ERROR",
+            Some("SharedApp".into()),
+            Some("delayed".into()),
+            ConnectionEventMeta {
+                rule_id: Some(shared_rule_id),
+                preset_id: None,
+                process_creation_time: ct,
+                ..Default::default()
+            },
+        );
+
+        // P2-3 & P2-5: UDP split-lane event populates split_lane_id, split_lane_name, preset_id, process_creation_time
+        let udp_policy = UdpBindPolicy {
+            pid,
+            process_name: "r4app.exe".into(),
+            process_path: r"C:\Apps\r4app.exe".into(),
+            root_process_name: None,
+            rule_id: shared_rule_id,
+            rule_name: "SharedApp".into(),
+            mihomo_target: None,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            kill_switch: false,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            target_exempt_direct: false,
+            preset_id: Some(preset_b),
+            process_creation_time: ct,
+            event_logged: false,
+            roots_epoch: 0,
+            created_at: Instant::now(),
+            last_active_ms: 0,
+        };
+        let udp_key = UdpPolicyKey {
+            local_ip: Ipv4Addr::new(127, 0, 0, 1),
+            local_port: 55000,
+            remote_ip: Ipv4Addr::new(1, 1, 1, 1),
+            remote_port: 443,
+        };
+        emit_udp_policy_event_dedup_diag(
+            &state,
+            udp_key,
+            &udp_policy,
+            Ipv4Addr::new(1, 1, 1, 1),
+            443,
+            Some("api.example.com".into()),
+            "QUIC_FALLBACK_DROP",
+            Some("SharedApp · AutoLane".into()),
+            Some("QUIC blocked".into()),
+            Some(ConnectionDiagnosticCode::QuicFallbackDrop),
+            Some(lane_id),
+            Some("AutoLane".into()),
+        );
+
+        let list = emitted.lock().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].rule_id, Some(shared_rule_id));
+        assert_eq!(
+            list[0].preset_id, None,
+            "P1-1: delayed event with rule_id and preset_id=None must NEVER borrow cached Preset B"
+        );
+        assert_eq!(list[1].split_lane_id, Some(lane_id));
+        assert_eq!(list[1].split_lane_name.as_deref(), Some("AutoLane"));
+        assert_eq!(list[1].preset_id, Some(preset_b));
+        assert_eq!(list[1].process_creation_time, Some(ct));
     }
 }

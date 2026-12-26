@@ -368,6 +368,8 @@ pub struct ConnectionEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_process_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_lane_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_lane_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shim_name: Option<String>,
@@ -3396,6 +3398,7 @@ mod tests {
         assert_eq!(legacy_ev.rule_id, None);
         assert_eq!(legacy_ev.root_pid, None);
         assert_eq!(legacy_ev.root_process_path, None);
+        assert_eq!(legacy_ev.split_lane_id, None);
         assert_eq!(legacy_ev.split_lane_name, None);
         assert_eq!(legacy_ev.shim_name, None);
         assert_eq!(legacy_ev.inheritance_source, None);
@@ -3404,16 +3407,19 @@ mod tests {
         // Optional empty fields stay omitted on serialization.
         let re_encoded = serde_json::to_string(&legacy_ev).unwrap();
         assert!(!re_encoded.contains("rule_id"));
+        assert!(!re_encoded.contains("split_lane_id"));
         assert!(!re_encoded.contains("diagnostic_code"));
         assert!(!re_encoded.contains("shim_name"));
 
         // Enriched ConnectionEvent round-trips cleanly.
         let rule_id = Uuid::new_v4();
         let preset_id = Uuid::new_v4();
+        let split_lane_id = Uuid::new_v4();
         let enriched = ConnectionEvent {
             rule_id: Some(rule_id),
             root_pid: Some(100),
             root_process_path: Some(r"C:\Apps\Code.exe".to_string()),
+            split_lane_id: Some(split_lane_id),
             split_lane_name: Some("OpenAI".to_string()),
             shim_name: Some("git".to_string()),
             inheritance_source: Some(LineageInheritanceSource::TombstoneBridge),
