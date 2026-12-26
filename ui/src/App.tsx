@@ -73,10 +73,20 @@ import {
 import {
   createActiveViewSyncController,
   createScrollRestoreController,
-  resolveRecentEventsFetchLimit,
   type ActiveViewSyncController,
   type ScrollRestoreController,
 } from "./scrollRestore";
+import {
+  createPostCompletionPoller,
+  createResumeSnapshotTracker,
+  createSingleFlightRunner,
+  EVENTS_POLL_INTERVAL_MS,
+  resolveRecentEventsFetchParams,
+  resolveStatusPollIntervalMs,
+  shouldPollRecentEvents,
+  type PostCompletionPoller,
+  type SingleFlightRunner,
+} from "./pollingHelpers";
 import { useTheme } from "./theme";
 import { getWinDivertErrorHintKey } from "./windivertHints";
 import {
@@ -294,6 +304,12 @@ export default function App() {
   const [restoreScrollSeq, setRestoreScrollSeq] = useState(0);
   const wasOfflineRef = useRef(false);
   const statusReqSeqRef = useRef(0);
+  const windowsServiceStateInFlightRef = useRef(false);
+  const executeRefreshStatusRef = useRef<(force?: boolean) => Promise<void>>(
+    async () => {},
+  );
+  const statusPollerRunnerRef = useRef<SingleFlightRunner | null>(null);
+  const statusPollerRef = useRef<PostCompletionPoller | null>(null);
   const isElevatedRef = useRef<boolean | null>(null);
   const mihomoProxiesReqSeqRef = useRef(0);
   const mihomoProfilesReqSeqRef = useRef(0);
@@ -1000,11 +1016,17 @@ export default function App() {
     }
   };
 
-  const refreshStatus = async (force = false) => {
-    void api
-      .getWindowsServiceState()
-      .then(setWindowsServiceState)
-      .catch(() => {});
+  const executeRefreshStatus = async (force = false) => {
+    if (!windowsServiceStateInFlightRef.current) {
+      windowsServiceStateInFlightRef.current = true;
+      void api
+        .getWindowsServiceState()
+        .then(setWindowsServiceState)
+        .catch(() => {})
+        .finally(() => {
+          windowsServiceStateInFlightRef.current = false;
+        });
+    }
     if (!force && pendingRuleIdsRef.current.size > 0) {
       return;
     }
@@ -1091,6 +1113,16 @@ export default function App() {
       setTrafficHistory((prev) => [...prev.slice(-29), { up: 0, down: 0 }]);
     }
   };
+  executeRefreshStatusRef.current = executeRefreshStatus;
+
+  const refreshStatus = useCallback((force = false): Promise<void> => {
+    if (!statusPollerRunnerRef.current) {
+      statusPollerRunnerRef.current = createSingleFlightRunner((nextForce) =>
+        executeRefreshStatusRef.current(nextForce),
+      );
+    }
+    return statusPollerRunnerRef.current.run(force);
+  }, []);
 
   const mihomoCustomRulesKey = (status?.mihomo?.config.custom_rules ?? []).join("\n");
   const appRuleBindingsKey = (status?.config.rules ?? [])
@@ -1775,11 +1807,38 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const intervalMs = page === "dashboard" ? 1000 : 2000;
-    const timer = setInterval(() => {
-      void refreshStatus();
-    }, intervalMs);
-    return () => clearInterval(timer);
+    const isHidden = () =>
+      typeof document !== "undefined" && document.visibilityState === "hidden";
+    const poller = createPostCompletionPoller({
+      run: () => refreshStatusRef.current(false),
+      getDelayMs: () => resolveStatusPollIntervalMs(pageRef.current, isHidden()),
+    });
+    statusPollerRef.current = poller;
+    poller.start(false);
+
+    const onVisibilityChange = () => {
+      if (!isHidden()) {
+        poller.triggerNow();
+      } else {
+        poller.reschedule();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    return () => {
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      poller.stop();
+      if (statusPollerRef.current === poller) {
+        statusPollerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    statusPollerRef.current?.reschedule();
   }, [page]);
 
   const refreshStatusRef = useRef(refreshStatus);
@@ -1796,7 +1855,7 @@ export default function App() {
     const applyStartupState = (next: BackendStartupStatus) => {
       setStartupState((prev) => (prev && next.seq < prev.seq ? prev : next));
       if (next.phase === "running") {
-        void refreshStatus();
+        void refreshStatus(true);
       }
     };
 
@@ -1826,17 +1885,27 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (userUnavailable || !recordingLogs) {
-      if (userUnavailable) {
-        setEventsSettled(false);
-      }
+    if (userUnavailable) {
+      setEventsSettled(false);
+      return;
+    }
+    if (!recordingLogs || page !== "connections") {
       return;
     }
     let active = true;
-    let inFlight = false;
+    const resumeTracker = createResumeSnapshotTracker();
+    const isHidden = () =>
+      typeof document !== "undefined" && document.visibilityState === "hidden";
+    const canPollNow = () =>
+      active &&
+      shouldPollRecentEvents({
+        page,
+        userUnavailable,
+        recordingLogs,
+        hidden: isHidden(),
+      });
     const poll = async () => {
-      if (!active || inFlight) return;
-      inFlight = true;
+      if (!canPollNow()) return;
       try {
         const pendingMap = pendingEnrichAttemptsRef.current;
         let minPendingId: number | null = null;
@@ -1845,16 +1914,15 @@ export default function App() {
             minPendingId = id;
           }
         }
-        const fetchSinceId =
-          minPendingId !== null
-            ? Math.max(0, minPendingId - 1)
-            : lastEventIdRef.current;
-        const limit =
-          minPendingId !== null
-            ? 400
-            : resolveRecentEventsFetchLimit(lastEventIdRef.current);
+        const { version, needsResumeSnapshot } = resumeTracker.beginFetch();
+        const { sinceId: fetchSinceId, limit } = resolveRecentEventsFetchParams({
+          lastEventId: lastEventIdRef.current,
+          minPendingId,
+          needsResumeSnapshot,
+        });
         const items = await api.getRecentEvents(fetchSinceId, limit);
-        if (!active) return;
+        if (!active || !resumeTracker.isCurrent(version)) return;
+        resumeTracker.completeFetch(version);
         const nowMs = Date.now();
         if (items.length > 0) {
           setEvents((prev) => {
@@ -1908,19 +1976,34 @@ export default function App() {
         setEventsSettled(true);
       } catch {
         // ignore transient errors
-      } finally {
-        inFlight = false;
       }
     };
-    void poll();
-    const tmr = setInterval(() => {
-      void poll();
-    }, 1000);
+    const poller = createPostCompletionPoller({
+      run: poll,
+      getDelayMs: () => (canPollNow() ? EVENTS_POLL_INTERVAL_MS : null),
+    });
+    poller.start(!isHidden());
+    const onVisibilityChange = () => {
+      if (isHidden()) {
+        resumeTracker.markNeedsResume();
+        poller.reschedule();
+      } else if (canPollNow()) {
+        poller.triggerNow();
+      } else {
+        poller.reschedule();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
     return () => {
       active = false;
-      clearInterval(tmr);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      poller.stop();
     };
-  }, [userUnavailable, isElevated, recordingLogs, status?.started_at_ms]);
+  }, [page, userUnavailable, isElevated, recordingLogs, status?.started_at_ms]);
 
   const invalidateUpdateCheckState = () => {
     updateCheckSeqRef.current += 1;
@@ -2923,7 +3006,7 @@ export default function App() {
     setErrorMsg(null);
     try {
       await api.startDaemonElevated();
-      await refreshStatus();
+      await refreshStatus(true);
     } catch (err) {
       if (!serviceOffline) {
         setErrorMsg(String(err));

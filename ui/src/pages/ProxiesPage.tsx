@@ -315,7 +315,7 @@ export function ProxiesPage({
       });
       resetProxyForm();
       setShowProxyForm(false);
-      await onRefreshStatus();
+      await onRefreshStatus(true);
       if (status?.mihomo?.running) {
         await onRefreshMihomoProxies(true);
       }
@@ -1025,7 +1025,7 @@ export function ProxiesPage({
                                 resetProxyForm();
                                 setShowProxyForm(false);
                               }
-                              await onRefreshStatus();
+                              await onRefreshStatus(true);
                               if (status?.mihomo?.running) {
                                 await onRefreshMihomoProxies(true);
                               }
