@@ -14,10 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### 变更
 
 - **内置代理内核升级至 v1.19.36**：将随安装包内置的 mihomo 代理内核与默认订阅 User-Agent 升级至 `v1.19.36`（`clash.meta/v1.19.36`）。
+- **设置页操作按钮样式统一**：将「发送测试通知」与「管理多入口」按钮统一为标准描边按钮样式，并移除「管理多入口」文案中多余的箭头符号。
 
 #### 修复
 
 - **界面按钮样式与主题配色变量修复**：修复 Mihomo 内核更新弹窗外链按钮缺失样式导致显示为系统默认按钮的问题，统一分流规则表复制与重置筛选、副通道预设预览与子进程快捷标签及仪表盘出口 IP 按钮的悬停、圆角与键盘焦点样式，对齐下拉清除按钮圆角与悬停过渡，并补全多处未定义的主题 CSS 变量。
+- **系统日志级别徽标跳转定位**：修复在系统日志页点击内核日志级别徽标跳转至设置页时未滚动并高亮定位到「内核日志级别」配置项的问题。
 
 ---
 
@@ -26,10 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Changed
 
 - **Bundled Proxy Core Upgraded to v1.19.36**: Updated the bundled mihomo core binary and default subscription User-Agent to `v1.19.36` (`clash.meta/v1.19.36`).
+- **Unified Settings Action Buttons**: Changed the "Send Test Notification" and "Manage Inbounds" buttons in Settings to standard bordered buttons matching other inline actions, and removed the redundant arrow from the "Manage Inbounds" label.
 
 #### Fixed
 
 - **UI Button Styling & Undefined Theme Variables**: Fixed the unstyled external release-page button in the Mihomo Core Update modal, unified hover, rounded-rectangle, and keyboard focus-visible states across routing-rule copy/reset actions, split-lane preset preview and child-process quick chips, and the Dashboard exit-IP copy button, aligned the select clear button's corner radius and hover transition, and restored undefined CSS theme variables across DNS, Automation, and inbound connection icon styles.
+- **System Logs Log-Level Badge Jump & Highlight**: Fixed clicking the core log-level badge on the System Logs page so it smoothly scrolls to and highlights the "Core Log Level" row in Settings, matching the Dashboard settings shortcuts.
 
 ## [1.6.1] - 2026-12-25
 
