@@ -926,6 +926,7 @@ struct ActiveRunSessionEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BroadJobSuppressionKind {
+    Owned,
     Disqualified,
     UpgradedTo(Uuid),
 }
@@ -933,7 +934,7 @@ enum BroadJobSuppressionKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BroadJobSuppression {
     kind: BroadJobSuppressionKind,
-    filtered_rule_id: Uuid,
+    filtered_rule_id: Option<Uuid>,
     filtered_base: (MatchMode, String),
     filtered_filter: Option<ProcessRuntimeFilter>,
     filtered_include_children: bool,
@@ -1161,12 +1162,21 @@ impl ProcessTreeTracker {
             self.jobs
                 .get(broad_id)
                 .is_some_and(|g| g.generation == *broad_gen)
-                && entry_by_id.get(&sup.filtered_rule_id).is_some_and(|e| {
-                    e.rule.enabled
-                        && rule_base_target(&e.rule) == sup.filtered_base
-                        && e.rule.process_filter == sup.filtered_filter
-                        && e.rule.include_children == sup.filtered_include_children
-                })
+                && match sup.kind {
+                    BroadJobSuppressionKind::Owned => entry_by_id
+                        .get(broad_id)
+                        .is_some_and(|e| e.rule.enabled && e.rule.include_children),
+                    BroadJobSuppressionKind::Disqualified
+                    | BroadJobSuppressionKind::UpgradedTo(_) => sup
+                        .filtered_rule_id
+                        .and_then(|fid| entry_by_id.get(&fid))
+                        .is_some_and(|e| {
+                            e.rule.enabled
+                                && rule_base_target(&e.rule) == sup.filtered_base
+                                && e.rule.process_filter == sup.filtered_filter
+                                && e.rule.include_children == sup.filtered_include_children
+                        }),
+                }
         });
 
         self.scan_kept_jobs_for_superseding_rules(&active_entries, &keep_job_ids);
@@ -2201,6 +2211,35 @@ impl ProcessTreeTracker {
         self.prune_empty_extra_jobs(&self.jobs);
         self.prune_empty_extra_jobs(&self.session_jobs);
 
+        // Before pruning tombstones older than 600s, propagate any ownership/suppression
+        // entries attached to expiring tombstones onto live Job members.
+        // Fast path: zero lock / zero Job scan when no expiring tombstone has entries.
+        let expiring_rule_ids: std::collections::HashSet<Uuid> = {
+            let mut rule_ids = std::collections::HashSet::new();
+            if !self.suppressed_broad_jobs.is_empty() && !self.tombstones.is_empty() {
+                let expiring_keys: std::collections::HashSet<(u32, u64)> = self
+                    .tombstones
+                    .iter()
+                    .filter(|kv| now.duration_since(kv.value().last_seen) >= Duration::from_secs(600))
+                    .map(|kv| *kv.key())
+                    .collect();
+                if !expiring_keys.is_empty() {
+                    for kv in self.suppressed_broad_jobs.iter() {
+                        let (pid, ct, rule_id, _) = *kv.key();
+                        if expiring_keys.contains(&(pid, ct)) {
+                            rule_ids.insert(rule_id);
+                        }
+                    }
+                }
+            }
+            rule_ids
+        };
+        if !expiring_rule_ids.is_empty() {
+            // Brief clone only; never hold `self.rules` across process/Job queries.
+            let active_entries = self.rules.lock().unwrap().entries.clone();
+            self.scan_kept_jobs_for_superseding_rules(&active_entries, &expiring_rule_ids);
+        }
+
         // Prune tombstones older than 10 minutes
         self.tombstones
             .retain(|_, v| now.duration_since(v.last_seen) < Duration::from_secs(600));
@@ -2277,6 +2316,16 @@ impl ProcessTreeTracker {
         }
     }
 
+    fn make_owned_job_entry(entry: &ActiveRuleEntry) -> BroadJobSuppression {
+        BroadJobSuppression {
+            kind: BroadJobSuppressionKind::Owned,
+            filtered_rule_id: None,
+            filtered_base: rule_base_target(&entry.rule),
+            filtered_filter: entry.rule.process_filter.clone(),
+            filtered_include_children: entry.rule.include_children,
+        }
+    }
+
     fn make_broad_job_suppression(p_entry: &ActiveRuleEntry) -> BroadJobSuppression {
         let kind = if p_entry.rule.include_children {
             BroadJobSuppressionKind::UpgradedTo(p_entry.rule.id)
@@ -2285,7 +2334,7 @@ impl ProcessTreeTracker {
         };
         BroadJobSuppression {
             kind,
-            filtered_rule_id: p_entry.rule.id,
+            filtered_rule_id: Some(p_entry.rule.id),
             filtered_base: rule_base_target(&p_entry.rule),
             filtered_filter: p_entry.rule.process_filter.clone(),
             filtered_include_children: p_entry.rule.include_children,
@@ -2293,15 +2342,33 @@ impl ProcessTreeTracker {
     }
 
     fn is_broad_job_suppression_still_valid(
+        &self,
         sup: &BroadJobSuppression,
+        broad_id: Uuid,
+        broad_gen: u64,
         rule_map: &HashMap<Uuid, ActiveRuleEntry>,
     ) -> bool {
-        rule_map.get(&sup.filtered_rule_id).is_some_and(|e| {
-            e.rule.enabled
-                && rule_base_target(&e.rule) == sup.filtered_base
-                && e.rule.process_filter == sup.filtered_filter
-                && e.rule.include_children == sup.filtered_include_children
-        })
+        if !self
+            .jobs
+            .get(&broad_id)
+            .is_some_and(|g| g.generation == broad_gen)
+        {
+            return false;
+        }
+        match sup.kind {
+            BroadJobSuppressionKind::Owned => rule_map
+                .get(&broad_id)
+                .is_some_and(|e| e.rule.enabled && e.rule.include_children),
+            BroadJobSuppressionKind::Disqualified | BroadJobSuppressionKind::UpgradedTo(_) => sup
+                .filtered_rule_id
+                .and_then(|fid| rule_map.get(&fid))
+                .is_some_and(|e| {
+                    e.rule.enabled
+                        && rule_base_target(&e.rule) == sup.filtered_base
+                        && e.rule.process_filter == sup.filtered_filter
+                        && e.rule.include_children == sup.filtered_include_children
+                }),
+        }
     }
 
     fn rule_has_potential_superseding_rule(
@@ -2382,7 +2449,10 @@ impl ProcessTreeTracker {
             else {
                 break;
             };
-            // Check persisted suppression on this ancestor FIRST (works even after exit).
+            // Check persisted ownership/suppression on this ancestor FIRST.
+            // - For EXITED ancestors (tombstones): honor Owned, Disqualified, AND UpgradedTo.
+            // - For LIVE ancestors: NEVER short-circuit on Owned (always evaluate fresh against
+            //   the current rule set so newly added superseding rules overwrite stale Owned).
             if parent_rec.creation_time != 0 {
                 if let Some(sup) = self.suppressed_broad_jobs.get(&(
                     parent_rec.pid,
@@ -2390,7 +2460,15 @@ impl ProcessTreeTracker {
                     cand_rule_id,
                     cand_job_gen,
                 )) {
-                    return NearestBroadOwner::InheritedSuppression(sup.value().clone());
+                    let sup_val = sup.value().clone();
+                    drop(sup);
+                    if sup_val.kind == BroadJobSuppressionKind::Owned {
+                        if parent_rec.exited {
+                            return NearestBroadOwner::OwnedByBroad;
+                        }
+                    } else {
+                        return NearestBroadOwner::InheritedSuppression(sup_val);
+                    }
                 }
             }
             if !parent_rec.exited {
@@ -2535,8 +2613,15 @@ impl ProcessTreeTracker {
                     }
                     if let Some((_, m_entry)) = member_direct {
                         if m_entry.rule.id == cand_id {
-                            self.suppressed_broad_jobs
-                                .remove(&(mpid, mct, cand_id, cand_gen));
+                            if m_entry.rule.include_children {
+                                self.suppressed_broad_jobs.insert(
+                                    (mpid, mct, cand_id, cand_gen),
+                                    Self::make_owned_job_entry(&m_entry),
+                                );
+                            } else {
+                                self.suppressed_broad_jobs
+                                    .remove(&(mpid, mct, cand_id, cand_gen));
+                            }
                         } else {
                             let sup = Self::make_broad_job_suppression(&m_entry);
                             self.suppressed_broad_jobs
@@ -2547,6 +2632,10 @@ impl ProcessTreeTracker {
                                     Some(mct),
                                     m_entry.rule.id,
                                     Some(m_entry.job_generation),
+                                );
+                                self.suppressed_broad_jobs.insert(
+                                    (mpid, mct, m_entry.rule.id, m_entry.job_generation),
+                                    Self::make_owned_job_entry(&m_entry),
                                 );
                             }
                         }
@@ -2572,8 +2661,10 @@ impl ProcessTreeTracker {
                     &mut query_rt,
                 ) {
                     NearestBroadOwner::OwnedByBroad => {
-                        self.suppressed_broad_jobs
-                            .remove(&(mpid, mct, cand_id, cand_gen));
+                        self.suppressed_broad_jobs.insert(
+                            (mpid, mct, cand_id, cand_gen),
+                            Self::make_owned_job_entry(cand_entry),
+                        );
                     }
                     NearestBroadOwner::Superseded {
                         p_entry,
@@ -2603,6 +2694,21 @@ impl ProcessTreeTracker {
                                 p_entry.rule.id,
                                 Some(p_entry.job_generation),
                             );
+                            if ancestor_ct != 0 {
+                                self.suppressed_broad_jobs.insert(
+                                    (
+                                        ancestor_pid,
+                                        ancestor_ct,
+                                        p_entry.rule.id,
+                                        p_entry.job_generation,
+                                    ),
+                                    Self::make_owned_job_entry(&p_entry),
+                                );
+                            }
+                            self.suppressed_broad_jobs.insert(
+                                (mpid, mct, p_entry.rule.id, p_entry.job_generation),
+                                Self::make_owned_job_entry(&p_entry),
+                            );
                         }
                     }
                     NearestBroadOwner::InheritedSuppression(sup) => {
@@ -2610,7 +2716,8 @@ impl ProcessTreeTracker {
                             BroadJobSuppressionKind::UpgradedTo(filt_id) => active_entries
                                 .iter()
                                 .find(|e| e.rule.id == filt_id && e.rule.include_children),
-                            BroadJobSuppressionKind::Disqualified => None,
+                            BroadJobSuppressionKind::Owned
+                            | BroadJobSuppressionKind::Disqualified => None,
                         };
                         self.suppressed_broad_jobs
                             .insert((mpid, mct, cand_id, cand_gen), sup);
@@ -2620,6 +2727,10 @@ impl ProcessTreeTracker {
                                 Some(mct),
                                 filt_entry.rule.id,
                                 Some(filt_entry.job_generation),
+                            );
+                            self.suppressed_broad_jobs.insert(
+                                (mpid, mct, filt_entry.rule.id, filt_entry.job_generation),
+                                Self::make_owned_job_entry(filt_entry),
                             );
                         }
                     }
@@ -2677,6 +2788,12 @@ impl ProcessTreeTracker {
                         entry.rule.id,
                         Some(entry.job_generation),
                     );
+                    if ct != 0 {
+                        self.suppressed_broad_jobs.insert(
+                            (pid, ct, entry.rule.id, entry.job_generation),
+                            Self::make_owned_job_entry(&entry),
+                        );
+                    }
                 }
             }
         }
@@ -3124,8 +3241,8 @@ impl ProcessTreeTracker {
                 }
                 let broad_base = rule_base_target(&cand_entry.rule);
 
-                // Check persisted suppression for (pid, creation_time, broad_rule_id, broad_job_gen)
-                // FIRST so parent exit or rule reloads never re-activate a superseded broad Job.
+                // Check persisted ownership/suppression for (pid, creation_time, cand_id, cand_gen)
+                // FIRST so parent exit or rule reloads never lose ownership or re-activate a superseded Job.
                 if creation_time != 0 {
                     if let Some(sup_ref) = self.suppressed_broad_jobs.get(&(
                         pid,
@@ -3135,8 +3252,17 @@ impl ProcessTreeTracker {
                     )) {
                         let sup = sup_ref.value().clone();
                         drop(sup_ref);
-                        if Self::is_broad_job_suppression_still_valid(&sup, &rule_map) {
+                        if self.is_broad_job_suppression_still_valid(
+                            &sup,
+                            cand_entry.rule.id,
+                            cand_entry.job_generation,
+                            &rule_map,
+                        ) {
                             match sup.kind {
+                                BroadJobSuppressionKind::Owned => {
+                                    best_job_winner = Some((cand_idx, cand_entry.clone(), false));
+                                    break;
+                                }
                                 BroadJobSuppressionKind::Disqualified => {
                                     continue;
                                 }
@@ -3183,6 +3309,12 @@ impl ProcessTreeTracker {
                     &mut query_runtime,
                 ) {
                     NearestBroadOwner::OwnedByBroad => {
+                        if creation_time != 0 {
+                            self.suppressed_broad_jobs.insert(
+                                (pid, creation_time, cand_entry.rule.id, cand_entry.job_generation),
+                                Self::make_owned_job_entry(cand_entry),
+                            );
+                        }
                         best_job_winner = Some((cand_idx, cand_entry.clone(), false));
                         break;
                     }
@@ -3210,8 +3342,10 @@ impl ProcessTreeTracker {
                                             e.rule.id,
                                             e.job_generation,
                                         )) {
-                                            if Self::is_broad_job_suppression_still_valid(
+                                            if self.is_broad_job_suppression_still_valid(
                                                 sup.value(),
+                                                e.rule.id,
+                                                e.job_generation,
                                                 &rule_map,
                                             ) && matches!(
                                                 sup.value().kind,
@@ -3238,7 +3372,12 @@ impl ProcessTreeTracker {
                         break;
                     }
                     NearestBroadOwner::InheritedSuppression(sup) => {
-                        if !Self::is_broad_job_suppression_still_valid(&sup, &rule_map) {
+                        if !self.is_broad_job_suppression_still_valid(
+                            &sup,
+                            cand_entry.rule.id,
+                            cand_entry.job_generation,
+                            &rule_map,
+                        ) {
                             best_job_winner = Some((cand_idx, cand_entry.clone(), false));
                             break;
                         }
@@ -3249,6 +3388,10 @@ impl ProcessTreeTracker {
                             );
                         }
                         match sup.kind {
+                            BroadJobSuppressionKind::Owned => {
+                                best_job_winner = Some((cand_idx, cand_entry.clone(), false));
+                                break;
+                            }
                             BroadJobSuppressionKind::Disqualified => continue,
                             BroadJobSuppressionKind::UpgradedTo(filt_id) => {
                                 if let (Some(&f_idx), Some(f_entry)) =
@@ -3345,6 +3488,12 @@ impl ProcessTreeTracker {
                         entry.rule.id,
                         Some(entry.job_generation),
                     );
+                    if creation_time != 0 {
+                        self.suppressed_broad_jobs.insert(
+                            (pid, creation_time, entry.rule.id, entry.job_generation),
+                            Self::make_owned_job_entry(&entry),
+                        );
+                    }
                 }
                 return Some(self.finalize_persistent_rule_match(
                     live,
@@ -3426,10 +3575,15 @@ impl ProcessTreeTracker {
                                     entry.rule.id,
                                     entry.job_generation,
                                 )) {
-                                    Some(sup) => !Self::is_broad_job_suppression_still_valid(
-                                        sup.value(),
-                                        &rule_map,
-                                    ),
+                                    Some(sup) => {
+                                        sup.value().kind == BroadJobSuppressionKind::Owned
+                                            || !self.is_broad_job_suppression_still_valid(
+                                                sup.value(),
+                                                entry.rule.id,
+                                                entry.job_generation,
+                                                &rule_map,
+                                            )
+                                    }
                                     None => true,
                                 }
                             })
@@ -3463,10 +3617,13 @@ impl ProcessTreeTracker {
                                             e.job_generation,
                                         )) {
                                             Some(sup) => {
-                                                !Self::is_broad_job_suppression_still_valid(
-                                                    sup.value(),
-                                                    &rule_map,
-                                                )
+                                                sup.value().kind == BroadJobSuppressionKind::Owned
+                                                    || !self.is_broad_job_suppression_still_valid(
+                                                        sup.value(),
+                                                        e.rule.id,
+                                                        e.job_generation,
+                                                        &rule_map,
+                                                    )
                                             }
                                             None => true,
                                         })
@@ -10988,7 +11145,7 @@ mod tests {
 
         let mk_sup = || BroadJobSuppression {
             kind: BroadJobSuppressionKind::Disqualified,
-            filtered_rule_id: filt_id,
+            filtered_rule_id: Some(filt_id),
             filtered_base: (MatchMode::ProcessName, "dummy.exe".into()),
             filtered_filter: Some(ProcessRuntimeFilter {
                 cmdline_patterns: vec!["x".into()],
@@ -11210,7 +11367,7 @@ mod tests {
         p_stdin.flush().unwrap();
         let mut c2_pid = 0u32;
         for _ in 0..100 {
-            let mut snap = ProcessTreeTracker::new();
+            let snap = ProcessTreeTracker::new();
             snap.refresh_snapshot();
             if let Some(found) = snap.records.iter().find(|r| {
                 r.parent_pid == parent_pid
@@ -11241,7 +11398,7 @@ mod tests {
         drop(p_stdin);
         let _ = parent.wait();
         for _ in 0..50 {
-            let mut probe = ProcessTreeTracker::new();
+            let probe = ProcessTreeTracker::new();
             probe.refresh_snapshot();
             if !probe.records.contains_key(&parent_pid) {
                 break;
@@ -11414,7 +11571,7 @@ mod tests {
             p_stdin.write_all(launch_cmd.as_bytes()).unwrap();
             p_stdin.flush().unwrap();
             for _ in 0..100 {
-                let mut snap = ProcessTreeTracker::new();
+                let snap = ProcessTreeTracker::new();
                 snap.refresh_snapshot();
                 if let Some(found) = snap.records.iter().find(|r| {
                     r.parent_pid == parent_pid
@@ -11487,6 +11644,443 @@ mod tests {
         drop(_c1_guard);
         drop(_c2_guard);
         drop(_c3_guard);
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn expired_tombstone_propagates_suppression_to_unresolved_child_before_eviction() {
+        use antlane_common::{ProcessFilterCombineMode, RuleAction};
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let make_rule = |id: Uuid,
+                         name: &str,
+                         pattern: String,
+                         include_children: bool,
+                         action: RuleAction,
+                         process_filter: Option<ProcessRuntimeFilter>| AppRule {
+            id,
+            name: name.to_string(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern,
+            include_children,
+            kill_switch: matches!(action, RuleAction::Block),
+            action,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_expt_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let comspec = std::env::var_os("COMSPEC")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let parent_name = format!("antlane_expt_p_{}_{}.exe", std::process::id(), Uuid::new_v4().simple());
+        let child_name = format!("antlane_expt_c_{}_{}.exe", std::process::id(), Uuid::new_v4().simple());
+        let parent_path = dir.join(&parent_name);
+        std::fs::copy(&comspec, &parent_path).unwrap();
+        std::fs::copy(&comspec, dir.join(&child_name)).unwrap();
+
+        let r1_id = Uuid::new_v4();
+        let r2_id = Uuid::new_v4();
+        let r3_id = Uuid::new_v4();
+        let r1 = make_rule(r1_id, "Parent Broad Direct", parent_name.clone(), true, RuleAction::Direct, None);
+        let r2 = make_rule(
+            r2_id,
+            "Parent Filtered Block SelfOnly",
+            parent_name.clone(),
+            false,
+            RuleAction::Block,
+            Some(ProcessRuntimeFilter {
+                cmdline_patterns: vec!["expt_marker".into()],
+                cwd_prefixes: Vec::new(),
+                combine_mode: ProcessFilterCombineMode::All,
+            }),
+        );
+        let r3 = make_rule(r3_id, "Child Block", child_name.clone(), false, RuleAction::Block, None);
+
+        let tracker = ProcessTreeTracker::new();
+        tracker.update_rules(&[r1.clone(), r3.clone()]);
+        let r1_gen = tracker.jobs.get(&r1_id).unwrap().generation;
+
+        let mut parent = Command::new(&parent_path)
+            .current_dir(&dir)
+            .args(["/d", "/k", "rem --expt_marker"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn isolated expt parent");
+        let parent_pid = parent.id();
+        let parent_ct = query_live_process(parent_pid).unwrap().creation_time;
+        tracker.assign_pid_to_rule_job_inner(parent_pid, Some(parent_ct), r1_id, Some(r1_gen));
+
+        let mut p_stdin = parent.stdin.take().unwrap();
+        let launch_cmd = format!(
+            "start \"\" /b .\\{child_name} /d /c \"powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 15\"\r\n"
+        );
+        p_stdin.write_all(launch_cmd.as_bytes()).unwrap();
+        p_stdin.flush().unwrap();
+        let c1_pid = wait_for_child_pid_of_parent(parent_pid, &child_name);
+        let _c1_guard = KillPidOnDrop(c1_pid);
+
+        p_stdin.write_all(launch_cmd.as_bytes()).unwrap();
+        p_stdin.flush().unwrap();
+        let mut c2_pid = 0u32;
+        for _ in 0..100 {
+            let snap = ProcessTreeTracker::new();
+            snap.refresh_snapshot();
+            if let Some(found) = snap.records.iter().find(|r| {
+                r.parent_pid == parent_pid
+                    && r.pid != c1_pid
+                    && r.exe_name.eq_ignore_ascii_case(&child_name)
+            }) {
+                c2_pid = found.pid;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(c2_pid != 0, "expected unresolved child c2");
+        let _c2_guard = KillPidOnDrop(c2_pid);
+        let c2_ct = query_live_process(c2_pid).unwrap().creation_time;
+
+        // Hot-add R2 -> resolve parent (records Disqualified on R1) + c1 (R3 Block); keep c2 unresolved.
+        tracker.update_rules(&[r1.clone(), r2.clone(), r3.clone()]);
+        assert_eq!(
+            tracker.resolve_record(query_live_process(parent_pid).unwrap()).unwrap().rule.id,
+            r2_id
+        );
+        assert_eq!(
+            tracker.resolve_record(query_live_process(c1_pid).unwrap()).unwrap().rule.id,
+            r3_id
+        );
+
+        // Manually clear c2's suppression record if the eager update_rules scan populated it,
+        // so we strictly exercise the 600s tombstone-expiry propagation path in refresh_snapshot().
+        tracker
+            .suppressed_broad_jobs
+            .remove(&(c2_pid, c2_ct, r1_id, r1_gen));
+        tracker.records.remove(&c2_pid);
+
+        // Exit parent -> refresh_snapshot() moves parent into tombstones.
+        p_stdin.write_all(b"exit\r\n").unwrap();
+        p_stdin.flush().unwrap();
+        drop(p_stdin);
+        let _ = parent.wait();
+        for _ in 0..50 {
+            let probe = ProcessTreeTracker::new();
+            probe.refresh_snapshot();
+            if !probe.records.contains_key(&parent_pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        tracker.refresh_snapshot();
+        assert!(tracker.tombstones.contains_key(&(parent_pid, parent_ct)));
+        assert!(tracker
+            .suppressed_broad_jobs
+            .contains_key(&(parent_pid, parent_ct, r1_id, r1_gen)));
+
+        // Backdate parent tombstone by 601s -> refresh_snapshot() MUST propagate suppression
+        // to unresolved c2 BEFORE evicting the tombstone and reaping parent's record!
+        tracker
+            .tombstones
+            .get_mut(&(parent_pid, parent_ct))
+            .unwrap()
+            .last_seen = Instant::now() - Duration::from_secs(601);
+        tracker.refresh_snapshot();
+
+        assert!(
+            !tracker.tombstones.contains_key(&(parent_pid, parent_ct)),
+            "expired parent tombstone must be evicted"
+        );
+        assert!(
+            !tracker
+                .suppressed_broad_jobs
+                .contains_key(&(parent_pid, parent_ct, r1_id, r1_gen)),
+            "expired parent suppression record must be reaped"
+        );
+        assert!(
+            tracker
+                .suppressed_broad_jobs
+                .contains_key(&(c2_pid, c2_ct, r1_id, r1_gen)),
+            "unresolved live c2 must receive propagated suppression before tombstone eviction"
+        );
+
+        // First-time resolve of c2 after parent tombstone eviction MUST hit R3 (Block)!
+        assert_eq!(
+            tracker.resolve_record(query_live_process(c2_pid).unwrap()).unwrap().rule.id,
+            r3_id
+        );
+
+        drop(_c1_guard);
+        drop(_c2_guard);
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn exited_middle_parent_preserves_broad_ownership_against_live_filtered_grandparent() {
+        use antlane_common::{ProcessFilterCombineMode, RuleAction};
+        use std::process::{Command, Stdio};
+
+        let make_rule = |id: Uuid,
+                         name: &str,
+                         pattern: String,
+                         include_children: bool,
+                         action: RuleAction,
+                         process_filter: Option<ProcessRuntimeFilter>| AppRule {
+            id,
+            name: name.to_string(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern,
+            include_children,
+            kill_switch: matches!(action, RuleAction::Block),
+            action,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_midown_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let comspec = std::env::var_os("COMSPEC")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let node_name = format!("antlane_mid_n_{}_{}.exe", std::process::id(), Uuid::new_v4().simple());
+        let child_name = format!("antlane_mid_c_{}_{}.exe", std::process::id(), Uuid::new_v4().simple());
+        let node_path = dir.join(&node_name);
+        std::fs::copy(&comspec, &node_path).unwrap();
+        std::fs::copy(&comspec, dir.join(&child_name)).unwrap();
+
+        let r1_id = Uuid::new_v4();
+        let r2_id = Uuid::new_v4();
+        let r3_id = Uuid::new_v4();
+        let r1 = make_rule(r1_id, "Node Broad Block", node_name.clone(), true, RuleAction::Block, None);
+        let r2 = make_rule(
+            r2_id,
+            "Node Filtered Block SelfOnly",
+            node_name.clone(),
+            false,
+            RuleAction::Block,
+            Some(ProcessRuntimeFilter {
+                cmdline_patterns: vec!["mid_gp_marker".into()],
+                cwd_prefixes: Vec::new(),
+                combine_mode: ProcessFilterCombineMode::All,
+            }),
+        );
+        let r3 = make_rule(r3_id, "Child Low Direct", child_name.clone(), false, RuleAction::Direct, None);
+
+        let tracker = ProcessTreeTracker::new();
+        tracker.update_rules(&[r1.clone(), r2.clone(), r3.clone()]);
+        let r1_gen = tracker.jobs.get(&r1_id).unwrap().generation;
+
+        // Live grandparent (matches R2 filtered Block self-only) -> middle parent (same exe,
+        // NO marker -> owns R1 broad Block + children) -> 3 grandchildren (R3 low Direct).
+        let mid_script = dir.join("mid.cmd");
+        std::fs::write(
+            &mid_script,
+            format!(
+                "@echo off\r\n\
+                 start \"\" /b .\\{child_name} /d /c \"powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 20\"\r\n\
+                 start \"\" /b .\\{child_name} /d /c \"powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 20\"\r\n\
+                 start \"\" /b .\\{child_name} /d /c \"powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 20\"\r\n\
+                 powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 20\r\n"
+            ),
+        )
+        .unwrap();
+
+        let mut gp = Command::new(&node_path)
+            .current_dir(&dir)
+            .args(["/d", "/k", "rem --mid_gp_marker"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn isolated gp");
+        let gp_pid = gp.id();
+        assert_eq!(
+            tracker.resolve_record(query_live_process(gp_pid).unwrap()).unwrap().rule.id,
+            r2_id
+        );
+        use std::io::Write;
+        let mut gp_stdin = gp.stdin.take().unwrap();
+        let launch_mid = format!("start \"\" /b .\\{node_name} /d /c .\\mid.cmd\r\n");
+        gp_stdin.write_all(launch_mid.as_bytes()).unwrap();
+        gp_stdin.flush().unwrap();
+        let mid_pid = wait_for_child_pid_of_parent(gp_pid, &node_name);
+        let mid_ct = query_live_process(mid_pid).unwrap().creation_time;
+        assert_eq!(
+            tracker.resolve_record(query_live_process(mid_pid).unwrap()).unwrap().rule.id,
+            r1_id
+        );
+        assert!(
+            matches!(
+                tracker
+                    .suppressed_broad_jobs
+                    .get(&(mid_pid, mid_ct, r1_id, r1_gen))
+                    .map(|v| v.kind.clone()),
+                Some(BroadJobSuppressionKind::Owned)
+            ),
+            "middle parent must persist Owned for R1"
+        );
+
+        let mut gc_pids = Vec::new();
+        for _ in 0..100 {
+            let snap = ProcessTreeTracker::new();
+            snap.refresh_snapshot();
+            gc_pids = snap
+                .records
+                .iter()
+                .filter(|r| {
+                    r.parent_pid == mid_pid && r.exe_name.eq_ignore_ascii_case(&child_name)
+                })
+                .map(|r| r.pid)
+                .collect();
+            if gc_pids.len() >= 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(gc_pids.len() >= 3, "expected 3 grandchildren under middle parent");
+        gc_pids.sort();
+        let gc_live = gc_pids[0];
+        let gc_after_exit = gc_pids[1];
+        let gc_after_expire = gc_pids[2];
+        let _g0 = KillPidOnDrop(gc_live);
+        let _g1 = KillPidOnDrop(gc_after_exit);
+        let _g2 = KillPidOnDrop(gc_after_expire);
+        let gc_after_exit_ct = query_live_process(gc_after_exit).unwrap().creation_time;
+        let gc_after_expire_ct = query_live_process(gc_after_expire).unwrap().creation_time;
+
+        // Ensure all 3 grandchildren belong to R1's Job (simulating inheritance at spawn time).
+        tracker.assign_pid_to_rule_job_inner(gc_live, None, r1_id, Some(r1_gen));
+        tracker.assign_pid_to_rule_job_inner(gc_after_exit, Some(gc_after_exit_ct), r1_id, Some(r1_gen));
+        tracker.assign_pid_to_rule_job_inner(gc_after_expire, Some(gc_after_expire_ct), r1_id, Some(r1_gen));
+
+        // 1) While middle parent is alive: gc_live hits R1 (Block)!
+        assert_eq!(
+            tracker.resolve_record(query_live_process(gc_live).unwrap()).unwrap().rule.id,
+            r1_id
+        );
+
+        // Terminate middle parent while grandparent stays ALIVE.
+        drop(KillPidOnDrop(mid_pid));
+        for _ in 0..50 {
+            let probe = ProcessTreeTracker::new();
+            probe.refresh_snapshot();
+            if !probe.records.contains_key(&mid_pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        tracker.refresh_snapshot();
+        assert!(tracker.tombstones.contains_key(&(mid_pid, mid_ct)));
+        assert!(query_live_process(gp_pid).is_some(), "grandparent must stay alive");
+
+        // 2) After middle parent exits: FIRST-TIME resolve of gc_after_exit MUST hit R1 (Block)!
+        assert_eq!(
+            tracker.resolve_record(query_live_process(gc_after_exit).unwrap()).unwrap().rule.id,
+            r1_id
+        );
+
+        // Clear gc_after_expire's Owned record (if any) before reload/expiry checks.
+        tracker
+            .suppressed_broad_jobs
+            .remove(&(gc_after_expire, gc_after_expire_ct, r1_id, r1_gen));
+        tracker.records.remove(&gc_after_expire);
+
+        // 3) Reload (R1, R2, R3) with middle parent exited: gc_after_exit stays R1 (Block)
+        //    AND gc_after_expire receives propagated Owned!
+        tracker.update_rules(&[r1.clone(), r2.clone(), r3.clone()]);
+        assert_eq!(
+            tracker.resolve_record(query_live_process(gc_after_exit).unwrap()).unwrap().rule.id,
+            r1_id
+        );
+        assert!(tracker
+            .suppressed_broad_jobs
+            .contains_key(&(gc_after_expire, gc_after_expire_ct, r1_id, r1_gen)));
+
+        // 4) Also strictly test 601s tombstone expiry propagation on a fresh unresolved state:
+        tracker
+            .suppressed_broad_jobs
+            .remove(&(gc_after_expire, gc_after_expire_ct, r1_id, r1_gen));
+        tracker.records.remove(&gc_after_expire);
+        // Re-insert mid's Owned tombstone to simulate 601s expiry right after parent exit.
+        tracker.tombstones.insert(
+            (mid_pid, mid_ct),
+            ProcessRecord {
+                pid: mid_pid,
+                creation_time: mid_ct,
+                parent_pid: gp_pid,
+                exe_path: node_path.to_string_lossy().to_string(),
+                exe_name: node_name.clone(),
+                package_family_name: None,
+                kernel_package_family: false,
+                cmdline: Some(format!("\"{}\" /d /c \"rem mid_plain\"", node_path.display())),
+                cwd: Some(dir.to_string_lossy().to_string()),
+                runtime_info_queried: true,
+                matched_rule_id: None,
+                strict_conflict_blocked: false,
+                root_process_name: None,
+                evaluated_epoch: 0,
+                evaluated_roots_epoch: 0,
+                last_seen: Instant::now() - Duration::from_secs(601),
+                exited: true,
+            },
+        );
+        tracker.suppressed_broad_jobs.insert(
+            (mid_pid, mid_ct, r1_id, r1_gen),
+            ProcessTreeTracker::make_owned_job_entry(&ActiveRuleEntry {
+                rule: r1.clone(),
+                job_generation: r1_gen,
+            }),
+        );
+        tracker.refresh_snapshot();
+        assert!(!tracker.tombstones.contains_key(&(mid_pid, mid_ct)));
+        assert!(!tracker
+            .suppressed_broad_jobs
+            .contains_key(&(mid_pid, mid_ct, r1_id, r1_gen)));
+        assert_eq!(
+            tracker.resolve_record(query_live_process(gc_after_expire).unwrap()).unwrap().rule.id,
+            r1_id
+        );
+
+        let _ = gp.kill();
+        let _ = gp.wait();
+        drop(_g0);
+        drop(_g1);
+        drop(_g2);
         for _ in 0..20 {
             if std::fs::remove_dir_all(&dir).is_ok() {
                 break;
