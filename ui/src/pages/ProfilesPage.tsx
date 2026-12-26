@@ -44,7 +44,7 @@ interface ProfilesPageProps {
 }
 
 const UA_PRESETS = [
-  "clash.meta/v1.19.35",
+  "clash.meta/v1.19.36",
   "clash-verge/v2.2.0",
   "Clash/1.18.0",
 ];
@@ -698,7 +698,7 @@ export function ProfilesPage({
                       type="text"
                       value={customUa}
                       onChange={(e) => setCustomUa(e.target.value)}
-                      placeholder="clash.meta/v1.19.35"
+                      placeholder="clash.meta/v1.19.36"
                     />
                   </div>
                 )}

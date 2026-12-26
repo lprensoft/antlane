@@ -12,11 +12,11 @@ $RootDir = Split-Path -Parent $PSScriptRoot
 $RuntimeDir = Join-Path $RootDir "runtime\mihomo"
 $TargetX64 = Join-Path $RuntimeDir "x64"
 
-$MihomoVersion = "v1.19.35"
+$MihomoVersion = "v1.19.36"
 $MihomoZipName = "mihomo-windows-amd64-compatible-$MihomoVersion.zip"
 $MihomoZipPath = Join-Path $RuntimeDir $MihomoZipName
 $MihomoUrl = "https://github.com/MetaCubeX/mihomo/releases/download/$MihomoVersion/$MihomoZipName"
-$ExpectedMihomoZipSha256 = "EF7DD4DFD66A3C0F89325B6A69A946CA0962F5419C2E35DF70D64647CDE5DC6A"
+$ExpectedMihomoZipSha256 = "DB4F54DE11EBC2E8DCFEB1FE5BEE722A4CDCAFE66C5F79FC652A55AD98911609"
 
 $GeoBaseUrl = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest"
 $GeoAssets = @("geoip.metadb", "geoip.dat", "geosite.dat")
