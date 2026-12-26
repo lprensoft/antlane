@@ -2627,7 +2627,7 @@ export default function App() {
   };
 
   const handleAcceptRuleExitBaseline = async (targetRuleId: string) => {
-    await api.acceptRuleExitBaseline(targetRuleId);
+    await api.acceptRuleExitBaseline(targetRuleId, getCurrentPresetToken());
     await refreshStatus(true);
   };
 
@@ -2635,7 +2635,11 @@ export default function App() {
     targetRuleId: string,
     durationMinutes: number,
   ) => {
-    await api.pauseRuleExitGuard(targetRuleId, durationMinutes);
+    await api.pauseRuleExitGuard(
+      targetRuleId,
+      durationMinutes,
+      getCurrentPresetToken(),
+    );
     await refreshStatus(true);
   };
 

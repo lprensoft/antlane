@@ -116,6 +116,24 @@ describe("connectionDiagnostics", () => {
           mihomo_target: `antlane-custom-${udpProxyId.replace(/-/g, "")}`,
           action: { type: "proxy", proxy_id: "builtin" },
         },
+        {
+          id: "rule-split-http",
+          name: "SplitHttpApp",
+          allow_quic: false,
+          mihomo_target: null,
+          action: { type: "proxy", proxy_id: "builtin" },
+          split_lanes: [
+            {
+              id: "lane-1",
+              name: "HttpLane",
+              enabled: true,
+              target: {
+                type: "proxy",
+                mihomo_target: `antlane-custom-${httpProxyId.replace(/-/g, "")}`,
+              },
+            },
+          ],
+        },
       ],
     },
     mihomo: { running: false },
@@ -273,6 +291,47 @@ describe("connectionDiagnostics", () => {
       activePresetId,
     );
     assert.ok(udpOk.actions.some((a) => a.kind === "allow_quic"));
+
+    // Round 2 P2-3: DNS_PROXY returns null (never diagnosed as dns_fail_closed_drop)
+    assert.equal(
+      diag.diagnoseConnectionEvent(
+        { ...baseEv, decision: "DNS_PROXY", rule_name: "System DNS", dst_port: 53, error: null, diagnostic_code: null },
+        baseStatus,
+        activePresetId,
+      ),
+      null,
+    );
+
+    // Round 2 P1-2: strict CLI/shim session IPV6_BLOCK with block_ipv6_on_proxy=true never offers disable_block_ipv6
+    const strictShimV6 = diag.diagnoseConnectionEvent(
+      {
+        ...baseEv,
+        decision: "IPV6_BLOCK",
+        dst_port: 443,
+        diagnostic_code: null,
+        inheritance_source: "shim_session",
+        shim_name: "git",
+      },
+      baseStatus,
+      activePresetId,
+    );
+    assert.equal(strictShimV6.code, "ipv6_strict_session_drop");
+    assert.ok(!strictShimV6.actions.some((a) => a.kind === "disable_block_ipv6"));
+
+    // Round 2 P2-7: split-lane HTTP proxy on UDP/443 (main rule auto-route, allow_quic=false) does NOT offer allow_quic
+    const splitHttp = diag.diagnoseConnectionEvent(
+      {
+        ...baseEv,
+        rule_id: "rule-split-http",
+        split_lane_name: "HttpLane",
+        dst_port: 443,
+        protocol: "UDP",
+        diagnostic_code: "quic_fallback_drop",
+      },
+      baseStatus,
+      activePresetId,
+    );
+    assert.ok(!splitHttp.actions.some((a) => a.kind === "allow_quic"));
   });
 
   it("falls back to inferring diagnostic code for legacy events without diagnostic_code", () => {
@@ -539,8 +598,12 @@ describe("connectionLogHelpers & relaunchViewState", () => {
       { ...base, id: 2, split_lane_name: "GitHub" },
       { ...base, id: 3, split_lane_name: "GitHub", shim_name: "git" },
       { ...base, id: 4, split_lane_name: "GitHub", shim_name: "git", diagnostic_code: "upstream_proxy_error" },
+      { ...base, id: 5, preset_id: "preset-a", rule_id: "r1", root_pid: 100, inheritance_source: "direct_match" },
+      { ...base, id: 6, preset_id: "preset-b", rule_id: "r1", root_pid: 100, inheritance_source: "direct_match" },
+      { ...base, id: 7, preset_id: "preset-b", rule_id: "r2", root_pid: 100, inheritance_source: "direct_match" },
+      { ...base, id: 8, preset_id: "preset-b", rule_id: "r2", root_pid: 200, inheritance_source: "parent_chain" },
     ]);
-    assert.equal(rows.length, 4);
+    assert.equal(rows.length, 8);
   });
 
   it("preserves connections_sub_tab in relaunchViewState", () => {

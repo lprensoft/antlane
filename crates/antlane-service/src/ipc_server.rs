@@ -1314,7 +1314,11 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
-                IpcRequest::AcceptRuleExitBaseline { rule_id } => {
+                IpcRequest::AcceptRuleExitBaseline {
+                    rule_id,
+                    expected_preset_id,
+                    expected_revision,
+                } => {
                     if !client_elevated {
                         warn!(
                             "Blocked non-elevated AcceptRuleExitBaseline IPC request from PID {}",
@@ -1324,7 +1328,10 @@ impl RequestHandler for AntlaneEngine {
                             message: "拒绝访问：采纳规则出口基线需要管理员权限".into(),
                         };
                     }
-                    match self.accept_rule_exit_baseline(rule_id).await {
+                    match self
+                        .accept_rule_exit_baseline(rule_id, expected_preset_id, expected_revision)
+                        .await
+                    {
                         Ok(data) => IpcResponse::RuleExitGuardStatus {
                             data: Box::new(data),
                         },
@@ -1336,6 +1343,8 @@ impl RequestHandler for AntlaneEngine {
                 IpcRequest::PauseRuleExitGuard {
                     rule_id,
                     duration_minutes,
+                    expected_preset_id,
+                    expected_revision,
                 } => {
                     if !client_elevated {
                         warn!(
@@ -1346,7 +1355,15 @@ impl RequestHandler for AntlaneEngine {
                             message: "拒绝访问：暂停或恢复 Exit Guard 需要管理员权限".into(),
                         };
                     }
-                    match self.pause_rule_exit_guard(rule_id, duration_minutes).await {
+                    match self
+                        .pause_rule_exit_guard(
+                            rule_id,
+                            duration_minutes,
+                            expected_preset_id,
+                            expected_revision,
+                        )
+                        .await
+                    {
                         Ok(data) => IpcResponse::RuleExitGuardStatus {
                             data: Box::new(data),
                         },

@@ -373,10 +373,18 @@ async fn probe_rule_exit(rule_id: Uuid) -> Result<RuleExitGuardStatus, String> {
 }
 
 #[tauri::command]
-async fn accept_rule_exit_baseline(rule_id: Uuid) -> Result<RuleExitGuardStatus, String> {
-    match ipc_client::request(IpcRequest::AcceptRuleExitBaseline { rule_id })
-        .await
-        .map_err(map_err)?
+async fn accept_rule_exit_baseline(
+    rule_id: Uuid,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<RuleExitGuardStatus, String> {
+    match ipc_client::request(IpcRequest::AcceptRuleExitBaseline {
+        rule_id,
+        expected_preset_id,
+        expected_revision,
+    })
+    .await
+    .map_err(map_err)?
     {
         IpcResponse::RuleExitGuardStatus { data } => Ok(*data),
         IpcResponse::Error { message } => Err(message),
@@ -388,10 +396,14 @@ async fn accept_rule_exit_baseline(rule_id: Uuid) -> Result<RuleExitGuardStatus,
 async fn pause_rule_exit_guard(
     rule_id: Uuid,
     duration_minutes: u16,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
 ) -> Result<RuleExitGuardStatus, String> {
     match ipc_client::request(IpcRequest::PauseRuleExitGuard {
         rule_id,
         duration_minutes,
+        expected_preset_id,
+        expected_revision,
     })
     .await
     .map_err(map_err)?

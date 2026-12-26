@@ -3867,6 +3867,7 @@ impl AntlaneEngine {
                 inheritance_source: None,
                 diagnostic_code: None,
                 preset_id,
+                process_creation_time: None,
             });
 
             let mixed_id = self.next_mixed_event_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3895,6 +3896,7 @@ impl AntlaneEngine {
                 inheritance_source: None,
                 diagnostic_code: None,
                 preset_id,
+                process_creation_time: None,
             });
         }
     }
@@ -3948,6 +3950,7 @@ impl AntlaneEngine {
                 .push(LineageEventSample {
                     timestamp_ms: ev.timestamp_ms,
                     process_path: ev.process_path.clone(),
+                    process_creation_time: ev.process_creation_time,
                     is_blocked,
                     domain_sni: ev.domain_sni.clone(),
                 });
@@ -3966,9 +3969,8 @@ impl AntlaneEngine {
                             Some(raw_target.to_string())
                         }
                     } else {
-                        cfg.default_proxy_id
-                            .and_then(|id| cfg.proxies.iter().find(|p| p.id == id))
-                            .map(|p| p.name.clone())
+                        // Do NOT fall back to default_proxy_id: default proxy routes via Mihomo auto-route.
+                        None
                     }
                 }
                 DefaultAppPolicy::Direct | DefaultAppPolicy::Block => None,
@@ -4919,11 +4921,20 @@ impl AntlaneEngine {
         Ok(status)
     }
 
-    pub async fn accept_rule_exit_baseline(&self, rule_id: Uuid) -> Result<RuleExitGuardStatus> {
+    pub async fn accept_rule_exit_baseline(
+        &self,
+        rule_id: Uuid,
+        expected_preset_id: Option<Uuid>,
+        expected_revision: Option<u64>,
+    ) -> Result<RuleExitGuardStatus> {
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
         let _rule_guard = self.rule_mutation_lock.lock().await;
         self.ensure_mutation_preconditions_locked()?;
+        {
+            let guard = self.presets.read().unwrap();
+            check_optimistic_concurrency(&guard, expected_preset_id, expected_revision)?;
+        }
 
         let (new_ip, new_cc) = self
             .exit_guard
@@ -4950,8 +4961,8 @@ impl AntlaneEngine {
         let ip_for_preset = new_ip.clone();
         let cc_for_preset = new_cc.clone();
         let (_, next_cfg, save_cfg_err) = self.commit_active_preset_and_app_config_class_a(
-            None,
-            None,
+            expected_preset_id,
+            expected_revision,
             |preset| {
                 let rule = preset
                     .rules
@@ -5007,7 +5018,14 @@ impl AntlaneEngine {
         &self,
         rule_id: Uuid,
         duration_minutes: u16,
+        expected_preset_id: Option<Uuid>,
+        expected_revision: Option<u64>,
     ) -> Result<RuleExitGuardStatus> {
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        {
+            let guard = self.presets.read().unwrap();
+            check_optimistic_concurrency(&guard, expected_preset_id, expected_revision)?;
+        }
         let rule = self
             .state
             .config
@@ -16792,6 +16810,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: std::time::Instant::now(),
             exited: false,
+            exited_at_ms: None,
         };
 
         // 1. Disabling engine via restore when revoke_dynamic_permits fails:
@@ -19146,6 +19165,7 @@ rules:
             inheritance_source: None,
             diagnostic_code: None,
             preset_id: None,
+            process_creation_time: None,
         });
         engine
             .state
@@ -32387,6 +32407,7 @@ rules:
             inheritance_source: None,
             diagnostic_code: None,
             preset_id: None,
+            process_creation_time: None,
         };
 
         sink.emit(mk_ev(1, Some("cloudflare-ech.com")));
@@ -32507,6 +32528,7 @@ rules:
             inheritance_source: None,
             diagnostic_code: None,
             preset_id: None,
+            process_creation_time: None,
         };
         sink.emit(ev);
         sink.register_mihomo_flow_event("tcp", 51001, 19080, 1);
@@ -32635,6 +32657,7 @@ rules:
             inheritance_source: None,
             diagnostic_code: None,
             preset_id: None,
+            process_creation_time: None,
         });
         sink.emit(ConnectionEvent {
             id: 3,
@@ -32661,6 +32684,7 @@ rules:
             inheritance_source: None,
             diagnostic_code: None,
             preset_id: None,
+            process_creation_time: None,
         });
         sink.register_mihomo_flow_event("tcp", 52000, 19080, 2);
         sink.register_mihomo_flow_event("tcp", 52000, 31001, 3);
@@ -35699,6 +35723,152 @@ rules:
         assert!(
             e9 > e8,
             "deleting active routing template must bump exit_guard_route_epoch ({e8} -> {e9})"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn exit_guard_actions_reject_stale_preset_token_and_default_proxy_target_is_none() {
+        let tmp_dir = std::env::temp_dir().join(format!("antlane-r2-eg-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.json");
+        let rule_id = Uuid::new_v4();
+        let proxy_id = Uuid::new_v4();
+        let rule = AppRule {
+            id: rule_id,
+            name: "AI".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "ai.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("US".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: Some(antlane_common::RuleExitGuardConfig {
+                enabled: true,
+                pinned_ip: Some("1.2.3.4".into()),
+                ..Default::default()
+            }),
+            process_filter: None,
+        };
+        let cfg = AppConfig {
+            rules: vec![rule.clone()],
+            proxies: vec![ProxyServerConfig {
+                id: proxy_id,
+                name: "UnrelatedCustomProxy".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "127.0.0.1".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+                tls: false,
+                tls_server_name: None,
+            }],
+            default_proxy_id: Some(proxy_id),
+            default_app_policy: DefaultAppPolicy::Proxy {
+                mihomo_target: None,
+                allow_quic: false,
+            },
+            ..AppConfig::default()
+        };
+        save_config(&cfg_path, &cfg).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let stale_preset_id = Uuid::new_v4();
+        let err_accept = engine
+            .accept_rule_exit_baseline(rule_id, Some(stale_preset_id), Some(1))
+            .await
+            .expect_err("stale preset token must be rejected");
+        assert!(
+            antlane_common::is_preset_changed_conflict(&err_accept.to_string()),
+            "expected PRESET_CHANGED_CONFLICT, got: {err_accept}"
+        );
+
+        let err_pause = engine
+            .pause_rule_exit_guard(rule_id, 30, Some(stale_preset_id), Some(1))
+            .await
+            .expect_err("stale preset token must be rejected");
+        assert!(
+            antlane_common::is_preset_changed_conflict(&err_pause.to_string()),
+            "expected PRESET_CHANGED_CONFLICT, got: {err_pause}"
+        );
+
+        // Round 2 P2-8: DefaultAppPolicy::Proxy { mihomo_target: None } must NOT fall back to default_proxy_id
+        engine.state.process_tree.seed_process_for_test(
+            crate::process_tree::ProcessRecord {
+                pid: 8123,
+                creation_time: 500,
+                parent_pid: 4,
+                exe_path: r"C:\Apps\unmatched.exe".into(),
+                exe_name: "unmatched.exe".into(),
+                package_family_name: None,
+                kernel_package_family: false,
+                cmdline: None,
+                cwd: None,
+                runtime_info_queried: false,
+                matched_rule_id: None,
+                strict_conflict_blocked: false,
+                root_process_name: None,
+                evaluated_epoch: 0,
+                evaluated_roots_epoch: 0,
+                last_seen: std::time::Instant::now(),
+                exited: false,
+                exited_at_ms: None,
+            },
+        );
+        engine
+            .state
+            .nat_table
+            .insert(
+                crate::nat_table::NatKey {
+                    client_ip: std::net::Ipv4Addr::new(127, 0, 0, 1),
+                    client_port: 50001,
+                    orig_dst_ip: std::net::Ipv4Addr::new(1, 1, 1, 1),
+                },
+                crate::nat_table::NatFlowEntry {
+                    flow_id: 1,
+                    orig_dst_port: 443,
+                    if_idx: 0,
+                    sub_if_idx: 0,
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    rule_id: DEFAULT_POLICY_RULE_ID,
+                    rule_name: "Default".into(),
+                    mihomo_target: None,
+                    kill_switch: false,
+                    ks_strict_epoch: 0,
+                    upstream_fingerprint: None,
+                    rule_match_mode: MatchMode::ProcessName,
+                    rule_pattern: String::new(),
+                    pid: 8123,
+                    process_name: "unmatched.exe".into(),
+                    process_path: r"C:\Apps\unmatched.exe".into(),
+                    root_process_name: None,
+                    direct_dns_port: None,
+                    is_fake_ip_fallback: false,
+                    preset_id: None,
+                    process_creation_time: 500,
+                    created_at: std::time::Instant::now(),
+                    lifecycle: Arc::new(crate::nat_table::FlowLifecycleState::new_attached()),
+                },
+            );
+        let snap = engine.get_process_lineage_snapshot();
+        let def_tree = snap
+            .trees
+            .iter()
+            .find(|t| t.kind == antlane_common::ProcessLineageTreeKind::DefaultPolicy)
+            .expect("expected DefaultPolicy tree");
+        assert_eq!(
+            def_tree.effective_target, None,
+            "DefaultAppPolicy::Proxy with mihomo_target=None must not fall back to default_proxy_id"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

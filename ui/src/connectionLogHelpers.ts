@@ -13,6 +13,10 @@ export function compactConnectionEvents(
   let prevKey = "";
   for (const ev of filteredEvents) {
     const key = [
+      ev.preset_id ?? "",
+      ev.rule_id ?? "",
+      ev.root_pid ?? "",
+      ev.inheritance_source ?? "",
       ev.process_name,
       ev.process_path,
       ev.root_process_name ?? "",

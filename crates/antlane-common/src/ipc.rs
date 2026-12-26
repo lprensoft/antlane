@@ -377,6 +377,8 @@ pub struct ConnectionEvent {
     pub diagnostic_code: Option<ConnectionDiagnosticCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_creation_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1957,10 +1959,18 @@ pub enum IpcRequest {
     },
     AcceptRuleExitBaseline {
         rule_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
     },
     PauseRuleExitGuard {
         rule_id: Uuid,
         duration_minutes: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
     },
     RegisterRunSession {
         pid: u32,
@@ -2580,10 +2590,16 @@ mod tests {
             },
             IpcRequest::OpenGitHubProxyBridge { proxy_id: dummy_id },
             IpcRequest::ProbeRuleExit { rule_id: dummy_id },
-            IpcRequest::AcceptRuleExitBaseline { rule_id: dummy_id },
+            IpcRequest::AcceptRuleExitBaseline {
+                rule_id: dummy_id,
+                expected_preset_id: None,
+                expected_revision: None,
+            },
             IpcRequest::PauseRuleExitGuard {
                 rule_id: dummy_id,
                 duration_minutes: 30,
+                expected_preset_id: None,
+                expected_revision: None,
             },
         ];
 
@@ -3403,6 +3419,7 @@ mod tests {
             inheritance_source: Some(LineageInheritanceSource::TombstoneBridge),
             diagnostic_code: Some(ConnectionDiagnosticCode::StaleCrossProfileTarget),
             preset_id: Some(preset_id),
+            process_creation_time: Some(133_000_000_000_000_000),
             ..legacy_ev
         };
         let encoded_ev = serde_json::to_string(&enriched).unwrap();
@@ -3471,6 +3488,44 @@ mod tests {
         let encoded_snap = serde_json::to_string(&snap).unwrap();
         let decoded_snap: ProcessLineageSnapshot = serde_json::from_str(&encoded_snap).unwrap();
         assert_eq!(decoded_snap, snap);
+
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(&serde_json::to_string(
+                &IpcRequest::AcceptRuleExitBaseline {
+                    rule_id,
+                    expected_preset_id: Some(preset_id),
+                    expected_revision: Some(7),
+                }
+            )
+            .unwrap())
+            .is_ok(),
+            true
+        );
+        // Legacy caller omitting expected_preset_id / expected_revision deserializes cleanly.
+        let legacy_accept: IpcRequest = serde_json::from_str(&format!(
+            r#"{{"cmd":"accept_rule_exit_baseline","rule_id":"{rule_id}"}}"#
+        ))
+        .unwrap();
+        assert!(matches!(
+            legacy_accept,
+            IpcRequest::AcceptRuleExitBaseline {
+                expected_preset_id: None,
+                expected_revision: None,
+                ..
+            }
+        ));
+        let legacy_pause: IpcRequest = serde_json::from_str(&format!(
+            r#"{{"cmd":"pause_rule_exit_guard","rule_id":"{rule_id}","duration_minutes":30}}"#
+        ))
+        .unwrap();
+        assert!(matches!(
+            legacy_pause,
+            IpcRequest::PauseRuleExitGuard {
+                expected_preset_id: None,
+                expected_revision: None,
+                ..
+            }
+        ));
 
         // Request/response admin-only contract.
         assert!(!IpcRequest::GetProcessLineageSnapshot.is_standard_user_allowed());

@@ -111,12 +111,20 @@ export const api = {
   clearCachedExitProbes: () => invoke<void>("clear_cached_exit_probes"),
   probeRuleExit: (ruleId: string) =>
     invoke<RuleExitGuardStatus>("probe_rule_exit", { ruleId }),
-  acceptRuleExitBaseline: (ruleId: string) =>
-    invoke<RuleExitGuardStatus>("accept_rule_exit_baseline", { ruleId }),
-  pauseRuleExitGuard: (ruleId: string, durationMinutes: number) =>
+  acceptRuleExitBaseline: (ruleId: string, token?: PresetConcurrencyToken) =>
+    invoke<RuleExitGuardStatus>("accept_rule_exit_baseline", {
+      ruleId,
+      ...withPresetToken(token),
+    }),
+  pauseRuleExitGuard: (
+    ruleId: string,
+    durationMinutes: number,
+    token?: PresetConcurrencyToken,
+  ) =>
     invoke<RuleExitGuardStatus>("pause_rule_exit_guard", {
       ruleId,
       durationMinutes,
+      ...withPresetToken(token),
     }),
   setEngineEnabled: (enabled: boolean) =>
     invoke<void>("set_engine_enabled", { enabled }),

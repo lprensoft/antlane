@@ -862,6 +862,7 @@ pub struct ProcessRecord {
     pub evaluated_roots_epoch: u64,
     pub last_seen: Instant,
     pub exited: bool,
+    pub exited_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -875,14 +876,24 @@ pub struct ResolvedProcess {
     pub root_process_path: Option<String>,
     pub shim_name: Option<String>,
     pub inheritance_source: LineageInheritanceSource,
+    pub creation_time: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct LineageEventSample {
     pub timestamp_ms: u64,
     pub process_path: String,
+    pub process_creation_time: Option<u64>,
     pub is_blocked: bool,
     pub domain_sni: Option<String>,
+}
+
+/// Returns current Unix epoch time in milliseconds.
+pub(crate) fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Converts a Windows FILETIME (100ns ticks since 1601-01-01) to Unix epoch ms.
@@ -895,7 +906,14 @@ pub(crate) fn filetime_to_unix_ms(ft: u64) -> Option<u64> {
     Some((ft - WINDOWS_TO_UNIX_EPOCH_100NS) / 10_000)
 }
 
-fn event_matches_process_record(ev: &LineageEventSample, rec: &ProcessRecord) -> bool {
+pub(crate) fn event_matches_process_record(ev: &LineageEventSample, rec: &ProcessRecord) -> bool {
+    // 1. Exact (pid, creation_time) match when both sides have non-zero creation times.
+    if let Some(ev_ct) = ev.process_creation_time.filter(|&ct| ct != 0) {
+        if rec.creation_time != 0 {
+            return ev_ct == rec.creation_time;
+        }
+    }
+    // 2. Fallback path (legacy event lacking creation_time): path + exact start/exit bounds.
     if !ev.process_path.is_empty()
         && !rec.exe_path.is_empty()
         && !ev.process_path.eq_ignore_ascii_case(&rec.exe_path)
@@ -904,8 +922,15 @@ fn event_matches_process_record(ev: &LineageEventSample, rec: &ProcessRecord) ->
     }
     if ev.timestamp_ms > 0 {
         if let Some(proc_start_ms) = filetime_to_unix_ms(rec.creation_time) {
-            if ev.timestamp_ms.saturating_add(2_000) < proc_start_ms {
+            if ev.timestamp_ms < proc_start_ms {
                 return false;
+            }
+        }
+        if rec.exited {
+            if let Some(exit_ms) = rec.exited_at_ms {
+                if ev.timestamp_ms > exit_ms {
+                    return false;
+                }
             }
         }
     }
@@ -1328,6 +1353,7 @@ impl ProcessTreeTracker {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
 
         let job_generation = if include_children {
@@ -3011,6 +3037,7 @@ impl ProcessTreeTracker {
             let meta = self.lineage_meta.remove(&pid).map(|(_, m)| m);
             if let Some((_, mut rec)) = self.records.remove(&pid) {
                 rec.exited = true;
+                rec.exited_at_ms = Some(current_unix_ms());
                 rec.last_seen = now;
                 if rec.creation_time != 0 {
                     if let Some(m) = meta {
@@ -3934,6 +3961,7 @@ impl ProcessTreeTracker {
                         root_process_path,
                         shim_name: s_entry.session.shim_name.clone(),
                         inheritance_source,
+                        creation_time: 0,
                     }))
                 } else {
                     let rules_guard = self.rules.lock().unwrap();
@@ -3968,6 +3996,7 @@ impl ProcessTreeTracker {
                         root_process_path,
                         shim_name: None,
                         inheritance_source,
+                        creation_time: 0,
                     }))
                 }
             }
@@ -4214,6 +4243,7 @@ impl ProcessTreeTracker {
                             root_process_path,
                             shim_name: None,
                             inheritance_source,
+                            creation_time,
                         });
                     }
                     if let Some(s_entry) = session_map.get(&rule_id) {
@@ -4241,6 +4271,7 @@ impl ProcessTreeTracker {
                             root_process_path,
                             shim_name: s_entry.session.shim_name.clone(),
                             inheritance_source,
+                            creation_time,
                         });
                     }
                 } else {
@@ -4939,6 +4970,7 @@ impl ProcessTreeTracker {
                     root_process_path: None,
                     shim_name: s_entry.session.shim_name.clone(),
                     inheritance_source: session_src,
+                    creation_time,
                 });
             }
         }
@@ -4989,6 +5021,7 @@ impl ProcessTreeTracker {
                     root_process_path: root_path,
                     shim_name: s_entry.session.shim_name.clone(),
                     inheritance_source: session_src,
+                    creation_time,
                 });
             }
         }
@@ -5126,6 +5159,7 @@ impl ProcessTreeTracker {
                     root_process_path: root_path,
                     shim_name: s_entry.session.shim_name.clone(),
                     inheritance_source: src,
+                    creation_time,
                 });
             }
 
@@ -5591,6 +5625,7 @@ impl ProcessTreeTracker {
         roots_epoch: u64,
     ) -> ResolvedProcess {
         let pid = live.pid;
+        let creation_time = live.creation_time;
         let exe_path = live.exe_path.clone();
         let exe_name = live.exe_name.clone();
         let persistent_rule_id = persistent_rule.id;
@@ -5645,6 +5680,7 @@ impl ProcessTreeTracker {
             root_process_path,
             shim_name: None,
             inheritance_source,
+            creation_time,
         }
     }
 
@@ -6723,6 +6759,7 @@ fn query_live_process_with_pfn_status(pid: u32) -> Option<(ProcessRecord, bool)>
                 last_seen: Instant::now(),
                 strict_conflict_blocked: false,
                 exited: false,
+            exited_at_ms: None,
             },
             confirmed_unpackaged,
         ))
@@ -7364,6 +7401,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: true,
+            exited_at_ms: Some(current_unix_ms()),
         });
         tracker.insert_tombstone_for_test(ProcessRecord {
             pid: 999991,
@@ -7383,6 +7421,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: true,
+            exited_at_ms: Some(current_unix_ms()),
         });
 
         let orphaned_child = ProcessRecord {
@@ -7403,6 +7442,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
 
         let resolved = tracker.resolve_record(orphaned_child);
@@ -7452,6 +7492,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         assert!(tracker.resolve_record(rec.clone()).is_none());
 
@@ -7598,6 +7639,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         let resolved = tracker.resolve_record(upgraded_rec).expect("match upgraded MSIX");
         assert_eq!(resolved.rule.id, rule_id);
@@ -7625,6 +7667,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         assert!(tracker.resolve_record(rec).is_none());
         assert_eq!(
@@ -7682,6 +7725,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         });
         let hit = tracker
             .resolve_pid_with_identity_query(
@@ -7724,6 +7768,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         });
         let mut queried = false;
         assert!(tracker
@@ -7759,6 +7804,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         });
         let mut zero_ct_queried = false;
         assert!(tracker
@@ -7850,6 +7896,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         });
         bump_registered_windowsapps_roots_epoch_for_test();
         let mut after_roots_queried = false;
@@ -7912,6 +7959,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         assert!(tracker.resolve_record(base_rec.clone()).is_none());
         assert!(tracker.needs_package_family_recheck(pid));
@@ -7981,6 +8029,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         assert!(tracker.resolve_record(desktop_rec).is_none());
         assert!(tracker.needs_package_family_recheck(desktop_pid));
@@ -8068,6 +8117,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
 
         let first = tracker
@@ -8208,6 +8258,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         assert!(tracker.resolve_record(live.clone()).is_none());
 
@@ -8840,6 +8891,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: true,
+            exited_at_ms: Some(current_unix_ms()),
         });
 
         let child = ProcessRecord {
@@ -8860,6 +8912,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         assert!(tracker.resolve_record(child.clone()).is_none());
 
@@ -8883,6 +8936,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: true,
+            exited_at_ms: Some(current_unix_ms()),
         });
         let mut child_current = child.clone();
         child_current.pid = 999884;
@@ -8914,6 +8968,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: true,
+            exited_at_ms: Some(current_unix_ms()),
         });
         let mut child_direct_parent = child;
         child_direct_parent.pid = 999886;
@@ -8980,6 +9035,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: true,
+            exited_at_ms: Some(current_unix_ms()),
         });
 
         let child = ProcessRecord {
@@ -9000,6 +9056,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
 
         let resolved = tracker
@@ -9078,6 +9135,7 @@ mod tests {
                 last_seen: Instant::now(),
                 strict_conflict_blocked: false,
                 exited: false,
+            exited_at_ms: None,
             },
         );
 
@@ -9099,6 +9157,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
 
         let resolved = tracker
@@ -9448,6 +9507,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         let resolved = tracker
             .resolve_record(matching.clone())
@@ -9540,6 +9600,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: true,
+            exited_at_ms: Some(current_unix_ms()),
         });
         tracker.insert_tombstone_for_test(ProcessRecord {
             pid: root_inherit_pid,
@@ -9559,6 +9620,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: true,
+            exited_at_ms: Some(current_unix_ms()),
         });
 
         let grandchild = ProcessRecord {
@@ -9579,6 +9641,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         let resolved_grandchild = tracker
             .resolve_record(grandchild)
@@ -9619,6 +9682,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: true,
+            exited_at_ms: Some(current_unix_ms()),
         });
         let child_of_no_inherit = ProcessRecord {
             pid: 880_301,
@@ -9638,6 +9702,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         assert!(tracker.resolve_record(child_of_no_inherit).is_none());
     }
@@ -9987,6 +10052,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         assert_eq!(
             tracker.resolve_record(unrelated_git).unwrap().rule.action,
@@ -10012,6 +10078,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         let resolved_cold = tracker.resolve_record(strict_git_child.clone()).unwrap();
         assert_eq!(resolved_cold.rule.action, antlane_common::RuleAction::Block);
@@ -10049,6 +10116,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         assert_eq!(
             tracker.resolve_record(normal_git_child).unwrap().rule.action,
@@ -10096,6 +10164,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         assert!(matches!(
             tracker.resolve_record(strict_root_rec.clone()).unwrap().rule.action,
@@ -10183,6 +10252,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
 
         // Grandchild resolves first via branch 4 (`parent_direct`), which also populates
@@ -10347,6 +10417,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         };
         let resolved = tracker.resolve_record(child_rec).expect("must resolve");
         assert_eq!(resolved.rule.action, antlane_common::RuleAction::Block);
@@ -10883,6 +10954,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
+            exited_at_ms: None,
         });
         assert!(tracker.is_windows_system_process(sys_pid));
 
@@ -10905,6 +10977,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
+            exited_at_ms: None,
         });
         // Without explicit rule inheritance, child uses its own path -> NOT exempt!
         assert!(!tracker.is_windows_system_process(wa_pid));
@@ -10952,6 +11025,7 @@ mod tests {
                 evaluated_roots_epoch: 0,
                 last_seen: Instant::now(),
                 exited: false,
+            exited_at_ms: None,
             })
             .expect("child of explicit AppRule with include_children must resolve");
         assert_eq!(child_resolved.rule.id, rule_id);
@@ -11006,6 +11080,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
+            exited_at_ms: None,
         };
         let r0 = tracker
             .resolve_record_with_runtime_query(
@@ -11181,6 +11256,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
+            exited_at_ms: None,
         };
         let resolved = tracker
             .resolve_record_with_runtime_query(git_rec, |_, _| (None, None))
@@ -11256,6 +11332,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
+            exited_at_ms: None,
         };
         let hit = find_direct_rule_for_record_with_runtime(&rules, &mut matching, |_, _| {
             (Some("node.exe codex".into()), Some(r"C:\Work\proj".into()))
@@ -11281,6 +11358,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
+            exited_at_ms: None,
         };
         let fallback =
             find_direct_rule_for_record_with_runtime(&rules, &mut non_matching, |_, _| {
@@ -11309,6 +11387,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
+            exited_at_ms: None,
         };
         assert_eq!(
             find_direct_rule_for_record_with_runtime(filtered_only, &mut reg_hit, |_, _| {
@@ -11335,6 +11414,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
+            exited_at_ms: None,
         };
         assert!(find_direct_rule_for_record_with_runtime(filtered_only, &mut reg_miss, |_, _| {
             (Some("node.exe other.js".into()), Some(r"C:\Other".into()))
@@ -11407,6 +11487,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
+            exited_at_ms: None,
         };
 
         // Step 1: Load only broad Rule 1 and assign live PID to Rule 1's real Windows Job.
@@ -11493,6 +11574,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
+            exited_at_ms: None,
         };
         let inherited = tracker
             .resolve_record_with_runtime_query(curl_child, |_, _| (None, None))
@@ -12459,6 +12541,7 @@ mod tests {
                 evaluated_roots_epoch: 0,
                 last_seen: Instant::now(),
                 exited: true,
+            exited_at_ms: Some(current_unix_ms()),
             });
             tracker
                 .suppressed_broad_jobs
@@ -13336,6 +13419,7 @@ mod tests {
                 evaluated_roots_epoch: 0,
                 last_seen: Instant::now() - Duration::from_secs(601),
                 exited: true,
+            exited_at_ms: Some(current_unix_ms()),
             },
         );
         tracker.suppressed_broad_jobs.insert(
@@ -13923,6 +14007,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: true,
+            exited_at_ms: Some(current_unix_ms()),
         });
         tracker.seed_process_for_test(ProcessRecord {
             pid: 5101,
@@ -13942,6 +14027,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
+            exited_at_ms: None,
         });
 
         // ShimSession vs CliRunSession
@@ -14036,6 +14122,7 @@ mod tests {
                 evaluated_roots_epoch: 0,
                 last_seen: Instant::now(),
                 exited: false,
+            exited_at_ms: None,
             });
             many_conns.insert(pid, 1);
         }
@@ -14097,6 +14184,7 @@ mod tests {
             evaluated_roots_epoch: registered_windowsapps_roots_epoch(),
             last_seen: Instant::now(),
             exited: false,
+            exited_at_ms: None,
         });
         tracker.lineage_meta.insert(
             7100,
@@ -14128,18 +14216,35 @@ mod tests {
                 LineageEventSample {
                     timestamp_ms: start_unix_ms - 60_000, // old process before PID reuse
                     process_path: r"C:\tools\tool.exe".to_string(),
+                    process_creation_time: None,
                     is_blocked: true,
                     domain_sni: Some("stale.example".to_string()),
                 },
                 LineageEventSample {
+                    timestamp_ms: start_unix_ms - 500, // inside old 2s slack -> must now be REJECTED
+                    process_path: r"C:\tools\tool.exe".to_string(),
+                    process_creation_time: None,
+                    is_blocked: true,
+                    domain_sni: Some("pre-start-slack.example".to_string()),
+                },
+                LineageEventSample {
+                    timestamp_ms: start_unix_ms + 5_000,
+                    process_path: r"C:\tools\tool.exe".to_string(),
+                    process_creation_time: Some(filetime_2026 + 99_999), // mismatched creation_time
+                    is_blocked: true,
+                    domain_sni: Some("wrong-ct.example".to_string()),
+                },
+                LineageEventSample {
                     timestamp_ms: start_unix_ms + 5_000,
                     process_path: r"C:\other\wrong.exe".to_string(),
+                    process_creation_time: None,
                     is_blocked: true,
                     domain_sni: Some("wrong-exe.example".to_string()),
                 },
                 LineageEventSample {
                     timestamp_ms: start_unix_ms + 5_000,
                     process_path: r"C:\tools\tool.exe".to_string(),
+                    process_creation_time: Some(filetime_2026),
                     is_blocked: true,
                     domain_sni: Some("fresh.example".to_string()),
                 },
@@ -14172,5 +14277,47 @@ mod tests {
             tracker.lookup_cached_lineage_for_event(7100),
             (None, None, None, None, None)
         );
+
+        // Post-exit event timestamp bound on exited ProcessRecord
+        let exited_rec = ProcessRecord {
+            pid: 7200,
+            creation_time: filetime_2026,
+            parent_pid: 4,
+            exe_path: r"C:\tools\tool.exe".to_string(),
+            exe_name: "tool.exe".to_string(),
+            package_family_name: None,
+            kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
+            matched_rule_id: None,
+            strict_conflict_blocked: false,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: true,
+            exited_at_ms: Some(start_unix_ms + 10_000),
+        };
+        assert!(event_matches_process_record(
+            &LineageEventSample {
+                timestamp_ms: start_unix_ms + 5_000,
+                process_path: r"C:\tools\tool.exe".to_string(),
+                process_creation_time: None,
+                is_blocked: true,
+                domain_sni: None,
+            },
+            &exited_rec,
+        ));
+        assert!(!event_matches_process_record(
+            &LineageEventSample {
+                timestamp_ms: start_unix_ms + 10_001, // after exit!
+                process_path: r"C:\tools\tool.exe".to_string(),
+                process_creation_time: None,
+                is_blocked: true,
+                domain_sni: None,
+            },
+            &exited_rec,
+        ));
     }
 }

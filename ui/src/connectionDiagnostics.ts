@@ -75,11 +75,32 @@ export function getRuleQuicUnsupportedReason(
 export function inferDiagnosticCodeFromLegacyEvent(
   ev: Pick<
     ConnectionEvent,
-    "decision" | "error" | "diagnostic_code" | "dst_port" | "rule_name" | "shim_name"
+    | "decision"
+    | "error"
+    | "diagnostic_code"
+    | "dst_port"
+    | "rule_name"
+    | "shim_name"
+    | "inheritance_source"
   >,
 ): ConnectionDiagnosticCode | null {
   if (ev.diagnostic_code) return ev.diagnostic_code;
   const dec = (ev.decision ?? "").trim().toUpperCase();
+  // Never diagnose allow/success decisions (especially DNS_PROXY) as failures.
+  if (
+    dec === "DNS_PROXY" ||
+    dec === "PROXY" ||
+    dec === "DIRECT" ||
+    dec === "DEFAULT_PROXY" ||
+    dec === "LOCAL_BYPASS" ||
+    dec === "LAN_DIRECT" ||
+    dec === "DIRECT_BYPASS" ||
+    dec === "MIHOMO_BYPASS" ||
+    dec === "UNKNOWN_PID_BYPASS"
+  ) {
+    return null;
+  }
+
   const rawErr = ev.error ?? "";
   const errLc = rawErr.toLowerCase();
   const isSystemDns = (ev.rule_name ?? "").trim().toLowerCase() === "system dns";
@@ -122,6 +143,8 @@ export function inferDiagnosticCodeFromLegacyEvent(
     if (
       errLc.includes("strict cli session") ||
       errLc.includes("strict session") ||
+      ev.inheritance_source === "cli_run_session" ||
+      ev.inheritance_source === "shim_session" ||
       Boolean(ev.shim_name)
     ) {
       return "ipv6_strict_session_drop";
@@ -171,11 +194,16 @@ export function inferDiagnosticCodeFromLegacyEvent(
     }
     return null;
   }
+  if (
+    dec === "DNS_BLOCK" ||
+    dec === "DNS_FAIL_CLOSED" ||
+    dec === "DNS_DROP" ||
+    dec === "DNS_ERROR"
+  ) {
+    return "dns_fail_closed_drop";
+  }
   if (dec === "DEFAULT_DIRECT" || dec === "UNMATCHED_DIRECT") {
     return "unmatched_direct";
-  }
-  if (dec.startsWith("DNS_") && isDnsFailClosed) {
-    return "dns_fail_closed_drop";
   }
   return null;
 }
@@ -223,10 +251,21 @@ export function diagnoseConnectionEvent(
 
   switch (code) {
     case "quic_fallback_drop": {
-      const quicUnsupported = getRuleQuicUnsupportedReason(
-        matchedRule,
-        status?.config?.proxies,
-      );
+      // Check effective outbound (split lane target if split_lane_name is present, else main rule target).
+      const effectiveLane = ev.split_lane_name
+        ? matchedRule?.split_lanes?.find((l) => l.name === ev.split_lane_name)
+        : null;
+      const effectiveTarget =
+        effectiveLane && effectiveLane.target.type === "proxy"
+          ? effectiveLane.target.mihomo_target
+          : matchedRule?.mihomo_target;
+      const quicUnsupported =
+        matchedRule && effectiveTarget !== undefined
+          ? getRuleQuicUnsupportedReason(
+              { action: matchedRule.action, mihomo_target: effectiveTarget },
+              status?.config?.proxies,
+            )
+          : getRuleQuicUnsupportedReason(matchedRule, status?.config?.proxies);
       const isUdp443 =
         ev.protocol.toUpperCase() === "UDP" && ev.dst_port === 443;
       if (
@@ -283,7 +322,20 @@ export function diagnoseConnectionEvent(
       };
     }
 
-    case "ipv6_anti_leak_drop":
+    case "ipv6_anti_leak_drop": {
+      const isStrictSession =
+        ev.inheritance_source === "cli_run_session" ||
+        ev.inheritance_source === "shim_session" ||
+        Boolean(ev.shim_name);
+      if (isStrictSession) {
+        return {
+          code: "ipv6_strict_session_drop",
+          tone: "warn",
+          titleKey: "conn.diag.ipv6StrictSession.title",
+          descKey: "conn.diag.ipv6StrictSession.desc",
+          actions: [],
+        };
+      }
       if (status?.config?.block_ipv6_on_proxy === true && ev.dst_port !== 53) {
         actions.push({
           kind: "disable_block_ipv6",
@@ -301,6 +353,7 @@ export function diagnoseConnectionEvent(
         descKey: "conn.diag.ipv6.desc",
         actions: actions.slice(0, 2),
       };
+    }
 
     case "ipv6_dns_redirect_drop":
       return {

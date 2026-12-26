@@ -199,6 +199,8 @@ pub struct UdpBindPolicy {
     pub bypass_tailscale: bool,
     pub bypass_lan_direct: bool,
     pub target_exempt_direct: bool,
+    pub preset_id: Option<Uuid>,
+    pub process_creation_time: u64,
     pub event_logged: bool,
     pub roots_epoch: u64,
     #[allow(dead_code)]
@@ -1052,6 +1054,8 @@ pub struct ConnectionEventMeta {
     pub shim_name: Option<String>,
     pub inheritance_source: Option<LineageInheritanceSource>,
     pub diagnostic_code: Option<ConnectionDiagnosticCode>,
+    pub preset_id: Option<Uuid>,
+    pub process_creation_time: u64,
 }
 
 impl ConnectionEventMeta {
@@ -1064,6 +1068,8 @@ impl ConnectionEventMeta {
             shim_name: resolved.shim_name.clone(),
             inheritance_source: Some(resolved.inheritance_source),
             diagnostic_code: None,
+            preset_id: None,
+            process_creation_time: resolved.creation_time,
         }
     }
 }
@@ -1081,6 +1087,13 @@ pub fn classify_connection_diagnostic_code_ctx(
     dst_port: u16,
     rule_name: Option<&str>,
 ) -> Option<ConnectionDiagnosticCode> {
+    // Never diagnose allow/success decisions (especially DNS_PROXY) as failures.
+    match decision {
+        "DNS_PROXY" | "PROXY" | "DIRECT" | "DEFAULT_PROXY" | "LOCAL_BYPASS" | "LAN_DIRECT"
+        | "DIRECT_BYPASS" | "MIHOMO_BYPASS" | "UNKNOWN_PID_BYPASS" => return None,
+        _ => {}
+    }
+
     let err_lc = error.map(|s| s.to_ascii_lowercase()).unwrap_or_default();
     let err_raw = error.unwrap_or("");
     let is_system_dns = rule_name.is_some_and(|n| n.eq_ignore_ascii_case("System DNS"));
@@ -1168,16 +1181,13 @@ pub fn classify_connection_diagnostic_code_ctx(
                 None
             }
         }
+        "DNS_BLOCK" | "DNS_FAIL_CLOSED" | "DNS_DROP" | "DNS_ERROR" => {
+            Some(ConnectionDiagnosticCode::DnsFailClosedDrop)
+        }
         "DEFAULT_DIRECT" | "UNMATCHED_DIRECT" => {
             Some(ConnectionDiagnosticCode::UnmatchedDirect)
         }
-        _ => {
-            if decision.starts_with("DNS_") && is_dns_fail_closed {
-                Some(ConnectionDiagnosticCode::DnsFailClosedDrop)
-            } else {
-                None
-            }
-        }
+        _ => None,
     }
 }
 
@@ -3332,6 +3342,7 @@ impl SharedInterceptorState {
             root_process_path: None,
             shim_name: None,
             inheritance_source: LineageInheritanceSource::DirectMatch,
+            creation_time: 0,
         })
     }
 
@@ -3707,7 +3718,8 @@ impl SharedInterceptorState {
                     || meta.shim_name.is_none()
                     || meta.inheritance_source.is_none())
             {
-                self.process_tree.lookup_cached_lineage_for_event(pid)
+                self.process_tree
+                    .lookup_cached_lineage_for_event_with_ct(pid, meta.process_creation_time)
             } else {
                 (None, None, None, None, None)
             };
@@ -3719,7 +3731,9 @@ impl SharedInterceptorState {
                 rule_name.as_deref(),
             )
         });
-        let preset_id = self.current_active_preset_id();
+        let preset_id = meta
+            .preset_id
+            .or_else(|| self.current_active_preset_id());
         let inheritance_source = meta.inheritance_source.or(cached_source).or_else(|| {
             if decision.starts_with("DEFAULT_") {
                 Some(LineageInheritanceSource::DefaultPolicy)
@@ -3752,6 +3766,8 @@ impl SharedInterceptorState {
             inheritance_source,
             diagnostic_code,
             preset_id,
+            process_creation_time: (meta.process_creation_time > 0)
+                .then_some(meta.process_creation_time),
         });
         id
     }
@@ -6053,6 +6069,8 @@ fn handle_ipv4_tcp_packet(
                         root_process_name: root_proc,
                         direct_dns_port: Some(dns_port),
                         is_fake_ip_fallback: false,
+                        preset_id: None,
+                        process_creation_time: 0,
                         kill_switch: eff_dns.kill_switch,
                         ks_strict_epoch: state.mihomo_ks_strict_epoch.load(Ordering::Acquire),
                         created_at: Instant::now(),
@@ -6137,6 +6155,11 @@ fn handle_ipv4_tcp_packet(
                         root_process_name: root_proc,
                         direct_dns_port: None,
                         is_fake_ip_fallback: true,
+                        preset_id: state.current_active_preset_id(),
+                        process_creation_time: resolved_opt
+                            .as_ref()
+                            .map(|r| r.creation_time)
+                            .unwrap_or(0),
                         kill_switch: false,
                         ks_strict_epoch: 0,
                         created_at: Instant::now(),
@@ -6274,6 +6297,8 @@ fn handle_ipv4_tcp_packet(
                         root_process_name: None,
                         direct_dns_port: None,
                         is_fake_ip_fallback: false,
+                        preset_id: state.current_active_preset_id(),
+                        process_creation_time: 0,
                         kill_switch: false,
                         ks_strict_epoch: 0,
                         created_at: Instant::now(),
@@ -6610,6 +6635,8 @@ fn handle_ipv4_tcp_packet(
                     root_process_name: resolved.root_process_name,
                     direct_dns_port: None,
                     is_fake_ip_fallback: false,
+                    preset_id: state.current_active_preset_id(),
+                    process_creation_time: resolved.creation_time,
                     kill_switch: resolved.rule.kill_switch,
                     ks_strict_epoch: state.mihomo_ks_strict_epoch.load(Ordering::Acquire),
                     created_at: Instant::now(),
@@ -7014,6 +7041,33 @@ fn custom_target_disallows_udp(mihomo_target: Option<&str>, cfg: &AppConfig) -> 
         .unwrap_or(false)
 }
 
+fn classify_udp_outbound_drop_code(
+    proxy: &ProxyServerConfig,
+    default_fallback_warning: bool,
+    effective_mihomo_target: Option<&str>,
+    dst_port: u16,
+    allow_quic: bool,
+    cfg: &AppConfig,
+) -> Option<(ConnectionDiagnosticCode, &'static str)> {
+    if proxy.protocol == ProxyProtocol::Http
+        || !proxy.udp_enabled
+        || (!default_fallback_warning
+            && custom_target_disallows_udp(effective_mihomo_target, cfg))
+    {
+        return Some((
+            ConnectionDiagnosticCode::UpstreamUdpUnsupported,
+            "UDP blocked to enforce TCP fallback over proxy",
+        ));
+    }
+    if dst_port == 443 && !allow_quic {
+        return Some((
+            ConnectionDiagnosticCode::QuicFallbackDrop,
+            "QUIC (UDP/443) blocked by default; enable Allow QUIC on rule to pass via proxy",
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 fn should_block_ipv6_dns_53(dns_state: &RuntimeDnsState, action: Option<&RuleAction>) -> bool {
     should_block_ipv6_dns_53_decision(dns_state, action, false, false) == Some("IPV6_BLOCK")
@@ -7060,10 +7114,7 @@ fn decide_ipv6_proxy_rule_action(
         );
     }
     if force_block_ipv6 {
-        let reason = if !cfg.block_ipv6_on_proxy
-            && is_run_session_id(rule.id)
-            && rule.kill_switch
-        {
+        let reason = if is_run_session_id(rule.id) && rule.kill_switch {
             "IPv6 blocked to enforce strict CLI session IPv4 proxy fallback"
         } else {
             "IPv6 blocked to force IPv4 proxy fallback"
@@ -7717,10 +7768,7 @@ fn handle_outbound_ipv6_packet(
                 Ipv6ProxyRuleAction::DropIpv6Block(reason) => {
                     let mut meta = ConnectionEventMeta::from_resolved(&resolved);
                     meta.diagnostic_code = Some(
-                        if !cfg.block_ipv6_on_proxy
-                            && is_run_session_id(resolved.rule.id)
-                            && resolved.rule.kill_switch
-                        {
+                        if is_run_session_id(resolved.rule.id) && resolved.rule.kill_switch {
                             ConnectionDiagnosticCode::Ipv6StrictSessionDrop
                         } else {
                             ConnectionDiagnosticCode::Ipv6AntiLeakDrop
@@ -7861,6 +7909,8 @@ fn make_direct_udp_bypass_policy(
         bypass_lan_direct: false,
         target_exempt_direct,
         event_logged: false,
+        preset_id: None,
+        process_creation_time: 0,
         roots_epoch,
         created_at: Instant::now(),
         last_active_ms: now_ms,
@@ -8005,6 +8055,8 @@ fn emit_udp_policy_event_dedup_diag(
         error,
         ConnectionEventMeta {
             rule_id: Some(policy.rule_id),
+            preset_id: policy.preset_id,
+            process_creation_time: policy.process_creation_time,
             diagnostic_code: diagnostic_code.or_else(|| {
                 if decision == "QUIC_FALLBACK_DROP" {
                     if dst_port != 443 {
@@ -8406,6 +8458,8 @@ fn handle_outbound_ipv4_udp(
                     bypass_tailscale: resolved.rule.bypass_tailscale,
                     bypass_lan_direct: resolved.rule.bypass_lan_direct,
                     target_exempt_direct: false,
+                    preset_id: state.current_active_preset_id(),
+                    process_creation_time: resolved.creation_time,
                     event_logged: false,
                     roots_epoch,
                     created_at: Instant::now(),
@@ -8437,6 +8491,8 @@ fn handle_outbound_ipv4_udp(
                             bypass_tailscale: false,
                             bypass_lan_direct: false,
                             target_exempt_direct: false,
+            preset_id: None,
+            process_creation_time: 0,
                             event_logged: false,
                             roots_epoch,
                             created_at: Instant::now(),
@@ -8475,6 +8531,8 @@ fn handle_outbound_ipv4_udp(
                                     bypass_tailscale: false,
                                     bypass_lan_direct: false,
                                     target_exempt_direct: false,
+            preset_id: None,
+            process_creation_time: 0,
                                     event_logged: false,
                                     roots_epoch,
                                     created_at: Instant::now(),
@@ -8519,6 +8577,8 @@ fn handle_outbound_ipv4_udp(
                                 bypass_tailscale: false,
                                 bypass_lan_direct: false,
                                 target_exempt_direct: false,
+            preset_id: None,
+            process_creation_time: 0,
                                 event_logged: false,
                                 roots_epoch,
                                 created_at: Instant::now(),
@@ -8547,6 +8607,8 @@ fn handle_outbound_ipv4_udp(
                                 bypass_tailscale: false,
                                 bypass_lan_direct: false,
                                 target_exempt_direct: false,
+            preset_id: None,
+            process_creation_time: 0,
                                 event_logged: false,
                                 roots_epoch,
                                 created_at: Instant::now(),
@@ -8875,31 +8937,14 @@ fn handle_outbound_ipv4_udp(
                     }
                 }
             };
-            if dst_port == 443 && !policy.allow_quic {
-                state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                if !policy.event_logged {
-                    emit_udp_policy_event_dedup(
-                        state,
-                        policy_key,
-                        &policy,
-                        dst_ip,
-                        dst_port,
-                        udp_domain,
-                        "QUIC_FALLBACK_DROP",
-                        Some(effective_rule_name),
-                        Some(
-                            "QUIC (UDP/443) blocked by default; enable Allow QUIC on rule to pass via proxy"
-                                .into(),
-                        ),
-                    );
-                }
-                return true;
-            }
-            if proxy.protocol == ProxyProtocol::Http
-                || !proxy.udp_enabled
-                || (!default_fallback_warning
-                    && custom_target_disallows_udp(effective_mihomo_target.as_deref(), &cfg))
-            {
+            if let Some((diag_code, reason)) = classify_udp_outbound_drop_code(
+                &proxy,
+                default_fallback_warning,
+                effective_mihomo_target.as_deref(),
+                dst_port,
+                policy.allow_quic,
+                &cfg,
+            ) {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if !policy.event_logged {
                     emit_udp_policy_event_dedup_diag(
@@ -8911,8 +8956,8 @@ fn handle_outbound_ipv4_udp(
                         udp_domain,
                         "QUIC_FALLBACK_DROP",
                         Some(effective_rule_name),
-                        Some("UDP blocked to enforce TCP fallback over proxy".into()),
-                        Some(ConnectionDiagnosticCode::UpstreamUdpUnsupported),
+                        Some(reason.into()),
+                        Some(diag_code),
                     );
                 }
                 return true;
@@ -11347,6 +11392,8 @@ async fn handle_relayed_tcp(
                     ConnectionEventMeta {
                         rule_id: Some(flow.rule_id),
                         split_lane_name: Some(lane_name),
+                        preset_id: flow.preset_id,
+                        process_creation_time: flow.process_creation_time,
                         ..Default::default()
                     },
                 );
@@ -11383,6 +11430,8 @@ async fn handle_relayed_tcp(
                 ConnectionEventMeta {
                     rule_id: Some(flow.rule_id),
                     split_lane_name: active_split_lane_name.clone(),
+                    preset_id: flow.preset_id,
+                    process_creation_time: flow.process_creation_time,
                     ..Default::default()
                 },
             );
@@ -11455,6 +11504,8 @@ async fn handle_relayed_tcp(
                 ConnectionEventMeta {
                     rule_id: Some(flow.rule_id),
                     split_lane_name: active_split_lane_name.clone(),
+                    preset_id: flow.preset_id,
+                    process_creation_time: flow.process_creation_time,
                     ..Default::default()
                 },
             );
@@ -13010,6 +13061,8 @@ mod tests {
             root_process_name: None,
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             kill_switch: true,
             ks_strict_epoch: 0,
             created_at: Instant::now(),
@@ -13186,6 +13239,8 @@ mod tests {
             root_process_name: None,
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             kill_switch: true,
             ks_strict_epoch: 0,
             created_at: Instant::now(),
@@ -13372,6 +13427,8 @@ mod tests {
             root_process_name: Some("AppXSvc".into()),
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             kill_switch: false,
             ks_strict_epoch: 0,
             created_at: Instant::now(),
@@ -13638,6 +13695,8 @@ mod tests {
                 bypass_tailscale: false,
                 bypass_lan_direct: false,
                 target_exempt_direct: false,
+            preset_id: None,
+            process_creation_time: 0,
                 event_logged: true,
                 roots_epoch: old_epoch,
                 created_at: Instant::now(),
@@ -14190,6 +14249,8 @@ mod tests {
             root_process_name: None,
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             kill_switch: true,
             ks_strict_epoch: 1,
             created_at: Instant::now(),
@@ -15411,6 +15472,8 @@ mod tests {
             root_process_name: None,
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             kill_switch: true,
             ks_strict_epoch: 1,
             created_at: Instant::now(),
@@ -16067,6 +16130,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         });
         assert!(!can_cache_unmatched_udp_direct(&state, 4242, 443, false));
         state
@@ -16508,6 +16572,7 @@ mod tests {
             last_seen: Instant::now(),
             strict_conflict_blocked: false,
             exited: false,
+            exited_at_ms: None,
         });
 
         let tcp_key = (
@@ -16553,6 +16618,8 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             target_exempt_direct: false,
+            preset_id: None,
+            process_creation_time: 0,
             event_logged: false,
             roots_epoch: 0,
             created_at: Instant::now(),
@@ -16659,6 +16726,8 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             target_exempt_direct: false,
+            preset_id: None,
+            process_creation_time: 0,
             event_logged: false,
             roots_epoch: 1,
             created_at: Instant::now(),
@@ -18857,6 +18926,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
+            exited_at_ms: None,
         });
     }
 
@@ -19343,6 +19413,7 @@ mod tests {
             evaluated_roots_epoch: 0,
             last_seen: Instant::now(),
             exited: false,
+            exited_at_ms: None,
         };
         let resolved_run = state
             .process_tree
@@ -19429,6 +19500,8 @@ mod tests {
             root_process_name: None,
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             kill_switch: false,
             ks_strict_epoch: 0,
             created_at: Instant::now(),
@@ -19627,6 +19700,8 @@ mod tests {
             root_process_name: None,
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             created_at: Instant::now(),
             lifecycle: Arc::new(FlowLifecycleState::new()),
         };
@@ -19709,6 +19784,8 @@ mod tests {
             root_process_name: None,
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             created_at: Instant::now(),
             lifecycle: Arc::new(FlowLifecycleState::new()),
         };
@@ -19850,6 +19927,8 @@ mod tests {
             root_process_name: None,
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             created_at: Instant::now(),
             lifecycle: Arc::new(FlowLifecycleState::new()),
         };
@@ -19989,6 +20068,8 @@ mod tests {
             root_process_name: None,
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             created_at: Instant::now(),
             lifecycle: Arc::new(FlowLifecycleState::new()),
         };
@@ -21178,6 +21259,8 @@ mod tests {
             ks_strict_epoch: 0,
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             if_idx: 0,
             sub_if_idx: 0,
             created_at: Instant::now(),
@@ -21296,6 +21379,8 @@ mod tests {
             ks_strict_epoch: 0,
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             if_idx: 0,
             sub_if_idx: 0,
             created_at: Instant::now(),
@@ -21721,6 +21806,7 @@ mod tests {
             root_process_path: None,
             shim_name: None,
             inheritance_source: LineageInheritanceSource::DirectMatch,
+            creation_time: 0,
         };
         let dns_pol = evaluate_effective_dns_policy(&state, &cfg, pid_a, Some(&resolved_proc));
         assert!(dns_pol.rule_direct_blocked);
@@ -21739,6 +21825,7 @@ mod tests {
             root_process_path: None,
             shim_name: None,
             inheritance_source: LineageInheritanceSource::DirectMatch,
+            creation_time: 0,
         };
         let non_ks_dns_pol =
             evaluate_effective_dns_policy(&state, &cfg, pid_non_ks, Some(&non_ks_proc));
@@ -21853,6 +21940,8 @@ mod tests {
             root_process_name: None,
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             kill_switch: true,
             ks_strict_epoch: 1,
             created_at: Instant::now(),
@@ -21876,6 +21965,8 @@ mod tests {
             root_process_name: None,
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             kill_switch: false,
             ks_strict_epoch: 1,
             created_at: Instant::now(),
@@ -21911,6 +22002,8 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             target_exempt_direct: false,
+            preset_id: None,
+            process_creation_time: 0,
             event_logged: false,
             roots_epoch: 0,
             created_at: Instant::now(),
@@ -22890,13 +22983,176 @@ mod tests {
             Some("App".into()),
             Some("QUIC blocked".into()),
         );
+        {
+            let list = emitted.lock().unwrap();
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[0].preset_id, Some(preset_a));
+            assert_eq!(list[1].preset_id, Some(preset_b));
+            assert_eq!(
+                list[1].diagnostic_code,
+                Some(ConnectionDiagnosticCode::QuicFallbackDrop)
+            );
+        }
+
+        // Round 2 P2-4: meta.preset_id preserved even after active preset changes
+        state.emit_event_with_meta(
+            1234,
+            "app.exe".into(),
+            r"C:\app.exe".into(),
+            None,
+            "TCP",
+            "1.1.1.1".into(),
+            443,
+            None,
+            "PROXY_ERROR",
+            Some("App".into()),
+            Some("timeout".into()),
+            ConnectionEventMeta {
+                preset_id: Some(preset_a),
+                process_creation_time: 133_999_000_000_000_000,
+                ..Default::default()
+            },
+        );
         let list = emitted.lock().unwrap();
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].preset_id, Some(preset_a));
-        assert_eq!(list[1].preset_id, Some(preset_b));
+        assert_eq!(list[2].preset_id, Some(preset_a));
+        assert_eq!(list[2].process_creation_time, Some(133_999_000_000_000_000));
+
+        // Round 2 P2-3: DNS_PROXY (and allow decisions) NEVER diagnose as DnsFailClosedDrop
+        for allow_dec in [
+            "DNS_PROXY",
+            "PROXY",
+            "DIRECT",
+            "DEFAULT_PROXY",
+            "LOCAL_BYPASS",
+            "LAN_DIRECT",
+            "DIRECT_BYPASS",
+            "MIHOMO_BYPASS",
+            "UNKNOWN_PID_BYPASS",
+        ] {
+            assert_eq!(
+                classify_connection_diagnostic_code_ctx(allow_dec, None, 53, Some("System DNS")),
+                None,
+                "decision {allow_dec} must never emit a failure diagnostic"
+            );
+        }
+
+        // Round 2 P1-2: strict CLI session IPv6 block wins even when block_ipv6_on_proxy == true
+        let mut cfg_v6_on = AppConfig::default();
+        cfg_v6_on.block_ipv6_on_proxy = true;
+        let strict_sid = antlane_common::new_run_session_id();
+        let strict_rule = AppRule {
+            id: strict_sid,
+            name: "run: curl.exe".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "curl.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+        };
         assert_eq!(
-            list[1].diagnostic_code,
+            decide_ipv6_proxy_rule_action(&cfg_v6_on, &strict_rule, true, None, None),
+            Ipv6ProxyRuleAction::DropIpv6Block(
+                "IPv6 blocked to enforce strict CLI session IPv4 proxy fallback"
+            )
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code_ctx(
+                "IPV6_BLOCK",
+                Some("IPv6 blocked to enforce strict CLI session IPv4 proxy fallback"),
+                443,
+                Some("run: curl.exe"),
+            ),
+            Some(ConnectionDiagnosticCode::Ipv6StrictSessionDrop)
+        );
+    }
+
+    #[test]
+    fn classify_udp_outbound_drop_checks_upstream_and_split_lane_before_allow_quic() {
+        let http_id = Uuid::new_v4();
+        let socks_no_udp_id = Uuid::new_v4();
+        let mihomo_proxy = ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 17890,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let http_proxy = ProxyServerConfig {
+            id: http_id,
+            name: "SplitHTTP".into(),
+            protocol: ProxyProtocol::Http,
+            host: "10.0.0.1".into(),
+            port: 8080,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let socks_no_udp = ProxyServerConfig {
+            id: socks_no_udp_id,
+            name: "SplitSocksNoUdp".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "10.0.0.2".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.proxies = vec![http_proxy.clone(), socks_no_udp];
+
+        let http_target = antlane_common::custom_proxy_mihomo_name(http_id);
+        let socks_no_udp_target = antlane_common::custom_proxy_mihomo_name(socks_no_udp_id);
+
+        // Split-lane HTTP proxy via Mihomo on UDP/443 with allow_quic=false -> UpstreamUdpUnsupported
+        assert_eq!(
+            classify_udp_outbound_drop_code(&mihomo_proxy, false, Some(&http_target), 443, false, &cfg)
+                .map(|(code, _)| code),
+            Some(ConnectionDiagnosticCode::UpstreamUdpUnsupported)
+        );
+        // Split-lane SOCKS5 (!udp_enabled) via Mihomo on UDP/443 with allow_quic=false -> UpstreamUdpUnsupported
+        assert_eq!(
+            classify_udp_outbound_drop_code(&mihomo_proxy, false, Some(&socks_no_udp_target), 443, false, &cfg)
+                .map(|(code, _)| code),
+            Some(ConnectionDiagnosticCode::UpstreamUdpUnsupported)
+        );
+        // Direct HTTP proxy on UDP/443 with allow_quic=false -> UpstreamUdpUnsupported
+        assert_eq!(
+            classify_udp_outbound_drop_code(&http_proxy, false, None, 443, false, &cfg)
+                .map(|(code, _)| code),
+            Some(ConnectionDiagnosticCode::UpstreamUdpUnsupported)
+        );
+        // UDP-capable target on UDP/443 with allow_quic=false -> QuicFallbackDrop
+        assert_eq!(
+            classify_udp_outbound_drop_code(&mihomo_proxy, false, Some("US"), 443, false, &cfg)
+                .map(|(code, _)| code),
             Some(ConnectionDiagnosticCode::QuicFallbackDrop)
+        );
+        // UDP-capable target on UDP/443 with allow_quic=true -> None (allowed)
+        assert_eq!(
+            classify_udp_outbound_drop_code(&mihomo_proxy, false, Some("US"), 443, true, &cfg),
+            None
         );
     }
 }
