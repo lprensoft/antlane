@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### 变更
 
+- **WinDivert 批处理与热路径性能优化**：数据面切换至 `WinDivertRecvEx` / `WinDivertSendEx` 同步批处理收发（含 `NETWORK`、`FORWARD`、`SOCKET`、`FLOW` 层事件批收与缓冲扩容），配合零拷贝 `SendBatch` 发送快路径、零克隆 NAT 改写查表、单次校验和计算及栈上 RST 构造，以减少高流量场景下的逐包系统调用、内存分配与重复校验和开销。
 - **内置代理内核升级至 v1.19.36**：将随安装包内置的 mihomo 代理内核与默认订阅 User-Agent 升级至 `v1.19.36`（`clash.meta/v1.19.36`）。
 - **设置页操作按钮样式统一**：将「发送测试通知」与「管理多入口」按钮统一为标准描边按钮样式，并移除「管理多入口」文案中多余的箭头符号。
 - **静默危险按钮字重统一与连接日志协议轻着色**：统一取消静默危险按钮（系统日志「清空视图」、仪表盘「停止」、配置删除等）常态下的加粗与深边框，并为连接日志「清空日志」补充悬停红色警示反馈；连接日志协议列保持 TCP 为中性灰，仅为 UDP 与 DNS 增加低饱和度的纯文字轻着色以提升排查辨识度。
@@ -30,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Changed
 
+- **WinDivert Batched I/O & Hot-Path Performance**: Switched packet and metadata capture/reinjection across `NETWORK`, `FORWARD`, `SOCKET`, and `FLOW` layers to batched `WinDivertRecvEx` / `WinDivertSendEx` with enlarged kernel queue buffers, a zero-copy in-place `SendBatch` fast path, zero-clone NAT rewrite lookups, single-pass checksum calculation, and stack-allocated RST builders to reduce per-packet syscall, allocation, and duplicate checksum overhead under high throughput.
 - **Bundled Proxy Core Upgraded to v1.19.36**: Updated the bundled mihomo core binary and default subscription User-Agent to `v1.19.36` (`clash.meta/v1.19.36`).
 - **Unified Settings Action Buttons**: Changed the "Send Test Notification" and "Manage Inbounds" buttons in Settings to standard bordered buttons matching other inline actions, and removed the redundant arrow from the "Manage Inbounds" label.
 - **Unified Quiet-Destructive Buttons & Subtle Connection Protocol Tints**: Removed bold font weight and heavier resting borders from quiet-destructive buttons (such as System Logs "Clear View", Dashboard "Stop", and Profile "Delete"), added hover danger styling to the Connection Logs "Clear Logs" button, and added understated text-only color accents for UDP and DNS in the Connection Logs protocol column while keeping TCP neutral.
