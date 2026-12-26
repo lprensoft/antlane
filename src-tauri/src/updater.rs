@@ -1,5 +1,8 @@
 use crate::ipc_client;
-use antlane_common::{IpcRequest, IpcResponse};
+use antlane_common::{
+    extract_release_tag_from_url, is_github_rate_limit_status, parse_github_expanded_assets_html,
+    parse_github_releases_atom, parse_ratelimit_reset_minutes, IpcRequest, IpcResponse,
+};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,9 +21,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 const GITHUB_OWNER: &str = "lprensoft";
 const GITHUB_REPO: &str = "antlane";
+const LATEST_MANIFEST_URL: &str =
+    "https://github.com/lprensoft/antlane/releases/latest/download/releases-manifest.json";
+const RELEASES_ATOM_URL: &str = "https://github.com/lprensoft/antlane/releases.atom";
+const RELEASES_LATEST_PAGE_URL: &str = "https://github.com/lprensoft/antlane/releases/latest";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/lprensoft/antlane/releases?per_page=100";
 const MAX_CHECKSUMS_BYTES: usize = 1024 * 1024;
+const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ETAG_CACHE_ENTRIES: usize = 8;
+const MAX_WEB_ASSET_PROBES: usize = 3;
 const MAX_ZIP_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_UNCOMPRESSED_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_UNCOMPRESSED_TOTAL_BYTES: u64 = 384 * 1024 * 1024;
@@ -124,10 +134,17 @@ struct CachedCheckResult {
     result: UpdateCheckResult,
 }
 
+#[derive(Debug, Clone)]
+struct CachedHttpReleases {
+    etag: String,
+    releases: Vec<GitHubRelease>,
+}
+
 pub struct UpdaterState {
     in_progress: AtomicBool,
     latest_target: Mutex<Option<CachedUpdateTarget>>,
     cached_check: Mutex<Option<CachedCheckResult>>,
+    etag_cache: Mutex<HashMap<String, CachedHttpReleases>>,
 }
 
 impl UpdaterState {
@@ -136,6 +153,22 @@ impl UpdaterState {
             in_progress: AtomicBool::new(false),
             latest_target: Mutex::new(None),
             cached_check: Mutex::new(None),
+            etag_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get_cached_etag(&self, url: &str) -> Option<(String, Vec<GitHubRelease>)> {
+        let guard = self.etag_cache.lock().ok()?;
+        let entry = guard.get(url)?;
+        Some((entry.etag.clone(), entry.releases.clone()))
+    }
+
+    fn store_cached_etag(&self, url: &str, etag: String, releases: Vec<GitHubRelease>) {
+        if let Ok(mut guard) = self.etag_cache.lock() {
+            if guard.len() >= MAX_ETAG_CACHE_ENTRIES && !guard.contains_key(url) {
+                guard.clear();
+            }
+            guard.insert(url.to_string(), CachedHttpReleases { etag, releases });
         }
     }
 }
@@ -196,6 +229,13 @@ impl Drop for WorkDirGuard {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct ReleasesManifest {
+    schema_version: u32,
+    #[serde(default)]
+    releases: Vec<GitHubRelease>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
     #[serde(default)]
@@ -237,7 +277,10 @@ pub fn is_allowed_github_url(raw: &str) -> bool {
     };
     let lower_host = host.to_ascii_lowercase();
     let path_lower = url.path().to_ascii_lowercase();
-    if path_lower.contains("%2f") || path_lower.contains("%5c") {
+    if path_lower.contains("%2f")
+        || path_lower.contains("%5c")
+        || path_lower.split('/').any(|seg| seg == "..")
+    {
         return false;
     }
 
@@ -248,7 +291,12 @@ pub fn is_allowed_github_url(raw: &str) -> bool {
             let prefix = format!("/repos/{owner}/{repo}/releases");
             path_lower == prefix || path_lower.starts_with(&format!("{prefix}/"))
         }
-        "github.com" => path_lower.starts_with(&format!("/{owner}/{repo}/releases/")),
+        "github.com" => {
+            let releases_base = format!("/{owner}/{repo}/releases");
+            path_lower == releases_base
+                || path_lower == format!("{releases_base}.atom")
+                || path_lower.starts_with(&format!("{releases_base}/"))
+        }
         "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => true,
         _ => false,
     }
@@ -383,6 +431,12 @@ fn classify_update_proxy_ipc_error(raw: &str, locale: crate::tray::AppLocale) ->
     }
 }
 
+fn current_app_locale(app: &AppHandle) -> crate::tray::AppLocale {
+    app.try_state::<crate::tray::AppLifecycleState>()
+        .map(|s| s.locale())
+        .unwrap_or(crate::tray::AppLocale::En)
+}
+
 async fn resolve_update_proxy(
     app: &AppHandle,
     use_proxy: bool,
@@ -390,10 +444,7 @@ async fn resolve_update_proxy(
     if !use_proxy {
         return Ok(None);
     }
-    let locale = app
-        .try_state::<crate::tray::AppLifecycleState>()
-        .map(|s| s.locale())
-        .unwrap_or(crate::tray::AppLocale::En);
+    let locale = current_app_locale(app);
     match ipc_client::request_with_timeout(
         IpcRequest::OpenUpdateGitHubProxyBridge,
         Duration::from_secs(3),
@@ -416,18 +467,478 @@ async fn resolve_update_proxy(
     }
 }
 
+#[derive(Debug, Clone)]
+struct GithubHttpError {
+    is_rate_limit: bool,
+    reset_minutes: Option<u64>,
+    message: String,
+}
+
+impl GithubHttpError {
+    fn other(message: impl Into<String>) -> Self {
+        Self {
+            is_rate_limit: false,
+            reset_minutes: None,
+            message: message.into(),
+        }
+    }
+
+    fn format_for_user(&self, locale: crate::tray::AppLocale, use_proxy: bool) -> String {
+        if self.is_rate_limit {
+            format_rate_limit_error(locale, use_proxy, self.reset_minutes)
+        } else {
+            self.message.clone()
+        }
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn format_rate_limit_error(
+    locale: crate::tray::AppLocale,
+    use_proxy: bool,
+    reset_minutes: Option<u64>,
+) -> String {
+    match locale {
+        crate::tray::AppLocale::ZhCn => {
+            let wait = reset_minutes
+                .map(|m| format!("约 {m} 分钟后重置"))
+                .unwrap_or_else(|| "请稍后再试".to_string());
+            if use_proxy {
+                format!(
+                    "GitHub API 请求频率受限（HTTP 403/429，{wait}）。当前出口代理节点可能被多人共用，请尝试切换其他代理节点，或关闭「使用代理更新」直连重试。"
+                )
+            } else {
+                format!(
+                    "GitHub API 请求频率受限（HTTP 403/429，{wait}）。请稍后再试，或开启「使用代理更新」切换出口 IP 重试。"
+                )
+            }
+        }
+        crate::tray::AppLocale::ZhTw => {
+            let wait = reset_minutes
+                .map(|m| format!("約 {m} 分鐘後重置"))
+                .unwrap_or_else(|| "請稍後再試".to_string());
+            if use_proxy {
+                format!(
+                    "GitHub API 請求頻率受限（HTTP 403/429，{wait}）。目前出口代理節點可能被多人共用，請嘗試切換其他代理節點，或關閉「使用代理更新」直連重試。"
+                )
+            } else {
+                format!(
+                    "GitHub API 請求頻率受限（HTTP 403/429，{wait}）。請稍後再試，或開啟「使用代理更新」切換出口 IP 重試。"
+                )
+            }
+        }
+        crate::tray::AppLocale::En => {
+            let wait = reset_minutes
+                .map(|m| format!("resets in ~{m} min"))
+                .unwrap_or_else(|| "please retry later".to_string());
+            if use_proxy {
+                format!(
+                    "GitHub API rate limit exceeded (HTTP 403/429, {wait}). Your current proxy exit node may be shared; try switching proxy nodes or disabling \"Update via Proxy\" to retry directly."
+                )
+            } else {
+                format!(
+                    "GitHub API rate limit exceeded (HTTP 403/429, {wait}). Please retry later or enable \"Update via Proxy\" to use a different exit IP."
+                )
+            }
+        }
+        crate::tray::AppLocale::Ru => {
+            let wait = reset_minutes
+                .map(|m| format!("сброс примерно через {m} мин"))
+                .unwrap_or_else(|| "повторите попытку позже".to_string());
+            if use_proxy {
+                format!(
+                    "Превышен лимит запросов GitHub API (HTTP 403/429, {wait}). Текущий узел прокси может использоваться совместно; попробуйте сменить узел или отключить «Обновлять через прокси»."
+                )
+            } else {
+                format!(
+                    "Превышен лимит запросов GitHub API (HTTP 403/429, {wait}). Повторите позже или включите «Обновлять через прокси», чтобы использовать другой выходной IP."
+                )
+            }
+        }
+    }
+}
+
+async fn read_response_bytes_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "Response exceeded safety limit ({} bytes)",
+                max_bytes
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("Failed reading response body: {e}"))?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "Response exceeded safety limit ({} bytes)",
+                max_bytes
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn classify_http_error(resp: reqwest::Response) -> GithubHttpError {
+    let status = resp.status();
+    let code = status.as_u16();
+    let remaining = resp
+        .headers()
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let reset_header = resp
+        .headers()
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let snippet = if code == 403 || code == 429 {
+        read_response_bytes_bounded(resp, 4096)
+            .await
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+    } else {
+        None
+    };
+
+    if is_github_rate_limit_status(code, remaining.as_deref(), snippet.as_deref()) {
+        let reset_minutes =
+            parse_ratelimit_reset_minutes(reset_header.as_deref(), now_unix_secs());
+        let msg = format_rate_limit_error(crate::tray::AppLocale::En, false, reset_minutes);
+        return GithubHttpError {
+            is_rate_limit: true,
+            reset_minutes,
+            message: msg,
+        };
+    }
+
+    GithubHttpError::other(format!("GitHub returned HTTP {status}"))
+}
+
 fn format_http_error(resp: &reqwest::Response) -> String {
     let status = resp.status();
-    if status == reqwest::StatusCode::FORBIDDEN
-        && resp
-            .headers()
-            .get("x-ratelimit-remaining")
-            .and_then(|v| v.to_str().ok())
-            == Some("0")
-    {
-        return "GitHub API rate limit exceeded (HTTP 403). Please retry later or connect via an upstream proxy.".to_string();
+    let code = status.as_u16();
+    let remaining = resp
+        .headers()
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok());
+    if is_github_rate_limit_status(code, remaining, None) {
+        let reset_minutes = parse_ratelimit_reset_minutes(
+            resp.headers()
+                .get("x-ratelimit-reset")
+                .and_then(|v| v.to_str().ok()),
+            now_unix_secs(),
+        );
+        return format_rate_limit_error(crate::tray::AppLocale::En, false, reset_minutes);
     }
     format!("GitHub returned HTTP {status}")
+}
+
+fn parse_releases_manifest_json(bytes: &[u8]) -> Result<Vec<GitHubRelease>, String> {
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let manifest: ReleasesManifest = serde_json::from_slice(stripped)
+        .map_err(|e| format!("Failed parsing releases manifest JSON: {e}"))?;
+    if manifest.schema_version != 1 {
+        return Err(format!(
+            "Unsupported releases manifest schema_version: {}",
+            manifest.schema_version
+        ));
+    }
+    Ok(manifest.releases)
+}
+
+async fn get_github_with_etag(
+    url: &str,
+    accept: &str,
+    proxy: Option<&UpdateProxySpec>,
+    request_timeout: Option<Duration>,
+    if_none_match: Option<&str>,
+) -> Result<(Option<String>, Option<reqwest::Response>), GithubHttpError> {
+    if !is_allowed_github_url(url) {
+        return Err(GithubHttpError::other(format!(
+            "Blocked non-GitHub URL: {url}"
+        )));
+    }
+
+    let client = build_http_client(proxy).map_err(GithubHttpError::other)?;
+    let mut req = client.get(url).header("Accept", accept);
+    if let Some(etag) = if_none_match.filter(|e| !e.trim().is_empty()) {
+        req = req.header("If-None-Match", etag.trim());
+    }
+    if let Some(t) = request_timeout {
+        req = req.timeout(t);
+    }
+
+    match req.send().await {
+        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
+            Ok((if_none_match.map(str::to_string), None))
+        }
+        Ok(resp) if resp.status().is_success() => {
+            let etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            Ok((etag, Some(resp)))
+        }
+        Ok(resp) => Err(classify_http_error(resp).await),
+        Err(e) => Err(GithubHttpError::other(format!(
+            "Network request failed: {e}"
+        ))),
+    }
+}
+
+async fn fetch_manifest_releases(
+    state: &UpdaterState,
+    url: &str,
+    proxy: Option<&UpdateProxySpec>,
+) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+    let cached = state.get_cached_etag(url);
+    let if_none_match = cached.as_ref().map(|(e, _)| e.as_str());
+    let (new_etag, maybe_resp) = get_github_with_etag(
+        url,
+        "application/json",
+        proxy,
+        Some(Duration::from_secs(10)),
+        if_none_match,
+    )
+    .await?;
+
+    let Some(resp) = maybe_resp else {
+        if let Some((_, releases)) = cached {
+            return Ok(releases);
+        }
+        return Err(GithubHttpError::other(
+            "Received HTTP 304 without cached manifest",
+        ));
+    };
+
+    let bytes = read_response_bytes_bounded(resp, MAX_METADATA_BYTES)
+        .await
+        .map_err(GithubHttpError::other)?;
+    let releases = parse_releases_manifest_json(&bytes).map_err(GithubHttpError::other)?;
+    if let Some(etag) = new_etag {
+        state.store_cached_etag(url, etag, releases.clone());
+    }
+    Ok(releases)
+}
+
+async fn fetch_api_releases(
+    state: &UpdaterState,
+    proxy: Option<&UpdateProxySpec>,
+) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+    let cached = state.get_cached_etag(RELEASES_API_URL);
+    let if_none_match = cached.as_ref().map(|(e, _)| e.as_str());
+    let (new_etag, maybe_resp) = get_github_with_etag(
+        RELEASES_API_URL,
+        "application/vnd.github+json",
+        proxy,
+        Some(Duration::from_secs(20)),
+        if_none_match,
+    )
+    .await?;
+
+    let Some(resp) = maybe_resp else {
+        if let Some((_, releases)) = cached {
+            return Ok(releases);
+        }
+        return Err(GithubHttpError::other(
+            "Received HTTP 304 without cached API releases",
+        ));
+    };
+
+    let bytes = read_response_bytes_bounded(resp, MAX_METADATA_BYTES)
+        .await
+        .map_err(GithubHttpError::other)?;
+    let releases: Vec<GitHubRelease> = serde_json::from_slice(&bytes)
+        .map_err(|e| GithubHttpError::other(format!("Failed parsing GitHub releases response: {e}")))?;
+    if let Some(etag) = new_etag {
+        state.store_cached_etag(RELEASES_API_URL, etag, releases.clone());
+    }
+    Ok(releases)
+}
+
+async fn fetch_expanded_assets(
+    tag: &str,
+    proxy: Option<&UpdateProxySpec>,
+) -> Result<Vec<GitHubAsset>, GithubHttpError> {
+    let url = format!(
+        "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/expanded_assets/{tag}"
+    );
+    let (_, maybe_resp) = get_github_with_etag(
+        &url,
+        "text/html",
+        proxy,
+        Some(Duration::from_secs(10)),
+        None,
+    )
+    .await?;
+    let resp = maybe_resp
+        .ok_or_else(|| GithubHttpError::other("Unexpected HTTP 304 for expanded assets"))?;
+    let bytes = read_response_bytes_bounded(resp, MAX_METADATA_BYTES)
+        .await
+        .map_err(GithubHttpError::other)?;
+    let html = String::from_utf8_lossy(&bytes);
+    let parsed = parse_github_expanded_assets_html(&html, GITHUB_OWNER, GITHUB_REPO);
+    Ok(parsed
+        .into_iter()
+        .map(|a| GitHubAsset {
+            name: a.name,
+            size: a.size,
+            browser_download_url: a.download_url,
+        })
+        .collect())
+}
+
+async fn fetch_atom_releases(
+    proxy: Option<&UpdateProxySpec>,
+) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+    let (_, maybe_resp) = get_github_with_etag(
+        RELEASES_ATOM_URL,
+        "application/atom+xml, application/xml, text/xml",
+        proxy,
+        Some(Duration::from_secs(10)),
+        None,
+    )
+    .await?;
+    let resp =
+        maybe_resp.ok_or_else(|| GithubHttpError::other("Unexpected HTTP 304 for Atom feed"))?;
+    let bytes = read_response_bytes_bounded(resp, MAX_METADATA_BYTES)
+        .await
+        .map_err(GithubHttpError::other)?;
+    let xml = String::from_utf8_lossy(&bytes);
+    let entries = parse_github_releases_atom(&xml, GITHUB_OWNER, GITHUB_REPO);
+    Ok(entries
+        .into_iter()
+        .map(|e| {
+            let prerelease = parse_release_semver(&e.tag_name)
+                .is_some_and(|v| !v.pre.is_empty());
+            GitHubRelease {
+                tag_name: e.tag_name,
+                name: Some(e.title),
+                body: Some(e.body_markdown),
+                draft: false,
+                prerelease,
+                published_at: e.published_at,
+                html_url: e.html_url,
+                assets: Vec::new(),
+            }
+        })
+        .collect())
+}
+
+fn has_installable_assets(release: &GitHubRelease) -> bool {
+    pick_windows_zip_asset(&release.tag_name, &release.assets)
+        .is_some_and(|a| is_allowed_github_url(&a.browser_download_url))
+        && pick_checksums_asset(&release.assets)
+            .is_some_and(|a| is_allowed_github_url(&a.browser_download_url))
+}
+
+#[derive(Debug)]
+enum WebAssetResolution {
+    NoNewerCandidates,
+    InstallableFound,
+    Failed(GithubHttpError),
+}
+
+async fn populate_web_assets_for_candidates_with<F, Fut>(
+    current_ver: &semver::Version,
+    releases: &mut [GitHubRelease],
+    include_prerelease: bool,
+    mut fetch_assets: F,
+) -> WebAssetResolution
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<GitHubAsset>, GithubHttpError>>,
+{
+    let mut indices: Vec<(semver::Version, usize)> = releases
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.draft)
+        .filter_map(|(idx, r)| {
+            let ver = validate_release_tag(&r.tag_name, current_ver).ok()?;
+            let is_pre = r.prerelease || !ver.pre.is_empty();
+            if !include_prerelease && is_pre {
+                return None;
+            }
+            Some((ver, idx))
+        })
+        .collect();
+    if indices.is_empty() {
+        return WebAssetResolution::NoNewerCandidates;
+    }
+    indices.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut first_err: Option<GithubHttpError> = None;
+    let mut rate_limit_err: Option<GithubHttpError> = None;
+    let mut record = |err: GithubHttpError| {
+        if err.is_rate_limit && rate_limit_err.is_none() {
+            rate_limit_err = Some(err.clone());
+        }
+        if first_err.is_none() {
+            first_err = Some(err);
+        }
+    };
+
+    for (_, idx) in indices.into_iter().take(MAX_WEB_ASSET_PROBES) {
+        let tag = releases[idx].tag_name.clone();
+        match fetch_assets(tag.clone()).await {
+            Ok(assets) => {
+                releases[idx].assets = assets;
+                if has_installable_assets(&releases[idx]) {
+                    return WebAssetResolution::InstallableFound;
+                }
+                record(GithubHttpError::other(format!(
+                    "GitHub expanded assets for {tag} did not contain installable Windows x64 zip and SHA256SUMS.txt"
+                )));
+            }
+            Err(err) => {
+                crate::app_log::warn(&format!(
+                    "Failed fetching expanded assets for {tag}: {}",
+                    err.message
+                ));
+                record(err);
+            }
+        }
+    }
+
+    WebAssetResolution::Failed(rate_limit_err.or(first_err).unwrap_or_else(|| {
+        GithubHttpError::other("Failed resolving installable release assets from GitHub web page")
+    }))
+}
+
+async fn fetch_latest_tag_via_redirect(
+    proxy: Option<&UpdateProxySpec>,
+) -> Result<String, GithubHttpError> {
+    if !is_allowed_github_url(RELEASES_LATEST_PAGE_URL) {
+        return Err(GithubHttpError::other("Blocked latest release URL"));
+    }
+    let client = build_http_client(proxy).map_err(GithubHttpError::other)?;
+    let resp = client
+        .head(RELEASES_LATEST_PAGE_URL)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| GithubHttpError::other(format!("Network request failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(classify_http_error(resp).await);
+    }
+    extract_release_tag_from_url(resp.url().as_str(), GITHUB_OWNER, GITHUB_REPO)
+        .ok_or_else(|| GithubHttpError::other("Failed extracting latest tag from GitHub redirect"))
 }
 
 async fn get_github(
@@ -436,21 +947,11 @@ async fn get_github(
     proxy: Option<&UpdateProxySpec>,
     request_timeout: Option<Duration>,
 ) -> Result<reqwest::Response, String> {
-    if !is_allowed_github_url(url) {
-        return Err(format!("Blocked non-GitHub URL: {url}"));
-    }
-
-    let client = build_http_client(proxy)?;
-    let mut req = client.get(url).header("Accept", accept);
-    if let Some(t) = request_timeout {
-        req = req.timeout(t);
-    }
-
-    match req.send().await {
-        Ok(resp) if resp.status().is_success() => Ok(resp),
-        Ok(resp) => Err(format_http_error(&resp)),
-        Err(e) => Err(format!("Network request failed: {e}")),
-    }
+    let (_, maybe_resp) =
+        get_github_with_etag(url, accept, proxy, request_timeout, None)
+            .await
+            .map_err(|e| e.message)?;
+    maybe_resp.ok_or_else(|| "Unexpected HTTP 304 response".to_string())
 }
 
 fn parse_release_semver(tag: &str) -> Option<semver::Version> {
@@ -1258,6 +1759,409 @@ async fn download_zip(
     ))
 }
 
+trait ReleaseCheckSources {
+    fn fetch_manifest(
+        &self,
+        url: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<GitHubRelease>, GithubHttpError>> + Send;
+    fn fetch_atom(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<GitHubRelease>, GithubHttpError>> + Send;
+    fn fetch_expanded_assets(
+        &self,
+        tag: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<GitHubAsset>, GithubHttpError>> + Send;
+    fn fetch_latest_tag_redirect(
+        &self,
+    ) -> impl std::future::Future<Output = Result<String, GithubHttpError>> + Send;
+    fn fetch_api(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<GitHubRelease>, GithubHttpError>> + Send;
+}
+
+struct LiveReleaseSources<'a> {
+    state: &'a UpdaterState,
+    proxy: Option<&'a UpdateProxySpec>,
+}
+
+impl ReleaseCheckSources for LiveReleaseSources<'_> {
+    async fn fetch_manifest(&self, url: &str) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+        fetch_manifest_releases(self.state, url, self.proxy).await
+    }
+
+    async fn fetch_atom(&self) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+        fetch_atom_releases(self.proxy).await
+    }
+
+    async fn fetch_expanded_assets(&self, tag: &str) -> Result<Vec<GitHubAsset>, GithubHttpError> {
+        fetch_expanded_assets(tag, self.proxy).await
+    }
+
+    async fn fetch_latest_tag_redirect(&self) -> Result<String, GithubHttpError> {
+        fetch_latest_tag_via_redirect(self.proxy).await
+    }
+
+    async fn fetch_api(&self) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+        fetch_api_releases(self.state, self.proxy).await
+    }
+}
+
+async fn resolve_releases_for_check_with<S: ReleaseCheckSources>(
+    current_ver: &semver::Version,
+    include_prerelease: bool,
+    sources: &S,
+) -> Result<(Vec<GitHubRelease>, &'static str), GithubHttpError> {
+    let mut primary_err: Option<GithubHttpError> = None;
+    let mut rate_limit_err: Option<GithubHttpError> = None;
+    let mut record_err = |err: GithubHttpError| {
+        if err.is_rate_limit && rate_limit_err.is_none() {
+            rate_limit_err = Some(err.clone());
+        }
+        if primary_err.is_none() {
+            primary_err = Some(err);
+        }
+    };
+
+    if !include_prerelease {
+        let mut atom_saw_newer_candidate = false;
+
+        // Tier 1: static releases-manifest.json from latest stable release (0 API quota).
+        match sources.fetch_manifest(LATEST_MANIFEST_URL).await {
+            Ok(releases) if !releases.is_empty() => return Ok((releases, "manifest")),
+            Ok(_) => {
+                crate::app_log::warn("Static releases manifest was empty; falling back");
+            }
+            Err(err) => {
+                crate::app_log::warn(&format!(
+                    "Static releases manifest unavailable ({}); falling back to web feed",
+                    err.message
+                ));
+                record_err(err);
+            }
+        }
+
+        // Tier 2: GitHub releases.atom + expanded_assets (0 API quota).
+        match sources.fetch_atom().await {
+            Ok(mut releases) if !releases.is_empty() => {
+                match populate_web_assets_for_candidates_with(
+                    current_ver,
+                    &mut releases,
+                    false,
+                    |tag| async move { sources.fetch_expanded_assets(&tag).await },
+                )
+                .await
+                {
+                    WebAssetResolution::NoNewerCandidates
+                    | WebAssetResolution::InstallableFound => {
+                        return Ok((releases, "atom+web"));
+                    }
+                    WebAssetResolution::Failed(err) => {
+                        atom_saw_newer_candidate = true;
+                        crate::app_log::warn(&format!(
+                            "Atom candidates found but web asset resolution failed ({}); falling back",
+                            err.message
+                        ));
+                        record_err(err);
+                    }
+                }
+            }
+            Ok(_) => {
+                crate::app_log::warn("GitHub releases.atom was empty; falling back");
+            }
+            Err(err) => {
+                crate::app_log::warn(&format!(
+                    "GitHub releases.atom failed ({}); trying latest redirect",
+                    err.message
+                ));
+                record_err(err);
+            }
+        }
+
+        // Tier 2b: HEAD releases/latest redirect + expanded_assets (0 API quota).
+        match sources.fetch_latest_tag_redirect().await {
+            Ok(tag) => {
+                let html_url = format!(
+                    "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tag/{tag}"
+                );
+                match parse_release_semver(&tag) {
+                    Some(ver) if ver <= *current_ver => {
+                        if !atom_saw_newer_candidate {
+                            return Ok((
+                                vec![GitHubRelease {
+                                    tag_name: tag.clone(),
+                                    name: Some(format!("Antlane {tag}")),
+                                    body: Some(String::new()),
+                                    draft: false,
+                                    prerelease: false,
+                                    published_at: None,
+                                    html_url,
+                                    assets: Vec::new(),
+                                }],
+                                "redirect+web",
+                            ));
+                        }
+                        crate::app_log::warn(&format!(
+                            "Latest redirect tag {tag} is <= current v{current_ver}, but Atom saw a newer candidate; falling back to API"
+                        ));
+                    }
+                    Some(_) => match sources.fetch_expanded_assets(&tag).await {
+                        Ok(assets) => {
+                            let rel = GitHubRelease {
+                                tag_name: tag.clone(),
+                                name: Some(format!("Antlane {tag}")),
+                                body: Some(String::new()),
+                                draft: false,
+                                prerelease: false,
+                                published_at: None,
+                                html_url,
+                                assets,
+                            };
+                            if has_installable_assets(&rel) {
+                                return Ok((vec![rel], "redirect+web"));
+                            }
+                            record_err(GithubHttpError::other(format!(
+                                "Release {tag} expanded assets missing installable Windows x64 zip or SHA256SUMS.txt"
+                            )));
+                        }
+                        Err(err) => record_err(err),
+                    },
+                    None => {
+                        record_err(GithubHttpError::other(format!(
+                            "Latest release redirect tag '{tag}' is not valid SemVer"
+                        )));
+                    }
+                }
+            }
+            Err(err) => record_err(err),
+        }
+
+        // Tier 3: GitHub REST API with ETag / If-None-Match.
+        match sources.fetch_api().await {
+            Ok(releases) => return Ok((releases, "api")),
+            Err(err) => record_err(err),
+        }
+    } else {
+        // Prerelease flow: read Atom first (0 API quota), then try per-tag static manifest.
+        match sources.fetch_atom().await {
+            Ok(mut atom_releases) if !atom_releases.is_empty() => {
+                let newest_tag = atom_releases
+                    .iter()
+                    .filter_map(|r| parse_release_semver(&r.tag_name).map(|v| (v, &r.tag_name)))
+                    .max_by(|a, b| a.0.cmp(&b.0))
+                    .map(|(_, tag)| tag.clone());
+
+                if let Some(tag) = newest_tag {
+                    let tag_manifest_url = format!(
+                        "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag}/releases-manifest.json"
+                    );
+                    match sources.fetch_manifest(&tag_manifest_url).await {
+                        Ok(releases) if !releases.is_empty() => {
+                            return Ok((releases, "tag-manifest"));
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            crate::app_log::warn(&format!(
+                                "Per-tag manifest for {tag} unavailable ({}); using atom+web",
+                                err.message
+                            ));
+                        }
+                    }
+                }
+
+                match populate_web_assets_for_candidates_with(
+                    current_ver,
+                    &mut atom_releases,
+                    true,
+                    |tag| async move { sources.fetch_expanded_assets(&tag).await },
+                )
+                .await
+                {
+                    WebAssetResolution::NoNewerCandidates
+                    | WebAssetResolution::InstallableFound => {
+                        return Ok((atom_releases, "atom+web"));
+                    }
+                    WebAssetResolution::Failed(err) => {
+                        crate::app_log::warn(&format!(
+                            "Prerelease Atom candidates found but web asset resolution failed ({}); falling back to API",
+                            err.message
+                        ));
+                        record_err(err);
+                    }
+                }
+            }
+            Ok(_) => {
+                crate::app_log::warn("GitHub releases.atom was empty; falling back");
+            }
+            Err(err) => {
+                crate::app_log::warn(&format!(
+                    "GitHub releases.atom failed ({}); falling back to API",
+                    err.message
+                ));
+                record_err(err);
+            }
+        }
+
+        // Fallback to REST API with ETag caching so prereleases are not missed.
+        match sources.fetch_api().await {
+            Ok(releases) => return Ok((releases, "api")),
+            Err(err) => record_err(err),
+        }
+
+        // Last resort: latest stable manifest. Because it is a snapshot taken when the latest
+        // stable release was published, it cannot prove no newer prerelease exists — only accept
+        // it when it provides a genuinely installable update.
+        match sources.fetch_manifest(LATEST_MANIFEST_URL).await {
+            Ok(releases) if !releases.is_empty() => {
+                if select_updates(current_ver, releases.clone(), true)
+                    .latest_tag
+                    .is_some()
+                {
+                    return Ok((releases, "manifest"));
+                }
+                crate::app_log::warn(
+                    "Latest stable manifest contains no newer update and prerelease sources failed; surfacing error",
+                );
+            }
+            Ok(_) => {}
+            Err(err) => record_err(err),
+        }
+    }
+
+    Err(rate_limit_err
+        .or(primary_err)
+        .unwrap_or_else(|| GithubHttpError::other("Failed checking for updates")))
+}
+
+async fn resolve_releases_for_check(
+    state: &UpdaterState,
+    current_ver: &semver::Version,
+    include_prerelease: bool,
+    proxy: Option<&UpdateProxySpec>,
+) -> Result<(Vec<GitHubRelease>, &'static str), GithubHttpError> {
+    resolve_releases_for_check_with(
+        current_ver,
+        include_prerelease,
+        &LiveReleaseSources { state, proxy },
+    )
+    .await
+}
+
+async fn resolve_target_for_tag(
+    state: &UpdaterState,
+    tag: &str,
+    current_ver: &semver::Version,
+    allow_same_version: bool,
+    proxy: Option<&UpdateProxySpec>,
+    locale: crate::tray::AppLocale,
+    use_proxy: bool,
+) -> Result<CachedUpdateTarget, String> {
+    let mut last_err: Option<GithubHttpError>;
+
+    // Tier 1: GitHub expanded_assets (0 API quota, works for both new and historical tags).
+    match fetch_expanded_assets(tag, proxy).await {
+        Ok(assets) => {
+            if let (Some(zip), Some(sums)) = (
+                pick_windows_zip_asset(tag, &assets),
+                pick_checksums_asset(&assets),
+            ) {
+                return Ok(CachedUpdateTarget {
+                    tag: tag.to_string(),
+                    asset_name: zip.name.clone(),
+                    asset_url: zip.browser_download_url.clone(),
+                    checksums_url: sums.browser_download_url.clone(),
+                });
+            }
+            last_err = Some(GithubHttpError::other(format!(
+                "Release {tag} expanded assets missing Windows x64 zip or SHA256SUMS.txt"
+            )));
+        }
+        Err(err) => {
+            crate::app_log::warn(&format!(
+                "Failed resolving assets via expanded_assets for {tag}: {}",
+                err.message
+            ));
+            last_err = Some(err);
+        }
+    }
+
+    // Tier 2: per-tag static manifest.
+    let manifest_url = format!(
+        "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag}/releases-manifest.json"
+    );
+    match fetch_manifest_releases(state, &manifest_url, proxy).await {
+        Ok(releases) => {
+            if let Some(rel) = releases.into_iter().find(|r| r.tag_name == tag) {
+                let _ =
+                    validate_release_tag_inner(&rel.tag_name, current_ver, allow_same_version)?;
+                if let (Some(zip), Some(sums)) = (
+                    pick_windows_zip_asset(&rel.tag_name, &rel.assets),
+                    pick_checksums_asset(&rel.assets),
+                ) {
+                    return Ok(CachedUpdateTarget {
+                        tag: rel.tag_name,
+                        asset_name: zip.name.clone(),
+                        asset_url: zip.browser_download_url.clone(),
+                        checksums_url: sums.browser_download_url.clone(),
+                    });
+                }
+            }
+        }
+        Err(err) => {
+            crate::app_log::warn(&format!(
+                "Per-tag manifest unavailable for {tag}: {}",
+                err.message
+            ));
+            if last_err.is_none() {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    // Tier 3: REST API fallback.
+    let release_url =
+        format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tags/{tag}");
+    match get_github_with_etag(
+        &release_url,
+        "application/vnd.github+json",
+        proxy,
+        Some(Duration::from_secs(20)),
+        None,
+    )
+    .await
+    {
+        Ok((_, Some(resp))) => {
+            let bytes = read_response_bytes_bounded(resp, MAX_METADATA_BYTES).await?;
+            let rel: GitHubRelease = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Failed parsing release metadata: {e}"))?;
+            let _ = validate_release_tag_inner(&rel.tag_name, current_ver, allow_same_version)?;
+            let zip = pick_windows_zip_asset(&rel.tag_name, &rel.assets).ok_or_else(|| {
+                format!(
+                    "Release {} does not contain a Windows x64 zip asset",
+                    rel.tag_name
+                )
+            })?;
+            let sums = pick_checksums_asset(&rel.assets).ok_or_else(|| {
+                format!("Release {} does not contain SHA256SUMS.txt", rel.tag_name)
+            })?;
+            Ok(CachedUpdateTarget {
+                tag: rel.tag_name,
+                asset_name: zip.name.clone(),
+                asset_url: zip.browser_download_url.clone(),
+                checksums_url: sums.browser_download_url.clone(),
+            })
+        }
+        Ok((_, None)) => Err("Unexpected HTTP 304 for release metadata".to_string()),
+        Err(api_err) => {
+            let chosen = if api_err.is_rate_limit {
+                api_err
+            } else {
+                last_err.unwrap_or(api_err)
+            };
+            Err(chosen.format_for_user(locale, use_proxy))
+        }
+    }
+}
+
 pub async fn check_for_updates(
     app: &AppHandle,
     include_prerelease: bool,
@@ -1278,6 +2182,7 @@ pub async fn check_for_updates(
     crate::app_log::info(&format!(
         "Checking for updates (include_prerelease={include_prerelease}, use_proxy={use_proxy})"
     ));
+    let locale = current_app_locale(app);
     let current_ver = app.package_info().version.clone();
     let current_ver_str = current_ver.to_string();
 
@@ -1289,31 +2194,26 @@ pub async fn check_for_updates(
         }
     };
 
-    let resp = match get_github(
-        RELEASES_API_URL,
-        "application/vnd.github+json",
+    let (raw_releases, source) = match resolve_releases_for_check(
+        &app.state::<UpdaterState>(),
+        &current_ver,
+        include_prerelease,
         proxy.as_ref(),
-        Some(Duration::from_secs(20)),
     )
     .await
     {
         Ok(res) => res,
         Err(err) => {
-            crate::app_log::warn(&format!("Update check failed: {err}"));
-            return Err(err);
+            let msg = err.format_for_user(locale, use_proxy);
+            crate::app_log::warn(&format!("Update check failed: {msg}"));
+            return Err(msg);
         }
     };
-
-    let raw_releases: Vec<GitHubRelease> = resp.json().await.map_err(|e| {
-        let msg = format!("Failed parsing GitHub releases response: {e}");
-        crate::app_log::warn(&msg);
-        msg
-    })?;
 
     let selected = select_updates(&current_ver, raw_releases, include_prerelease);
     let has_update = selected.latest_tag.is_some();
     crate::app_log::info(&format!(
-        "Update check finished: current={current_ver_str}, has_update={has_update}, latest={:?}",
+        "Update check finished via {source}: current={current_ver_str}, has_update={has_update}, latest={:?}",
         selected.latest_tag
     ));
 
@@ -1437,30 +2337,17 @@ async fn install_release_tag(
     let target = if let Some(t) = cached_target {
         t
     } else {
-        let release_url =
-            format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tags/{tag}");
-        let resp = get_github(
-            &release_url,
-            "application/vnd.github+json",
+        let locale = current_app_locale(&app);
+        resolve_target_for_tag(
+            &state,
+            &tag,
+            &current_ver,
+            allow_same_version,
             proxy.as_ref(),
-            Some(Duration::from_secs(20)),
+            locale,
+            use_proxy,
         )
-        .await?;
-        let rel: GitHubRelease = resp
-            .json()
-            .await
-            .map_err(|e| format!("Failed parsing release metadata: {e}"))?;
-        let _ = validate_release_tag_inner(&rel.tag_name, &current_ver, allow_same_version)?;
-        let zip = pick_windows_zip_asset(&rel.tag_name, &rel.assets)
-            .ok_or_else(|| format!("Release {} does not contain a Windows x64 zip asset", rel.tag_name))?;
-        let sums = pick_checksums_asset(&rel.assets)
-            .ok_or_else(|| format!("Release {} does not contain SHA256SUMS.txt", rel.tag_name))?;
-        CachedUpdateTarget {
-            tag: rel.tag_name,
-            asset_name: zip.name.clone(),
-            asset_url: zip.browser_download_url.clone(),
-            checksums_url: sums.browser_download_url.clone(),
-        }
+        .await?
     };
 
     if !is_allowed_github_url(&target.asset_url) || !is_allowed_github_url(&target.checksums_url) {
@@ -1737,21 +2624,118 @@ mod tests {
     #[test]
     fn is_allowed_github_url_enforces_repo_scope_and_https() {
         assert!(is_allowed_github_url("https://api.github.com/repos/lprensoft/antlane/releases"));
+        assert!(is_allowed_github_url("https://github.com/lprensoft/antlane/releases"));
+        assert!(is_allowed_github_url("https://github.com/lprensoft/antlane/releases.atom"));
+        assert!(is_allowed_github_url("https://github.com/lprensoft/antlane/releases/latest"));
+        assert!(is_allowed_github_url("https://github.com/lprensoft/antlane/releases/expanded_assets/v1.6.1"));
+        assert!(is_allowed_github_url("https://github.com/lprensoft/antlane/releases/latest/download/releases-manifest.json"));
         assert!(is_allowed_github_url("https://github.com/lprensoft/antlane/releases/download/v0.1.0/a.zip"));
         assert!(is_allowed_github_url("https://objects.githubusercontent.com/github-production-release-asset/123"));
         assert!(is_allowed_github_url("https://release-assets.githubusercontent.com/abc"));
 
         assert!(!is_allowed_github_url("https://api.github.com/repos/evil/repo/releases"));
         assert!(!is_allowed_github_url("https://api.github.com/repos/lprensoft/antlane/issues"));
+        assert!(!is_allowed_github_url("https://github.com/evil/repo/releases.atom"));
         assert!(!is_allowed_github_url("https://github.com/evil/repo/releases/download/v1.0.0/a.zip"));
         assert!(!is_allowed_github_url("https://github.com/lprensoft/antlane/archive/refs/heads/main.zip"));
         assert!(!is_allowed_github_url("https://github.com/lprensoft/antlane/releases/download/v0.1.0/%2f..%2fevil"));
+        assert!(!is_allowed_github_url("https://github.com/lprensoft/antlane/releases/../issues"));
         assert!(!is_allowed_github_url("https://raw.githubusercontent.com/evil/repo/main/a.zip"));
         assert!(!is_allowed_github_url("https://user:pass@github.com/lprensoft/antlane/a.zip"));
         assert!(!is_allowed_github_url("https://github.com:8443/lprensoft/antlane/a.zip"));
         assert!(!is_allowed_github_url("http://github.com/lprensoft/antlane"));
         assert!(!is_allowed_github_url("https://github.com.evil.com/x"));
         assert!(!is_allowed_github_url("file:///C:/Windows/win.ini"));
+    }
+
+    #[test]
+    fn parse_releases_manifest_json_handles_bom_and_schema_version() {
+        let valid = "\u{feff}{\"schema_version\":1,\"releases\":[{\"tag_name\":\"v1.6.2\",\"name\":\"Antlane v1.6.2\",\"body\":\"### 中文说明\\n- 修复\",\"draft\":false,\"prerelease\":false,\"published_at\":\"2026-12-26T00:00:00Z\",\"html_url\":\"https://github.com/lprensoft/antlane/releases/tag/v1.6.2\",\"assets\":[{\"name\":\"Antlane-v1.6.2-windows-x64.zip\",\"size\":1024,\"browser_download_url\":\"https://github.com/lprensoft/antlane/releases/download/v1.6.2/Antlane-v1.6.2-windows-x64.zip\"}]}]}";
+        let releases = parse_releases_manifest_json(valid.as_bytes()).unwrap();
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].tag_name, "v1.6.2");
+        assert_eq!(releases[0].assets.len(), 1);
+
+        let bad_schema = br#"{"schema_version":2,"releases":[]}"#;
+        assert!(parse_releases_manifest_json(bad_schema).is_err());
+
+        let bad_json = b"{not json";
+        assert!(parse_releases_manifest_json(bad_json).is_err());
+    }
+
+    #[test]
+    fn atom_release_flows_through_select_updates_with_bilingual_notes() {
+        let atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <updated>2026-12-26T10:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/lprensoft/antlane/releases/tag/v1.6.2"/>
+    <title>Antlane v1.6.2</title>
+    <content type="html">&lt;h3&gt;中文说明&lt;/h3&gt;&lt;h4&gt;修复&lt;/h4&gt;&lt;ul&gt;&lt;li&gt;修复限流&lt;/li&gt;&lt;/ul&gt;&lt;hr&gt;&lt;h3&gt;English&lt;/h3&gt;&lt;h4&gt;Fixed&lt;/h4&gt;&lt;ul&gt;&lt;li&gt;Fixed rate limit&lt;/li&gt;&lt;/ul&gt;</content>
+  </entry>
+</feed>"#;
+        let parsed = parse_github_releases_atom(atom, GITHUB_OWNER, GITHUB_REPO);
+        let mut raw: Vec<GitHubRelease> = parsed
+            .into_iter()
+            .map(|e| GitHubRelease {
+                tag_name: e.tag_name.clone(),
+                name: Some(e.title),
+                body: Some(e.body_markdown),
+                draft: false,
+                prerelease: false,
+                published_at: e.published_at,
+                html_url: e.html_url,
+                assets: vec![
+                    GitHubAsset {
+                        name: format!("Antlane-{}-windows-x64.zip", e.tag_name),
+                        size: 2048,
+                        browser_download_url: format!(
+                            "https://github.com/lprensoft/antlane/releases/download/{}/Antlane-{}-windows-x64.zip",
+                            e.tag_name, e.tag_name
+                        ),
+                    },
+                    GitHubAsset {
+                        name: "SHA256SUMS.txt".to_string(),
+                        size: 256,
+                        browser_download_url: format!(
+                            "https://github.com/lprensoft/antlane/releases/download/{}/SHA256SUMS.txt",
+                            e.tag_name
+                        ),
+                    },
+                ],
+            })
+            .collect();
+
+        let current = semver::Version::parse("1.6.1").unwrap();
+        let selected = select_updates(&current, std::mem::take(&mut raw), false);
+        assert_eq!(selected.latest_version.as_deref(), Some("1.6.2"));
+        assert_eq!(selected.releases.len(), 1);
+        assert!(selected.releases[0]
+            .notes_zh
+            .as_deref()
+            .is_some_and(|s| s.contains("修复限流")));
+        assert!(selected.releases[0]
+            .notes_en
+            .as_deref()
+            .is_some_and(|s| s.contains("Fixed rate limit")));
+    }
+
+    #[test]
+    fn format_rate_limit_error_localizes_and_reflects_proxy_mode() {
+        let zh_proxy = format_rate_limit_error(crate::tray::AppLocale::ZhCn, true, Some(12));
+        assert!(zh_proxy.contains("12 分钟"));
+        assert!(zh_proxy.contains("切换其他代理节点"));
+
+        let zh_direct = format_rate_limit_error(crate::tray::AppLocale::ZhCn, false, None);
+        assert!(zh_direct.contains("开启「使用代理更新」"));
+
+        let en_proxy = format_rate_limit_error(crate::tray::AppLocale::En, true, Some(5));
+        assert!(en_proxy.contains("~5 min"));
+        assert!(en_proxy.contains("switching proxy nodes"));
+
+        let ru_direct = format_rate_limit_error(crate::tray::AppLocale::Ru, false, Some(7));
+        assert!(ru_direct.contains("7 мин"));
+        assert!(ru_direct.contains("включите «Обновлять через прокси»"));
     }
 
     #[test]
@@ -2167,5 +3151,228 @@ mod tests {
             result: sample,
         });
         assert!(try_get_cached_check(&state, false, false, Duration::from_secs(60)).is_none());
+    }
+
+    #[test]
+    fn has_installable_assets_requires_both_allowed_zip_and_checksums() {
+        let ok_rel = make_release("v1.6.2", false, true, true);
+        assert!(has_installable_assets(&ok_rel));
+
+        let no_zip = make_release("v1.6.2", false, false, true);
+        assert!(!has_installable_assets(&no_zip));
+
+        let no_sums = make_release("v1.6.2", false, true, false);
+        assert!(!has_installable_assets(&no_sums));
+
+        let mut evil_rel = make_release("v1.6.2", false, true, true);
+        evil_rel.assets[0].browser_download_url = "https://evil.example.com/Antlane-v1.6.2-windows-x64.zip".to_string();
+        assert!(!has_installable_assets(&evil_rel));
+    }
+
+    #[tokio::test]
+    async fn populate_web_assets_for_candidates_distinguishes_no_update_from_asset_failure() {
+        let current = semver::Version::parse("1.6.1").unwrap();
+
+        // Only <= current_ver -> NoNewerCandidates
+        let mut up_to_date = vec![make_release("v1.6.1", false, false, false)];
+        let res_none = populate_web_assets_for_candidates_with(
+            &current,
+            &mut up_to_date,
+            false,
+            |_tag| async { Err(GithubHttpError::other("should not be called")) },
+        )
+        .await;
+        assert!(matches!(res_none, WebAssetResolution::NoNewerCandidates));
+
+        // Newer candidate + HTTP failure -> Failed (must trigger fallback, never report up to date)
+        let mut newer_err = vec![make_release("v1.6.2", false, false, false)];
+        let res_err = populate_web_assets_for_candidates_with(
+            &current,
+            &mut newer_err,
+            false,
+            |_tag| async { Err(GithubHttpError::other("timeout")) },
+        )
+        .await;
+        assert!(matches!(res_err, WebAssetResolution::Failed(e) if e.message.contains("timeout")));
+
+        // Newer candidate + empty/missing assets -> Failed
+        let mut newer_empty = vec![make_release("v1.6.2", false, false, false)];
+        let res_empty = populate_web_assets_for_candidates_with(
+            &current,
+            &mut newer_empty,
+            false,
+            |_tag| async { Ok(Vec::new()) },
+        )
+        .await;
+        assert!(matches!(res_empty, WebAssetResolution::Failed(_)));
+
+        // Two newer candidates: newest lacks zip, 2nd has installable zip + SHA256SUMS -> InstallableFound
+        let mut two_newer = vec![
+            make_release("v1.6.3", false, false, false),
+            make_release("v1.6.2", false, false, false),
+        ];
+        let installable_162 = make_release("v1.6.2", false, true, true).assets;
+        let res_fallback = populate_web_assets_for_candidates_with(
+            &current,
+            &mut two_newer,
+            false,
+            move |tag| {
+                let assets_162 = installable_162.clone();
+                async move {
+                    if tag == "v1.6.3" {
+                        Ok(Vec::new())
+                    } else {
+                        Ok(assets_162)
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(matches!(res_fallback, WebAssetResolution::InstallableFound));
+        assert!(has_installable_assets(&two_newer[1]));
+    }
+
+    struct MockReleaseSources {
+        manifest: Result<Vec<GitHubRelease>, GithubHttpError>,
+        atom: Result<Vec<GitHubRelease>, GithubHttpError>,
+        expanded_assets: Result<Vec<GitHubAsset>, GithubHttpError>,
+        redirect: Result<String, GithubHttpError>,
+        api: Result<Vec<GitHubRelease>, GithubHttpError>,
+        api_called: AtomicBool,
+    }
+
+    impl MockReleaseSources {
+        fn rate_limit_err() -> GithubHttpError {
+            GithubHttpError {
+                is_rate_limit: true,
+                reset_minutes: Some(15),
+                message: "rate limited".to_string(),
+            }
+        }
+    }
+
+    impl ReleaseCheckSources for MockReleaseSources {
+        async fn fetch_manifest(&self, _url: &str) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+            self.manifest.clone()
+        }
+
+        async fn fetch_atom(&self) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+            self.atom.clone()
+        }
+
+        async fn fetch_expanded_assets(&self, _tag: &str) -> Result<Vec<GitHubAsset>, GithubHttpError> {
+            self.expanded_assets.clone()
+        }
+
+        async fn fetch_latest_tag_redirect(&self) -> Result<String, GithubHttpError> {
+            self.redirect.clone()
+        }
+
+        async fn fetch_api(&self) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+            self.api_called.store(true, Ordering::SeqCst);
+            self.api.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_releases_stable_does_not_trust_stale_redirect_after_atom_saw_newer_candidate() {
+        let current = semver::Version::parse("1.6.1").unwrap();
+        let sources = MockReleaseSources {
+            manifest: Err(GithubHttpError::other("manifest 404")),
+            atom: Ok(vec![make_release("v1.6.2", false, false, false)]),
+            expanded_assets: Err(GithubHttpError::other("timeout")),
+            redirect: Ok("v1.6.1".to_string()),
+            api: Ok(vec![make_release("v1.6.2", false, true, true)]),
+            api_called: AtomicBool::new(false),
+        };
+
+        let (releases, via) = resolve_releases_for_check_with(&current, false, &sources)
+            .await
+            .unwrap();
+        assert_eq!(via, "api");
+        assert!(sources.api_called.load(Ordering::SeqCst));
+        let selected = select_updates(&current, releases, false);
+        assert_eq!(selected.latest_tag.as_deref(), Some("v1.6.2"));
+    }
+
+    #[tokio::test]
+    async fn resolve_releases_stable_surfaces_error_when_atom_saw_newer_redirect_stale_and_api_rate_limited() {
+        let current = semver::Version::parse("1.6.1").unwrap();
+        let sources = MockReleaseSources {
+            manifest: Err(GithubHttpError::other("manifest 404")),
+            atom: Ok(vec![make_release("v1.6.2", false, false, false)]),
+            expanded_assets: Err(GithubHttpError::other("timeout")),
+            redirect: Ok("v1.6.1".to_string()),
+            api: Err(MockReleaseSources::rate_limit_err()),
+            api_called: AtomicBool::new(false),
+        };
+
+        let err = resolve_releases_for_check_with(&current, false, &sources)
+            .await
+            .unwrap_err();
+        assert!(err.is_rate_limit);
+        assert!(sources.api_called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn resolve_releases_stable_allows_redirect_up_to_date_when_atom_failed() {
+        let current = semver::Version::parse("1.6.1").unwrap();
+        let sources = MockReleaseSources {
+            manifest: Err(GithubHttpError::other("manifest 404")),
+            atom: Err(GithubHttpError::other("atom timeout")),
+            expanded_assets: Err(GithubHttpError::other("unused")),
+            redirect: Ok("v1.6.1".to_string()),
+            api: Err(MockReleaseSources::rate_limit_err()),
+            api_called: AtomicBool::new(false),
+        };
+
+        let (releases, via) = resolve_releases_for_check_with(&current, false, &sources)
+            .await
+            .unwrap();
+        assert_eq!(via, "redirect+web");
+        assert!(!sources.api_called.load(Ordering::SeqCst));
+        assert!(select_updates(&current, releases, false).latest_tag.is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_releases_prerelease_does_not_report_up_to_date_from_stable_manifest_when_all_prerelease_sources_fail() {
+        let current = semver::Version::parse("1.6.1").unwrap();
+        let sources = MockReleaseSources {
+            manifest: Ok(vec![make_release("v1.6.1", false, true, true)]),
+            atom: Err(GithubHttpError::other("atom timeout")),
+            expanded_assets: Err(GithubHttpError::other("unused")),
+            redirect: Err(GithubHttpError::other("unused")),
+            api: Err(MockReleaseSources::rate_limit_err()),
+            api_called: AtomicBool::new(false),
+        };
+
+        let err = resolve_releases_for_check_with(&current, true, &sources)
+            .await
+            .unwrap_err();
+        assert!(err.is_rate_limit);
+        assert!(sources.api_called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn resolve_releases_prerelease_accepts_stable_manifest_last_resort_only_when_it_has_installable_update() {
+        let current = semver::Version::parse("1.6.1").unwrap();
+        let sources = MockReleaseSources {
+            manifest: Ok(vec![make_release("v1.6.2", false, true, true)]),
+            atom: Err(GithubHttpError::other("atom timeout")),
+            expanded_assets: Err(GithubHttpError::other("unused")),
+            redirect: Err(GithubHttpError::other("unused")),
+            api: Err(MockReleaseSources::rate_limit_err()),
+            api_called: AtomicBool::new(false),
+        };
+
+        let (releases, via) = resolve_releases_for_check_with(&current, true, &sources)
+            .await
+            .unwrap();
+        assert_eq!(via, "manifest");
+        assert!(sources.api_called.load(Ordering::SeqCst));
+        assert_eq!(
+            select_updates(&current, releases, true).latest_tag.as_deref(),
+            Some("v1.6.2")
+        );
     }
 }

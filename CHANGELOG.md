@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **界面按钮样式与主题配色变量修复**：修复 Mihomo 内核更新弹窗外链按钮缺失样式导致显示为系统默认按钮的问题，统一分流规则表复制与重置筛选、副通道预设预览与子进程快捷标签及仪表盘出口 IP 按钮的悬停、圆角与键盘焦点样式，对齐下拉清除按钮圆角与悬停过渡，并补全多处未定义的主题 CSS 变量。
 - **系统日志级别徽标跳转定位**：修复在系统日志页点击内核日志级别徽标跳转至设置页时未滚动并高亮定位到「内核日志记录级别」配置项的问题。
+- **软件更新与 Mihomo 内核更新 GitHub API 限流（HTTP 403）**：为应用更新（含内置内核与 CLI 修复）引入静态发布清单，并为应用更新与 Mihomo 内核更新增加免 API 配额的 GitHub 网页回退通道与 `ETag` 条件请求缓存，避免在共享代理节点或运营商 NAT 出口 IP 下因 `api.github.com` 匿名配额耗尽而无法检查或下载更新；同时将限流错误提示改为本地化文案，并按当前代理开关状态给出切换节点、直连重试及预计重置等待时间的指引。
 
 ---
 
@@ -34,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **UI Button Styling & Undefined Theme Variables**: Fixed the unstyled external release-page button in the Mihomo Core Update modal, unified hover, rounded-rectangle, and keyboard focus-visible states across routing-rule copy/reset actions, split-lane preset preview and child-process quick chips, and the Dashboard exit-IP copy button, aligned the select clear button's corner radius and hover transition, and restored undefined CSS theme variables across DNS, Automation, and inbound connection icon styles.
 - **System Logs Log-Level Badge Jump & Highlight**: Fixed clicking the core log-level badge on the System Logs page so it smoothly scrolls to and highlights the "Core Log Level" row in Settings, matching the Dashboard settings shortcuts.
+- **GitHub API Rate Limit (HTTP 403) During App & Mihomo Core Updates**: Added a static release manifest for Antlane updates (including bundled core and CLI repair), zero-API-quota GitHub web fallbacks, and `ETag` conditional request caching across both the Antlane updater and the Mihomo core updater to prevent anonymous `api.github.com` quota exhaustion on shared proxy exit nodes or carrier NAT IPs. Rate-limit error messages are now localized with proxy-aware guidance and estimated reset wait times.
 
 ## [1.6.1] - 2026-12-25
 
