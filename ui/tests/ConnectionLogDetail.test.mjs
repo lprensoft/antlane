@@ -15,6 +15,7 @@ const esbuild = require("esbuild");
 let tmpDir;
 let compactConnectionEvents;
 let resolveConnectionLogMetaDisplay;
+let resolveConnectionProtocolDisplay;
 let resolveSelectedConnectionDetail;
 
 before(async () => {
@@ -26,6 +27,7 @@ before(async () => {
         export {
           compactConnectionEvents,
           resolveConnectionLogMetaDisplay,
+          resolveConnectionProtocolDisplay,
           resolveSelectedConnectionDetail,
         } from "./src/connectionLogHelpers.ts";
       `,
@@ -40,6 +42,7 @@ before(async () => {
   const mod = require(outFile);
   compactConnectionEvents = mod.compactConnectionEvents;
   resolveConnectionLogMetaDisplay = mod.resolveConnectionLogMetaDisplay;
+  resolveConnectionProtocolDisplay = mod.resolveConnectionProtocolDisplay;
   resolveSelectedConnectionDetail = mod.resolveSelectedConnectionDetail;
 });
 
@@ -175,5 +178,88 @@ describe("connectionLogHelpers", () => {
     const block = match[1];
     assert.match(block, /border-radius:\s*6px;/);
     assert.doesNotMatch(block, /border-radius:\s*999px;/);
+  });
+
+  it("keeps .btn.is-warn neutral and unbolded at rest while preserving danger hover styling", () => {
+    const css = fs.readFileSync(path.join(uiRoot, "src", "styles.css"), "utf8");
+    const warnMatch = css.match(/\.btn\.is-warn\s*\{([^}]*)\}/);
+    assert.ok(warnMatch, "Expected .btn.is-warn CSS rule in styles.css");
+    const warnBlock = warnMatch[1];
+    assert.match(warnBlock, /border-color:\s*var\(--border\);/);
+    assert.doesNotMatch(warnBlock, /font-weight:\s*600/);
+
+    const hoverMatch = css.match(/\.btn\.is-warn:hover:not\(:disabled\)\s*\{([^}]*)\}/);
+    assert.ok(hoverMatch, "Expected .btn.is-warn:hover:not(:disabled) CSS rule in styles.css");
+    const hoverBlock = hoverMatch[1];
+    assert.match(hoverBlock, /background:\s*var\(--danger-soft\);/);
+    assert.match(hoverBlock, /border-color:\s*var\(--danger-border\);/);
+    assert.match(hoverBlock, /color:\s*var\(--danger\);/);
+  });
+
+  it("defines understated text-only UDP/DNS protocol colors in both themes", () => {
+    const css = fs.readFileSync(path.join(uiRoot, "src", "styles.css"), "utf8");
+    const darkMatch = css.match(/:root,\s*\[data-theme="dark"\]\s*\{([^}]*)\}/);
+    const lightMatch = css.match(/\[data-theme="light"\]\s*\{([^}]*)\}/);
+    assert.ok(darkMatch, "Expected dark theme block in styles.css");
+    assert.ok(lightMatch, "Expected light theme block in styles.css");
+    assert.match(darkMatch[1], /--proto-udp:\s*#[0-9a-fA-F]{6};/);
+    assert.match(darkMatch[1], /--proto-dns:\s*#[0-9a-fA-F]{6};/);
+    assert.match(lightMatch[1], /--proto-udp:\s*#[0-9a-fA-F]{6};/);
+    assert.match(lightMatch[1], /--proto-dns:\s*#[0-9a-fA-F]{6};/);
+
+    for (const [selector, token] of [
+      [".conn-proto.is-udp", "--proto-udp"],
+      [".conn-proto.is-dns", "--proto-dns"],
+    ]) {
+      const escaped = selector.replace(/\./g, "\\.");
+      const match = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
+      assert.ok(match, `Expected ${selector} CSS rule in styles.css`);
+      const block = match[1];
+      assert.match(block, new RegExp(`color:\\s*var\\(${token}\\);`));
+      assert.doesNotMatch(block, /background\s*:/);
+      assert.doesNotMatch(block, /border\s*:/);
+    }
+  });
+
+  it("resolves protocol display labels and tone classes with DNS priority and case tolerance", () => {
+    for (const protocol of ["TCP", "tcp", " tcp "]) {
+      assert.deepEqual(
+        resolveConnectionProtocolDisplay({ protocol, decision: "proxy" }),
+        { label: "TCP", toneClass: "" },
+      );
+    }
+
+    for (const protocol of ["UDP", "udp", " udp "]) {
+      assert.deepEqual(
+        resolveConnectionProtocolDisplay({ protocol, decision: "proxy" }),
+        { label: "UDP", toneClass: "is-udp" },
+      );
+    }
+
+    for (const decision of ["dns_proxy", "DNS_PROXY", " dns_proxy "]) {
+      for (const protocol of ["UDP", "TCP"]) {
+        assert.deepEqual(
+          resolveConnectionProtocolDisplay({ protocol, decision }),
+          { label: "DNS", toneClass: "is-dns" },
+        );
+      }
+    }
+
+    assert.deepEqual(
+      resolveConnectionProtocolDisplay({ protocol: "icmp", decision: "direct" }),
+      { label: "ICMP", toneClass: "" },
+    );
+  });
+
+  it("wires resolveConnectionProtocolDisplay and warn clear-logs button in ConnectionsPage", () => {
+    const src = fs.readFileSync(
+      path.join(uiRoot, "src", "pages", "ConnectionsPage.tsx"),
+      "utf8",
+    );
+    assert.match(src, /resolveConnectionProtocolDisplay\(ev\)/);
+    assert.match(
+      src,
+      /<Button\b(?:(?!<\/Button>)[\s\S])*?variant="warn"(?:(?!<\/Button>)[\s\S])*?t\("conn\.clearLogs"\)(?:(?!<\/Button>)[\s\S])*?<\/Button>/,
+    );
   });
 });

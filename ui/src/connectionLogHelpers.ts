@@ -91,3 +91,21 @@ export function resolveSelectedConnectionDetail(
     count: compactRow ? compactRow.count : 1,
   };
 }
+
+export interface ConnectionProtocolDisplay {
+  label: string;
+  toneClass: "is-dns" | "is-udp" | "";
+}
+
+export function resolveConnectionProtocolDisplay(
+  ev: Pick<ConnectionEvent, "protocol" | "decision">,
+): ConnectionProtocolDisplay {
+  const isDnsProxy = ev.decision.trim().toLowerCase() === "dns_proxy";
+  const label = isDnsProxy ? "DNS" : ev.protocol.trim().toUpperCase();
+  const toneClass = isDnsProxy
+    ? "is-dns"
+    : label === "UDP"
+      ? "is-udp"
+      : "";
+  return { label, toneClass };
+}

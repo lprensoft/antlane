@@ -15,6 +15,7 @@ import {
 import {
   compactConnectionEvents,
   resolveConnectionLogMetaDisplay,
+  resolveConnectionProtocolDisplay,
   resolveSelectedConnectionDetail,
   type CompactConnectionRow,
 } from "../connectionLogHelpers";
@@ -550,6 +551,7 @@ export function ConnectionsPage({
         actions={
           <Button
             size="sm"
+            variant="warn"
             disabled={serviceOffline || isElevated !== true}
             title={adminTip}
             onClick={async () => {
@@ -671,7 +673,7 @@ export function ConnectionsPage({
               const rawError = ev.error?.trim() ?? "";
               const note = rawError ? formatEventNote(rawError, t) : null;
               const isDnsProxy = ev.decision.trim().toLowerCase() === "dns_proxy";
-              const protoDisplay = isDnsProxy ? "DNS" : ev.protocol.toUpperCase();
+              const protoDisplay = resolveConnectionProtocolDisplay(ev);
               const hasDistinctRoot = Boolean(
                 !isVirtualEvent &&
                   ev.root_process_name &&
@@ -743,7 +745,11 @@ export function ConnectionsPage({
                   <span className="conn-log-time mono">
                     {formatLogTime(ev.timestamp_ms, locale)}
                   </span>
-                  <span className="conn-proto mono">{protoDisplay}</span>
+                  <span
+                    className={`conn-proto mono${protoDisplay.toneClass ? ` ${protoDisplay.toneClass}` : ""}`}
+                  >
+                    {protoDisplay.label}
+                  </span>
                   <span className="conn-log-app" title={processTitle}>
                     {isMixedEvent ? (
                       <>
