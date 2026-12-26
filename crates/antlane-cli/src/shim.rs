@@ -1299,7 +1299,43 @@ fn is_verified_antlane_orphan(
         || prev_cli_sha.is_some_and(|p| hash.eq_ignore_ascii_case(p))
         || pending_cleanups
             .iter()
-            .any(|p| p.name.eq_ignore_ascii_case(stem_lower) && p.sha256.eq_ignore_ascii_case(hash))
+            .any(|p| p.name.eq_ignore_ascii_case(stem_lower) && p.matches_hash(hash))
+}
+
+fn collect_expected_hashes_for_orphan(
+    stem_lower: &str,
+    source_sha: &str,
+    prev_cli_sha: Option<&str>,
+    prior_pending: &[PendingOrphanCleanup],
+) -> Vec<String> {
+    let mut out = Vec::<String>::new();
+    let mut push_unique = |h: &str| {
+        let trimmed = h.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_ascii_lowercase());
+        }
+    };
+    if let Some(prev) = prev_cli_sha {
+        push_unique(prev);
+    }
+    push_unique(source_sha);
+    for p in prior_pending {
+        if p.name.eq_ignore_ascii_case(stem_lower) {
+            for h in p.all_expected_hashes() {
+                push_unique(h);
+            }
+        }
+    }
+    out
+}
+
+fn upsert_pending_orphan(list: &mut Vec<PendingOrphanCleanup>, entry: PendingOrphanCleanup) {
+    let lower = entry.name.to_ascii_lowercase();
+    list.retain(|p| !p.name.eq_ignore_ascii_case(&lower));
+    list.push(entry);
 }
 
 pub fn sync_shims_in_dir(
@@ -1336,6 +1372,8 @@ pub fn sync_shims_in_dir(
 
     // ONLY auto-delete unreferenced *.exe when shims.json existed on disk AND the file's
     // SHA-256 matches source_sha, prev_cli_sha, or a persisted pending_orphan_cleanups entry.
+    // If an orphan cannot be read due to an exclusive lock (FileShare.None / error 32),
+    // persist a `verified: false` candidate-hash entry so retries after unlock can verify it.
     let mut locked_orphans = Vec::new();
     if manifest_existed {
         let prior_pending = manifest.pending_orphan_cleanups.clone();
@@ -1347,43 +1385,68 @@ pub fn sync_shims_in_dir(
             else {
                 continue;
             };
-            let Ok(hash) = compute_file_sha256(&orphan) else {
-                continue;
-            };
-            if !is_verified_antlane_orphan(
-                &stem_lower,
-                &hash,
-                Some(&source_sha),
-                prev_cli_sha.as_deref(),
-                &prior_pending,
-            ) {
-                continue;
-            }
-            match remove_file_with_retry(&orphan) {
-                Ok(()) => {
-                    manifest.pending_orphan_cleanups.retain(|p| {
-                        !(p.name.eq_ignore_ascii_case(&stem_lower)
-                            && p.sha256.eq_ignore_ascii_case(&hash))
-                    });
-                }
-                Err(e) => {
-                    let already_tracked = manifest.pending_orphan_cleanups.iter().any(|p| {
-                        p.name.eq_ignore_ascii_case(&stem_lower)
-                            && p.sha256.eq_ignore_ascii_case(&hash)
-                    });
-                    if !already_tracked {
-                        manifest.pending_orphan_cleanups.push(PendingOrphanCleanup {
-                            name: stem_lower,
-                            sha256: hash,
+            match compute_file_sha256(&orphan) {
+                Ok(hash) => {
+                    if !is_verified_antlane_orphan(
+                        &stem_lower,
+                        &hash,
+                        Some(&source_sha),
+                        prev_cli_sha.as_deref(),
+                        &prior_pending,
+                    ) {
+                        // Hash mismatch: drop any prior unverified pending entry and never delete.
+                        manifest.pending_orphan_cleanups.retain(|p| {
+                            !(p.name.eq_ignore_ascii_case(&stem_lower) && !p.verified)
                         });
+                        continue;
                     }
-                    locked_orphans.push(format!("{} ({e})", orphan.display()));
+                    match remove_file_with_retry(&orphan) {
+                        Ok(()) => {
+                            manifest
+                                .pending_orphan_cleanups
+                                .retain(|p| !p.name.eq_ignore_ascii_case(&stem_lower));
+                        }
+                        Err(e) => {
+                            upsert_pending_orphan(
+                                &mut manifest.pending_orphan_cleanups,
+                                PendingOrphanCleanup {
+                                    name: stem_lower,
+                                    sha256: hash,
+                                    extra_expected_sha256s: Vec::new(),
+                                    verified: true,
+                                },
+                            );
+                            locked_orphans.push(format!("{} ({e})", orphan.display()));
+                        }
+                    }
+                }
+                Err(read_err) => {
+                    let candidates = collect_expected_hashes_for_orphan(
+                        &stem_lower,
+                        &source_sha,
+                        prev_cli_sha.as_deref(),
+                        &prior_pending,
+                    );
+                    if let Some((first, rest)) = candidates.split_first() {
+                        upsert_pending_orphan(
+                            &mut manifest.pending_orphan_cleanups,
+                            PendingOrphanCleanup {
+                                name: stem_lower,
+                                sha256: first.clone(),
+                                extra_expected_sha256s: rest.to_vec(),
+                                verified: false,
+                            },
+                        );
+                        locked_orphans.push(format!("{} (读取被锁定: {read_err})", orphan.display()));
+                    }
                 }
             }
         }
     }
 
-    manifest.pending_orphan_cleanups.sort_by(|a, b| a.name.cmp(&b.name).then(a.sha256.cmp(&b.sha256)));
+    manifest
+        .pending_orphan_cleanups
+        .sort_by(|a, b| a.name.cmp(&b.name).then(a.sha256.cmp(&b.sha256)));
     manifest.schema_version = SHIM_MANIFEST_SCHEMA_VERSION;
     manifest.cli_version = env!("CARGO_PKG_VERSION").to_string();
     manifest.cli_sha256 = Some(source_sha);
@@ -1541,41 +1604,77 @@ pub fn build_doctor_report_in_dir(
             .file_stem()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase());
-        let is_antlane_owned = stem
-            .as_deref()
-            .zip(compute_file_sha256(&orphan).ok())
-            .map(|(stem_lower, h)| {
-                is_verified_antlane_orphan(
-                    stem_lower,
-                    &h,
-                    source_sha.as_deref(),
-                    manifest.cli_sha256.as_deref(),
-                    &manifest.pending_orphan_cleanups,
-                )
-            })
-            .unwrap_or(false);
-        if is_antlane_owned {
-            issues.push(ShimDiagnosticIssue {
-                severity: ShimIssueSeverity::Warning,
-                code: "orphan_binary".to_string(),
-                shim_name: stem,
-                message: format!(
-                    "发现未在清单中登记的 Antlane 孤立垫片二进制: {}",
-                    orphan.display()
-                ),
-                detail: Some("运行 `antlane shim sync` 可尝试清理".to_string()),
-            });
-        } else {
-            issues.push(ShimDiagnosticIssue {
-                severity: ShimIssueSeverity::Warning,
-                code: "unverified_binary".to_string(),
-                shim_name: stem,
-                message: format!(
-                    "发现未在清单中登记且哈希不匹配的第三方/未知可执行文件: {}",
-                    orphan.display()
-                ),
-                detail: Some("`antlane shim sync` 不会自动删除此文件，请手动确认是否保留".to_string()),
-            });
+        let pending_hit = stem.as_deref().is_some_and(|stem_lower| {
+            manifest
+                .pending_orphan_cleanups
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(stem_lower))
+        });
+        match compute_file_sha256(&orphan) {
+            Ok(h) => {
+                let is_antlane_owned = stem.as_deref().is_some_and(|stem_lower| {
+                    is_verified_antlane_orphan(
+                        stem_lower,
+                        &h,
+                        source_sha.as_deref(),
+                        manifest.cli_sha256.as_deref(),
+                        &manifest.pending_orphan_cleanups,
+                    )
+                });
+                if is_antlane_owned {
+                    issues.push(ShimDiagnosticIssue {
+                        severity: ShimIssueSeverity::Warning,
+                        code: "orphan_binary".to_string(),
+                        shim_name: stem,
+                        message: format!(
+                            "发现未在清单中登记的 Antlane 孤立垫片二进制: {}",
+                            orphan.display()
+                        ),
+                        detail: Some("运行 `antlane shim sync` 可尝试清理".to_string()),
+                    });
+                } else {
+                    issues.push(ShimDiagnosticIssue {
+                        severity: ShimIssueSeverity::Warning,
+                        code: "unverified_binary".to_string(),
+                        shim_name: stem,
+                        message: format!(
+                            "发现未在清单中登记且哈希不匹配的第三方/未知可执行文件: {}",
+                            orphan.display()
+                        ),
+                        detail: Some(
+                            "`antlane shim sync` 不会自动删除此文件，请手动确认是否保留"
+                                .to_string(),
+                        ),
+                    });
+                }
+            }
+            Err(read_err) => {
+                if pending_hit {
+                    issues.push(ShimDiagnosticIssue {
+                        severity: ShimIssueSeverity::Warning,
+                        code: "orphan_binary".to_string(),
+                        shim_name: stem,
+                        message: format!(
+                            "发现待校验清理的孤立垫片二进制（当前被锁定无法读取）: {}",
+                            orphan.display()
+                        ),
+                        detail: Some(format!(
+                            "解除占用后运行 `antlane shim sync` 将校验哈希并清理 ({read_err})"
+                        )),
+                    });
+                } else {
+                    issues.push(ShimDiagnosticIssue {
+                        severity: ShimIssueSeverity::Warning,
+                        code: "unverified_binary".to_string(),
+                        shim_name: stem,
+                        message: format!(
+                            "发现未在清单中登记且当前无法读取的可执行文件: {}",
+                            orphan.display()
+                        ),
+                        detail: Some(read_err),
+                    });
+                }
+            }
         }
     }
 
@@ -2976,6 +3075,8 @@ mod tests {
             vec![PendingOrphanCleanup {
                 name: "oldtool".to_string(),
                 sha256: old_sha,
+                extra_expected_sha256s: Vec::new(),
+                verified: true,
             }]
         );
         assert!(third_party.is_file());
@@ -3009,6 +3110,125 @@ mod tests {
         assert!(!old_orphan.exists(), "oldtool.exe must be deleted on retry sync");
         assert!(final_manifest.pending_orphan_cleanups.is_empty());
         assert!(third_party.is_file(), "unrelated-tool.exe must remain untouched");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_locked_orphan_and_third_party_exe_are_verified_after_unlock() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_temp_dir("read-locked-orphan");
+        let shims_dir = root.join("shims");
+        fs::create_dir_all(&shims_dir).unwrap();
+
+        let old_cli = root.join("antlane-old.com");
+        let new_cli = root.join("antlane-new.com");
+        fs::write(&old_cli, b"antlane-cli-v1").unwrap();
+        fs::write(&new_cli, b"antlane-cli-v2").unwrap();
+        let old_sha = compute_file_sha256(&old_cli).unwrap();
+        let new_sha = compute_file_sha256(&new_cli).unwrap();
+
+        // Case 1: old-version orphan locked with share_mode(0) (FileShare.None)
+        let initial_manifest = ShimManifest {
+            schema_version: SHIM_MANIFEST_SCHEMA_VERSION,
+            cli_version: "1.0.0".to_string(),
+            cli_sha256: Some(old_sha.clone()),
+            shims: Vec::new(),
+            pending_orphan_cleanups: Vec::new(),
+        };
+        save_manifest_to(&shims_dir, &initial_manifest).unwrap();
+
+        let old_orphan = shim_binary_path(&shims_dir, "oldtool");
+        fs::write(&old_orphan, b"antlane-cli-v1").unwrap();
+
+        {
+            let _lock_handle = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&old_orphan)
+                .unwrap();
+
+            let err = sync_shims_in_dir(&shims_dir, Some(&new_cli)).unwrap_err();
+            assert!(err.contains("oldtool"));
+
+            let mid_manifest = load_manifest_from(&shims_dir).unwrap();
+            assert_eq!(mid_manifest.cli_sha256.as_deref(), Some(new_sha.as_str()));
+            let entry = mid_manifest
+                .pending_orphan_cleanups
+                .iter()
+                .find(|p| p.name == "oldtool")
+                .expect("oldtool must be recorded in pending_orphan_cleanups");
+            assert!(!entry.verified, "read-locked orphan must be marked verified: false");
+            assert!(entry.matches_hash(&old_sha));
+
+            let report = build_doctor_report_in_dir(
+                &shims_dir,
+                &mid_manifest,
+                Some(&new_cli),
+                &shims_dir.to_string_lossy(),
+                "",
+                &shims_dir.to_string_lossy(),
+            );
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|i| i.code == "orphan_binary" && i.shim_name.as_deref() == Some("oldtool")),
+                "doctor must flag read-locked pending orphan as orphan_binary"
+            );
+        }
+
+        // After unlock, second sync verifies old_sha, deletes oldtool.exe, and clears pending
+        let (after_old, _) = sync_shims_in_dir(&shims_dir, Some(&new_cli)).unwrap();
+        assert!(!old_orphan.exists(), "verified oldtool.exe must be deleted after unlock");
+        assert!(after_old.pending_orphan_cleanups.is_empty());
+
+        // Case 2: third-party unrelated-tool.exe locked with share_mode(0)
+        let third_party = shim_binary_path(&shims_dir, "unrelated-tool");
+        fs::write(&third_party, b"third-party-exe").unwrap();
+        {
+            let _lock_handle = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&third_party)
+                .unwrap();
+
+            let err = sync_shims_in_dir(&shims_dir, Some(&new_cli)).unwrap_err();
+            assert!(err.contains("unrelated-tool"));
+
+            let mid_manifest = load_manifest_from(&shims_dir).unwrap();
+            let entry = mid_manifest
+                .pending_orphan_cleanups
+                .iter()
+                .find(|p| p.name == "unrelated-tool")
+                .expect("read-locked unrelated-tool must be tracked as unverified pending");
+            assert!(!entry.verified);
+        }
+
+        // After unlock, second sync hashes, sees mismatch, KEEPS third-party exe, clears pending
+        let (after_tp, _) = sync_shims_in_dir(&shims_dir, Some(&new_cli)).unwrap();
+        assert!(third_party.is_file(), "unrelated-tool.exe must be preserved intact");
+        assert!(
+            after_tp.pending_orphan_cleanups.is_empty(),
+            "unverified pending entry for mismatched third-party exe must be cleared"
+        );
+        let report_tp = build_doctor_report_in_dir(
+            &shims_dir,
+            &after_tp,
+            Some(&new_cli),
+            &shims_dir.to_string_lossy(),
+            "",
+            &shims_dir.to_string_lossy(),
+        );
+        assert!(
+            report_tp.issues.iter().any(|i| {
+                i.code == "unverified_binary" && i.shim_name.as_deref() == Some("unrelated-tool")
+            }),
+            "doctor must classify mismatched unrelated-tool.exe as unverified_binary"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

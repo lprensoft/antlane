@@ -219,6 +219,25 @@ pub fn validate_shim_config(config: &ShimConfig) -> Result<(), String> {
 pub struct PendingOrphanCleanup {
     pub name: String,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_expected_sha256s: Vec<String>,
+    #[serde(default = "default_true")]
+    pub verified: bool,
+}
+
+impl PendingOrphanCleanup {
+    pub fn matches_hash(&self, hash: &str) -> bool {
+        self.sha256.eq_ignore_ascii_case(hash)
+            || self
+                .extra_expected_sha256s
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(hash))
+    }
+
+    pub fn all_expected_hashes(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.sha256.as_str())
+            .chain(self.extra_expected_sha256s.iter().map(String::as_str))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,7 +283,7 @@ impl ShimManifest {
         let lower_name = name.trim().to_ascii_lowercase();
         self.pending_orphan_cleanups
             .iter()
-            .any(|p| p.name.eq_ignore_ascii_case(&lower_name) && p.sha256.eq_ignore_ascii_case(sha256))
+            .any(|p| p.name.eq_ignore_ascii_case(&lower_name) && p.matches_hash(sha256))
     }
 }
 
@@ -475,10 +494,19 @@ mod tests {
             pending_orphan_cleanups: vec![PendingOrphanCleanup {
                 name: "oldtool".to_string(),
                 sha256: "deadbeef".to_string(),
+                extra_expected_sha256s: vec!["cafebabe".to_string()],
+                verified: false,
             }],
         };
         let encoded = serde_json::to_string_pretty(&manifest).unwrap();
         let decoded: ShimManifest = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, manifest);
+
+        // Backward-compat: legacy PendingOrphanCleanup JSON without extra/verified fields
+        let legacy: PendingOrphanCleanup =
+            serde_json::from_str(r#"{"name":"old","sha256":"abc123"}"#).unwrap();
+        assert!(legacy.verified);
+        assert!(legacy.extra_expected_sha256s.is_empty());
+        assert!(legacy.matches_hash("ABC123"));
     }
 }
