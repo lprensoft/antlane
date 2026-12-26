@@ -127,6 +127,7 @@ interface SidebarProps {
   profilesCount: number;
   presetsCount: number;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
+  proxiesCountLoading?: boolean;
   hasUpdate: boolean;
   relaunchingAdmin: boolean;
   relaunchingStandard: boolean;
@@ -148,6 +149,7 @@ export function Sidebar({
   profilesCount,
   presetsCount,
   mihomoProxiesSnap,
+  proxiesCountLoading = false,
   hasUpdate,
   relaunchingAdmin,
   relaunchingStandard,
@@ -212,11 +214,13 @@ export function Sidebar({
                 <ServerIcon />
               </span>
               <span className="nav-item-label">{t("sidebar.navProxies")}</span>
-              <span className="nav-count">
-                {mihomoProxiesSnap
-                  ? countRealMihomoNodes(mihomoProxiesSnap)
-                  : proxiesCount}
-              </span>
+              {(!proxiesCountLoading || mihomoProxiesSnap !== null) && (
+                <span className="nav-count">
+                  {mihomoProxiesSnap
+                    ? countRealMihomoNodes(mihomoProxiesSnap)
+                    : proxiesCount}
+                </span>
+              )}
             </button>
             <button
               type="button"

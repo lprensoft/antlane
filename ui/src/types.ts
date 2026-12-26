@@ -522,6 +522,7 @@ export interface MihomoStatus {
   active_routing_template_id?: string | null;
   active_routing_template_name?: string | null;
   runtime_config_generation?: number;
+  active_rules_count?: number | null;
   profiles_count: number;
   internal_socks_port?: number | null;
   internal_dns_port?: number | null;
@@ -1041,6 +1042,14 @@ export interface AiServiceProbeResult {
   latency_ms: number;
   detail?: string | null;
   region_inferred?: boolean;
+}
+
+export interface CachedExitProbeEntry {
+  info: ExitIpInfo | null;
+  ip_fetched_at_ms: number | null;
+  ai_probes: AiServiceProbeResult[] | null;
+  ai_fetched_at_ms: number | null;
+  ai_legacy_unsupported: boolean;
 }
 
 export interface ExitIpInfo {

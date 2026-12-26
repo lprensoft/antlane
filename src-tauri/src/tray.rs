@@ -11,12 +11,12 @@ use crate::ui_prefs::{
 use crate::view_state::RelaunchViewState;
 use antlane_common::{
     custom_listener_config_fingerprint, custom_listener_runtime_matches_config,
-    custom_proxy_mihomo_name, EngineStatus, ExitGuardAlertEvent, InboundListenScope,
-    InboundListenerProtocol, IpcRequest, IpcResponse, LanGuardReason, MihomoMode,
-    MihomoProxiesSnapshot, MihomoProxyGroup, MinimalCustomListenerItem, MinimalEngineStatus,
-    MinimalPresetItem, PresetRegistrySnapshot, DEFAULT_PRESET_ID,
+    custom_proxy_mihomo_name, AiServiceProbeResult, EngineStatus, ExitGuardAlertEvent, ExitIpInfo,
+    InboundListenScope, InboundListenerProtocol, IpcRequest, IpcResponse, LanGuardReason,
+    MihomoMode, MihomoProxiesSnapshot, MihomoProxyGroup, MinimalCustomListenerItem,
+    MinimalEngineStatus, MinimalPresetItem, PresetRegistrySnapshot, DEFAULT_PRESET_ID,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -789,6 +789,65 @@ impl ExitGuardAlertToastTracker {
     }
 }
 
+const MAX_EXIT_PROBE_CACHE_ENTRIES: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedExitProbeEntry {
+    pub info: Option<ExitIpInfo>,
+    pub ip_fetched_at_ms: Option<u64>,
+    pub ai_probes: Option<Vec<AiServiceProbeResult>>,
+    pub ai_fetched_at_ms: Option<u64>,
+    pub ai_legacy_unsupported: bool,
+}
+
+#[derive(Default)]
+struct ExitProbeCache {
+    entries: Vec<(String, CachedExitProbeEntry)>,
+}
+
+impl ExitProbeCache {
+    fn get_fresh(&mut self, key: &str, now_ms: u64, ttl_ms: u64) -> Option<CachedExitProbeEntry> {
+        let idx = self.entries.iter().position(|(k, _)| k == key)?;
+        let (_, entry) = &mut self.entries[idx];
+        let ip_fresh = entry
+            .ip_fetched_at_ms
+            .is_some_and(|ts| now_ms.saturating_sub(ts) < ttl_ms);
+        let ai_fresh = entry
+            .ai_fetched_at_ms
+            .is_some_and(|ts| now_ms.saturating_sub(ts) < ttl_ms);
+        if !ip_fresh {
+            entry.info = None;
+            entry.ip_fetched_at_ms = None;
+        }
+        if !ai_fresh {
+            entry.ai_probes = None;
+            entry.ai_fetched_at_ms = None;
+            entry.ai_legacy_unsupported = false;
+        }
+        if !ip_fresh && !ai_fresh {
+            self.entries.remove(idx);
+            return None;
+        }
+        Some(entry.clone())
+    }
+
+    fn set(&mut self, key: String, entry: CachedExitProbeEntry) {
+        self.entries.retain(|(k, _)| k != &key);
+        if entry.ip_fetched_at_ms.is_none() && entry.ai_fetched_at_ms.is_none() {
+            return;
+        }
+        self.entries.push((key, entry));
+        if self.entries.len() > MAX_EXIT_PROBE_CACHE_ENTRIES {
+            let overflow = self.entries.len() - MAX_EXIT_PROBE_CACHE_ENTRIES;
+            self.entries.drain(0..overflow);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 pub struct AppLifecycleState {
     quitting: AtomicBool,
     action_in_flight: AtomicBool,
@@ -811,6 +870,7 @@ pub struct AppLifecycleState {
     last_hover_refresh: Mutex<Option<Instant>>,
     runtime: Mutex<TrayRuntimeState>,
     alert_toast_tracker: Mutex<ExitGuardAlertToastTracker>,
+    exit_probe_cache: Mutex<ExitProbeCache>,
 }
 
 impl AppLifecycleState {
@@ -837,6 +897,31 @@ impl AppLifecycleState {
             last_hover_refresh: Mutex::new(None),
             runtime: Mutex::new(TrayRuntimeState::default()),
             alert_toast_tracker: Mutex::new(ExitGuardAlertToastTracker::default()),
+            exit_probe_cache: Mutex::new(ExitProbeCache::default()),
+        }
+    }
+
+    pub fn get_cached_exit_probe(
+        &self,
+        key: &str,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Option<CachedExitProbeEntry> {
+        self.exit_probe_cache
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get_fresh(key, now_ms, ttl_ms))
+    }
+
+    pub fn set_cached_exit_probe(&self, key: String, entry: CachedExitProbeEntry) {
+        if let Ok(mut cache) = self.exit_probe_cache.lock() {
+            cache.set(key, entry);
+        }
+    }
+
+    pub fn clear_cached_exit_probes(&self) {
+        if let Ok(mut cache) = self.exit_probe_cache.lock() {
+            cache.clear();
         }
     }
 
@@ -1988,10 +2073,20 @@ fn apply_runtime_update(app: &AppHandle, updater: impl FnOnce(AppLocale, &mut Tr
 }
 
 pub fn sync_from_engine_status(app: &AppHandle, status: &EngineStatus) {
+    let mut should_clear_exit_cache = false;
     apply_runtime_update(app, |locale, state| {
+        let service_restarted = state.service_started_at_ms.is_some()
+            && state.service_started_at_ms != Some(status.started_at_ms);
+        let mihomo_stopped = state.mihomo_running && !status.mihomo.running;
+        if service_restarted || mihomo_stopped {
+            should_clear_exit_cache = true;
+        }
         state.apply_engine_status(locale, status);
     });
     let lifecycle = app.state::<AppLifecycleState>();
+    if should_clear_exit_cache {
+        lifecycle.clear_cached_exit_probes();
+    }
     let locale = lifecycle.locale();
     let enabled = lifecycle.desktop_notifications_enabled();
     let to_notify = lifecycle
@@ -2054,9 +2149,14 @@ pub fn sync_from_preset_registry(app: &AppHandle, snapshot: &PresetRegistrySnaps
 }
 
 pub fn mark_service_offline(app: &AppHandle) {
+    let mut went_offline = false;
     apply_runtime_update(app, |_, state| {
+        went_offline = state.service_online;
         state.mark_offline();
     });
+    if went_offline {
+        app.state::<AppLifecycleState>().clear_cached_exit_probes();
+    }
 }
 
 pub async fn refresh_from_ipc(app: AppHandle) {
@@ -4591,5 +4691,77 @@ mod tests {
         state.mark_offline();
         assert!(!state.lan_guard_active);
         assert_eq!(state.lan_guard_reason, None);
+    }
+
+    #[test]
+    fn exit_probe_cache_handles_partial_ttl_lru_eviction_and_clear() {
+        let state = AppLifecycleState::new();
+        let ttl = 180_000u64;
+        let sample_info = |ip: &str| ExitIpInfo {
+            ip: ip.to_string(),
+            country: None,
+            country_code: None,
+            region: None,
+            city: None,
+            isp: None,
+            asn: None,
+            organization: None,
+            via_kind: "mihomo".to_string(),
+            via_label: "Proxy".to_string(),
+            mihomo_mode: Some(MihomoMode::Rule),
+            provider: "IPPure".to_string(),
+            latency_ms: 50,
+            checked_at_ms: 1_000,
+            risk_score: None,
+            risk_provider: None,
+            network_type: None,
+            is_native: None,
+            ai_probes: vec![],
+        };
+        let entry = CachedExitProbeEntry {
+            info: Some(sample_info("203.0.113.1")),
+            ip_fetched_at_ms: Some(1_000),
+            ai_probes: Some(vec![]),
+            ai_fetched_at_ms: Some(100_000),
+            ai_legacy_unsupported: false,
+        };
+
+        state.set_cached_exit_probe("k0".to_string(), entry);
+        // Both fresh at t=10_000
+        let hit1 = state.get_cached_exit_probe("k0", 10_000, ttl).unwrap();
+        assert_eq!(hit1.info.as_ref().unwrap().ip, "203.0.113.1");
+        assert!(hit1.ai_probes.is_some());
+
+        // IP expired, AI still fresh at t=200_000
+        let hit2 = state.get_cached_exit_probe("k0", 200_000, ttl).unwrap();
+        assert!(hit2.info.is_none());
+        assert!(hit2.ip_fetched_at_ms.is_none());
+        assert!(hit2.ai_probes.is_some());
+        assert_eq!(hit2.ai_fetched_at_ms, Some(100_000));
+
+        // Both expired at t=300_000
+        assert!(state.get_cached_exit_probe("k0", 300_000, ttl).is_none());
+
+        // LRU eviction capped at 8 entries
+        for i in 0..10u64 {
+            state.set_cached_exit_probe(
+                format!("k{i}"),
+                CachedExitProbeEntry {
+                    info: Some(sample_info(&format!("198.51.100.{i}"))),
+                    ip_fetched_at_ms: Some(1_000 + i),
+                    ai_probes: None,
+                    ai_fetched_at_ms: None,
+                    ai_legacy_unsupported: false,
+                },
+            );
+        }
+        assert!(state.get_cached_exit_probe("k0", 2_000, ttl).is_none());
+        assert!(state.get_cached_exit_probe("k1", 2_000, ttl).is_none());
+        assert!(state.get_cached_exit_probe("k2", 2_000, ttl).is_some());
+        assert!(state.get_cached_exit_probe("k9", 2_000, ttl).is_some());
+
+        // Clear removes all entries
+        state.clear_cached_exit_probes();
+        assert!(state.get_cached_exit_probe("k9", 2_000, ttl).is_none());
     }
 }

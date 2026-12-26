@@ -8,6 +8,7 @@ import type {
   BackupImportResult,
   BackupPreview,
   BackupUiPrefs,
+  CachedExitProbeEntry,
   CliEntrypointStatus,
   ConfigPresetInput,
   ConnectionEvent,
@@ -94,6 +95,11 @@ export const api = {
   clearTrafficStats: () => invoke<void>("clear_traffic_stats"),
   checkExitIp: () => invoke<ExitIpInfo>("check_exit_ip"),
   checkAiExitProbes: () => invoke<AiServiceProbeResult[] | null>("check_ai_exit_probes"),
+  getCachedExitProbe: (key: string) =>
+    invoke<CachedExitProbeEntry | null>("get_cached_exit_probe", { key }),
+  setCachedExitProbe: (key: string, entry: CachedExitProbeEntry) =>
+    invoke<void>("set_cached_exit_probe", { key, entry }),
+  clearCachedExitProbes: () => invoke<void>("clear_cached_exit_probes"),
   probeRuleExit: (ruleId: string) =>
     invoke<RuleExitGuardStatus>("probe_rule_exit", { ruleId }),
   acceptRuleExitBaseline: (ruleId: string) =>

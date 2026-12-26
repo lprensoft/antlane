@@ -310,6 +310,40 @@ async fn check_ai_exit_probes() -> Result<Option<Vec<AiServiceProbeResult>>, Str
     }
 }
 
+const EXIT_PROBE_CACHE_TTL_MS: u64 = 180_000;
+
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+fn get_cached_exit_probe(
+    app: tauri::AppHandle,
+    key: String,
+) -> Option<tray::CachedExitProbeEntry> {
+    app.state::<tray::AppLifecycleState>()
+        .get_cached_exit_probe(&key, current_unix_ms(), EXIT_PROBE_CACHE_TTL_MS)
+}
+
+#[tauri::command]
+fn set_cached_exit_probe(
+    app: tauri::AppHandle,
+    key: String,
+    entry: tray::CachedExitProbeEntry,
+) {
+    app.state::<tray::AppLifecycleState>()
+        .set_cached_exit_probe(key, entry);
+}
+
+#[tauri::command]
+fn clear_cached_exit_probes(app: tauri::AppHandle) {
+    app.state::<tray::AppLifecycleState>()
+        .clear_cached_exit_probes();
+}
+
 #[tauri::command]
 async fn probe_rule_exit(rule_id: Uuid) -> Result<RuleExitGuardStatus, String> {
     match ipc_client::request_with_timeout(
@@ -2701,6 +2735,9 @@ pub fn run() {
             clear_traffic_stats,
             check_exit_ip,
             check_ai_exit_probes,
+            get_cached_exit_probe,
+            set_cached_exit_probe,
+            clear_cached_exit_probes,
             probe_rule_exit,
             accept_rule_exit_baseline,
             pause_rule_exit_guard,

@@ -3595,6 +3595,7 @@ impl AntlaneEngine {
                 active_routing_template_id: mihomo.active_routing_template_id,
                 active_routing_template_name: mihomo.active_routing_template_name,
                 runtime_config_generation: mihomo.runtime_config_generation,
+                active_rules_count: mihomo.active_rules_count,
                 profiles_count: mihomo.profiles_count,
                 mixed_port: mihomo.mixed_port,
                 mixed_listen_addr: mihomo.mixed_listen_addr,

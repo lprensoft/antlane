@@ -55,12 +55,25 @@ const MAX_USER_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 const CONTROL_PIPE_BUFFER_BYTES: u32 = 65536;
 const STATUS_PIPE_BUFFER_BYTES: u32 = 4096;
 const USER_PIPE_BUFFER_BYTES: u32 = CONTROL_PIPE_BUFFER_BYTES;
+const CONTROL_PIPE_ACCEPT_POOL: usize = 8;
+const USER_PIPE_ACCEPT_POOL: usize = 8;
+const STATUS_PIPE_ACCEPT_POOL: usize = 4;
 const MAX_CONCURRENT_STATUS_CLIENTS: usize = 32;
 const MAX_CONCURRENT_USER_CLIENTS: usize = 32;
 const STATUS_PIPE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const USER_PIPE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const MAX_STATUS_REQUESTS_PER_CONN: usize = 64;
 const MAX_USER_REQUESTS_PER_CONN: usize = 128;
+const PIPE_BUSY_MAX_ATTEMPTS: usize = 20;
+const PIPE_BUSY_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+static PIPE_RETRY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn pipe_busy_backoff_delay(attempt: usize, seed: u64) -> std::time::Duration {
+    let base_ms = 10u64 << attempt.min(3);
+    let jitter_ms = (seed.wrapping_mul(2654435761) ^ (attempt as u64).wrapping_mul(17)) % 17;
+    std::time::Duration::from_millis(base_ms + jitter_ms)
+}
 
 pub trait RequestHandler: Send + Sync + 'static {
     fn handle<'a>(
@@ -209,6 +222,38 @@ impl RequestHandler for ServiceIpcHandler {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::ListProfileBindableNodes => {
+                    let engine = Arc::clone(&self.engine);
+                    match tokio::task::spawn_blocking(move || engine.list_profile_bindable_nodes())
+                        .await
+                    {
+                        Ok(items) => IpcResponse::ProfileBindableNodes { items },
+                        Err(e) => IpcResponse::Error {
+                            message: format!("读取可绑定节点列表失败: {e}"),
+                        },
+                    }
+                }
+                IpcRequest::ListRoutingTemplates => {
+                    let engine = Arc::clone(&self.engine);
+                    match tokio::task::spawn_blocking(move || {
+                        let (items, active_template_id) = engine.list_routing_templates();
+                        let subscription_routing = engine.get_subscription_routing_summary();
+                        (items, active_template_id, subscription_routing)
+                    })
+                    .await
+                    {
+                        Ok((items, active_template_id, subscription_routing)) => {
+                            IpcResponse::RoutingTemplates {
+                                items,
+                                active_template_id,
+                                subscription_routing,
+                            }
+                        }
+                        Err(e) => IpcResponse::Error {
+                            message: format!("读取分流规则模板失败: {e}"),
+                        },
+                    }
+                }
                 other => self.engine.handle(other, client_pid, client_elevated).await,
             }
         })
@@ -317,6 +362,38 @@ impl RequestHandler for ServiceUserIpcHandler {
                 IpcRequest::RefreshWifiStatus => IpcResponse::AutomationStatus {
                     data: Box::new(self.automation.refresh_network_status().await),
                 },
+                IpcRequest::ListProfileBindableNodes => {
+                    let engine = Arc::clone(&self.engine);
+                    match tokio::task::spawn_blocking(move || engine.list_profile_bindable_nodes())
+                        .await
+                    {
+                        Ok(items) => IpcResponse::ProfileBindableNodes { items },
+                        Err(e) => IpcResponse::Error {
+                            message: format!("读取可绑定节点列表失败: {e}"),
+                        },
+                    }
+                }
+                IpcRequest::ListRoutingTemplates => {
+                    let engine = Arc::clone(&self.engine);
+                    match tokio::task::spawn_blocking(move || {
+                        let (items, active_template_id) = engine.list_routing_templates();
+                        let subscription_routing = engine.get_subscription_routing_summary();
+                        (items, active_template_id, subscription_routing)
+                    })
+                    .await
+                    {
+                        Ok((items, active_template_id, subscription_routing)) => {
+                            IpcResponse::RoutingTemplates {
+                                items,
+                                active_template_id,
+                                subscription_routing,
+                            }
+                        }
+                        Err(e) => IpcResponse::Error {
+                            message: format!("读取分流规则模板失败: {e}"),
+                        },
+                    }
+                }
                 other => self.engine.handle(other, client_pid, false).await,
             }
         })
@@ -1737,22 +1814,23 @@ pub fn create_user_pipe_server(
     create_pipe_server_with_buffers(pipe_name, sddl, first_instance, USER_PIPE_BUFFER_BYTES)
 }
 
-pub fn create_pipe_server_with_buffers(
-    pipe_name: &str,
-    sddl: Option<&str>,
-    first_instance: bool,
-    buf_size: u32,
-) -> Result<NamedPipeServer> {
-    let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    let mut sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: std::ptr::null_mut(),
-        bInheritHandle: 0,
-    };
+struct OwnedSecurityDescriptor {
+    ptr: Option<PSECURITY_DESCRIPTOR>,
+}
 
-    let sa_ptr = if let Some(sddl_str) = sddl {
+// SAFETY: A security descriptor allocated by
+// `ConvertStringSecurityDescriptorToSecurityDescriptorW` is immutable after creation
+// and is only read by `CreateNamedPipeW` while `OwnedSecurityDescriptor` is alive.
+unsafe impl Send for OwnedSecurityDescriptor {}
+unsafe impl Sync for OwnedSecurityDescriptor {}
+
+impl OwnedSecurityDescriptor {
+    fn from_sddl(sddl: Option<&str>) -> Result<Self> {
+        let Some(sddl_str) = sddl else {
+            return Ok(Self { ptr: None });
+        };
         let wide_sddl: Vec<u16> = sddl_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 wide_sddl.as_ptr(),
@@ -1768,7 +1846,39 @@ pub fn create_pipe_server_with_buffers(
                 err
             ));
         }
-        sa.lpSecurityDescriptor = sd;
+        Ok(Self { ptr: Some(sd) })
+    }
+
+    fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.ptr.unwrap_or(std::ptr::null_mut())
+    }
+}
+
+impl Drop for OwnedSecurityDescriptor {
+    fn drop(&mut self) {
+        if let Some(sd) = self.ptr.take() {
+            if !sd.is_null() {
+                unsafe {
+                    LocalFree(sd as *mut c_void);
+                }
+            }
+        }
+    }
+}
+
+fn create_pipe_server_with_sd(
+    pipe_name: &str,
+    sd: &OwnedSecurityDescriptor,
+    first_instance: bool,
+    buf_size: u32,
+) -> Result<NamedPipeServer> {
+    let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.as_ptr(),
+        bInheritHandle: 0,
+    };
+    let sa_ptr = if sd.ptr.is_some() {
         &mut sa as *mut SECURITY_ATTRIBUTES
     } else {
         std::ptr::null_mut()
@@ -1792,12 +1902,6 @@ pub fn create_pipe_server_with_buffers(
         )
     };
 
-    if !sd.is_null() {
-        unsafe {
-            LocalFree(sd as *mut c_void);
-        }
-    }
-
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         let err = unsafe { GetLastError() };
         return Err(anyhow!("CreateNamedPipeW({}) failed: {}", pipe_name, err));
@@ -1807,45 +1911,98 @@ pub fn create_pipe_server_with_buffers(
     Ok(server)
 }
 
+pub fn create_pipe_server_with_buffers(
+    pipe_name: &str,
+    sddl: Option<&str>,
+    first_instance: bool,
+    buf_size: u32,
+) -> Result<NamedPipeServer> {
+    let sd = OwnedSecurityDescriptor::from_sddl(sddl)?;
+    create_pipe_server_with_sd(pipe_name, &sd, first_instance, buf_size)
+}
+
 pub async fn serve_ipc_server<H: RequestHandler>(
     handler: Arc<H>,
-    mut server: NamedPipeServer,
+    server: NamedPipeServer,
     pipe_name: String,
     sddl: Option<&'static str>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    info!("Named Pipe IPC listening on {}", pipe_name);
+    info!(
+        "Named Pipe IPC listening on {} (pool={})",
+        pipe_name, CONTROL_PIPE_ACCEPT_POOL
+    );
+    let sd = Arc::new(OwnedSecurityDescriptor::from_sddl(sddl)?);
+    let mut listeners = Vec::with_capacity(CONTROL_PIPE_ACCEPT_POOL);
+    listeners.push(server);
+    for _ in 1..CONTROL_PIPE_ACCEPT_POOL {
+        listeners.push(create_pipe_server_with_sd(
+            &pipe_name,
+            &sd,
+            false,
+            CONTROL_PIPE_BUFFER_BYTES,
+        )?);
+    }
 
-    loop {
-        tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
+    let mut acceptors = tokio::task::JoinSet::new();
+    for mut listener in listeners {
+        let h = Arc::clone(&handler);
+        let pipe = pipe_name.clone();
+        let sd_ref = Arc::clone(&sd);
+        let mut rx = shutdown_rx.clone();
+        acceptors.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                    }
+                    res = listener.connect() => {
+                        match res {
+                            Ok(()) => {
+                                let connected = listener;
+                                listener = match create_pipe_server_with_sd(
+                                    &pipe,
+                                    &sd_ref,
+                                    false,
+                                    CONTROL_PIPE_BUFFER_BYTES,
+                                ) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        error!("Failed creating next pipe instance: {}", e);
+                                        return Err(e);
+                                    }
+                                };
+                                let client_handler = Arc::clone(&h);
+                                tokio::spawn(async move {
+                                    if let Err(e) = handle_pipe_client(connected, client_handler).await {
+                                        debug!("IPC client disconnected: {}", e);
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                warn!("Named pipe connect error: {}", e);
+                            }
+                        }
+                    }
                 }
             }
-            res = server.connect() => {
-                match res {
-                    Ok(()) => {
-                        let connected = server;
-                        server = match create_pipe_server(&pipe_name, sddl, false) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                error!("Failed creating next pipe instance: {}", e);
-                                return Err(e);
-                            }
-                        };
-                        let h = Arc::clone(&handler);
-                        tokio::spawn(async move {
-                            if let Err(e) = handle_pipe_client(connected, h).await {
-                                debug!("IPC client disconnected: {}", e);
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        warn!("Named pipe connect error: {}", e);
-                    }
-                }
+            Ok(())
+        });
+    }
+
+    while let Some(joined) = acceptors.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                acceptors.abort_all();
+                return Err(e);
+            }
+            Err(e) => {
+                acceptors.abort_all();
+                return Err(anyhow!("IPC acceptor task failed: {e}"));
             }
         }
     }
@@ -1863,60 +2020,109 @@ pub async fn run_ipc_server<H: RequestHandler>(
     serve_ipc_server(handler, server, pipe_name, sddl, shutdown_rx).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_concurrent_pipe_server<F, Fut>(
     label: &str,
-    mut server: NamedPipeServer,
+    server: NamedPipeServer,
     pipe_name: String,
     sddl: Option<&'static str>,
     buf_size: u32,
+    pool_size: usize,
     max_clients: usize,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
     on_client: F,
 ) -> Result<()>
 where
     F: Fn(NamedPipeServer) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<()>> + Send + 'static,
 {
-    info!("{} Named Pipe IPC listening on {}", label, pipe_name);
+    let effective_pool = pool_size.max(1);
+    info!(
+        "{} Named Pipe IPC listening on {} (pool={})",
+        label, pipe_name, effective_pool
+    );
+    let sd = Arc::new(OwnedSecurityDescriptor::from_sddl(sddl)?);
+    let mut listeners = Vec::with_capacity(effective_pool);
+    listeners.push(server);
+    for _ in 1..effective_pool {
+        listeners.push(create_pipe_server_with_sd(
+            &pipe_name,
+            &sd,
+            false,
+            buf_size,
+        )?);
+    }
     let concurrency_limit = Arc::new(tokio::sync::Semaphore::new(max_clients));
+    let on_client = Arc::new(on_client);
 
-    loop {
-        tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
+    let mut acceptors = tokio::task::JoinSet::new();
+    for mut listener in listeners {
+        let pipe = pipe_name.clone();
+        let sd_ref = Arc::clone(&sd);
+        let limit = Arc::clone(&concurrency_limit);
+        let cb = Arc::clone(&on_client);
+        let label_owned = label.to_string();
+        let mut rx = shutdown_rx.clone();
+        acceptors.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                    }
+                    res = listener.connect() => {
+                        match res {
+                            Ok(()) => {
+                                let connected = listener;
+                                listener = match create_pipe_server_with_sd(
+                                    &pipe,
+                                    &sd_ref,
+                                    false,
+                                    buf_size,
+                                ) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        error!("Failed creating next {} pipe instance: {}", label_owned, e);
+                                        return Err(e);
+                                    }
+                                };
+                                let Ok(permit) = limit.clone().try_acquire_owned() else {
+                                    warn!("{} IPC concurrency limit reached ({}); dropping client", label_owned, max_clients);
+                                    drop(connected);
+                                    continue;
+                                };
+                                let fut = cb(connected);
+                                let task_label = label_owned.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    if let Err(e) = fut.await {
+                                        debug!("{} IPC client disconnected: {}", task_label, e);
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                warn!("{} named pipe connect error: {}", label_owned, e);
+                            }
+                        }
+                    }
                 }
             }
-            res = server.connect() => {
-                match res {
-                    Ok(()) => {
-                        let connected = server;
-                        server = match create_pipe_server_with_buffers(&pipe_name, sddl, false, buf_size) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                error!("Failed creating next {} pipe instance: {}", label, e);
-                                return Err(e);
-                            }
-                        };
-                        let Ok(permit) = concurrency_limit.clone().try_acquire_owned() else {
-                            warn!("{} IPC concurrency limit reached ({}); dropping client", label, max_clients);
-                            drop(connected);
-                            continue;
-                        };
-                        let fut = on_client(connected);
-                        let label_owned = label.to_string();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            if let Err(e) = fut.await {
-                                debug!("{} IPC client disconnected: {}", label_owned, e);
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        warn!("{} named pipe connect error: {}", label, e);
-                    }
-                }
+            Ok(())
+        });
+    }
+
+    while let Some(joined) = acceptors.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                acceptors.abort_all();
+                return Err(e);
+            }
+            Err(e) => {
+                acceptors.abort_all();
+                return Err(anyhow!("{label} IPC acceptor task failed: {e}"));
             }
         }
     }
@@ -1936,6 +2142,7 @@ pub async fn serve_status_ipc_server<H: StatusRequestHandler>(
         pipe_name,
         sddl,
         STATUS_PIPE_BUFFER_BYTES,
+        STATUS_PIPE_ACCEPT_POOL,
         MAX_CONCURRENT_STATUS_CLIENTS,
         shutdown_rx,
         move |stream| {
@@ -1970,6 +2177,7 @@ pub async fn serve_user_ipc_server<H: RequestHandler>(
         pipe_name,
         sddl,
         USER_PIPE_BUFFER_BYTES,
+        USER_PIPE_ACCEPT_POOL,
         MAX_CONCURRENT_USER_CLIENTS,
         shutdown_rx,
         move |stream| {
@@ -2204,13 +2412,21 @@ pub async fn send_single_ipc_request(pipe_name: &str, req: &IpcRequest) -> Resul
     use tokio::net::windows::named_pipe::ClientOptions;
 
     const ERROR_PIPE_BUSY: i32 = 231;
+    let seed = PIPE_RETRY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let started = std::time::Instant::now();
     let mut attempts = 0usize;
     let client = loop {
         match ClientOptions::new().open(pipe_name) {
             Ok(c) => break c,
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                    && attempts < PIPE_BUSY_MAX_ATTEMPTS
+                    && started.elapsed() < PIPE_BUSY_MAX_WAIT =>
+            {
+                let remaining = PIPE_BUSY_MAX_WAIT.saturating_sub(started.elapsed());
+                let delay = pipe_busy_backoff_delay(attempts, seed).min(remaining);
                 attempts += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                tokio::time::sleep(delay).await;
             }
             Err(e) => return Err(e.into()),
         }
@@ -2276,13 +2492,21 @@ fn open_pipe_client_narrow(pipe_name: &str) -> std::io::Result<tokio::net::windo
 #[cfg(test)]
 async fn send_raw_pipe_line(pipe_name: &str, raw_json: &str) -> Result<String> {
     const ERROR_PIPE_BUSY: i32 = 231;
+    let seed = PIPE_RETRY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let started = std::time::Instant::now();
     let mut attempts = 0usize;
     let client = loop {
         match open_pipe_client_narrow(pipe_name) {
             Ok(c) => break c,
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                    && attempts < PIPE_BUSY_MAX_ATTEMPTS
+                    && started.elapsed() < PIPE_BUSY_MAX_WAIT =>
+            {
+                let remaining = PIPE_BUSY_MAX_WAIT.saturating_sub(started.elapsed());
+                let delay = pipe_busy_backoff_delay(attempts, seed).min(remaining);
                 attempts += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                tokio::time::sleep(delay).await;
             }
             Err(e) => return Err(e.into()),
         }
@@ -4388,5 +4612,61 @@ rules:
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pooled_ipc_servers_handle_24_concurrent_burst_requests() {
+        // Control pipe pool burst
+        let control_pipe = format!(r"\\.\pipe\AntlaneTestBurstCtrl_{}", std::process::id());
+        let (tx_ctrl, rx_ctrl) = tokio::sync::watch::channel(false);
+        let h_ctrl = Arc::new(MockHandler {
+            blocked_pid: u32::MAX,
+        });
+        let p_ctrl = control_pipe.clone();
+        let srv_ctrl = tokio::spawn(async move {
+            let _ = run_ipc_server(h_ctrl, p_ctrl, None, rx_ctrl).await;
+        });
+
+        // Standard-user pipe pool burst
+        let user_pipe = format!(r"\\.\pipe\AntlaneTestBurstUser_{}", std::process::id());
+        let (tx_user, rx_user) = tokio::sync::watch::channel(false);
+        let h_user = Arc::new(MockHandler {
+            blocked_pid: u32::MAX,
+        });
+        let p_user = user_pipe.clone();
+        let srv_user = tokio::spawn(async move {
+            let _ = run_user_ipc_server(h_user, p_user, None, rx_user).await;
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let mut ctrl_tasks = tokio::task::JoinSet::new();
+        for _ in 0..24 {
+            let p = control_pipe.clone();
+            ctrl_tasks.spawn(async move { send_single_ipc_request(&p, &IpcRequest::Ping).await });
+        }
+        while let Some(res) = ctrl_tasks.join_next().await {
+            let resp = res.expect("join control client").expect("control burst request");
+            assert!(matches!(resp, IpcResponse::Pong));
+        }
+
+        let mut user_tasks = tokio::task::JoinSet::new();
+        for _ in 0..24 {
+            let p = user_pipe.clone();
+            user_tasks.spawn(async move { send_single_ipc_request(&p, &IpcRequest::Ping).await });
+        }
+        while let Some(res) = user_tasks.join_next().await {
+            let resp = res.expect("join user client").expect("user burst request");
+            assert!(matches!(resp, IpcResponse::Pong));
+        }
+
+        let _ = tx_ctrl.send(true);
+        let _ = tx_user.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), srv_ctrl)
+            .await
+            .expect("control server shutdown should not hang");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), srv_user)
+            .await
+            .expect("user server shutdown should not hang");
     }
 }

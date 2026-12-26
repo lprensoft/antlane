@@ -7,7 +7,8 @@ use antlane_common::{
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use std::os::windows::io::{AsRawHandle, RawHandle};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::NamedPipeClient;
 use uuid::Uuid;
@@ -21,6 +22,43 @@ use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_PIPE_BUSY: i32 = 231;
+const PIPE_BUSY_MAX_ATTEMPTS: usize = 30;
+const PIPE_BUSY_MAX_WAIT: Duration = Duration::from_secs(3);
+static PIPE_RETRY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn pipe_busy_backoff_delay(attempt: usize, seed: u64) -> Duration {
+    let base_ms = 10u64 << attempt.min(3);
+    let jitter_ms = (seed.wrapping_mul(2654435761) ^ (attempt as u64).wrapping_mul(17)) % 17;
+    Duration::from_millis(base_ms + jitter_ms)
+}
+
+async fn open_pipe_client_with_retry(
+    pipe_name: &str,
+    max_wait: Duration,
+) -> std::io::Result<NamedPipeClient> {
+    let budget = max_wait.min(PIPE_BUSY_MAX_WAIT);
+    let seed = PIPE_RETRY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let started = Instant::now();
+    let mut attempt = 0usize;
+    loop {
+        match open_pipe_client(pipe_name) {
+            Ok(c) => return Ok(c),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                let elapsed = started.elapsed();
+                if attempt >= PIPE_BUSY_MAX_ATTEMPTS || (attempt > 0 && elapsed >= budget) {
+                    return Err(e);
+                }
+                let remaining = budget.saturating_sub(elapsed);
+                let delay = pipe_busy_backoff_delay(attempt, seed).min(remaining);
+                attempt += 1;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
 const MAX_IPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STATUS_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
@@ -113,23 +151,16 @@ pub async fn request_with_timeout(req: IpcRequest, timeout: Duration) -> Result<
         USER_PIPE_NAME
     };
 
-    let mut attempts = 0;
-    let client = loop {
-        match open_pipe_client(pipe_name) {
-            Ok(c) => break c,
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
-                attempts += 1;
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-                return Err(anyhow!(if elevated {
-                    "需要管理员权限才能访问 Antlane 控制通道，请以管理员身份重启应用"
-                } else {
-                    "无权访问 Antlane 用户操作通道，请确认后台服务正常运行且当前进程未受代理规则管控"
-                }))
-            }
-            Err(e) => return Err(anyhow!("Service offline or pipe unavailable ({e})")),
+    let client = match open_pipe_client_with_retry(pipe_name, timeout).await {
+        Ok(c) => c,
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+            return Err(anyhow!(if elevated {
+                "需要管理员权限才能访问 Antlane 控制通道，请以管理员身份重启应用"
+            } else {
+                "无权访问 Antlane 用户操作通道，请确认后台服务正常运行且当前进程未受代理规则管控"
+            }))
         }
+        Err(e) => return Err(anyhow!("Service offline or pipe unavailable ({e})")),
     };
     verify_ipc_pipe_server(&client)?;
 
@@ -219,17 +250,9 @@ pub async fn request_status_with_timeout(
     req: StatusIpcRequest,
     timeout: Duration,
 ) -> Result<StatusIpcResponse> {
-    let mut attempts = 0;
-    let client = loop {
-        match open_pipe_client(STATUS_PIPE_NAME) {
-            Ok(c) => break c,
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 5 => {
-                attempts += 1;
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-            Err(e) => return Err(anyhow!("Service offline or status pipe unavailable ({e})")),
-        }
-    };
+    let client = open_pipe_client_with_retry(STATUS_PIPE_NAME, timeout)
+        .await
+        .map_err(|e| anyhow!("Service offline or status pipe unavailable ({e})"))?;
 
     tokio::time::timeout(timeout, async move {
         let (reader, mut writer) = tokio::io::split(client);
@@ -500,5 +523,27 @@ mod tests {
             timeout_for_request(&IpcRequest::GetStatus),
             Duration::from_secs(45)
         );
+    }
+
+    #[test]
+    fn pipe_busy_backoff_delay_is_bounded_and_jittered_across_seeds() {
+        let mut d0 = Vec::new();
+        for seed in 1..=8u64 {
+            let delay = pipe_busy_backoff_delay(0, seed);
+            assert!(delay >= Duration::from_millis(10));
+            assert!(delay <= Duration::from_millis(26));
+            d0.push(delay);
+        }
+        let unique: std::collections::HashSet<_> = d0.into_iter().collect();
+        assert!(unique.len() > 1, "jitter should vary across concurrent request seeds");
+
+        // Attempt caps base backoff at 80ms + 0..16ms jitter
+        for attempt in [3usize, 4, 10, 29] {
+            for seed in [1u64, 7, 42, 999] {
+                let delay = pipe_busy_backoff_delay(attempt, seed);
+                assert!(delay >= Duration::from_millis(80));
+                assert!(delay <= Duration::from_millis(96));
+            }
+        }
     }
 }

@@ -190,6 +190,7 @@ const MAX_GEO_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TELEMETRY_LINE_BYTES: usize = 16 * 1024;
 const DNS_AUTO_GROUP_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 const HEALTH_SOCKS_REPROBE_INTERVAL: Duration = Duration::from_secs(60);
+const PROXIES_SNAPSHOT_REUSE_TTL: Duration = Duration::from_secs(3);
 const DEFAULT_MIHOMO_GOGC: &str = "50";
 const DEFAULT_MIHOMO_GOMEMLIMIT: &str = "256MiB";
 
@@ -2114,6 +2115,7 @@ pub struct BuiltRuntimeYaml {
     pub(crate) effective_nrpt_policies: Vec<DnsNameserverPolicyEntry>,
     pub(crate) has_auto_selector_groups: bool,
     pub(crate) has_proxy_providers: bool,
+    pub(crate) active_rules_count: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -9019,6 +9021,10 @@ fn build_runtime_yaml_inner_with_nrpt(
 
     let has_auto_selector_groups = root_has_auto_selector_groups(root);
     let has_proxy_providers = !all_root_provider_names(root).is_empty();
+    let active_rules_count = mapping_get_ci(root, "rules")
+        .and_then(Value::as_sequence)
+        .map(|seq| seq.len().min(MAX_CONTROLLER_RULES_COUNT))
+        .unwrap_or(0);
     let yaml = serde_yaml::to_string(&Value::Mapping(root.clone()))
         .map_err(|e| anyhow!("序列化运行时 YAML 失败: {e}"))?;
     Ok(BuiltRuntimeYaml {
@@ -9050,6 +9056,7 @@ fn build_runtime_yaml_inner_with_nrpt(
         effective_nrpt_policies,
         has_auto_selector_groups,
         has_proxy_providers,
+        active_rules_count,
     })
 }
 
@@ -12762,6 +12769,7 @@ struct GeneratedRuntimeYaml {
     effective_nrpt_policies: Vec<DnsNameserverPolicyEntry>,
     has_auto_selector_groups: bool,
     has_proxy_providers: bool,
+    active_rules_count: usize,
     stale_rule_ids: Vec<Uuid>,
     lan_suppressed_snapshot: bool,
     lan_guard_reason_snapshot: Option<LanGuardReason>,
@@ -12873,6 +12881,7 @@ pub struct MihomoManager {
     published_custom_listeners_runtime: RwLock<Vec<CustomListenerRuntimeStatus>>,
     published_controller: Arc<RwLock<Option<(u16, String)>>>,
     published_version: RwLock<Option<String>>,
+    published_active_rules_count: RwLock<Option<usize>>,
     published_ports: RwLock<(Option<u16>, Option<u16>, Option<u16>)>,
     published_mixed_listen_addr: RwLock<Option<String>>,
     published_mixed_firewall_synced: AtomicBool,
@@ -12932,7 +12941,13 @@ pub struct MihomoManager {
     has_proxy_providers: AtomicBool,
     last_dns_auto_recheck_at: Mutex<Option<Instant>>,
     cached_proxies_snap: RwLock<Option<Arc<MihomoProxiesSnapshot>>>,
+    cached_proxies_meta: RwLock<Option<(Instant, MihomoMode)>>,
+    proxies_fetch_lock: AsyncMutex<()>,
     proxies_cache_epoch: AtomicU64,
+    profile_bindable_nodes_cache: RwLock<HashMap<Uuid, (u64, u128, Vec<ProfileBindableNode>)>>,
+    active_profile_bindable_names_cache: RwLock<Option<(Uuid, u64, u128, Vec<String>)>>,
+    #[cfg(test)]
+    bindable_nodes_parse_count: AtomicU64,
     runtime_config_generation: AtomicU64,
     profile_restore_epoch: AtomicU64,
     managed_core_tx_state: AtomicU8,
@@ -13365,6 +13380,7 @@ impl MihomoManager {
             published_custom_listeners_runtime: RwLock::new(Vec::new()),
             published_controller: Arc::new(RwLock::new(None)),
             published_version: RwLock::new(None),
+            published_active_rules_count: RwLock::new(None),
             published_ports: RwLock::new((None, None, None)),
             published_mixed_listen_addr: RwLock::new(None),
             published_mixed_firewall_synced: AtomicBool::new(false),
@@ -13424,7 +13440,13 @@ impl MihomoManager {
             has_proxy_providers: AtomicBool::new(false),
             last_dns_auto_recheck_at: Mutex::new(None),
             cached_proxies_snap: RwLock::new(None),
+            cached_proxies_meta: RwLock::new(None),
+            proxies_fetch_lock: AsyncMutex::new(()),
             proxies_cache_epoch: AtomicU64::new(0),
+            profile_bindable_nodes_cache: RwLock::new(HashMap::new()),
+            active_profile_bindable_names_cache: RwLock::new(None),
+            #[cfg(test)]
+            bindable_nodes_parse_count: AtomicU64::new(0),
             runtime_config_generation: AtomicU64::new(0),
             profile_restore_epoch: AtomicU64::new(0),
             managed_core_tx_state: AtomicU8::new(if pending_core_rollback {
@@ -15276,8 +15298,26 @@ impl MihomoManager {
         *self.cached_proxies_snap.write().unwrap() = Some(Arc::new(snap));
     }
 
+    fn try_reuse_fresh_proxies_snapshot(&self, mode: MihomoMode) -> Option<MihomoProxiesSnapshot> {
+        let meta = *self.cached_proxies_meta.read().unwrap();
+        let (fetched_at, cached_mode) = meta?;
+        if cached_mode != mode || fetched_at.elapsed() >= PROXIES_SNAPSHOT_REUSE_TTL {
+            return None;
+        }
+        self.cached_proxies_snap
+            .read()
+            .unwrap()
+            .as_deref()
+            .cloned()
+    }
+
+    fn invalidate_proxies_reuse_ttl(&self) {
+        *self.cached_proxies_meta.write().unwrap() = None;
+    }
+
     fn invalidate_cached_proxies_snapshot(&self) {
         let mut guard = self.cached_proxies_snap.write().unwrap();
+        *self.cached_proxies_meta.write().unwrap() = None;
         self.proxies_cache_epoch.fetch_add(1, Ordering::AcqRel);
         *guard = None;
     }
@@ -15292,6 +15332,21 @@ impl MihomoManager {
             return false;
         }
         *guard = Some(Arc::new(snap));
+        true
+    }
+
+    fn update_cached_proxies_snapshot_with_ttl_if_epoch(
+        &self,
+        expected_epoch: u64,
+        snap: MihomoProxiesSnapshot,
+        mode: MihomoMode,
+    ) -> bool {
+        let mut guard = self.cached_proxies_snap.write().unwrap();
+        if self.proxies_cache_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        *guard = Some(Arc::new(snap));
+        *self.cached_proxies_meta.write().unwrap() = Some((Instant::now(), mode));
         true
     }
 
@@ -15837,6 +15892,7 @@ impl MihomoManager {
             .clear();
         *self.published_controller.write().unwrap() = None;
         *self.published_version.write().unwrap() = None;
+        *self.published_active_rules_count.write().unwrap() = None;
         *self.published_ports.write().unwrap() = (None, None, None);
         *self.published_mixed_listen_addr.write().unwrap() = None;
         self.published_mixed_firewall_synced
@@ -16596,6 +16652,7 @@ impl MihomoManager {
             effective_nrpt_policies: built.effective_nrpt_policies,
             has_auto_selector_groups: built.has_auto_selector_groups,
             has_proxy_providers: built.has_proxy_providers,
+            active_rules_count: built.active_rules_count,
             stale_rule_ids: built.stale_rule_ids,
             lan_suppressed_snapshot,
             lan_guard_reason_snapshot,
@@ -17222,6 +17279,7 @@ impl MihomoManager {
             .store(generated.has_auto_selector_groups, Ordering::Release);
         self.has_proxy_providers
             .store(generated.has_proxy_providers, Ordering::Release);
+        *self.published_active_rules_count.write().unwrap() = Some(generated.active_rules_count);
         *self.published_dns_port.write().unwrap() = effective_dns_port;
         *self.published_target_ports.write().unwrap() = target_ports.clone();
         *self.published_quic_rules_port.write().unwrap() = quic_rules_port;
@@ -17850,6 +17908,7 @@ impl MihomoManager {
             .store(generated.has_auto_selector_groups, Ordering::Release);
         self.has_proxy_providers
             .store(generated.has_proxy_providers, Ordering::Release);
+        *self.published_active_rules_count.write().unwrap() = Some(generated.active_rules_count);
         *self.last_dns_strategy.write().unwrap() = initial_dns_strategy.clone();
         *self.applied_dns_config.write().unwrap() = Some((cfg.dns.clone(), block_ipv6_on_proxy));
         *self.applied_nrpt_snapshot.write().unwrap() = Some(nrpt_snapshot);
@@ -20882,6 +20941,44 @@ impl MihomoManager {
         (redacted, reg.active_profile_id)
     }
 
+    fn profile_file_stamp(&self, profile_id: Uuid) -> Option<(u64, u128)> {
+        let path = profile_file_path(&self.home_dir, profile_id);
+        let meta = fs::metadata(&path).ok()?;
+        let len = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some((len, mtime))
+    }
+
+    fn active_profile_bindable_nodes(&self) -> Vec<String> {
+        if self.registry_error.read().unwrap().is_some() {
+            return Vec::new();
+        }
+        let Some(active_id) = self.profiles.read().unwrap().active_profile_id else {
+            return Vec::new();
+        };
+        let Some(stamp) = self.profile_file_stamp(active_id) else {
+            return Vec::new();
+        };
+        if let Some((cid, clen, cmtime, ref names)) =
+            *self.active_profile_bindable_names_cache.read().unwrap()
+        {
+            if cid == active_id && clen == stamp.0 && cmtime == stamp.1 {
+                return names.clone();
+            }
+        }
+        let names = read_profile_yaml_by_id(&self.home_dir, active_id)
+            .map(|yaml| extract_yaml_bindable_nodes(&yaml))
+            .unwrap_or_default();
+        *self.active_profile_bindable_names_cache.write().unwrap() =
+            Some((active_id, stamp.0, stamp.1, names.clone()));
+        names
+    }
+
     pub fn list_all_profile_bindable_nodes(&self) -> Vec<ProfileBindableNodesEntry> {
         let profiles: Vec<(Uuid, String)> = {
             let reg = self.profiles.read().unwrap();
@@ -20890,19 +20987,52 @@ impl MihomoManager {
                 .map(|p| (p.id, p.name.clone()))
                 .collect()
         };
-        profiles
-            .into_iter()
-            .map(|(profile_id, profile_name)| {
-                let nodes = read_profile_yaml_by_id(&self.home_dir, profile_id)
-                    .map(|yaml| extract_yaml_bindable_node_entries(&yaml))
-                    .unwrap_or_default();
-                ProfileBindableNodesEntry {
-                    profile_id,
-                    profile_name,
-                    nodes,
+        let live_ids: HashSet<Uuid> = profiles.iter().map(|(id, _)| *id).collect();
+        let mut entries = Vec::with_capacity(profiles.len());
+        for (profile_id, profile_name) in profiles {
+            let stamp = self.profile_file_stamp(profile_id);
+            let nodes = if let Some((file_len, mtime_nanos)) = stamp {
+                let cached = self
+                    .profile_bindable_nodes_cache
+                    .read()
+                    .unwrap()
+                    .get(&profile_id)
+                    .and_then(|(clen, cmtime, nodes)| {
+                        (*clen == file_len && *cmtime == mtime_nanos).then(|| nodes.clone())
+                    });
+                if let Some(nodes) = cached {
+                    nodes
+                } else {
+                    #[cfg(test)]
+                    self.bindable_nodes_parse_count
+                        .fetch_add(1, Ordering::Relaxed);
+                    let parsed = read_profile_yaml_by_id(&self.home_dir, profile_id)
+                        .map(|yaml| extract_yaml_bindable_node_entries(&yaml))
+                        .unwrap_or_default();
+                    self.profile_bindable_nodes_cache
+                        .write()
+                        .unwrap()
+                        .insert(profile_id, (file_len, mtime_nanos, parsed.clone()));
+                    parsed
                 }
-            })
-            .collect()
+            } else {
+                self.profile_bindable_nodes_cache
+                    .write()
+                    .unwrap()
+                    .remove(&profile_id);
+                Vec::new()
+            };
+            entries.push(ProfileBindableNodesEntry {
+                profile_id,
+                profile_name,
+                nodes,
+            });
+        }
+        self.profile_bindable_nodes_cache
+            .write()
+            .unwrap()
+            .retain(|id, _| live_ids.contains(id));
+        entries
     }
 
     pub fn profile_names_map(&self) -> HashMap<Uuid, String> {
@@ -22488,6 +22618,7 @@ impl MihomoManager {
             if let Some((port, secret)) = ctrl_opt {
                 if patch_controller_mode(port, &secret, mode).await.is_ok() {
                     *self.last_applied_mode.write().unwrap() = Some(mode);
+                    self.invalidate_proxies_reuse_ttl();
                     return Ok(());
                 }
             }
@@ -22538,17 +22669,21 @@ impl MihomoManager {
     }
 
     pub async fn get_proxies(&self) -> Result<MihomoProxiesSnapshot> {
+        let (_port, _secret) = self.active_controller()?;
+        let mode = self.config.read().unwrap().mode;
+        if let Some(cached) = self.try_reuse_fresh_proxies_snapshot(mode) {
+            return Ok(cached);
+        }
+        let _fetch_guard = self.proxies_fetch_lock.lock().await;
         let (port, secret) = self.active_controller()?;
         let mode = self.config.read().unwrap().mode;
+        if let Some(cached) = self.try_reuse_fresh_proxies_snapshot(mode) {
+            return Ok(cached);
+        }
         let cache_epoch = self.proxies_cache_epoch.load(Ordering::Acquire);
         let mut snap = fetch_controller_proxies(port, &secret, mode).await?;
-        snap.bindable_nodes = self
-            .read_profile_yaml()
-            .ok()
-            .flatten()
-            .map(|y| extract_yaml_bindable_nodes(&y))
-            .unwrap_or_default();
-        self.update_cached_proxies_snapshot_if_epoch(cache_epoch, snap.clone());
+        snap.bindable_nodes = self.active_profile_bindable_nodes();
+        self.update_cached_proxies_snapshot_with_ttl_if_epoch(cache_epoch, snap.clone(), mode);
         Ok(snap)
     }
 
@@ -22637,6 +22772,7 @@ impl MihomoManager {
                 }
                 return Err(e);
             }
+            self.invalidate_proxies_reuse_ttl();
             (
                 LiveProxySelections::default(),
                 None,
@@ -22871,11 +23007,15 @@ impl MihomoManager {
                     }
                     return Err(e);
                 }
-            } else if let Err(e) = select_controller_proxy(port, &secret, group, proxy).await {
-                if dns_active || has_ks_rules {
-                    self.dns_alignment_pending.store(true, Ordering::Release);
+                self.invalidate_proxies_reuse_ttl();
+            } else {
+                if let Err(e) = select_controller_proxy(port, &secret, group, proxy).await {
+                    if dns_active || has_ks_rules {
+                        self.dns_alignment_pending.store(true, Ordering::Release);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
+                self.invalidate_proxies_reuse_ttl();
             }
 
             if state_invalidated {
@@ -23016,6 +23156,7 @@ impl MihomoManager {
                                 match select_controller_proxy(port, &secret, group, old_proxy).await
                                 {
                                     Ok(()) => {
+                                        self.invalidate_proxies_reuse_ttl();
                                         *self.group_selections.write().unwrap() =
                                             prev_live.clone();
                                         rolled_back = true;
@@ -23042,6 +23183,7 @@ impl MihomoManager {
                     } else {
                         match select_controller_proxy(port, &secret, group, old_proxy).await {
                             Ok(()) => {
+                                self.invalidate_proxies_reuse_ttl();
                                 *self.group_selections.write().unwrap() = prev_live.clone();
                                 if dns_state_uncertain || strict_reload_first {
                                     match self
@@ -23103,6 +23245,7 @@ impl MihomoManager {
                         .filter(|s| !s.is_empty() && *s != proxy)
                     {
                         let _ = select_controller_proxy(port, &secret, group, old_proxy).await;
+                        self.invalidate_proxies_reuse_ttl();
                         *self.group_selections.write().unwrap() = prev_live.clone();
                         if dns_changed || strict_changed {
                             let _ = self
@@ -23154,7 +23297,9 @@ impl MihomoManager {
             .unwrap_or(&default_url);
         validate_http_url(target_url)?;
         let timeout = timeout_ms.unwrap_or(default_timeout).clamp(500, 15000);
-        test_controller_proxy_delay(port, &secret, proxy, target_url, timeout).await
+        let res = test_controller_proxy_delay(port, &secret, proxy, target_url, timeout).await;
+        self.invalidate_proxies_reuse_ttl();
+        res
     }
 
     pub async fn test_group_delay(
@@ -23175,12 +23320,24 @@ impl MihomoManager {
             .unwrap_or(&default_url);
         validate_http_url(target_url)?;
         let timeout = timeout_ms.unwrap_or(default_timeout).clamp(500, 15000);
-        test_controller_group_delay(port, &secret, group, target_url, timeout).await
+        let res = test_controller_group_delay(port, &secret, group, target_url, timeout).await;
+        self.invalidate_proxies_reuse_ttl();
+        res
     }
 
     pub async fn get_rules(&self) -> Result<Vec<MihomoRuleItem>> {
         let (port, secret) = self.active_controller()?;
-        fetch_controller_rules(port, &secret).await
+        let items = fetch_controller_rules(port, &secret).await?;
+        if self
+            .published_controller
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(p, s)| *p == port && s == &secret)
+        {
+            *self.published_active_rules_count.write().unwrap() = Some(items.len());
+        }
+        Ok(items)
     }
 
     pub async fn get_proxy_providers(&self) -> Result<Vec<MihomoProxyProviderInfo>> {
@@ -25210,6 +25367,11 @@ impl MihomoManager {
             active_routing_template_id,
             active_routing_template_name,
             runtime_config_generation: self.runtime_config_generation.load(Ordering::Acquire),
+            active_rules_count: if running {
+                *self.published_active_rules_count.read().unwrap()
+            } else {
+                None
+            },
             profiles_count,
             internal_socks_port,
             internal_dns_port,
@@ -80006,6 +80168,156 @@ target:
 
         manager.stop().await;
         drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn active_rules_count_matches_built_yaml_and_is_none_when_stopped() {
+        let dir = std::env::temp_dir().join(format!("antlane-active-rules-{}", Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = MihomoConfig {
+            mode: MihomoMode::Rule,
+            ..Default::default()
+        };
+        let yaml = "proxies:\n  - { name: P1, type: ss, server: 198.51.100.1, port: 443, cipher: aes-128-gcm, password: p }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [P1] }\nrules:\n  - DOMAIN-SUFFIX,example.com,Proxy\n  - DOMAIN-KEYWORD,openai,Proxy\n  - MATCH,DIRECT\n";
+        let built = build_runtime_yaml_with_bindings(
+            Some(yaml),
+            &cfg,
+            false,
+            10001,
+            "pass",
+            19090,
+            "secret",
+            &[],
+        )
+        .unwrap();
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let yaml_rules_len = parsed
+            .get("rules")
+            .and_then(serde_yaml::Value::as_sequence)
+            .map(|s| s.len())
+            .unwrap_or(0);
+        assert_eq!(built.active_rules_count, yaml_rules_len);
+        assert!(built.active_rules_count >= 3);
+
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        assert_eq!(mgr.status().await.active_rules_count, None);
+        *mgr.published_active_rules_count.write().unwrap() = Some(42);
+        // Stopped mihomo still reports None.
+        assert_eq!(mgr.status().await.active_rules_count, None);
+        mgr.published_pid.store(1234, Ordering::Relaxed);
+        assert_eq!(mgr.status().await.active_rules_count, Some(42));
+        mgr.clear_published_state();
+        assert_eq!(mgr.status().await.active_rules_count, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn get_proxies_reuses_ttl_coalesces_concurrent_and_invalidates_on_delay_tests() {
+        let dir = std::env::temp_dir().join(format!("antlane-proxies-ttl-{}", Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let mock = MockControllerServerGuard::spawn(move |mut stream| {
+            let hits_inner = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.starts_with("GET /proxies/") && first_line.contains("/delay") {
+                    r#"{"delay":123}"#
+                } else if first_line.starts_with("GET /group/") && first_line.contains("/delay") {
+                    r#"{"NodeA":111}"#
+                } else if first_line.starts_with("GET /proxies ") {
+                    hits_inner.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    r#"{"proxies":{"GLOBAL":{"type":"Selector","all":["Proxy"],"now":"Proxy"},"Proxy":{"type":"Selector","all":["NodeA"],"now":"NodeA"},"NodeA":{"type":"Shadowsocks","history":[{"delay":42}]}}}"#
+                } else {
+                    r#"{}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        });
+
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        mgr.config.write().unwrap().enabled = true;
+        mgr.published_pid.store(9999, Ordering::Relaxed);
+        *mgr.published_controller.write().unwrap() = Some((mock.port, "sec".into()));
+
+        // Concurrent cold calls coalesce to a single controller GET /proxies.
+        let (r1, r2) = tokio::join!(mgr.get_proxies(), mgr.get_proxies());
+        r1.expect("first get_proxies should succeed");
+        r2.expect("second concurrent get_proxies should succeed");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Rapid follow-up call hits 3s TTL cache.
+        let r3 = mgr.get_proxies().await;
+        assert!(r3.is_ok());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // test_proxy_delay invalidates reuse TTL immediately (keeps cached snapshot intact).
+        let _ = mgr
+            .test_proxy_delay("NodeA", Some("https://example.com"), Some(1000))
+            .await
+            .unwrap();
+        assert!(mgr.has_cached_proxies_snapshot());
+        let _ = mgr.get_proxies().await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // test_group_delay also invalidates reuse TTL immediately.
+        let _ = mgr
+            .test_group_delay("Proxy", Some("https://example.com"), Some(1000))
+            .await
+            .unwrap();
+        let _ = mgr.get_proxies().await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        // invalidate_cached_proxies_snapshot forces a fresh fetch and clears snapshot.
+        mgr.invalidate_cached_proxies_snapshot();
+        assert!(!mgr.has_cached_proxies_snapshot());
+        let _ = mgr.get_proxies().await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_all_profile_bindable_nodes_caches_by_file_stamp_and_refreshes_on_change() {
+        let dir = std::env::temp_dir().join(format!("antlane-bindable-cache-{}", Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let yaml_v1 = "proxies:\n  - { name: HK-01, type: ss, server: 198.51.100.1, port: 443, cipher: aes-128-gcm, password: p }\n";
+        let profile = mgr
+            .import_local_yaml("SubA".into(), yaml_v1.into(), false)
+            .await
+            .unwrap();
+
+        let first = mgr.list_all_profile_bindable_nodes();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].nodes.len(), 1);
+        assert_eq!(first[0].nodes[0].name, "HK-01");
+        assert_eq!(mgr.bindable_nodes_parse_count.load(Ordering::Relaxed), 1);
+
+        // Unchanged file hits cache without reparsing YAML.
+        let second = mgr.list_all_profile_bindable_nodes();
+        assert_eq!(second[0].nodes[0].name, "HK-01");
+        assert_eq!(mgr.bindable_nodes_parse_count.load(Ordering::Relaxed), 1);
+
+        // Modified file (different length) triggers re-parse and updates cache.
+        let yaml_v2 = "proxies:\n  - { name: HK-01, type: ss, server: 198.51.100.1, port: 443, cipher: aes-128-gcm, password: p }\n  - { name: JP-02-Extra, type: ss, server: 198.51.100.2, port: 443, cipher: aes-128-gcm, password: p }\n";
+        std::fs::write(profile_file_path(&mgr.home_dir, profile.id), yaml_v2).unwrap();
+        let third = mgr.list_all_profile_bindable_nodes();
+        assert_eq!(third[0].nodes.len(), 2);
+        assert_eq!(mgr.bindable_nodes_parse_count.load(Ordering::Relaxed), 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

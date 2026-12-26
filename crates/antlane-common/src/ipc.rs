@@ -537,6 +537,8 @@ pub struct MihomoStatus {
     pub active_routing_template_name: Option<String>,
     #[serde(default)]
     pub runtime_config_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_rules_count: Option<usize>,
     #[serde(default)]
     pub profiles_count: usize,
     pub internal_socks_port: Option<u16>,
@@ -814,6 +816,8 @@ pub struct UserMihomoStatus {
     pub active_routing_template_name: Option<String>,
     #[serde(default)]
     pub runtime_config_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_rules_count: Option<usize>,
     #[serde(default)]
     pub profiles_count: usize,
     pub mixed_port: Option<u16>,
@@ -1128,6 +1132,7 @@ impl EngineStatus {
                 active_routing_template_id: mihomo.active_routing_template_id,
                 active_routing_template_name: mihomo.active_routing_template_name.clone(),
                 runtime_config_generation: mihomo.runtime_config_generation,
+                active_rules_count: mihomo.active_rules_count,
                 profiles_count: mihomo.profiles_count,
                 internal_socks_port: None,
                 internal_dns_port: None,
