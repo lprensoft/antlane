@@ -55,6 +55,12 @@ import type {
   RuleSaveResult,
   RunningProcessInfo,
   SavedRoutingTemplateResult,
+  ShimCommandCandidate,
+  ShimDoctorReport,
+  ShimManifest,
+  ShimPathStatus,
+  ShimSaveInput,
+  ShimSnapshot,
   SystemUpdaterProxyConfig,
   ThemeMode,
   TrafficBucketWindow,
@@ -456,4 +462,15 @@ export const api = {
     invoke<AutomationStatusSnapshot>("save_automation_config", { config }),
   refreshWifiStatus: () =>
     invoke<AutomationStatusSnapshot>("refresh_wifi_status"),
+  getShimsSnapshot: () => invoke<ShimSnapshot>("get_shims_snapshot"),
+  saveShim: (input: ShimSaveInput) => invoke<ShimSnapshot>("save_shim", { input }),
+  toggleShim: (name: string, enabled: boolean) =>
+    invoke<ShimSnapshot>("toggle_shim", { name, enabled }),
+  deleteShim: (name: string) => invoke<ShimSnapshot>("delete_shim", { name }),
+  setShimsPathEnabled: (enabled: boolean) =>
+    invoke<ShimPathStatus>("set_shims_path_enabled", { enabled }),
+  syncShims: () => invoke<[ShimManifest, number]>("sync_shims"),
+  runShimsDoctor: () => invoke<ShimDoctorReport>("run_shims_doctor"),
+  resolveShimCommandCandidates: (query: string) =>
+    invoke<ShimCommandCandidate[]>("resolve_shim_command_candidates", { query }),
 };

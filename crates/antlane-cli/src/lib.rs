@@ -1,5 +1,6 @@
 pub mod args;
 pub mod ipc;
+pub mod shim;
 pub mod spawn;
 
 use antlane_common::{
@@ -35,6 +36,9 @@ fn ensure_console_for_gui_cli() {
 }
 
 pub fn run_from_console_exe() -> i32 {
+    if let Some(code) = shim::try_dispatch_self_shim() {
+        return code;
+    }
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     dispatch_cli(args, true)
 }
@@ -67,6 +71,7 @@ fn dispatch_cli(args: Vec<OsString>, allow_launch_gui: bool) -> i32 {
             0
         }
         Ok(TopLevelAction::Run(opts)) => execute_run(opts),
+        Ok(TopLevelAction::Shim(action)) => shim::execute_shim_action(action),
         Ok(TopLevelAction::Preset(action)) => match action {
             PresetAction::Help => {
                 println!("{}", preset_help_text());
@@ -234,7 +239,16 @@ pub fn execute_run(opts: RunOptions) -> i32 {
         return code;
     }
 
-    let resolved = match spawn::resolve_command(&opts.command, opts.cwd.as_deref()) {
+    let resolved = if opts.shim_name.is_some() {
+        spawn::resolve_command_excluding_dirs(
+            &opts.command,
+            opts.cwd.as_deref(),
+            &[shim::default_shims_dir()],
+        )
+    } else {
+        spawn::resolve_command(&opts.command, opts.cwd.as_deref())
+    };
+    let resolved = match resolved {
         Ok(r) => r,
         Err(e) => {
             eprintln!("antlane run: {}", e.message());
@@ -255,6 +269,7 @@ pub fn execute_run(opts: RunOptions) -> i32 {
         allow_quic: opts.allow_quic,
         bypass_tailscale: opts.bypass_tailscale,
         bypass_lan_direct: opts.bypass_lan,
+        shim_name: opts.shim_name.clone(),
     };
 
     if opts.dry_run {

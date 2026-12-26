@@ -58,7 +58,7 @@ const ALLOWED_ROUTING_SUB_TABS = new Set<RoutingSubTab>([
   "custom",
 ]);
 
-const ALLOWED_RULES_SUB_TABS = new Set<RulesSubTab>(["apps", "inbounds"]);
+const ALLOWED_RULES_SUB_TABS = new Set<RulesSubTab>(["apps", "shims", "inbounds"]);
 
 const ALLOWED_LOGS_SUB_TABS = new Set<SystemLogsTab>(["antlane", "mihomo"]);
 

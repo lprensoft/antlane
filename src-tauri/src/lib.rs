@@ -7,6 +7,7 @@ mod notifications;
 mod process_picker;
 mod rule_file_resolver;
 mod service_bootstrap;
+mod shims;
 mod single_instance;
 mod tray;
 mod ui_prefs;
@@ -2693,6 +2694,14 @@ pub fn run() {
             get_minimal_status,
             relaunch_as_admin,
             relaunch_as_standard_user,
+            shims::get_shims_snapshot,
+            shims::save_shim,
+            shims::toggle_shim,
+            shims::delete_shim,
+            shims::set_shims_path_enabled,
+            shims::sync_shims,
+            shims::run_shims_doctor,
+            shims::resolve_shim_command_candidates,
             get_status,
             get_startup_state,
             get_recent_events,

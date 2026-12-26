@@ -44,7 +44,7 @@ fn is_allowed_proxy_sub_tab(tab: &str) -> bool {
 }
 
 fn is_allowed_rules_sub_tab(tab: &str) -> bool {
-    matches!(tab, "apps" | "inbounds")
+    matches!(tab, "apps" | "shims" | "inbounds")
 }
 
 fn is_allowed_routing_sub_tab(tab: &str) -> bool {
