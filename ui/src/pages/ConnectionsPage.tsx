@@ -21,6 +21,7 @@ import {
 } from "../connectionLogHelpers";
 import {
   diagnoseConnectionEvent,
+  resolveVerifiedEventRule,
   type ConnectionQuickAction,
 } from "../connectionDiagnostics";
 import {
@@ -316,14 +317,25 @@ interface ConnectionsPageProps {
   pendingLineageFocus?: PendingLineageFocus | null;
   onConsumePendingLineageFocus?: () => void;
   onCreateRuleFromJump?: (prefill: PendingRuleCreateJump) => void;
-  onEditRuleFromJump?: (jump: PendingRuleEditJump) => void;
-  onAddChildToSplitLane?: (ruleId: string, childProcess: string) => void;
+  onEditRuleFromJump?: (jump: PendingRuleEditJump, sourcePresetId?: string | null) => void;
+  onAddChildToSplitLane?: (
+    ruleId: string,
+    childProcess: string,
+    sourcePresetId?: string | null,
+  ) => void;
   onAddDomainToSplitLane?: (ruleId: string, domain: string) => void;
-  onQuickAllowQuic?: (ruleId: string) => Promise<void>;
+  onQuickAllowQuic?: (ruleId: string, sourcePresetId: string) => Promise<void>;
   onQuickDisableBlockIpv6?: () => Promise<void>;
   onQuickStartMihomo?: () => Promise<void>;
-  onQuickAcceptExitBaseline?: (ruleId: string) => Promise<void>;
-  onQuickPauseExitGuard?: (ruleId: string, durationMinutes: number) => Promise<void>;
+  onQuickAcceptExitBaseline?: (
+    ruleId: string,
+    sourcePresetId: string,
+  ) => Promise<void>;
+  onQuickPauseExitGuard?: (
+    ruleId: string,
+    durationMinutes: number,
+    sourcePresetId: string,
+  ) => Promise<void>;
   onOpenSettings?: () => void;
   onToggleRecordingLogs: (next: boolean) => void;
   onClearEvents: () => void;
@@ -580,12 +592,16 @@ export function ConnectionsPage({
         const rawError = ev.error?.trim() ?? "";
         const note = rawError ? formatEventNote(rawError, t) : null;
         const isDnsProxy = ev.decision.trim().toLowerCase() === "dns_proxy";
-        const diagnosis = diagnoseConnectionEvent(ev, status);
-        const matchedRule = ev.rule_id
-          ? (status?.config?.rules?.find((r) => r.id === ev.rule_id) ?? null)
-          : ev.rule_name
-            ? (status?.config?.rules?.find((r) => r.name === ev.rule_name) ?? null)
-            : null;
+        const diagnosis = diagnoseConnectionEvent(
+          ev,
+          status,
+          status?.active_preset_id ?? null,
+        );
+        const matchedRule = resolveVerifiedEventRule(
+          ev,
+          status,
+          status?.active_preset_id ?? null,
+        );
         const isVirtualDetail =
           ev.process_name === TRAFFIC_MIXED_PORT_KEY ||
           ev.process_name === "WSL 2" ||
@@ -609,11 +625,14 @@ export function ConnectionsPage({
     onError(null);
     if (action.kind === "edit_rule") {
       setSelectedLogRow(null);
-      onEditRuleFromJump?.({
-        ruleId: action.ruleId,
-        section: action.section,
-        seq: Date.now(),
-      });
+      onEditRuleFromJump?.(
+        {
+          ruleId: action.ruleId,
+          section: action.section,
+          seq: Date.now(),
+        },
+        action.presetId,
+      );
       return;
     }
     if (action.kind === "create_rule") {
@@ -635,15 +654,19 @@ export function ConnectionsPage({
     setQuickActionBusy(true);
     try {
       if (action.kind === "allow_quic") {
-        await onQuickAllowQuic?.(action.ruleId);
+        await onQuickAllowQuic?.(action.ruleId, action.presetId);
       } else if (action.kind === "disable_block_ipv6") {
         await onQuickDisableBlockIpv6?.();
       } else if (action.kind === "start_mihomo") {
         await onQuickStartMihomo?.();
       } else if (action.kind === "accept_exit_baseline") {
-        await onQuickAcceptExitBaseline?.(action.ruleId);
+        await onQuickAcceptExitBaseline?.(action.ruleId, action.presetId);
       } else if (action.kind === "pause_exit_guard") {
-        await onQuickPauseExitGuard?.(action.ruleId, action.durationMinutes);
+        await onQuickPauseExitGuard?.(
+          action.ruleId,
+          action.durationMinutes,
+          action.presetId,
+        );
       }
       setSelectedLogRow(null);
     } catch (err) {
@@ -1119,7 +1142,11 @@ export function ConnectionsPage({
                 tone={detail.diagnosis.tone}
                 compact
                 title={t(detail.diagnosis.titleKey)}
-                description={t(detail.diagnosis.descKey, detail.diagnosis.descParams)}
+                description={
+                  detail.diagnosis.readOnlyHintKey
+                    ? `${t(detail.diagnosis.descKey, detail.diagnosis.descParams)} ${t(detail.diagnosis.readOnlyHintKey)}`
+                    : t(detail.diagnosis.descKey, detail.diagnosis.descParams)
+                }
                 actions={
                   detail.diagnosis.actions.length > 0 ? (
                     <div className="conn-diag-actions">
@@ -1374,21 +1401,23 @@ export function ConnectionsPage({
                       {t("conn.quick.createParentRule")}
                     </Button>
                   )}
-                {detail.matchedRule && onEditRuleFromJump && (
+                {detail.matchedRule && onEditRuleFromJump && detail.ev.preset_id && (
                   <Button
                     size="sm"
                     disabled={adminLocked}
                     title={adminTip}
                     onClick={() => {
                       const rid = detail.matchedRule!.id;
+                      const pid = detail.ev.preset_id!;
                       setSelectedLogRow(null);
-                      onEditRuleFromJump({ ruleId: rid, seq: Date.now() });
+                      onEditRuleFromJump({ ruleId: rid, seq: Date.now() }, pid);
                     }}
                   >
                     {t("conn.quick.editRule")}
                   </Button>
                 )}
                 {detail.matchedRule &&
+                  detail.ev.preset_id &&
                   detail.matchedRule.action.type === "proxy" &&
                   detail.ev.root_process_name &&
                   detail.ev.root_process_name.toLowerCase() !==
@@ -1401,8 +1430,9 @@ export function ConnectionsPage({
                       onClick={() => {
                         const rid = detail.matchedRule!.id;
                         const child = detail.ev.process_name;
+                        const pid = detail.ev.preset_id!;
                         setSelectedLogRow(null);
-                        onAddChildToSplitLane(rid, child);
+                        onAddChildToSplitLane(rid, child, pid);
                       }}
                     >
                       {t("conn.quick.addToSplitLane")}

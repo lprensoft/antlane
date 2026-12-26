@@ -1284,7 +1284,10 @@ export type LineageInheritanceSource =
 
 export type ConnectionDiagnosticCode =
   | "quic_fallback_drop"
+  | "upstream_udp_unsupported"
   | "ipv6_anti_leak_drop"
+  | "ipv6_dns_redirect_drop"
+  | "ipv6_strict_session_drop"
   | "kill_switch_core_offline"
   | "kill_switch_direct_blocked"
   | "stale_cross_profile_target"
@@ -1366,6 +1369,7 @@ export interface ConnectionEvent {
   shim_name?: string | null;
   inheritance_source?: LineageInheritanceSource | null;
   diagnostic_code?: ConnectionDiagnosticCode | null;
+  preset_id?: string | null;
 }
 
 export interface ReleaseNoteEntry {

@@ -783,7 +783,7 @@ fn handle_unresolved_ipv4_tcp_resolution_action(
         ),
     };
     state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-    state.emit_dns_event_rate_limited(
+    state.emit_dns_event_rate_limited_with_meta(
         0,
         "system".to_string(),
         String::new(),
@@ -795,6 +795,11 @@ fn handle_unresolved_ipv4_tcp_resolution_action(
         "KILL_SWITCH_DROP",
         Some(rule_name.to_string()),
         Some(reason.into()),
+        ConnectionEventMeta {
+            diagnostic_code: matches!(action, UnresolvedTcpAction::DropDnsFailClosed)
+                .then_some(ConnectionDiagnosticCode::DnsFailClosedDrop),
+            ..Default::default()
+        },
     );
     action
 }
@@ -1067,15 +1072,67 @@ pub fn classify_connection_diagnostic_code(
     decision: &str,
     error: Option<&str>,
 ) -> Option<ConnectionDiagnosticCode> {
+    classify_connection_diagnostic_code_ctx(decision, error, 0, None)
+}
+
+pub fn classify_connection_diagnostic_code_ctx(
+    decision: &str,
+    error: Option<&str>,
+    dst_port: u16,
+    rule_name: Option<&str>,
+) -> Option<ConnectionDiagnosticCode> {
     let err_lc = error.map(|s| s.to_ascii_lowercase()).unwrap_or_default();
     let err_raw = error.unwrap_or("");
+    let is_system_dns = rule_name.is_some_and(|n| n.eq_ignore_ascii_case("System DNS"));
+    let is_dns_fail_closed = is_system_dns
+        || (err_lc.contains("dns")
+            && (err_lc.contains("fail-closed")
+                || err_lc.contains("fail closed")
+                || err_lc.contains("dns kill switch")
+                || err_lc.contains("tcp/53")
+                || err_lc.contains("udp/53")
+                || err_lc.contains("dot/doq")
+                || err_lc.contains("dot (853)")
+                || err_lc.contains("ipv6 dns")
+                || err_lc.contains("unavailable")
+                || err_lc.contains("offline")
+                || err_raw.contains("失败封闭")
+                || err_raw.contains("不可用")
+                || err_raw.contains("未运行")));
+
     match decision {
-        "QUIC_FALLBACK_DROP" => Some(ConnectionDiagnosticCode::QuicFallbackDrop),
-        "IPV6_BLOCK" => Some(ConnectionDiagnosticCode::Ipv6AntiLeakDrop),
+        "QUIC_FALLBACK_DROP" => {
+            if err_lc.contains("udp blocked to enforce tcp fallback")
+                || (dst_port != 0 && dst_port != 443)
+            {
+                Some(ConnectionDiagnosticCode::UpstreamUdpUnsupported)
+            } else {
+                Some(ConnectionDiagnosticCode::QuicFallbackDrop)
+            }
+        }
+        "IPV6_BLOCK" => {
+            if dst_port == 53
+                || err_lc.contains("transparent dns")
+                || err_lc.contains("ipv6 dns (53)")
+                || err_lc.contains("managed dns")
+                || err_lc.contains("dot (853)")
+            {
+                Some(ConnectionDiagnosticCode::Ipv6DnsRedirectDrop)
+            } else if err_lc.contains("strict cli session")
+                || err_lc.contains("strict session")
+                || err_lc.contains("shim")
+            {
+                Some(ConnectionDiagnosticCode::Ipv6StrictSessionDrop)
+            } else {
+                Some(ConnectionDiagnosticCode::Ipv6AntiLeakDrop)
+            }
+        }
         "EXIT_GUARD_BLOCK" => Some(ConnectionDiagnosticCode::ExitGuardTripped),
         "KILL_SWITCH_DROP" => {
             if err_lc.contains("exit guard") || err_raw.contains("出口守卫") {
                 Some(ConnectionDiagnosticCode::ExitGuardTripped)
+            } else if is_dns_fail_closed {
+                Some(ConnectionDiagnosticCode::DnsFailClosedDrop)
             } else if err_lc.contains("stale")
                 || err_lc.contains("cross-profile")
                 || err_raw.contains("跨订阅")
@@ -1105,12 +1162,7 @@ pub fn classify_connection_diagnostic_code(
             }
         }
         "BLOCK" => {
-            if err_lc.contains("dns")
-                && (err_lc.contains("fail-closed")
-                    || err_lc.contains("unavailable")
-                    || err_raw.contains("失败封闭")
-                    || err_raw.contains("不可用"))
-            {
+            if is_dns_fail_closed {
                 Some(ConnectionDiagnosticCode::DnsFailClosedDrop)
             } else {
                 None
@@ -1120,13 +1172,7 @@ pub fn classify_connection_diagnostic_code(
             Some(ConnectionDiagnosticCode::UnmatchedDirect)
         }
         _ => {
-            if decision.starts_with("DNS_")
-                && (err_lc.contains("fail-closed")
-                    || err_lc.contains("unavailable")
-                    || err_lc.contains("offline")
-                    || err_raw.contains("不可用")
-                    || err_raw.contains("未运行"))
-            {
+            if decision.starts_with("DNS_") && is_dns_fail_closed {
                 Some(ConnectionDiagnosticCode::DnsFailClosedDrop)
             } else {
                 None
@@ -1182,6 +1228,7 @@ pub struct SharedInterceptorState {
     pub dns_forward_tx: RwLock<Option<mpsc::Sender<PendingDnsUdpQuery>>>,
     pub traffic_stats: Arc<TrafficStatsCollector>,
     pub wsl: WslState,
+    pub active_preset_id: RwLock<Option<Uuid>>,
     pub dns_ech_cache: DnsEchCache,
 }
 
@@ -3439,18 +3486,7 @@ impl SharedInterceptorState {
         rule_name: Option<String>,
         error: Option<String>,
     ) {
-        let log_key_domain = domain_sni
-            .clone()
-            .unwrap_or_else(|| format!("{decision}:{dst_port}"));
-        let key = (pid, log_key_domain);
-        let now = Instant::now();
-        if let Some(last) = self.dns_log_last.get(&key) {
-            if now.duration_since(*last) < Duration::from_secs(2) {
-                return;
-            }
-        }
-        self.dns_log_last.insert(key, now);
-        self.emit_event(
+        self.emit_dns_event_rate_limited_with_meta(
             pid,
             process_name,
             process_path,
@@ -3462,6 +3498,50 @@ impl SharedInterceptorState {
             decision,
             rule_name,
             error,
+            ConnectionEventMeta::default(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_dns_event_rate_limited_with_meta(
+        &self,
+        pid: u32,
+        process_name: String,
+        process_path: String,
+        root_process_name: Option<String>,
+        protocol: &str,
+        dst_ip: String,
+        dst_port: u16,
+        domain_sni: Option<String>,
+        decision: &str,
+        rule_name: Option<String>,
+        error: Option<String>,
+        meta: ConnectionEventMeta,
+    ) {
+        let log_key_domain = domain_sni
+            .clone()
+            .unwrap_or_else(|| format!("{decision}:{dst_port}"));
+        let key = (pid, log_key_domain);
+        let now = Instant::now();
+        if let Some(last) = self.dns_log_last.get(&key) {
+            if now.duration_since(*last) < Duration::from_secs(2) {
+                return;
+            }
+        }
+        self.dns_log_last.insert(key, now);
+        self.emit_event_with_meta(
+            pid,
+            process_name,
+            process_path,
+            root_process_name,
+            protocol,
+            dst_ip,
+            dst_port,
+            domain_sni,
+            decision,
+            rule_name,
+            error,
+            meta,
         );
     }
 
@@ -3590,6 +3670,14 @@ impl SharedInterceptorState {
         )
     }
 
+    pub fn set_active_preset_id(&self, id: Uuid) {
+        *self.active_preset_id.write().unwrap() = Some(id);
+    }
+
+    pub fn current_active_preset_id(&self) -> Option<Uuid> {
+        *self.active_preset_id.read().unwrap()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn emit_event_with_meta(
         &self,
@@ -3623,9 +3711,15 @@ impl SharedInterceptorState {
             } else {
                 (None, None, None, None, None)
             };
-        let diagnostic_code = meta
-            .diagnostic_code
-            .or_else(|| classify_connection_diagnostic_code(decision, error.as_deref()));
+        let diagnostic_code = meta.diagnostic_code.or_else(|| {
+            classify_connection_diagnostic_code_ctx(
+                decision,
+                error.as_deref(),
+                dst_port,
+                rule_name.as_deref(),
+            )
+        });
+        let preset_id = self.current_active_preset_id();
         let inheritance_source = meta.inheritance_source.or(cached_source).or_else(|| {
             if decision.starts_with("DEFAULT_") {
                 Some(LineageInheritanceSource::DefaultPolicy)
@@ -3657,6 +3751,7 @@ impl SharedInterceptorState {
             shim_name: meta.shim_name.or(cached_shim),
             inheritance_source,
             diagnostic_code,
+            preset_id,
         });
         id
     }
@@ -5860,7 +5955,12 @@ fn handle_ipv4_tcp_packet(
                     ),
                 };
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                state.emit_dns_event_rate_limited(
+                let mut meta = resolved_opt
+                    .as_ref()
+                    .map(ConnectionEventMeta::from_resolved)
+                    .unwrap_or_default();
+                meta.diagnostic_code = Some(ConnectionDiagnosticCode::DnsFailClosedDrop);
+                state.emit_dns_event_rate_limited_with_meta(
                     pid,
                     proc_name,
                     proc_path,
@@ -5872,6 +5972,7 @@ fn handle_ipv4_tcp_packet(
                     "KILL_SWITCH_DROP",
                     rule_name,
                     Some("TCP/53 DNS blocked by Fail-Closed DNS Kill Switch".into()),
+                    meta,
                 );
                 return build_ipv4_tcp_rst_action(pkt_slice, addr);
             }
@@ -6259,18 +6360,19 @@ fn handle_ipv4_tcp_packet(
                     }
                 }
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                state.emit_event(
+                state.emit_event_with_meta(
                     pid,
-                    resolved.exe_name,
-                    resolved.exe_path,
-                    resolved.root_process_name,
+                    resolved.exe_name.clone(),
+                    resolved.exe_path.clone(),
+                    resolved.root_process_name.clone(),
                     "TCP",
                     dst_ip.to_string(),
                     dst_port,
                     None,
                     "RESET_STALE_DIRECT",
-                    Some(resolved.rule.name),
+                    Some(resolved.rule.name.clone()),
                     Some("Reset pre-existing direct connection to enforce rule".into()),
+                    ConnectionEventMeta::from_resolved(&resolved),
                 );
                 return build_ipv4_tcp_rst_action(pkt_slice, addr);
             }
@@ -6282,35 +6384,37 @@ fn handle_ipv4_tcp_packet(
     match &resolved.rule.action {
         RuleAction::Direct => {
             state.insert_tcp_bypass_for_pid(pid, bypass_key);
-            state.emit_event(
+            state.emit_event_with_meta(
                 pid,
-                resolved.exe_name,
-                resolved.exe_path,
-                resolved.root_process_name,
+                resolved.exe_name.clone(),
+                resolved.exe_path.clone(),
+                resolved.root_process_name.clone(),
                 "TCP",
                 dst_ip.to_string(),
                 dst_port,
                 None,
                 "DIRECT",
-                Some(resolved.rule.name),
+                Some(resolved.rule.name.clone()),
                 None,
+                ConnectionEventMeta::from_resolved(&resolved),
             );
             PacketAction::ReinjectInPlace
         }
         RuleAction::Block => {
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-            state.emit_event(
+            state.emit_event_with_meta(
                 pid,
-                resolved.exe_name,
-                resolved.exe_path,
-                resolved.root_process_name,
+                resolved.exe_name.clone(),
+                resolved.exe_path.clone(),
+                resolved.root_process_name.clone(),
                 "TCP",
                 dst_ip.to_string(),
                 dst_port,
                 None,
                 "BLOCK",
-                Some(resolved.rule.name),
+                Some(resolved.rule.name.clone()),
                 None,
+                ConnectionEventMeta::from_resolved(&resolved),
             );
             build_ipv4_tcp_rst_action(pkt_slice, addr)
         }
@@ -6358,18 +6462,19 @@ fn handle_ipv4_tcp_packet(
                         direct_reason.is_some(),
                     ) {
                         state.insert_tcp_bypass_for_pid(pid, bypass_key);
-                        state.emit_event(
+                        state.emit_event_with_meta(
                             pid,
-                            resolved.exe_name,
-                            resolved.exe_path,
-                            resolved.root_process_name,
+                            resolved.exe_name.clone(),
+                            resolved.exe_path.clone(),
+                            resolved.root_process_name.clone(),
                             "TCP",
                             dst_ip.to_string(),
                             dst_port,
                             None,
                             "DIRECT_BYPASS",
-                            Some(resolved.rule.name),
+                            Some(resolved.rule.name.clone()),
                             Some(direct_bypass_reason(matched).into()),
+                            ConnectionEventMeta::from_resolved(&resolved),
                         );
                         return PacketAction::ReinjectInPlace;
                     }
@@ -6377,18 +6482,19 @@ fn handle_ipv4_tcp_packet(
             }
             if let Some(direct_reason) = direct_reason {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                state.emit_event(
+                state.emit_event_with_meta(
                     pid,
-                    resolved.exe_name,
-                    resolved.exe_path,
-                    resolved.root_process_name,
+                    resolved.exe_name.clone(),
+                    resolved.exe_path.clone(),
+                    resolved.root_process_name.clone(),
                     "TCP",
                     dst_ip.to_string(),
                     dst_port,
                     None,
                     "KILL_SWITCH_DROP",
-                    Some(resolved.rule.name),
+                    Some(resolved.rule.name.clone()),
                     Some(direct_reason),
+                    ConnectionEventMeta::from_resolved(&resolved),
                 );
                 return build_ipv4_tcp_rst_action(pkt_slice, addr);
             }
@@ -6409,36 +6515,38 @@ fn handle_ipv4_tcp_packet(
                     ("PROXY_ERROR", "Configured upstream proxy not found")
                 };
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                state.emit_event(
+                state.emit_event_with_meta(
                     pid,
-                    resolved.exe_name,
-                    resolved.exe_path,
-                    resolved.root_process_name,
+                    resolved.exe_name.clone(),
+                    resolved.exe_path.clone(),
+                    resolved.root_process_name.clone(),
                     "TCP",
                     dst_ip.to_string(),
                     dst_port,
                     None,
                     decision,
-                    Some(resolved.rule.name),
+                    Some(resolved.rule.name.clone()),
                     Some(msg.into()),
+                    ConnectionEventMeta::from_resolved(&resolved),
                 );
                 return build_ipv4_tcp_rst_action(pkt_slice, addr);
             };
 
             if !is_healthy && resolved.rule.kill_switch {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
-                state.emit_event(
+                state.emit_event_with_meta(
                     pid,
-                    resolved.exe_name,
-                    resolved.exe_path,
-                    resolved.root_process_name,
+                    resolved.exe_name.clone(),
+                    resolved.exe_path.clone(),
+                    resolved.root_process_name.clone(),
                     "TCP",
                     dst_ip.to_string(),
                     dst_port,
                     None,
                     "KILL_SWITCH_DROP",
-                    Some(resolved.rule.name),
+                    Some(resolved.rule.name.clone()),
                     Some("Upstream proxy unhealthy with Kill Switch enabled".into()),
+                    ConnectionEventMeta::from_resolved(&resolved),
                 );
                 return build_ipv4_tcp_rst_action(pkt_slice, addr);
             }
@@ -6868,6 +6976,7 @@ fn emit_ipv6_block_event_rate_limited(
     decision: &str,
     rule_name: String,
     reason: Option<String>,
+    meta: ConnectionEventMeta,
 ) {
     let now = Instant::now();
     let should_emit = match state.ipv6_log_last.get(&pid) {
@@ -6876,7 +6985,7 @@ fn emit_ipv6_block_event_rate_limited(
     };
     if should_emit {
         state.ipv6_log_last.insert(pid, now);
-        state.emit_event(
+        state.emit_event_with_meta(
             pid,
             exe_name,
             exe_path,
@@ -6888,6 +6997,7 @@ fn emit_ipv6_block_event_rate_limited(
             decision,
             Some(rule_name),
             reason,
+            meta,
         );
     }
 }
@@ -7094,6 +7204,11 @@ fn handle_unresolved_ipv6_resolution(
             "Outbound IPv6 dropped: unresolved socket PID under strict protection",
         ),
     };
+    let unresolved_diag = if matches!(action, UnresolvedIpv6Action::DropDnsFailClosed) {
+        Some(ConnectionDiagnosticCode::DnsFailClosedDrop)
+    } else {
+        None
+    };
     state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
     emit_ipv6_block_event_rate_limited(
         state,
@@ -7107,6 +7222,10 @@ fn handle_unresolved_ipv6_resolution(
         "KILL_SWITCH_DROP",
         rule_name.into(),
         Some(reason.into()),
+        ConnectionEventMeta {
+            diagnostic_code: unresolved_diag,
+            ..Default::default()
+        },
     );
     true
 }
@@ -7315,6 +7434,15 @@ fn handle_outbound_ipv6_packet(
                 } else {
                     "IPv6 DoT (853) blocked to enforce managed DNS proxy"
                 };
+                let mut meta = resolved_opt
+                    .as_ref()
+                    .map(ConnectionEventMeta::from_resolved)
+                    .unwrap_or_default();
+                meta.diagnostic_code = Some(if decision == "KILL_SWITCH_DROP" {
+                    ConnectionDiagnosticCode::DnsFailClosedDrop
+                } else {
+                    ConnectionDiagnosticCode::Ipv6DnsRedirectDrop
+                });
                 emit_ipv6_block_event_rate_limited(
                     state,
                     pid,
@@ -7327,6 +7455,7 @@ fn handle_outbound_ipv6_packet(
                     decision,
                     rule_name,
                     Some(reason.into()),
+                    meta,
                 );
                 return if next_hdr == 6 {
                     build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
@@ -7366,6 +7495,15 @@ fn handle_outbound_ipv6_packet(
                 } else {
                     "IPv6 DNS (53) blocked to force IPv4 transparent DNS proxy"
                 };
+                let mut meta = resolved_opt
+                    .as_ref()
+                    .map(ConnectionEventMeta::from_resolved)
+                    .unwrap_or_default();
+                meta.diagnostic_code = Some(if decision == "KILL_SWITCH_DROP" {
+                    ConnectionDiagnosticCode::DnsFailClosedDrop
+                } else {
+                    ConnectionDiagnosticCode::Ipv6DnsRedirectDrop
+                });
                 emit_ipv6_block_event_rate_limited(
                     state,
                     pid,
@@ -7378,6 +7516,7 @@ fn handle_outbound_ipv6_packet(
                     decision,
                     rule_name,
                     Some(reason.into()),
+                    meta,
                 );
                 return if next_hdr == 6 {
                     build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
@@ -7409,6 +7548,7 @@ fn handle_outbound_ipv6_packet(
                     "DEFAULT_BLOCK",
                     DEFAULT_POLICY_RULE_NAME.to_string(),
                     Some("Blocked by default application policy".into()),
+                    ConnectionEventMeta::default(),
                 );
                 return if next_hdr == 6 {
                     build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
@@ -7431,6 +7571,10 @@ fn handle_outbound_ipv6_packet(
                     "IPV6_BLOCK",
                     DEFAULT_POLICY_RULE_NAME.to_string(),
                     Some("IPv6 blocked to force IPv4 proxy fallback".into()),
+                    ConnectionEventMeta {
+                        diagnostic_code: Some(ConnectionDiagnosticCode::Ipv6AntiLeakDrop),
+                        ..Default::default()
+                    },
                 );
                 return if next_hdr == 6 {
                     build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
@@ -7453,6 +7597,7 @@ fn handle_outbound_ipv6_packet(
         }
         RuleAction::Block => {
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            let meta = ConnectionEventMeta::from_resolved(&resolved);
             emit_ipv6_block_event_rate_limited(
                 state,
                 pid,
@@ -7465,6 +7610,7 @@ fn handle_outbound_ipv6_packet(
                 "BLOCK",
                 resolved.rule.name,
                 None,
+                meta,
             );
             if next_hdr == 6 {
                 build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
@@ -7546,6 +7692,7 @@ fn handle_outbound_ipv6_packet(
                     PacketAction::ReinjectInPlace
                 }
                 Ipv6ProxyRuleAction::DropKillSwitch(reason) => {
+                    let meta = ConnectionEventMeta::from_resolved(&resolved);
                     state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                     emit_ipv6_block_event_rate_limited(
                         state,
@@ -7559,6 +7706,7 @@ fn handle_outbound_ipv6_packet(
                         "KILL_SWITCH_DROP",
                         resolved.rule.name,
                         Some(reason),
+                        meta,
                     );
                     if next_hdr == 6 {
                         build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
@@ -7567,6 +7715,17 @@ fn handle_outbound_ipv6_packet(
                     }
                 }
                 Ipv6ProxyRuleAction::DropIpv6Block(reason) => {
+                    let mut meta = ConnectionEventMeta::from_resolved(&resolved);
+                    meta.diagnostic_code = Some(
+                        if !cfg.block_ipv6_on_proxy
+                            && is_run_session_id(resolved.rule.id)
+                            && resolved.rule.kill_switch
+                        {
+                            ConnectionDiagnosticCode::Ipv6StrictSessionDrop
+                        } else {
+                            ConnectionDiagnosticCode::Ipv6AntiLeakDrop
+                        },
+                    );
                     state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                     // Fast RST so Happy Eyeballs falls back immediately to IPv4 transparent proxy
                     emit_ipv6_block_event_rate_limited(
@@ -7581,6 +7740,7 @@ fn handle_outbound_ipv6_packet(
                         "IPV6_BLOCK",
                         resolved.rule.name,
                         Some(reason.into()),
+                        meta,
                     );
                     if next_hdr == 6 {
                         build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
@@ -7770,6 +7930,33 @@ fn emit_udp_policy_event_dedup(
     rule_name: Option<String>,
     error: Option<String>,
 ) {
+    emit_udp_policy_event_dedup_diag(
+        state,
+        policy_key,
+        policy,
+        dst_ip,
+        dst_port,
+        domain_sni,
+        decision,
+        rule_name,
+        error,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_udp_policy_event_dedup_diag(
+    state: &SharedInterceptorState,
+    policy_key: UdpPolicyKey,
+    policy: &UdpBindPolicy,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    domain_sni: Option<String>,
+    decision: &str,
+    rule_name: Option<String>,
+    error: Option<String>,
+    diagnostic_code: Option<ConnectionDiagnosticCode>,
+) {
     if policy.event_logged {
         return;
     }
@@ -7804,7 +7991,7 @@ fn emit_udp_policy_event_dedup(
         }
         state.direct_bypass_log_last.insert(key, now);
     }
-    state.emit_event(
+    state.emit_event_with_meta(
         policy.pid,
         policy.process_name.clone(),
         policy.process_path.clone(),
@@ -7816,6 +8003,21 @@ fn emit_udp_policy_event_dedup(
         decision,
         rule_name,
         error,
+        ConnectionEventMeta {
+            rule_id: Some(policy.rule_id),
+            diagnostic_code: diagnostic_code.or_else(|| {
+                if decision == "QUIC_FALLBACK_DROP" {
+                    if dst_port != 443 {
+                        Some(ConnectionDiagnosticCode::UpstreamUdpUnsupported)
+                    } else {
+                        Some(ConnectionDiagnosticCode::QuicFallbackDrop)
+                    }
+                } else {
+                    None
+                }
+            }),
+            ..Default::default()
+        },
     );
 }
 
@@ -8700,7 +8902,7 @@ fn handle_outbound_ipv4_udp(
             {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
                 if !policy.event_logged {
-                    emit_udp_policy_event_dedup(
+                    emit_udp_policy_event_dedup_diag(
                         state,
                         policy_key,
                         &policy,
@@ -8710,6 +8912,7 @@ fn handle_outbound_ipv4_udp(
                         "QUIC_FALLBACK_DROP",
                         Some(effective_rule_name),
                         Some("UDP blocked to enforce TCP fallback over proxy".into()),
+                        Some(ConnectionDiagnosticCode::UpstreamUdpUnsupported),
                     );
                 }
                 return true;
@@ -11844,6 +12047,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         })
@@ -12625,6 +12829,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -12782,6 +12987,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -12957,6 +13163,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -13129,6 +13336,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -13394,6 +13602,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -13500,6 +13709,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -13631,6 +13841,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -13761,6 +13972,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -13956,6 +14168,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -14053,6 +14266,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -14902,6 +15116,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -15112,6 +15327,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -15409,6 +15625,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -15562,6 +15779,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -15680,6 +15898,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -15754,6 +15973,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -15927,6 +16147,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -16070,6 +16291,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -16223,6 +16445,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -16408,6 +16631,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -16568,6 +16792,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -16787,6 +17012,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -17764,6 +17990,7 @@ mod tests {
             dns_log_last: DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         };
@@ -18689,6 +18916,7 @@ mod tests {
             dns_forward_tx: RwLock::new(None),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
         })
     }
@@ -21376,6 +21604,7 @@ mod tests {
             dns_forward_tx: RwLock::new(None),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
         };
 
@@ -21999,6 +22228,7 @@ mod tests {
             dns_forward_tx: RwLock::new(None),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
         });
 
@@ -22506,5 +22736,167 @@ mod tests {
             Some(ConnectionDiagnosticCode::UnmatchedDirect)
         );
         assert_eq!(classify_connection_diagnostic_code("PROXY", None), None);
+        // P1-3 & P2-6 & P2-7 regressions
+        assert_eq!(
+            classify_connection_diagnostic_code_ctx(
+                "IPV6_BLOCK",
+                Some("IPv6 DNS (53) blocked to force IPv4 transparent DNS proxy"),
+                53,
+                Some("System DNS"),
+            ),
+            Some(ConnectionDiagnosticCode::Ipv6DnsRedirectDrop)
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code_ctx(
+                "IPV6_BLOCK",
+                Some("IPv6 blocked to enforce strict CLI session IPv4 proxy fallback"),
+                443,
+                Some("run: curl.exe"),
+            ),
+            Some(ConnectionDiagnosticCode::Ipv6StrictSessionDrop)
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code_ctx(
+                "KILL_SWITCH_DROP",
+                Some("TCP/53 DNS blocked by Fail-Closed DNS Kill Switch"),
+                53,
+                Some("System DNS"),
+            ),
+            Some(ConnectionDiagnosticCode::DnsFailClosedDrop)
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code_ctx(
+                "KILL_SWITCH_DROP",
+                Some("IPv6 DNS (53) blocked by Fail-Closed DNS Kill Switch"),
+                53,
+                Some("System DNS"),
+            ),
+            Some(ConnectionDiagnosticCode::DnsFailClosedDrop)
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code_ctx(
+                "QUIC_FALLBACK_DROP",
+                Some("UDP blocked to enforce TCP fallback over proxy"),
+                443,
+                Some("App"),
+            ),
+            Some(ConnectionDiagnosticCode::UpstreamUdpUnsupported)
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code_ctx(
+                "QUIC_FALLBACK_DROP",
+                Some("QUIC blocked"),
+                123,
+                Some("App"),
+            ),
+            Some(ConnectionDiagnosticCode::UpstreamUdpUnsupported)
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code_ctx(
+                "QUIC_FALLBACK_DROP",
+                Some("QUIC (UDP/443) blocked by default"),
+                443,
+                Some("App"),
+            ),
+            Some(ConnectionDiagnosticCode::QuicFallbackDrop)
+        );
+    }
+
+    #[test]
+    fn emitted_connection_event_tracks_active_preset_id_across_switches() {
+        let preset_a = Uuid::new_v4();
+        let preset_b = Uuid::new_v4();
+        let emitted = Arc::new(std::sync::Mutex::new(Vec::<ConnectionEvent>::new()));
+        struct Capture(Arc<std::sync::Mutex<Vec<ConnectionEvent>>>);
+        impl EventSink for Capture {
+            fn emit(&self, event: ConnectionEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        let state = SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
+            tcp_bypass: DashMap::new(),
+            ipv6_udp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx: tokio::sync::watch::channel(0).0,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(Capture(Arc::clone(&emitted))),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: 0,
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(None),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+            wsl: WslState::default(),
+            active_preset_id: RwLock::new(Some(preset_a)),
+            dns_ech_cache: DnsEchCache::default(),
+        };
+
+        state.emit_event(
+            1234,
+            "app.exe".into(),
+            r"C:\app.exe".into(),
+            None,
+            "TCP",
+            "1.1.1.1".into(),
+            443,
+            None,
+            "PROXY",
+            Some("App".into()),
+            None,
+        );
+        state.set_active_preset_id(preset_b);
+        state.emit_event(
+            1234,
+            "app.exe".into(),
+            r"C:\app.exe".into(),
+            None,
+            "UDP",
+            "1.1.1.1".into(),
+            443,
+            None,
+            "QUIC_FALLBACK_DROP",
+            Some("App".into()),
+            Some("QUIC blocked".into()),
+        );
+        let list = emitted.lock().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].preset_id, Some(preset_a));
+        assert_eq!(list[1].preset_id, Some(preset_b));
+        assert_eq!(
+            list[1].diagnostic_code,
+            Some(ConnectionDiagnosticCode::QuicFallbackDrop)
+        );
     }
 }

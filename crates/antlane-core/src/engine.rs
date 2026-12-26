@@ -34,7 +34,7 @@ use crate::presets::{
 use crate::process_tree::{
     find_direct_rule_for_record, is_process_alive_with_creation_time, query_live_process,
     query_process_user_sid, strict_persistent_rule_incompatibility, EphemeralRunSession,
-    ProcessTreeTracker, StrictPersistentRuleIncompatibility,
+    LineageEventSample, ProcessTreeTracker, StrictPersistentRuleIncompatibility,
 };
 use crate::proxy_client::{lookup_exit_ip_via_proxy, probe_ai_exits_via_proxy, probe_proxy};
 use crate::service_resolver::ServicePidResolver;
@@ -1441,6 +1441,7 @@ impl AntlaneEngine {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: Arc::clone(&traffic_stats),
         });
@@ -1703,6 +1704,7 @@ impl AntlaneEngine {
             }
         }
 
+        state.set_active_preset_id(startup_presets.presets.active_preset_id);
         let engine = Arc::new(Self {
             config_path,
             state,
@@ -1901,6 +1903,7 @@ impl AntlaneEngine {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -1909,6 +1912,7 @@ impl AntlaneEngine {
         traffic_stats.update_custom_listener_names(custom_listener_names_map(
             &state.config.read().unwrap().custom_listeners,
         ));
+        state.set_active_preset_id(startup_presets.presets.active_preset_id);
         let engine = Arc::new(Self {
             config_path,
             state,
@@ -3837,7 +3841,8 @@ impl AntlaneEngine {
             let mihomo_chains =
                 sanitize_mihomo_chains(&conn.chains, custom_proxies, &profile_names);
             let admin_id = self.state.next_event_id.fetch_add(1, Ordering::Relaxed) + 1;
-            self.events.emit(ConnectionEvent {
+            let preset_id = self.state.current_active_preset_id();
+        self.events.emit(ConnectionEvent {
                 id: admin_id,
                 timestamp_ms: now_ms,
                 pid: 0,
@@ -3861,6 +3866,7 @@ impl AntlaneEngine {
                 shim_name: None,
                 inheritance_source: None,
                 diagnostic_code: None,
+                preset_id,
             });
 
             let mixed_id = self.next_mixed_event_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3888,6 +3894,7 @@ impl AntlaneEngine {
                 shim_name: None,
                 inheritance_source: None,
                 diagnostic_code: None,
+                preset_id,
             });
         }
     }
@@ -3921,41 +3928,51 @@ impl AntlaneEngine {
             *active_conns_by_pid.entry(pid).or_insert(0) += count;
         }
 
-        let mut recent_blocked_by_pid: HashMap<u32, usize> = HashMap::new();
-        let mut recent_domains_by_pid: HashMap<u32, Vec<String>> = HashMap::new();
+        let mut event_samples_by_pid: HashMap<u32, Vec<LineageEventSample>> = HashMap::new();
         let events = self.events.snapshot_all();
         for ev in events.iter().rev() {
             if ev.pid <= 4 {
                 continue;
             }
             let d = ev.decision.as_str();
-            if d == "BLOCK"
+            let is_blocked = d == "BLOCK"
                 || d == "DEFAULT_BLOCK"
                 || d == "KILL_SWITCH_DROP"
                 || d == "EXIT_GUARD_BLOCK"
                 || d == "QUIC_FALLBACK_DROP"
                 || d == "IPV6_BLOCK"
-                || d == "PROXY_ERROR"
-            {
-                *recent_blocked_by_pid.entry(ev.pid).or_insert(0) += 1;
-            }
-            if let Some(ref domain) = ev.domain_sni {
-                let trimmed = domain.trim();
-                if !trimmed.is_empty() {
-                    let list = recent_domains_by_pid.entry(ev.pid).or_default();
-                    if list.len() < 5 && !list.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
-                        list.push(trimmed.to_string());
-                    }
-                }
-            }
+                || d == "PROXY_ERROR";
+            event_samples_by_pid
+                .entry(ev.pid)
+                .or_default()
+                .push(LineageEventSample {
+                    timestamp_ms: ev.timestamp_ms,
+                    process_path: ev.process_path.clone(),
+                    is_blocked,
+                    domain_sni: ev.domain_sni.clone(),
+                });
         }
 
         let (default_policy, default_target) = {
             let cfg = self.state.config.read().unwrap();
-            let target = cfg
-                .default_proxy_id
-                .and_then(|id| cfg.proxies.iter().find(|p| p.id == id))
-                .map(|p| p.name.clone());
+            let target = match &cfg.default_app_policy {
+                DefaultAppPolicy::Proxy { mihomo_target, .. } => {
+                    if let Some(raw_target) = mihomo_target.as_deref() {
+                        if let Some(custom_id) = parse_custom_proxy_mihomo_name(raw_target) {
+                            cfg.find_proxy(custom_id)
+                                .map(|p| p.name.clone())
+                                .or_else(|| Some(raw_target.to_string()))
+                        } else {
+                            Some(raw_target.to_string())
+                        }
+                    } else {
+                        cfg.default_proxy_id
+                            .and_then(|id| cfg.proxies.iter().find(|p| p.id == id))
+                            .map(|p| p.name.clone())
+                    }
+                }
+                DefaultAppPolicy::Direct | DefaultAppPolicy::Block => None,
+            };
             (cfg.default_app_policy.clone(), target)
         };
 
@@ -3964,10 +3981,11 @@ impl AntlaneEngine {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        self.state.process_tree.build_lineage_snapshot(
+        self.state.process_tree.build_lineage_snapshot_with_events(
             &active_conns_by_pid,
-            &recent_blocked_by_pid,
-            &recent_domains_by_pid,
+            &HashMap::new(),
+            &HashMap::new(),
+            &event_samples_by_pid,
             default_policy,
             default_target,
             generated_at_ms,
@@ -11533,8 +11551,10 @@ impl AntlaneEngine {
         {
             let mut presets_guard = self.presets.write().unwrap();
             let mut cfg_guard = self.state.config.write().unwrap();
+            let next_active_id = next_reg.active_preset_id;
             *presets_guard = next_reg;
             *cfg_guard = new_app_cfg.clone();
+            self.state.set_active_preset_id(next_active_id);
         }
 
         journal.stage = PresetSwitchStage::Committed;
@@ -13307,6 +13327,9 @@ fn commit_restored_app_state_with_presets(
     state.update_compiled_lan_targets(compiled_lan_targets);
     state.process_tree.set_block_ipv6_on_proxy(block_ipv6);
     state.process_tree.update_rules(&rules_snapshot);
+    if let Some((presets_lock, _)) = presets_commit {
+        state.set_active_preset_id(presets_lock.read().unwrap().active_preset_id);
+    }
     state.clear_caches();
 }
 
@@ -15673,6 +15696,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -16717,6 +16741,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         })
@@ -17346,6 +17371,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -17669,6 +17695,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -17930,6 +17957,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -18074,6 +18102,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -18241,6 +18270,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -18507,6 +18537,7 @@ mod tests {
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -18883,6 +18914,7 @@ rules:
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -19037,6 +19069,7 @@ rules:
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -19112,6 +19145,7 @@ rules:
             shim_name: None,
             inheritance_source: None,
             diagnostic_code: None,
+            preset_id: None,
         });
         engine
             .state
@@ -19310,6 +19344,7 @@ rules:
             dns_log_last: dashmap::DashMap::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
             dns_ech_cache: DnsEchCache::default(),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
         });
@@ -32351,6 +32386,7 @@ rules:
             shim_name: None,
             inheritance_source: None,
             diagnostic_code: None,
+            preset_id: None,
         };
 
         sink.emit(mk_ev(1, Some("cloudflare-ech.com")));
@@ -32470,6 +32506,7 @@ rules:
             shim_name: None,
             inheritance_source: None,
             diagnostic_code: None,
+            preset_id: None,
         };
         sink.emit(ev);
         sink.register_mihomo_flow_event("tcp", 51001, 19080, 1);
@@ -32597,6 +32634,7 @@ rules:
             shim_name: None,
             inheritance_source: None,
             diagnostic_code: None,
+            preset_id: None,
         });
         sink.emit(ConnectionEvent {
             id: 3,
@@ -32622,6 +32660,7 @@ rules:
             shim_name: None,
             inheritance_source: None,
             diagnostic_code: None,
+            preset_id: None,
         });
         sink.register_mihomo_flow_event("tcp", 52000, 19080, 2);
         sink.register_mihomo_flow_event("tcp", 52000, 31001, 3);

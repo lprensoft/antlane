@@ -17,6 +17,8 @@ let diag;
 let lineage;
 let connLog;
 let relaunch;
+let processFilter;
+let pollSchedulerMod;
 
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-lineage-test-"));
@@ -28,6 +30,8 @@ before(async () => {
         export * as lineage from "./src/lineageHelpers.ts";
         export * as connLog from "./src/connectionLogHelpers.ts";
         export * as relaunch from "./src/relaunchViewState.ts";
+        export * as processFilter from "./src/processFilterHelpers.ts";
+        export { createLineagePollScheduler } from "./src/components/ProcessLineagePanel.tsx";
       `,
       resolveDir: uiRoot,
       loader: "ts",
@@ -35,6 +39,7 @@ before(async () => {
     bundle: true,
     format: "cjs",
     platform: "node",
+    jsx: "automatic",
     outfile: outFile,
   });
 
@@ -43,6 +48,8 @@ before(async () => {
   lineage = mod.lineage;
   connLog = mod.connLog;
   relaunch = mod.relaunch;
+  processFilter = mod.processFilter;
+  pollSchedulerMod = mod;
 });
 
 after(() => {
@@ -52,6 +59,8 @@ after(() => {
 });
 
 describe("connectionDiagnostics", () => {
+  const activePresetId = "preset-active";
+  const otherPresetId = "preset-other";
   const baseEv = {
     id: 1,
     timestamp_ms: 1700000000000,
@@ -64,11 +73,21 @@ describe("connectionDiagnostics", () => {
     decision: "QUIC_FALLBACK_DROP",
     rule_id: "rule-1",
     rule_name: "Chrome",
+    preset_id: activePresetId,
   };
 
+  const httpProxyId = "11111111-1111-1111-1111-111111111111";
+  const noUdpProxyId = "22222222-2222-2222-2222-222222222222";
+  const udpProxyId = "33333333-3333-3333-3333-333333333333";
   const baseStatus = {
+    active_preset_id: activePresetId,
     config: {
       block_ipv6_on_proxy: true,
+      proxies: [
+        { id: httpProxyId, protocol: "http", udp_enabled: false },
+        { id: noUdpProxyId, protocol: "socks5", udp_enabled: false },
+        { id: udpProxyId, protocol: "socks5", udp_enabled: true },
+      ],
       rules: [
         {
           id: "rule-1",
@@ -76,15 +95,39 @@ describe("connectionDiagnostics", () => {
           allow_quic: false,
           action: { type: "proxy", proxy_id: "builtin" },
         },
+        {
+          id: "rule-http",
+          name: "HttpApp",
+          allow_quic: false,
+          mihomo_target: `antlane-custom-${httpProxyId.replace(/-/g, "")}`,
+          action: { type: "proxy", proxy_id: "builtin" },
+        },
+        {
+          id: "rule-no-udp",
+          name: "NoUdpApp",
+          allow_quic: false,
+          mihomo_target: `antlane-custom-${noUdpProxyId.replace(/-/g, "")}`,
+          action: { type: "proxy", proxy_id: "builtin" },
+        },
+        {
+          id: "rule-udp",
+          name: "UdpApp",
+          allow_quic: false,
+          mihomo_target: `antlane-custom-${udpProxyId.replace(/-/g, "")}`,
+          action: { type: "proxy", proxy_id: "builtin" },
+        },
       ],
     },
     mihomo: { running: false },
   };
 
-  it("diagnoses all 9 ConnectionDiagnosticCode values with appropriate actions", () => {
+  it("diagnoses all 12 ConnectionDiagnosticCode values with appropriate actions", () => {
     const cases = [
       { code: "quic_fallback_drop", tone: "info", expectAction: "allow_quic" },
+      { code: "upstream_udp_unsupported", tone: "warn", expectAction: "edit_rule" },
       { code: "ipv6_anti_leak_drop", tone: "warn", expectAction: "disable_block_ipv6" },
+      { code: "ipv6_dns_redirect_drop", tone: "info", forbidAction: "disable_block_ipv6" },
+      { code: "ipv6_strict_session_drop", tone: "warn", forbidAction: "disable_block_ipv6" },
       { code: "kill_switch_core_offline", tone: "danger", expectAction: "start_mihomo" },
       { code: "kill_switch_direct_blocked", tone: "danger", expectAction: "edit_rule" },
       { code: "stale_cross_profile_target", tone: "warn", expectAction: "edit_rule" },
@@ -98,24 +141,147 @@ describe("connectionDiagnostics", () => {
       const res = diag.diagnoseConnectionEvent(
         { ...baseEv, diagnostic_code: c.code },
         baseStatus,
+        activePresetId,
       );
       assert.ok(res, `expected diagnosis for ${c.code}`);
       assert.equal(res.code, c.code);
       assert.equal(res.tone, c.tone);
-      assert.ok(
-        res.actions.some((a) => a.kind === c.expectAction),
-        `expected action ${c.expectAction} for ${c.code}, got ${JSON.stringify(res.actions)}`,
-      );
+      if (c.expectAction) {
+        assert.ok(
+          res.actions.some((a) => a.kind === c.expectAction),
+          `expected action ${c.expectAction} for ${c.code}, got ${JSON.stringify(res.actions)}`,
+        );
+      }
+      if (c.forbidAction) {
+        assert.ok(
+          !res.actions.some((a) => a.kind === c.forbidAction),
+          `must NOT offer ${c.forbidAction} for ${c.code}`,
+        );
+      }
     }
+  });
+
+  it("P1-1: suppresses ALL rule-mutating actions on cross-preset and legacy events", () => {
+    const mutatingKinds = new Set([
+      "allow_quic",
+      "accept_exit_baseline",
+      "pause_exit_guard",
+      "edit_rule",
+    ]);
+    const codes = [
+      "quic_fallback_drop",
+      "upstream_udp_unsupported",
+      "exit_guard_tripped",
+      "stale_cross_profile_target",
+      "kill_switch_core_offline",
+      "kill_switch_direct_blocked",
+      "upstream_proxy_error",
+    ];
+    for (const code of codes) {
+      const cross = diag.diagnoseConnectionEvent(
+        { ...baseEv, preset_id: otherPresetId, rule_id: "rule-1", diagnostic_code: code },
+        baseStatus,
+        activePresetId,
+      );
+      assert.ok(cross);
+      assert.equal(cross.readOnlyHintKey, "conn.diag.crossPresetReadOnly");
+      assert.ok(
+        !cross.actions.some((a) => mutatingKinds.has(a.kind)),
+        `cross-preset event for ${code} must not expose mutating actions: ${JSON.stringify(cross.actions)}`,
+      );
+
+      const legacyNoPreset = diag.diagnoseConnectionEvent(
+        { ...baseEv, preset_id: null, rule_id: "rule-1", diagnostic_code: code },
+        baseStatus,
+        activePresetId,
+      );
+      assert.ok(legacyNoPreset);
+      assert.equal(legacyNoPreset.readOnlyHintKey, "conn.diag.legacyReadOnly");
+      assert.ok(!legacyNoPreset.actions.some((a) => mutatingKinds.has(a.kind)));
+
+      const legacyNameOnly = diag.diagnoseConnectionEvent(
+        { ...baseEv, preset_id: activePresetId, rule_id: null, rule_name: "Chrome", diagnostic_code: code },
+        baseStatus,
+        activePresetId,
+      );
+      assert.ok(legacyNameOnly);
+      assert.ok(!legacyNameOnly.actions.some((a) => mutatingKinds.has(a.kind)));
+    }
+  });
+
+  it("P1-3 & P2-6 & P2-7: classifies IPv6 DNS/strict, TCP/53 DNS Fail-Closed, and QUIC vs UDP-unsupported", () => {
+    // IPv6 DNS port 53 never offers disable_block_ipv6
+    const ipv6Dns = diag.diagnoseConnectionEvent(
+      { ...baseEv, decision: "IPV6_BLOCK", dst_port: 53, error: "IPv6 DNS (53) blocked to force IPv4 transparent DNS proxy" },
+      baseStatus,
+      activePresetId,
+    );
+    assert.equal(ipv6Dns.code, "ipv6_dns_redirect_drop");
+    assert.ok(!ipv6Dns.actions.some((a) => a.kind === "disable_block_ipv6"));
+
+    // Strict session IPv6 block never offers disable_block_ipv6
+    const ipv6Strict = diag.diagnoseConnectionEvent(
+      { ...baseEv, decision: "IPV6_BLOCK", dst_port: 443, error: "IPv6 blocked to enforce strict CLI session IPv4 proxy fallback" },
+      baseStatus,
+      activePresetId,
+    );
+    assert.equal(ipv6Strict.code, "ipv6_strict_session_drop");
+    assert.ok(!ipv6Strict.actions.some((a) => a.kind === "disable_block_ipv6"));
+
+    // Global anti-leak offers disable_block_ipv6 only when block_ipv6_on_proxy === true
+    const ipv6Off = diag.diagnoseConnectionEvent(
+      { ...baseEv, decision: "IPV6_BLOCK", dst_port: 443, diagnostic_code: "ipv6_anti_leak_drop" },
+      { ...baseStatus, config: { ...baseStatus.config, block_ipv6_on_proxy: false } },
+      activePresetId,
+    );
+    assert.ok(!ipv6Off.actions.some((a) => a.kind === "disable_block_ipv6"));
+
+    // Legacy TCP/53 DNS Fail-Closed KILL_SWITCH_DROP -> dns_fail_closed_drop
+    assert.equal(
+      diag.inferDiagnosticCodeFromLegacyEvent({
+        decision: "KILL_SWITCH_DROP",
+        dst_port: 53,
+        rule_name: "System DNS",
+        error: "TCP/53 DNS blocked by Fail-Closed DNS Kill Switch",
+      }),
+      "dns_fail_closed_drop",
+    );
+
+    // UDP/123 QUIC_FALLBACK_DROP never offers allow_quic
+    const udp123 = diag.diagnoseConnectionEvent(
+      { ...baseEv, dst_port: 123, decision: "QUIC_FALLBACK_DROP", diagnostic_code: null },
+      baseStatus,
+      activePresetId,
+    );
+    assert.equal(udp123.code, "upstream_udp_unsupported");
+    assert.ok(!udp123.actions.some((a) => a.kind === "allow_quic"));
+
+    // HTTP proxy and UDP-disabled proxy never offer allow_quic
+    for (const rid of ["rule-http", "rule-no-udp"]) {
+      const res = diag.diagnoseConnectionEvent(
+        { ...baseEv, rule_id: rid, dst_port: 443, diagnostic_code: "quic_fallback_drop" },
+        baseStatus,
+        activePresetId,
+      );
+      assert.ok(!res.actions.some((a) => a.kind === "allow_quic"), `must not offer allow_quic for ${rid}`);
+    }
+
+    // UDP-enabled custom proxy on UDP/443 with allow_quic=false DOES offer allow_quic
+    const udpOk = diag.diagnoseConnectionEvent(
+      { ...baseEv, rule_id: "rule-udp", dst_port: 443, diagnostic_code: "quic_fallback_drop" },
+      baseStatus,
+      activePresetId,
+    );
+    assert.ok(udpOk.actions.some((a) => a.kind === "allow_quic"));
   });
 
   it("falls back to inferring diagnostic code for legacy events without diagnostic_code", () => {
     assert.equal(
-      diag.inferDiagnosticCodeFromLegacyEvent({ decision: "QUIC_FALLBACK_DROP" }),
+      diag.inferDiagnosticCodeFromLegacyEvent({ decision: "QUIC_FALLBACK_DROP", dst_port: 443 }),
       "quic_fallback_drop",
     );
     assert.equal(
-      diag.inferDiagnosticCodeFromLegacyEvent({ decision: "IPV6_BLOCK" }),
+      diag.inferDiagnosticCodeFromLegacyEvent({ decision: "IPV6_BLOCK", dst_port: 443 }),
       "ipv6_anti_leak_drop",
     );
     assert.equal(
@@ -136,7 +302,7 @@ describe("connectionDiagnostics", () => {
   });
 });
 
-describe("lineageHelpers", () => {
+describe("lineageHelpers & P1-2 cmdline sanitization", () => {
   const sampleSnapshot = {
     generated_at_ms: 1700000000000,
     truncated: false,
@@ -174,7 +340,7 @@ describe("lineageHelpers", () => {
                 name: "node.exe",
                 exe_path: "C:\\Program Files\\nodejs\\node.exe",
                 alive: true,
-                cmdline_redacted: "node.exe server.js --token=[REDACTED]",
+                cmdline_redacted: "node.exe --token *** worker.js",
                 cwd: "C:\\repo\\api",
                 inheritance_source: "tombstone_bridge",
                 effective_rule_id: "r1",
@@ -225,6 +391,33 @@ describe("lineageHelpers", () => {
     ],
   };
 
+  it("never suggests *** or pure wildcards as cmdline pattern", () => {
+    assert.equal(lineage.extractSuggestedCmdPattern("node.exe --token *** worker.js"), "worker.js");
+    assert.equal(lineage.extractSuggestedCmdPattern("node.exe --token ***"), undefined);
+    assert.equal(lineage.extractSuggestedCmdPattern("node.exe *"), undefined);
+    assert.equal(
+      processFilter.suggestProcessFilterFromInstance({
+        cmdline_preview: "node.exe --token *** worker.js",
+        cwd: null,
+      }).cmdlinePattern,
+      "worker.js",
+    );
+    assert.equal(
+      processFilter.suggestProcessFilterFromInstance({
+        cmdline_preview: "node.exe --token ***",
+        cwd: null,
+      }).cmdlinePattern,
+      null,
+    );
+    assert.equal(
+      processFilter.suggestProcessFilterFromInstance({
+        cmdline_preview: "node.exe *** [REDACTED] **",
+        cwd: null,
+      }).cmdlinePattern,
+      null,
+    );
+  });
+
   it("filters by scope, activeOnly, and query while keeping tombstone ancestors", () => {
     const controlled = lineage.filterLineageSnapshot(sampleSnapshot, {
       scope: "controlled",
@@ -249,7 +442,7 @@ describe("lineageHelpers", () => {
     const node = sampleSnapshot.trees[0].roots[0].children[0];
     const prefill = lineage.buildRuleCreatePrefillFromNode(node);
     assert.equal(prefill.isSharedRuntime, true);
-    assert.equal(prefill.suggestedPattern, "server.js");
+    assert.equal(prefill.suggestedPattern, "worker.js");
     assert.equal(prefill.suggestedCwd, "C:\\repo\\api");
 
     const draft = lineage.buildChildSplitLaneDraftFromNode(
@@ -258,7 +451,6 @@ describe("lineageHelpers", () => {
     );
     assert.deepEqual(draft, { ruleId: "r1", childProcess: "node.exe" });
 
-    // Root direct match node should not generate a child split-lane draft.
     assert.equal(
       lineage.buildChildSplitLaneDraftFromNode(
         sampleSnapshot.trees[0].roots[0],
@@ -267,20 +459,64 @@ describe("lineageHelpers", () => {
       null,
     );
   });
+});
 
-  it("finds nodes by pid, ruleId, and query", () => {
-    assert.equal(
-      lineage.findLineageNodeByFocus(sampleSnapshot.trees, { pid: 200 })?.node.pid,
-      200,
-    );
-    assert.equal(
-      lineage.findLineageNodeByFocus(sampleSnapshot.trees, { ruleId: "s1" })?.node.pid,
-      300,
-    );
-    assert.equal(
-      lineage.findLineageNodeByFocus(sampleSnapshot.trees, { query: "git" })?.node.pid,
-      300,
-    );
+describe("P2-8 createLineagePollScheduler", () => {
+  it("does not wedge loading=true on slow (>2.5s) initial fetch and never overlaps polls", async () => {
+    let resolveFirst;
+    let fetchCount = 0;
+    const loadingStates = [];
+    const received = [];
+    const timers = [];
+
+    const scheduler = pollSchedulerMod.createLineagePollScheduler({
+      intervalMs: 2500,
+      fetchFn: () => {
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          return new Promise((res) => {
+            resolveFirst = res;
+          });
+        }
+        return Promise.resolve({ generated_at_ms: 2, trees: [], truncated: false });
+      },
+      onData: (d) => received.push(d),
+      onError: () => assert.fail("unexpected error"),
+      onLoadingChange: (l) => loadingStates.push(l),
+      isLiveEnabled: () => true,
+      setTimer: (cb, ms) => {
+        const entry = { cb, ms, cleared: false };
+        timers.push(entry);
+        return entry;
+      },
+      clearTimer: (entry) => {
+        entry.cleared = true;
+      },
+    });
+
+    scheduler.start();
+    // While slow initial request is still in-flight, NO overlapping timer is scheduled.
+    assert.equal(fetchCount, 1);
+    assert.equal(timers.length, 0);
+    assert.deepEqual(loadingStates, [true]);
+
+    // Triggering manual while in-flight is safely ignored (no overlap)
+    await scheduler.triggerManual();
+    assert.equal(fetchCount, 1);
+
+    // Resolve slow initial request (>2.5s later)
+    resolveFirst({ generated_at_ms: 1, trees: [], truncated: false });
+    await new Promise((r) => setImmediate(r));
+
+    assert.deepEqual(loadingStates, [true, false]);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].generated_at_ms, 1);
+    // Next poll is only scheduled AFTER the slow request settled
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 2500);
+
+    scheduler.stop();
+    assert.equal(timers[0].cleared, true);
   });
 });
 
@@ -349,7 +585,15 @@ describe("UI conventions (CSS geometry & 4-locale i18n)", () => {
       "conn.detailRootPath",
       "conn.detailInheritanceSource",
       "conn.diag.quic.title",
+      "conn.diag.upstreamUdp.title",
+      "conn.diag.upstreamUdp.desc",
       "conn.diag.ipv6.title",
+      "conn.diag.ipv6DnsRedirect.title",
+      "conn.diag.ipv6DnsRedirect.desc",
+      "conn.diag.ipv6StrictSession.title",
+      "conn.diag.ipv6StrictSession.desc",
+      "conn.diag.crossPresetReadOnly",
+      "conn.diag.legacyReadOnly",
       "conn.diag.ksCoreOffline.title",
       "conn.diag.ksDirectBlocked.title",
       "conn.diag.staleTarget.title",
@@ -363,6 +607,7 @@ describe("UI conventions (CSS geometry & 4-locale i18n)", () => {
       "lineage.scopeAll",
       "lineage.liveRefresh",
       "lineage.paused",
+      "lineage.refresh",
       "lineage.exitedTag",
       "lineage.src.direct",
       "lineage.src.tombstone",

@@ -878,6 +878,41 @@ pub struct ResolvedProcess {
 }
 
 #[derive(Debug, Clone)]
+pub struct LineageEventSample {
+    pub timestamp_ms: u64,
+    pub process_path: String,
+    pub is_blocked: bool,
+    pub domain_sni: Option<String>,
+}
+
+/// Converts a Windows FILETIME (100ns ticks since 1601-01-01) to Unix epoch ms.
+/// Returns `None` for zero or synthetic small test timestamps prior to 1970.
+pub(crate) fn filetime_to_unix_ms(ft: u64) -> Option<u64> {
+    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+    if ft <= WINDOWS_TO_UNIX_EPOCH_100NS {
+        return None;
+    }
+    Some((ft - WINDOWS_TO_UNIX_EPOCH_100NS) / 10_000)
+}
+
+fn event_matches_process_record(ev: &LineageEventSample, rec: &ProcessRecord) -> bool {
+    if !ev.process_path.is_empty()
+        && !rec.exe_path.is_empty()
+        && !ev.process_path.eq_ignore_ascii_case(&rec.exe_path)
+    {
+        return false;
+    }
+    if ev.timestamp_ms > 0 {
+        if let Some(proc_start_ms) = filetime_to_unix_ms(rec.creation_time) {
+            if ev.timestamp_ms.saturating_add(2_000) < proc_start_ms {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone)]
 struct ProcessLineageMeta {
     creation_time: u64,
     epoch: u64,
@@ -1222,6 +1257,7 @@ impl ProcessTreeTracker {
         let prev = self.block_ipv6_on_proxy.swap(enabled, Ordering::AcqRel);
         if prev != enabled {
             self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+        self.lineage_meta.clear();
             for mut rec in self.records.iter_mut() {
                 rec.matched_rule_id = None;
                 rec.strict_conflict_blocked = false;
@@ -1333,6 +1369,7 @@ impl ProcessTreeTracker {
             });
             self.sync_run_protection_counts(&guard);
             self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+        self.lineage_meta.clear();
         }
         self.insert_record(seeded_record);
     }
@@ -1615,6 +1652,7 @@ impl ProcessTreeTracker {
             if guard.len() != prev_len {
                 self.sync_run_protection_counts(&guard);
                 self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+        self.lineage_meta.clear();
             }
         }
         for session_id in &confirmed_terminated_ids {
@@ -1755,6 +1793,7 @@ impl ProcessTreeTracker {
             if guard.len() != prev_len {
                 self.sync_run_protection_counts(&guard);
                 self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+        self.lineage_meta.clear();
             }
         }
         for sid in &guard_ids {
@@ -1945,6 +1984,7 @@ impl ProcessTreeTracker {
             let removed = guard.remove(pos).session;
             self.sync_run_protection_counts(&guard);
             self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+        self.lineage_meta.clear();
             removed
         };
         self.clear_session_job_tracking(session_id);
@@ -1960,6 +2000,7 @@ impl ProcessTreeTracker {
             let removed = guard.remove(pos).session;
             self.sync_run_protection_counts(&guard);
             self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+        self.lineage_meta.clear();
             removed
         };
         self.clear_session_job_tracking(session_id);
@@ -2014,6 +2055,7 @@ impl ProcessTreeTracker {
             if !removed.is_empty() {
                 self.sync_run_protection_counts(&guard);
                 self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+        self.lineage_meta.clear();
             }
         }
         for s in &removed {
@@ -2157,21 +2199,58 @@ impl ProcessTreeTracker {
         Option<String>,
         Option<LineageInheritanceSource>,
     ) {
+        self.lookup_cached_lineage_for_event_with_ct(pid, 0)
+    }
+
+    pub fn lookup_cached_lineage_for_event_with_ct(
+        &self,
+        pid: u32,
+        expected_ct: u64,
+    ) -> (
+        Option<Uuid>,
+        Option<u32>,
+        Option<String>,
+        Option<String>,
+        Option<LineageInheritanceSource>,
+    ) {
         if pid <= 4 {
             return (None, None, None, None, None);
         }
-        let rule_id = self.records.get(&pid).and_then(|r| r.matched_rule_id);
-        let shim_name = rule_id.and_then(|rid| {
-            is_run_session_id(rid)
-                .then(|| self.session_shim_names.get(&rid).map(|s| s.clone()))
-                .flatten()
-        });
+        let current_epoch = self.policy_epoch.load(Ordering::Acquire);
+        let Some(rec) = self.records.get(&pid) else {
+            return (None, None, None, None, None);
+        };
+        if rec.exited || rec.evaluated_epoch != current_epoch {
+            return (None, None, None, None, None);
+        }
+        if expected_ct != 0 && rec.creation_time != 0 && rec.creation_time != expected_ct {
+            return (None, None, None, None, None);
+        }
+        let Some(rule_id) = rec.matched_rule_id else {
+            return (None, None, None, None, None);
+        };
+        let rec_ct = rec.creation_time;
+        drop(rec);
+
+        let shim_name = is_run_session_id(rule_id)
+            .then(|| self.session_shim_names.get(&rule_id).map(|s| s.clone()))
+            .flatten();
         let (root_pid, root_path, source) = self
             .lineage_meta
             .get(&pid)
-            .map(|m| (m.root_pid, m.root_process_path.clone(), Some(m.inheritance_source)))
+            .filter(|m| {
+                m.epoch == current_epoch
+                    && (rec_ct == 0 || m.creation_time == 0 || m.creation_time == rec_ct)
+            })
+            .map(|m| {
+                (
+                    m.root_pid,
+                    m.root_process_path.clone(),
+                    Some(m.inheritance_source),
+                )
+            })
             .unwrap_or((None, None, None));
-        (rule_id, root_pid, root_path, shim_name, source)
+        (Some(rule_id), root_pid, root_path, shim_name, source)
     }
 
     pub fn active_job_count(&self) -> usize {
@@ -2189,6 +2268,28 @@ impl ProcessTreeTracker {
         active_conns_by_pid: &HashMap<u32, usize>,
         recent_blocked_by_pid: &HashMap<u32, usize>,
         recent_domains_by_pid: &HashMap<u32, Vec<String>>,
+        default_policy: DefaultAppPolicy,
+        default_target: Option<String>,
+        generated_at_ms: u64,
+    ) -> ProcessLineageSnapshot {
+        self.build_lineage_snapshot_with_events(
+            active_conns_by_pid,
+            recent_blocked_by_pid,
+            recent_domains_by_pid,
+            &HashMap::new(),
+            default_policy,
+            default_target,
+            generated_at_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_lineage_snapshot_with_events(
+        &self,
+        active_conns_by_pid: &HashMap<u32, usize>,
+        recent_blocked_by_pid: &HashMap<u32, usize>,
+        recent_domains_by_pid: &HashMap<u32, Vec<String>>,
+        event_samples_by_pid: &HashMap<u32, Vec<LineageEventSample>>,
         default_policy: DefaultAppPolicy,
         default_target: Option<String>,
         generated_at_ms: u64,
@@ -2325,6 +2426,15 @@ impl ProcessTreeTracker {
         for (&pid, &count) in recent_blocked_by_pid {
             if count > 0 {
                 active_pids.insert(pid);
+            }
+        }
+        for (&pid, samples) in event_samples_by_pid {
+            if samples.iter().any(|s| s.is_blocked) {
+                if let Some(rec) = live_records.get(&pid) {
+                    if samples.iter().any(|s| s.is_blocked && event_matches_process_record(s, rec)) {
+                        active_pids.insert(pid);
+                    }
+                }
             }
         }
         for &pid in &active_pids {
@@ -2629,11 +2739,47 @@ impl ProcessTreeTracker {
                 } else {
                     0
                 };
-                let recent_blocked = recent_blocked_by_pid.get(&rec.pid).copied().unwrap_or(0);
-                let recent_domains = recent_domains_by_pid
-                    .get(&rec.pid)
-                    .map(|list| list.iter().take(MAX_DOMAINS_PER_NODE).cloned().collect())
-                    .unwrap_or_default();
+                let (recent_blocked, recent_domains) =
+                    if let Some(samples) = event_samples_by_pid.get(&rec.pid) {
+                        let mut blocked_cnt = 0usize;
+                        let mut doms: Vec<String> = Vec::new();
+                        for s in samples {
+                            if !event_matches_process_record(s, rec) {
+                                continue;
+                            }
+                            if s.is_blocked {
+                                blocked_cnt += 1;
+                            }
+                            if let Some(ref d) = s.domain_sni {
+                                let trimmed = d.trim();
+                                if !trimmed.is_empty()
+                                    && doms.len() < MAX_DOMAINS_PER_NODE
+                                    && !doms.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
+                                {
+                                    doms.push(trimmed.to_string());
+                                }
+                            }
+                        }
+                        (blocked_cnt, doms)
+                    } else {
+                        (
+                            recent_blocked_by_pid.get(&rec.pid).copied().unwrap_or(0),
+                            recent_domains_by_pid
+                                .get(&rec.pid)
+                                .map(|list| list.iter().take(MAX_DOMAINS_PER_NODE).cloned().collect())
+                                .unwrap_or_default(),
+                        )
+                    };
+
+                let (node_action, node_target, node_kill_switch) = if rec.strict_conflict_blocked {
+                    ("block".to_string(), None, true)
+                } else {
+                    (
+                        effective_action.clone(),
+                        effective_target.clone(),
+                        kill_switch,
+                    )
+                };
 
                 Some(ProcessLineageNode {
                     pid: rec.pid,
@@ -2655,10 +2801,10 @@ impl ProcessTreeTracker {
                     } else {
                         None
                     },
-                    effective_action: effective_action.clone(),
-                    effective_target: effective_target.clone(),
+                    effective_action: node_action,
+                    effective_target: node_target,
                     shim_name: tree_shim_name.clone(),
-                    kill_switch,
+                    kill_switch: node_kill_switch,
                     active_connections,
                     recent_blocked,
                     recent_domains,
@@ -4016,6 +4162,7 @@ impl ProcessTreeTracker {
             unmatched.strict_conflict_blocked = false;
             unmatched.evaluated_epoch = epoch;
             unmatched.evaluated_roots_epoch = roots_epoch;
+            self.lineage_meta.remove(&pid);
             self.insert_record(unmatched);
             return None;
         }
@@ -4737,6 +4884,7 @@ impl ProcessTreeTracker {
         unmatched.strict_conflict_blocked = false;
         unmatched.evaluated_epoch = epoch;
         unmatched.evaluated_roots_epoch = roots_epoch;
+        self.lineage_meta.remove(&pid);
         self.insert_record(unmatched);
         None
     }
@@ -13900,5 +14048,129 @@ mod tests {
             1_700_000_000_001,
         );
         assert!(capped.truncated, "snapshot over 512 nodes must set truncated=true");
+    }
+
+    #[test]
+    fn lineage_handles_strict_conflict_default_proxy_target_reload_and_pid_reuse() {
+        let tracker = ProcessTreeTracker::new();
+        let rule_id = Uuid::new_v4();
+        let direct_rule = AppRule {
+            id: rule_id,
+            name: "DirectTool".to_string(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "tool.exe".to_string(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+        };
+        tracker.update_rules(&[direct_rule]);
+        let epoch_1 = tracker.policy_epoch.load(Ordering::Acquire);
+
+        // Windows FILETIME for 2026-01-01T00:00:00Z = 1_767_225_600_000 ms
+        let start_unix_ms: u64 = 1_767_225_600_000;
+        let filetime_2026: u64 = 116_444_736_000_000_000 + start_unix_ms * 10_000;
+
+        // Node under a Direct rule tree, but strict_conflict_blocked = true -> must report block + kill_switch
+        tracker.seed_process_for_test(ProcessRecord {
+            pid: 7100,
+            creation_time: filetime_2026,
+            parent_pid: 4,
+            exe_path: r"C:\tools\tool.exe".to_string(),
+            exe_name: "tool.exe".to_string(),
+            package_family_name: None,
+            kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
+            matched_rule_id: Some(rule_id),
+            strict_conflict_blocked: true,
+            root_process_name: Some("parent.exe".to_string()),
+            evaluated_epoch: epoch_1,
+            evaluated_roots_epoch: registered_windowsapps_roots_epoch(),
+            last_seen: Instant::now(),
+            exited: false,
+        });
+        tracker.lineage_meta.insert(
+            7100,
+            ProcessLineageMeta {
+                creation_time: filetime_2026,
+                epoch: epoch_1,
+                root_pid: Some(7000),
+                root_process_path: Some(r"C:\parent.exe".to_string()),
+                inheritance_source: LineageInheritanceSource::ParentChain,
+            },
+        );
+
+        // Cached lineage lookup matches while epoch and creation_time match
+        let hit = tracker.lookup_cached_lineage_for_event_with_ct(7100, filetime_2026);
+        assert_eq!(hit.0, Some(rule_id));
+        assert_eq!(hit.1, Some(7000));
+        assert_eq!(hit.2.as_deref(), Some(r"C:\parent.exe"));
+        assert_eq!(hit.4, Some(LineageInheritanceSource::ParentChain));
+
+        // PID reuse with different creation_time MUST return all None
+        let reused = tracker.lookup_cached_lineage_for_event_with_ct(7100, filetime_2026 + 50_000);
+        assert_eq!(reused, (None, None, None, None, None));
+
+        // PID reuse filtering on event samples: event from before proc start or wrong exe_path is ignored
+        let mut samples = HashMap::new();
+        samples.insert(
+            7100,
+            vec![
+                LineageEventSample {
+                    timestamp_ms: start_unix_ms - 60_000, // old process before PID reuse
+                    process_path: r"C:\tools\tool.exe".to_string(),
+                    is_blocked: true,
+                    domain_sni: Some("stale.example".to_string()),
+                },
+                LineageEventSample {
+                    timestamp_ms: start_unix_ms + 5_000,
+                    process_path: r"C:\other\wrong.exe".to_string(),
+                    is_blocked: true,
+                    domain_sni: Some("wrong-exe.example".to_string()),
+                },
+                LineageEventSample {
+                    timestamp_ms: start_unix_ms + 5_000,
+                    process_path: r"C:\tools\tool.exe".to_string(),
+                    is_blocked: true,
+                    domain_sni: Some("fresh.example".to_string()),
+                },
+            ],
+        );
+
+        let snap = tracker.build_lineage_snapshot_with_events(
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &samples,
+            DefaultAppPolicy::Proxy {
+                mihomo_target: Some("HK-Group".to_string()),
+                allow_quic: false,
+            },
+            Some("HK-Group".to_string()),
+            start_unix_ms + 10_000,
+        );
+        let node = &snap.trees[0].roots[0];
+        assert_eq!(node.effective_action, "block");
+        assert_eq!(node.effective_target, None);
+        assert!(node.kill_switch);
+        assert_eq!(node.recent_blocked, 1);
+        assert_eq!(node.recent_domains, vec!["fresh.example".to_string()]);
+
+        // Rule reload clears stale lineage_meta so lookup never leaks old attribution
+        tracker.update_rules(&[]);
+        assert!(tracker.lineage_meta.is_empty());
+        assert_eq!(
+            tracker.lookup_cached_lineage_for_event(7100),
+            (None, None, None, None, None)
+        );
     }
 }

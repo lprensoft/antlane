@@ -1,25 +1,35 @@
 import type { TranslationKey } from "./i18n";
-import type {
-  ConnectionDiagnosticCode,
-  ConnectionEvent,
-  EngineStatus,
+import {
+  parseCustomProxyMihomoName,
+  type AppRule,
+  type ConnectionDiagnosticCode,
+  type ConnectionEvent,
+  type EngineStatus,
+  type ProxyServerConfig,
 } from "./types";
 
 export type ConnectionQuickAction =
-  | { kind: "allow_quic"; labelKey: TranslationKey; ruleId: string }
+  | { kind: "allow_quic"; labelKey: TranslationKey; ruleId: string; presetId: string }
   | { kind: "disable_block_ipv6"; labelKey: TranslationKey }
   | { kind: "start_mihomo"; labelKey: TranslationKey }
   | {
       kind: "edit_rule";
       labelKey: TranslationKey;
       ruleId: string;
+      presetId: string;
       section?: "split_lanes" | "exit_guard" | "process_filter" | "target";
     }
-  | { kind: "accept_exit_baseline"; labelKey: TranslationKey; ruleId: string }
+  | {
+      kind: "accept_exit_baseline";
+      labelKey: TranslationKey;
+      ruleId: string;
+      presetId: string;
+    }
   | {
       kind: "pause_exit_guard";
       labelKey: TranslationKey;
       ruleId: string;
+      presetId: string;
       durationMinutes: number;
     }
   | {
@@ -36,23 +46,95 @@ export interface ConnectionDiagnosis {
   titleKey: TranslationKey;
   descKey: TranslationKey;
   descParams?: Record<string, string | number>;
+  readOnlyHintKey?: TranslationKey;
   actions: ConnectionQuickAction[];
 }
 
+export type RuleQuicUnsupportedReason = "http" | "udp_disabled" | null;
+
+/**
+ * Shared helper matching RulesPage.tsx: checks whether a proxy rule's bound custom proxy
+ * forbids UDP/QUIC (`http` protocol or `udp_enabled === false`).
+ */
+export function getRuleQuicUnsupportedReason(
+  rule: Pick<AppRule, "action" | "mihomo_target"> | null | undefined,
+  proxies: readonly Pick<ProxyServerConfig, "id" | "protocol" | "udp_enabled">[] | undefined,
+): RuleQuicUnsupportedReason {
+  if (!rule || rule.action.type !== "proxy" || !proxies?.length) {
+    return null;
+  }
+  const customId = parseCustomProxyMihomoName(rule.mihomo_target);
+  if (!customId) return null;
+  const proxy = proxies.find((p) => p.id.toLowerCase() === customId.toLowerCase());
+  if (!proxy) return null;
+  if (proxy.protocol === "http") return "http";
+  if (!proxy.udp_enabled) return "udp_disabled";
+  return null;
+}
+
 export function inferDiagnosticCodeFromLegacyEvent(
-  ev: Pick<ConnectionEvent, "decision" | "error" | "diagnostic_code">,
+  ev: Pick<
+    ConnectionEvent,
+    "decision" | "error" | "diagnostic_code" | "dst_port" | "rule_name" | "shim_name"
+  >,
 ): ConnectionDiagnosticCode | null {
   if (ev.diagnostic_code) return ev.diagnostic_code;
   const dec = (ev.decision ?? "").trim().toUpperCase();
   const rawErr = ev.error ?? "";
   const errLc = rawErr.toLowerCase();
+  const isSystemDns = (ev.rule_name ?? "").trim().toLowerCase() === "system dns";
+  const isDnsFailClosed =
+    isSystemDns ||
+    (errLc.includes("dns") &&
+      (errLc.includes("fail-closed") ||
+        errLc.includes("fail closed") ||
+        errLc.includes("dns kill switch") ||
+        errLc.includes("tcp/53") ||
+        errLc.includes("udp/53") ||
+        errLc.includes("dot/doq") ||
+        errLc.includes("dot (853)") ||
+        errLc.includes("ipv6 dns") ||
+        errLc.includes("unavailable") ||
+        errLc.includes("offline") ||
+        rawErr.includes("失败封闭") ||
+        rawErr.includes("不可用") ||
+        rawErr.includes("未运行")));
 
-  if (dec === "QUIC_FALLBACK_DROP") return "quic_fallback_drop";
-  if (dec === "IPV6_BLOCK") return "ipv6_anti_leak_drop";
+  if (dec === "QUIC_FALLBACK_DROP") {
+    if (
+      errLc.includes("udp blocked to enforce tcp fallback") ||
+      (typeof ev.dst_port === "number" && ev.dst_port > 0 && ev.dst_port !== 443)
+    ) {
+      return "upstream_udp_unsupported";
+    }
+    return "quic_fallback_drop";
+  }
+  if (dec === "IPV6_BLOCK") {
+    if (
+      ev.dst_port === 53 ||
+      errLc.includes("transparent dns") ||
+      errLc.includes("ipv6 dns (53)") ||
+      errLc.includes("managed dns") ||
+      errLc.includes("dot (853)")
+    ) {
+      return "ipv6_dns_redirect_drop";
+    }
+    if (
+      errLc.includes("strict cli session") ||
+      errLc.includes("strict session") ||
+      Boolean(ev.shim_name)
+    ) {
+      return "ipv6_strict_session_drop";
+    }
+    return "ipv6_anti_leak_drop";
+  }
   if (dec === "EXIT_GUARD_BLOCK") return "exit_guard_tripped";
   if (dec === "KILL_SWITCH_DROP") {
     if (errLc.includes("exit guard") || rawErr.includes("出口守卫")) {
       return "exit_guard_tripped";
+    }
+    if (isDnsFailClosed) {
+      return "dns_fail_closed_drop";
     }
     if (
       errLc.includes("stale") ||
@@ -84,13 +166,7 @@ export function inferDiagnosticCodeFromLegacyEvent(
     return "upstream_proxy_error";
   }
   if (dec === "BLOCK") {
-    if (
-      errLc.includes("dns") &&
-      (errLc.includes("fail-closed") ||
-        errLc.includes("unavailable") ||
-        rawErr.includes("失败封闭") ||
-        rawErr.includes("不可用"))
-    ) {
+    if (isDnsFailClosed) {
       return "dns_fail_closed_drop";
     }
     return null;
@@ -98,68 +174,117 @@ export function inferDiagnosticCodeFromLegacyEvent(
   if (dec === "DEFAULT_DIRECT" || dec === "UNMATCHED_DIRECT") {
     return "unmatched_direct";
   }
-  if (
-    dec.startsWith("DNS_") &&
-    (errLc.includes("fail-closed") ||
-      errLc.includes("unavailable") ||
-      errLc.includes("offline") ||
-      rawErr.includes("不可用") ||
-      rawErr.includes("未运行"))
-  ) {
+  if (dec.startsWith("DNS_") && isDnsFailClosed) {
     return "dns_fail_closed_drop";
   }
   return null;
 }
 
-function findEventRuleId(
-  ev: ConnectionEvent,
+/**
+ * Returns the matched rule ONLY when the event belongs to the active preset
+ * AND matches by exact `rule_id` (never falls back to `rule_name`).
+ */
+export function resolveVerifiedEventRule(
+  ev: Pick<ConnectionEvent, "preset_id" | "rule_id">,
   status: EngineStatus | null,
-): string | null {
-  if (ev.rule_id) return ev.rule_id;
-  if (!ev.rule_name || !status?.config?.rules) return null;
-  const hit = status.config.rules.find((r) => r.name === ev.rule_name);
-  return hit?.id ?? null;
+  activePresetId?: string | null,
+): AppRule | null {
+  const effectiveActive = activePresetId ?? status?.active_preset_id ?? null;
+  if (!effectiveActive || !ev.preset_id || ev.preset_id !== effectiveActive) {
+    return null;
+  }
+  if (!ev.rule_id || !status?.config?.rules) {
+    return null;
+  }
+  return status.config.rules.find((r) => r.id === ev.rule_id) ?? null;
 }
 
 export function diagnoseConnectionEvent(
   ev: ConnectionEvent,
   status: EngineStatus | null,
+  activePresetId?: string | null,
 ): ConnectionDiagnosis | null {
   const code = inferDiagnosticCodeFromLegacyEvent(ev);
   if (!code) return null;
 
-  const ruleId = findEventRuleId(ev, status);
-  const matchedRule = ruleId
-    ? status?.config?.rules?.find((r) => r.id === ruleId) ?? null
-    : null;
+  const effectiveActive = activePresetId ?? status?.active_preset_id ?? null;
+  const isCrossPreset = Boolean(
+    ev.preset_id && effectiveActive && ev.preset_id !== effectiveActive,
+  );
+  const matchedRule = resolveVerifiedEventRule(ev, status, effectiveActive);
+  const isRuleMutable = Boolean(matchedRule && ev.preset_id && effectiveActive);
+  const readOnlyHintKey: TranslationKey | undefined = isCrossPreset
+    ? "conn.diag.crossPresetReadOnly"
+    : !ev.preset_id && ev.rule_id
+      ? "conn.diag.legacyReadOnly"
+      : undefined;
+
   const actions: ConnectionQuickAction[] = [];
 
   switch (code) {
-    case "quic_fallback_drop":
-      if (matchedRule && !matchedRule.allow_quic) {
+    case "quic_fallback_drop": {
+      const quicUnsupported = getRuleQuicUnsupportedReason(
+        matchedRule,
+        status?.config?.proxies,
+      );
+      const isUdp443 =
+        ev.protocol.toUpperCase() === "UDP" && ev.dst_port === 443;
+      if (
+        isRuleMutable &&
+        matchedRule &&
+        isUdp443 &&
+        !matchedRule.allow_quic &&
+        quicUnsupported === null
+      ) {
         actions.push({
           kind: "allow_quic",
           labelKey: "conn.diag.action.allowQuic",
           ruleId: matchedRule.id,
+          presetId: ev.preset_id!,
         });
       }
-      if (ruleId && actions.length < 2) {
+      if (isRuleMutable && matchedRule && actions.length < 2) {
         actions.push({
           kind: "edit_rule",
           labelKey: "conn.diag.action.editRule",
-          ruleId,
+          ruleId: matchedRule.id,
+          presetId: ev.preset_id!,
         });
       }
       return {
         code,
         tone: "info",
         titleKey: "conn.diag.quic.title",
-        descKey: "conn.diag.quic.desc",
+        descKey:
+          quicUnsupported !== null
+            ? "conn.diag.upstreamUdp.desc"
+            : "conn.diag.quic.desc",
+        readOnlyHintKey,
         actions,
       };
+    }
+
+    case "upstream_udp_unsupported": {
+      if (isRuleMutable && matchedRule) {
+        actions.push({
+          kind: "edit_rule",
+          labelKey: "conn.diag.action.editRule",
+          ruleId: matchedRule.id,
+          presetId: ev.preset_id!,
+        });
+      }
+      return {
+        code,
+        tone: "warn",
+        titleKey: "conn.diag.upstreamUdp.title",
+        descKey: "conn.diag.upstreamUdp.desc",
+        readOnlyHintKey,
+        actions,
+      };
+    }
 
     case "ipv6_anti_leak_drop":
-      if (status?.config?.block_ipv6_on_proxy) {
+      if (status?.config?.block_ipv6_on_proxy === true && ev.dst_port !== 53) {
         actions.push({
           kind: "disable_block_ipv6",
           labelKey: "conn.diag.action.disableIpv6Block",
@@ -177,6 +302,29 @@ export function diagnoseConnectionEvent(
         actions: actions.slice(0, 2),
       };
 
+    case "ipv6_dns_redirect_drop":
+      return {
+        code,
+        tone: "info",
+        titleKey: "conn.diag.ipv6DnsRedirect.title",
+        descKey: "conn.diag.ipv6DnsRedirect.desc",
+        actions: [
+          {
+            kind: "open_settings",
+            labelKey: "conn.diag.action.openSettings",
+          },
+        ],
+      };
+
+    case "ipv6_strict_session_drop":
+      return {
+        code,
+        tone: "warn",
+        titleKey: "conn.diag.ipv6StrictSession.title",
+        descKey: "conn.diag.ipv6StrictSession.desc",
+        actions: [],
+      };
+
     case "kill_switch_core_offline":
       if (status && !status.mihomo?.running) {
         actions.push({
@@ -184,11 +332,12 @@ export function diagnoseConnectionEvent(
           labelKey: "conn.diag.action.startMihomo",
         });
       }
-      if (ruleId) {
+      if (isRuleMutable && matchedRule) {
         actions.push({
           kind: "edit_rule",
           labelKey: "conn.diag.action.editRule",
-          ruleId,
+          ruleId: matchedRule.id,
+          presetId: ev.preset_id!,
         });
       }
       return {
@@ -196,15 +345,17 @@ export function diagnoseConnectionEvent(
         tone: "danger",
         titleKey: "conn.diag.ksCoreOffline.title",
         descKey: "conn.diag.ksCoreOffline.desc",
+        readOnlyHintKey,
         actions: actions.slice(0, 2),
       };
 
     case "kill_switch_direct_blocked":
-      if (ruleId) {
+      if (isRuleMutable && matchedRule) {
         actions.push({
           kind: "edit_rule",
           labelKey: "conn.diag.action.rebindTarget",
-          ruleId,
+          ruleId: matchedRule.id,
+          presetId: ev.preset_id!,
           section: "target",
         });
       }
@@ -217,15 +368,17 @@ export function diagnoseConnectionEvent(
         tone: "danger",
         titleKey: "conn.diag.ksDirectBlocked.title",
         descKey: "conn.diag.ksDirectBlocked.desc",
+        readOnlyHintKey,
         actions: actions.slice(0, 2),
       };
 
     case "stale_cross_profile_target":
-      if (ruleId) {
+      if (isRuleMutable && matchedRule) {
         actions.push({
           kind: "edit_rule",
           labelKey: "conn.diag.action.rebindTarget",
-          ruleId,
+          ruleId: matchedRule.id,
+          presetId: ev.preset_id!,
           section: "target",
         });
       }
@@ -234,20 +387,23 @@ export function diagnoseConnectionEvent(
         tone: "warn",
         titleKey: "conn.diag.staleTarget.title",
         descKey: "conn.diag.staleTarget.desc",
+        readOnlyHintKey,
         actions,
       };
 
     case "exit_guard_tripped":
-      if (ruleId) {
+      if (isRuleMutable && matchedRule) {
         actions.push({
           kind: "accept_exit_baseline",
           labelKey: "conn.diag.action.acceptBaseline",
-          ruleId,
+          ruleId: matchedRule.id,
+          presetId: ev.preset_id!,
         });
         actions.push({
           kind: "pause_exit_guard",
           labelKey: "conn.diag.action.pauseGuard30m",
-          ruleId,
+          ruleId: matchedRule.id,
+          presetId: ev.preset_id!,
           durationMinutes: 30,
         });
       }
@@ -256,15 +412,17 @@ export function diagnoseConnectionEvent(
         tone: "danger",
         titleKey: "conn.diag.exitGuard.title",
         descKey: "conn.diag.exitGuard.desc",
+        readOnlyHintKey,
         actions,
       };
 
     case "upstream_proxy_error":
-      if (ruleId) {
+      if (isRuleMutable && matchedRule) {
         actions.push({
           kind: "edit_rule",
           labelKey: "conn.diag.action.rebindTarget",
-          ruleId,
+          ruleId: matchedRule.id,
+          presetId: ev.preset_id!,
           section: "target",
         });
       }
@@ -280,6 +438,7 @@ export function diagnoseConnectionEvent(
         titleKey: "conn.diag.upstreamError.title",
         descKey: "conn.diag.upstreamError.desc",
         descParams: ev.error ? { detail: ev.error } : undefined,
+        readOnlyHintKey,
         actions,
       };
 

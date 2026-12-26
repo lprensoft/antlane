@@ -63,6 +63,7 @@ import {
   type SplitLaneCombineMode,
   type WslProxyConfig,
 } from "../types";
+import { getRuleQuicUnsupportedReason } from "../connectionDiagnostics";
 import type {
   PendingRuleCreateJump,
   PendingRuleEditJump,
@@ -1539,19 +1540,19 @@ export function RulesPage({
     return map;
   }, [proxies]);
 
-  const selectedCustomProxyId =
-    actionType === "proxy" ? parseCustomProxyMihomoName(ruleMihomoTarget) : null;
-  const selectedCustomProxy = selectedCustomProxyId
-    ? proxiesMap.get(selectedCustomProxyId.toLowerCase())
-    : undefined;
-  const quicUnsupportedReason: "http" | "udp_disabled" | null =
-    actionType === "proxy" && selectedCustomProxy
-      ? selectedCustomProxy.protocol === "http"
-        ? "http"
-        : !selectedCustomProxy.udp_enabled
-          ? "udp_disabled"
-          : null
-      : null;
+  const quicUnsupportedReason = useMemo(
+    () =>
+      actionType === "proxy"
+        ? getRuleQuicUnsupportedReason(
+            {
+              action: { type: "proxy", proxy_id: "" },
+              mihomo_target: ruleMihomoTarget,
+            },
+            proxies,
+          )
+        : null,
+    [actionType, ruleMihomoTarget, proxies],
+  );
   const quicDisabled = quicUnsupportedReason !== null;
 
   useEffect(() => {

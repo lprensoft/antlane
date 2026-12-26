@@ -40,6 +40,88 @@ import {
 
 const POLL_INTERVAL_MS = 2500;
 
+export interface LineagePollScheduler {
+  start: () => void;
+  stop: () => void;
+  triggerManual: () => Promise<void>;
+}
+
+/**
+ * Non-overlapping chained-timeout poll scheduler:
+ * - Never cancels an in-flight slow (>2.5s) fetch when the timer would have fired.
+ * - Clears initial/manual loading state cleanly once that fetch settles.
+ * - Stops scheduling and ignores late callbacks after stop().
+ */
+export function createLineagePollScheduler<T>(opts: {
+  intervalMs: number;
+  fetchFn: () => Promise<T>;
+  onData: (data: T) => void;
+  onError: (err: unknown, silent: boolean) => void;
+  onLoadingChange: (loading: boolean) => void;
+  isLiveEnabled: () => boolean;
+  setTimer?: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+}): LineagePollScheduler {
+  const setTimer = opts.setTimer ?? ((cb, ms) => setTimeout(cb, ms));
+  const clearTimer = opts.clearTimer ?? ((id) => clearTimeout(id));
+  let stopped = false;
+  let inFlight = false;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+
+  const clearPendingTimer = () => {
+    if (timerId !== null) {
+      clearTimer(timerId);
+      timerId = null;
+    }
+  };
+
+  const scheduleNext = () => {
+    clearPendingTimer();
+    if (stopped || !opts.isLiveEnabled()) return;
+    timerId = setTimer(() => {
+      timerId = null;
+      void runFetch(true);
+    }, opts.intervalMs);
+  };
+
+  const runFetch = async (silent: boolean) => {
+    if (stopped || inFlight) return;
+    inFlight = true;
+    clearPendingTimer();
+    if (!silent) {
+      opts.onLoadingChange(true);
+    }
+    try {
+      const data = await opts.fetchFn();
+      if (stopped) return;
+      opts.onData(data);
+    } catch (err) {
+      if (stopped) return;
+      opts.onError(err, silent);
+    } finally {
+      inFlight = false;
+      if (!stopped && !silent) {
+        opts.onLoadingChange(false);
+      }
+      if (!stopped) {
+        scheduleNext();
+      }
+    }
+  };
+
+  return {
+    start: () => {
+      stopped = false;
+      void runFetch(false);
+    },
+    stop: () => {
+      stopped = true;
+      clearPendingTimer();
+    },
+    triggerManual: () => runFetch(false),
+  };
+}
+
 export interface ProcessLineagePanelProps {
   status: EngineStatus | null;
   serviceOffline: boolean;
@@ -109,43 +191,48 @@ export function ProcessLineagePanel({
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [cmdlineExpanded, setCmdlineExpanded] = useState(false);
   const [copiedDomain, setCopiedDomain] = useState<string | null>(null);
-  const reqSeqRef = useRef(0);
+  const schedulerRef = useRef<LineagePollScheduler | null>(null);
+  const liveRefreshRef = useRef(liveRefresh);
+  liveRefreshRef.current = liveRefresh;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   const canPoll = !adminLocked && !serviceOffline;
 
-  const fetchSnapshot = useCallback(
-    async (silent = false) => {
-      if (!canPoll) return;
-      const seq = ++reqSeqRef.current;
-      if (!silent) setLoading(true);
-      try {
-        const next = await api.getProcessLineageSnapshot();
-        if (seq !== reqSeqRef.current) return;
-        setSnapshot(next);
-      } catch (err) {
-        if (seq !== reqSeqRef.current) return;
-        if (!silent) {
-          onError(String(err));
-        }
-      } finally {
-        if (seq === reqSeqRef.current && !silent) {
-          setLoading(false);
-        }
-      }
-    },
-    [canPoll, onError],
-  );
-
-  // Initial fetch & live polling (strictly guarded: never polls while adminLocked or serviceOffline)
+  // Non-overlapping chained-timeout polling (strictly guarded: never polls while adminLocked or serviceOffline)
   useEffect(() => {
+    if (!canPoll) {
+      schedulerRef.current?.stop();
+      schedulerRef.current = null;
+      setLoading(false);
+      return;
+    }
+    const scheduler = createLineagePollScheduler<ProcessLineageSnapshot>({
+      intervalMs: POLL_INTERVAL_MS,
+      fetchFn: () => api.getProcessLineageSnapshot(),
+      onData: (next) => setSnapshot(next),
+      onError: (err, silent) => {
+        if (!silent) {
+          onErrorRef.current(String(err));
+        }
+      },
+      onLoadingChange: (nextLoading) => setLoading(nextLoading),
+      isLiveEnabled: () => liveRefreshRef.current,
+    });
+    schedulerRef.current = scheduler;
+    scheduler.start();
+    return () => {
+      scheduler.stop();
+      if (schedulerRef.current === scheduler) {
+        schedulerRef.current = null;
+      }
+    };
+  }, [canPoll, liveRefresh]);
+
+  const fetchSnapshot = useCallback(async () => {
     if (!canPoll) return;
-    void fetchSnapshot(false);
-    if (!liveRefresh) return;
-    const id = window.setInterval(() => {
-      void fetchSnapshot(true);
-    }, POLL_INTERVAL_MS);
-    return () => window.clearInterval(id);
-  }, [canPoll, liveRefresh, fetchSnapshot]);
+    await schedulerRef.current?.triggerManual();
+  }, [canPoll]);
 
   const filteredTrees = useMemo(
     () => filterLineageSnapshot(snapshot, { scope, activeOnly, query: search }),
@@ -372,7 +459,7 @@ export function ProcessLineagePanel({
           <Button
             size="sm"
             disabled={!canPoll || loading}
-            onClick={() => void fetchSnapshot(false)}
+            onClick={() => void fetchSnapshot()}
             title={t("lineage.refresh")}
             aria-label={t("lineage.refresh")}
           >

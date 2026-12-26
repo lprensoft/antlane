@@ -246,7 +246,10 @@ pub enum LineageInheritanceSource {
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionDiagnosticCode {
     QuicFallbackDrop,
+    UpstreamUdpUnsupported,
     Ipv6AntiLeakDrop,
+    Ipv6DnsRedirectDrop,
+    Ipv6StrictSessionDrop,
     KillSwitchCoreOffline,
     KillSwitchDirectBlocked,
     StaleCrossProfileTarget,
@@ -372,6 +375,8 @@ pub struct ConnectionEvent {
     pub inheritance_source: Option<LineageInheritanceSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_code: Option<ConnectionDiagnosticCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3388,6 +3393,7 @@ mod tests {
 
         // Enriched ConnectionEvent round-trips cleanly.
         let rule_id = Uuid::new_v4();
+        let preset_id = Uuid::new_v4();
         let enriched = ConnectionEvent {
             rule_id: Some(rule_id),
             root_pid: Some(100),
@@ -3396,6 +3402,7 @@ mod tests {
             shim_name: Some("git".to_string()),
             inheritance_source: Some(LineageInheritanceSource::TombstoneBridge),
             diagnostic_code: Some(ConnectionDiagnosticCode::StaleCrossProfileTarget),
+            preset_id: Some(preset_id),
             ..legacy_ev
         };
         let encoded_ev = serde_json::to_string(&enriched).unwrap();

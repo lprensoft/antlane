@@ -2649,7 +2649,23 @@ export default function App() {
     setPage("rules");
   };
 
-  const handleAddChildToSplitLane = (targetRuleId: string, childProcess: string) => {
+  const verifyActivePresetRule = (
+    targetRuleId: string,
+    sourcePresetId?: string | null,
+  ): AppRule | null => {
+    const activeId = status?.active_preset_id ?? null;
+    if (!activeId || (sourcePresetId !== undefined && sourcePresetId !== activeId)) {
+      return null;
+    }
+    return (status?.config?.rules ?? []).find((r) => r.id === targetRuleId) ?? null;
+  };
+
+  const handleAddChildToSplitLane = (
+    targetRuleId: string,
+    childProcess: string,
+    sourcePresetId?: string | null,
+  ) => {
+    if (!verifyActivePresetRule(targetRuleId, sourcePresetId)) return;
     setPendingSplitLaneJump({
       ruleId: targetRuleId,
       childProcess,
@@ -2665,15 +2681,24 @@ export default function App() {
     setPage("rules");
   };
 
-  const handleEditRuleFromJump = (jump: PendingRuleEditJump) => {
+  const handleEditRuleFromJump = (
+    jump: PendingRuleEditJump,
+    sourcePresetId?: string | null,
+  ) => {
+    if (!verifyActivePresetRule(jump.ruleId, sourcePresetId)) return;
     setPendingRuleEditJump(jump);
     setRulesSubTab("apps");
     setPage("rules");
   };
 
-  const handleQuickAllowQuic = async (targetRuleId: string) => {
-    const targetRule = (status?.config?.rules ?? []).find((r) => r.id === targetRuleId);
-    if (!targetRule) return;
+  const handleQuickAllowQuic = async (
+    targetRuleId: string,
+    sourcePresetId: string,
+  ) => {
+    const targetRule = verifyActivePresetRule(targetRuleId, sourcePresetId);
+    if (!targetRule) {
+      throw new Error(t("conn.diag.crossPresetReadOnly"));
+    }
     const updated: AppRule = { ...targetRule, allow_quic: true };
     const token = getCurrentPresetToken();
     const res = await api.saveRule(updated, token);
@@ -2681,6 +2706,27 @@ export default function App() {
       throw new Error(res.apply_error);
     }
     await refreshStatus(true);
+  };
+
+  const handleQuickAcceptExitBaseline = async (
+    targetRuleId: string,
+    sourcePresetId: string,
+  ) => {
+    if (!verifyActivePresetRule(targetRuleId, sourcePresetId)) {
+      throw new Error(t("conn.diag.crossPresetReadOnly"));
+    }
+    await handleAcceptRuleExitBaseline(targetRuleId);
+  };
+
+  const handleQuickPauseExitGuard = async (
+    targetRuleId: string,
+    durationMinutes: number,
+    sourcePresetId: string,
+  ) => {
+    if (!verifyActivePresetRule(targetRuleId, sourcePresetId)) {
+      throw new Error(t("conn.diag.crossPresetReadOnly"));
+    }
+    await handlePauseRuleExitGuard(targetRuleId, durationMinutes);
   };
 
   const handleQuickDisableBlockIpv6 = async () => {
@@ -3994,8 +4040,8 @@ export default function App() {
               onQuickAllowQuic={handleQuickAllowQuic}
               onQuickDisableBlockIpv6={handleQuickDisableBlockIpv6}
               onQuickStartMihomo={handleQuickStartMihomo}
-              onQuickAcceptExitBaseline={handleAcceptRuleExitBaseline}
-              onQuickPauseExitGuard={handlePauseRuleExitGuard}
+              onQuickAcceptExitBaseline={handleQuickAcceptExitBaseline}
+              onQuickPauseExitGuard={handleQuickPauseExitGuard}
               onOpenSettings={() => setPage("settings")}
               onToggleRecordingLogs={setRecordingLogs}
               onClearEvents={() => {

@@ -1,5 +1,8 @@
 import type { TranslationKey } from "./i18n";
-import { isSharedRuntimeExeName } from "./processFilterHelpers";
+import {
+  isSharedRuntimeExeName,
+  suggestProcessFilterFromInstance,
+} from "./processFilterHelpers";
 import type {
   LineageInheritanceSource,
   ProcessLineageNode,
@@ -239,18 +242,11 @@ export function extractSuggestedCmdPattern(
   cmdlineRedacted?: string | null,
 ): string | undefined {
   if (!cmdlineRedacted) return undefined;
-  const trimmed = cmdlineRedacted.trim();
-  if (!trimmed) return undefined;
-  // Prefer script/argument token after the executable name.
-  const tokens = trimmed.match(/(?:"[^"]*"|'[^']*'|\S+)/g) ?? [];
-  if (tokens.length < 2) return undefined;
-  for (let i = 1; i < tokens.length; i++) {
-    const tok = tokens[i].replace(/^["']|["']$/g, "");
-    if (!tok || tok.startsWith("-") || tok.includes("[REDACTED]")) continue;
-    const base = tok.replace(/\//g, "\\").split("\\").pop() ?? tok;
-    if (base.length >= 3) return base;
-  }
-  return undefined;
+  const { cmdlinePattern } = suggestProcessFilterFromInstance({
+    cmdline_preview: cmdlineRedacted,
+    cwd: null,
+  });
+  return cmdlinePattern ?? undefined;
 }
 
 export function buildRuleCreatePrefillFromNode(
