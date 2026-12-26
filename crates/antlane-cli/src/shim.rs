@@ -1394,10 +1394,10 @@ pub fn sync_shims_in_dir(
                         prev_cli_sha.as_deref(),
                         &prior_pending,
                     ) {
-                        // Hash mismatch: drop any prior unverified pending entry and never delete.
-                        manifest.pending_orphan_cleanups.retain(|p| {
-                            !(p.name.eq_ignore_ascii_case(&stem_lower) && !p.verified)
-                        });
+                        // Hash mismatch: drop any prior pending entry for stem and never delete.
+                        manifest
+                            .pending_orphan_cleanups
+                            .retain(|p| !p.name.eq_ignore_ascii_case(&stem_lower));
                         continue;
                     }
                     match remove_file_with_retry(&orphan) {
@@ -3228,6 +3228,53 @@ mod tests {
                 i.code == "unverified_binary" && i.shim_name.as_deref() == Some("unrelated-tool")
             }),
             "doctor must classify mismatched unrelated-tool.exe as unverified_binary"
+        );
+
+        // Case 3: verified pending entry replaced by third-party bytes before retry sync
+        let replaced_bin = shim_binary_path(&shims_dir, "replaced-orphan");
+        fs::write(&replaced_bin, b"antlane-cli-v2").unwrap(); // matches new_sha
+        {
+            let _lock_handle = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(1)
+                .open(&replaced_bin)
+                .unwrap();
+
+            let err = sync_shims_in_dir(&shims_dir, Some(&new_cli)).unwrap_err();
+            assert!(err.contains("replaced-orphan"));
+            let mid = load_manifest_from(&shims_dir).unwrap();
+            let entry = mid
+                .pending_orphan_cleanups
+                .iter()
+                .find(|p| p.name == "replaced-orphan")
+                .expect("verified pending entry must be persisted");
+            assert!(entry.verified);
+        }
+        // Unlock and replace with non-matching third-party bytes
+        fs::write(&replaced_bin, b"different-third-party-binary").unwrap();
+        let (after_replaced, _) = sync_shims_in_dir(&shims_dir, Some(&new_cli)).unwrap();
+        assert!(
+            replaced_bin.is_file(),
+            "replaced third-party exe must be preserved intact"
+        );
+        assert!(
+            after_replaced.pending_orphan_cleanups.is_empty(),
+            "stale verified pending entry must be cleared after hash mismatch"
+        );
+        let report_replaced = build_doctor_report_in_dir(
+            &shims_dir,
+            &after_replaced,
+            Some(&new_cli),
+            &shims_dir.to_string_lossy(),
+            "",
+            &shims_dir.to_string_lossy(),
+        );
+        assert!(
+            report_replaced.issues.iter().any(|i| {
+                i.code == "unverified_binary" && i.shim_name.as_deref() == Some("replaced-orphan")
+            }),
+            "doctor must classify replaced-orphan.exe as unverified_binary"
         );
 
         let _ = fs::remove_dir_all(&root);
