@@ -63,7 +63,10 @@ import {
   type SplitLaneCombineMode,
   type WslProxyConfig,
 } from "../types";
-import { getRuleQuicUnsupportedReason } from "../connectionDiagnostics";
+import {
+  getRuleQuicUnsupportedReason,
+  resolveFinalAllowQuicForRuleSave,
+} from "../connectionDiagnostics";
 import type {
   PendingRuleCreateJump,
   PendingRuleEditJump,
@@ -2181,8 +2184,6 @@ export function RulesPage({
       return;
     }
 
-    const finalAllowQuic =
-      actionType === "proxy" && !quicDisabled ? allowQuic : false;
     const finalBypassTailscale =
       actionType === "proxy" ? bypassTailscale : false;
     const finalBypassLanDirect =
@@ -2225,6 +2226,13 @@ export function RulesPage({
         setSplitLanePreviewPresetId(null);
       }
     }
+    const finalAllowQuic = resolveFinalAllowQuicForRuleSave({
+      actionType,
+      allowQuic,
+      mihomoTarget,
+      splitLanes: finalSplitLanes,
+      proxies,
+    });
 
     let finalExitGuard: AppRule["exit_guard"] = undefined;
     if (actionType === "proxy") {

@@ -2944,6 +2944,7 @@ impl SharedInterceptorState {
         domain_sni: Option<String>,
         rule_name: Option<String>,
         reason: String,
+        meta: ConnectionEventMeta,
     ) {
         let key = (pid, format!("__exit_guard__:{protocol}:{dst_ip}:{dst_port}"));
         let now = Instant::now();
@@ -2957,7 +2958,7 @@ impl SharedInterceptorState {
                 .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
         }
         self.direct_bypass_log_last.insert(key, now);
-        self.emit_event(
+        self.emit_event_with_meta(
             pid,
             process_name,
             process_path,
@@ -2969,6 +2970,7 @@ impl SharedInterceptorState {
             "EXIT_GUARD_BLOCK",
             rule_name,
             Some(reason),
+            meta,
         );
     }
 
@@ -6366,6 +6368,8 @@ fn handle_ipv4_tcp_packet(
                 if let RuleAction::Proxy { proxy_id } = resolved.rule.action {
                     if let Some(eg_reason) = state.exit_guard_block_reason(resolved.rule.id) {
                         state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                        let mut eg_meta = ConnectionEventMeta::from_resolved(&resolved);
+                        eg_meta.diagnostic_code = Some(ConnectionDiagnosticCode::ExitGuardTripped);
                         state.emit_exit_guard_block_event_rate_limited(
                             pid,
                             resolved.exe_name,
@@ -6377,6 +6381,7 @@ fn handle_ipv4_tcp_packet(
                             None,
                             Some(resolved.rule.name),
                             eg_reason,
+                            eg_meta,
                         );
                         return build_ipv4_tcp_rst_action(pkt_slice, addr);
                     }
@@ -6487,6 +6492,8 @@ fn handle_ipv4_tcp_packet(
         RuleAction::Proxy { proxy_id } => {
             if let Some(eg_reason) = state.exit_guard_block_reason(resolved.rule.id) {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                let mut eg_meta = ConnectionEventMeta::from_resolved(&resolved);
+                eg_meta.diagnostic_code = Some(ConnectionDiagnosticCode::ExitGuardTripped);
                 state.emit_exit_guard_block_event_rate_limited(
                     pid,
                     resolved.exe_name,
@@ -6498,6 +6505,7 @@ fn handle_ipv4_tcp_packet(
                     None,
                     Some(resolved.rule.name),
                     eg_reason,
+                    eg_meta,
                 );
                 return build_ipv4_tcp_rst_action(pkt_slice, addr);
             }
@@ -7713,6 +7721,8 @@ fn handle_outbound_ipv6_packet(
         RuleAction::Proxy { proxy_id } => {
             if let Some(eg_reason) = state.exit_guard_block_reason(resolved.rule.id) {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                let mut eg_meta = ConnectionEventMeta::from_resolved(&resolved);
+                eg_meta.diagnostic_code = Some(ConnectionDiagnosticCode::ExitGuardTripped);
                 state.emit_exit_guard_block_event_rate_limited(
                     pid,
                     resolved.exe_name,
@@ -7724,6 +7734,7 @@ fn handle_outbound_ipv6_packet(
                     None,
                     Some(resolved.rule.name),
                     eg_reason,
+                    eg_meta,
                 );
                 return if next_hdr == 6 {
                     build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
@@ -8762,6 +8773,13 @@ fn handle_outbound_ipv4_udp(
             }
             if let Some(eg_reason) = state.exit_guard_block_reason(policy.rule_id) {
                 state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                let eg_meta = ConnectionEventMeta {
+                    rule_id: (!policy.rule_id.is_nil()).then_some(policy.rule_id),
+                    preset_id: policy.preset_id,
+                    process_creation_time: policy.process_creation_time,
+                    diagnostic_code: Some(ConnectionDiagnosticCode::ExitGuardTripped),
+                    ..Default::default()
+                };
                 state.emit_exit_guard_block_event_rate_limited(
                     policy.pid,
                     policy.process_name,
@@ -8773,6 +8791,7 @@ fn handle_outbound_ipv4_udp(
                     None,
                     Some(policy.rule_name),
                     eg_reason,
+                    eg_meta,
                 );
                 return true;
             }
@@ -23859,5 +23878,157 @@ mod tests {
         assert_eq!(list[1].split_lane_name.as_deref(), Some("AutoLane"));
         assert_eq!(list[1].preset_id, Some(preset_b));
         assert_eq!(list[1].process_creation_time, Some(ct));
+    }
+
+    #[test]
+    fn round5_exit_guard_block_retains_explicit_rule_and_preset_meta_after_switch() {
+        struct Capture(Arc<std::sync::Mutex<Vec<ConnectionEvent>>>);
+        impl EventSink for Capture {
+            fn emit(&self, ev: ConnectionEvent) {
+                self.0.lock().unwrap().push(ev);
+            }
+        }
+
+        let preset_a = Uuid::new_v4();
+        let preset_b = Uuid::new_v4();
+        let rule_a_id = Uuid::new_v4();
+        let rule_b_id = Uuid::new_v4();
+        let emitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let process_tree = Arc::new(ProcessTreeTracker::new());
+
+        let state = SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::clone(&process_tree),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
+            tcp_bypass: DashMap::new(),
+            ipv6_udp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx: tokio::sync::watch::channel(0).0,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(Capture(Arc::clone(&emitted))),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: 0,
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(None),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+            wsl: WslState::default(),
+            active_preset_id: RwLock::new(Some(preset_b)),
+            dns_ech_cache: DnsEchCache::default(),
+        };
+
+        // Switch ProcessTreeTracker to Preset B / Rule B and cache PID under Rule B
+        let rule_b = AppRule {
+            id: rule_b_id,
+            name: "RuleB".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "r5app.exe".into(),
+            include_children: false,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+        };
+        process_tree.update_rules_with_preset(&[rule_b], Some(preset_b));
+        let pid = 9501u32;
+        let ct = 134_222_000_000_000_000u64;
+        let resolved_b = process_tree
+            .resolve_record_with_runtime_query(
+                crate::process_tree::ProcessRecord {
+                    pid,
+                    creation_time: ct,
+                    parent_pid: 4,
+                    exe_path: r"C:\Apps\r5app.exe".into(),
+                    exe_name: "r5app.exe".into(),
+                    package_family_name: None,
+                    kernel_package_family: false,
+                    cmdline: None,
+                    cwd: None,
+                    runtime_info_queried: false,
+                    matched_rule_id: None,
+                    matched_preset_id: None,
+                    matched_rules_epoch: 0,
+                    strict_conflict_blocked: false,
+                    root_process_name: None,
+                    evaluated_epoch: 0,
+                    evaluated_roots_epoch: 0,
+                    last_seen: Instant::now(),
+                    exited: false,
+                    exited_at_ms: None,
+                },
+                |_, _| (None, None),
+            )
+            .expect("cached under Preset B / Rule B");
+        assert_eq!(resolved_b.rule.id, rule_b_id);
+        assert_eq!(resolved_b.preset_id, Some(preset_b));
+
+        // Older UDP policy for Preset A / Rule A fires EXIT_GUARD_BLOCK
+        state.emit_exit_guard_block_event_rate_limited(
+            pid,
+            "r5app.exe".into(),
+            r"C:\Apps\r5app.exe".into(),
+            None,
+            "UDP",
+            "1.1.1.1".into(),
+            443,
+            None,
+            Some("RuleA".into()),
+            "Exit Guard tripped".into(),
+            ConnectionEventMeta {
+                rule_id: Some(rule_a_id),
+                preset_id: Some(preset_a),
+                process_creation_time: ct,
+                diagnostic_code: Some(ConnectionDiagnosticCode::ExitGuardTripped),
+                ..Default::default()
+            },
+        );
+
+        let list = emitted.lock().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].decision, "EXIT_GUARD_BLOCK");
+        assert_eq!(list[0].rule_id, Some(rule_a_id));
+        assert_eq!(list[0].preset_id, Some(preset_a));
+        assert_eq!(list[0].process_creation_time, Some(ct));
+        assert_eq!(
+            list[0].diagnostic_code,
+            Some(ConnectionDiagnosticCode::ExitGuardTripped)
+        );
     }
 }

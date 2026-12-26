@@ -98,6 +98,28 @@ export function getRuleQuicUnsupportedReason(
   return hasUdpCapableEnabledLane ? null : mainReason;
 }
 
+export function resolveFinalAllowQuicForRuleSave(params: {
+  actionType: "proxy" | "direct" | "block";
+  allowQuic: boolean;
+  mihomoTarget?: string | null;
+  splitLanes: AppRule["split_lanes"];
+  proxies: readonly Pick<ProxyServerConfig, "id" | "protocol" | "udp_enabled">[] | undefined;
+}): boolean {
+  if (params.actionType !== "proxy" || !params.allowQuic) {
+    return false;
+  }
+  return (
+    getRuleQuicUnsupportedReason(
+      {
+        action: { type: "proxy", proxy_id: "" },
+        mihomo_target: params.mihomoTarget,
+        split_lanes: params.splitLanes,
+      },
+      params.proxies,
+    ) === null
+  );
+}
+
 export function inferDiagnosticCodeFromLegacyEvent(
   ev: Pick<
     ConnectionEvent,
@@ -274,6 +296,7 @@ export function diagnoseConnectionEvent(
 
   switch (code) {
     case "quic_fallback_drop": {
+      const hasSplitLaneRef = Boolean(ev.split_lane_id || ev.split_lane_name);
       // Match split lane by UUID first; for legacy events without `split_lane_id`,
       // fall back to matching ENABLED lanes by name.
       const effectiveLane = ev.split_lane_id
@@ -283,8 +306,11 @@ export function diagnoseConnectionEvent(
           : null;
       let quicUnsupported: RuleQuicUnsupportedReason = null;
       let isDirectLane = false;
-      if (effectiveLane) {
-        if (effectiveLane.target.type === "builtin_auto") {
+      let staleOrDisabledLane = false;
+      if (hasSplitLaneRef) {
+        if (!effectiveLane || !effectiveLane.enabled) {
+          staleOrDisabledLane = true;
+        } else if (effectiveLane.target.type === "builtin_auto") {
           quicUnsupported = null;
         } else if (effectiveLane.target.type === "proxy") {
           quicUnsupported = getTargetQuicUnsupportedReason(
@@ -305,10 +331,15 @@ export function diagnoseConnectionEvent(
       }
       const isUdp443 =
         ev.protocol.toUpperCase() === "UDP" && ev.dst_port === 443;
+      const ruleCanAllowQuic = Boolean(
+        matchedRule && matchedRule.enabled && matchedRule.action.type === "proxy",
+      );
       if (
         isRuleMutable &&
+        ruleCanAllowQuic &&
         matchedRule &&
         isUdp443 &&
+        !staleOrDisabledLane &&
         !isDirectLane &&
         !matchedRule.allow_quic &&
         quicUnsupported === null
@@ -333,7 +364,7 @@ export function diagnoseConnectionEvent(
         tone: "info",
         titleKey: "conn.diag.quic.title",
         descKey:
-          !isDirectLane && quicUnsupported !== null
+          !staleOrDisabledLane && !isDirectLane && quicUnsupported !== null
             ? "conn.diag.upstreamUdp.desc"
             : "conn.diag.quic.desc",
         readOnlyHintKey,

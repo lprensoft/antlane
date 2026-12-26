@@ -18,6 +18,7 @@ let lineage;
 let connLog;
 let relaunch;
 let processFilter;
+let splitLaneMod;
 let pollSchedulerMod;
 
 before(async () => {
@@ -31,6 +32,7 @@ before(async () => {
         export * as connLog from "./src/connectionLogHelpers.ts";
         export * as relaunch from "./src/relaunchViewState.ts";
         export * as processFilter from "./src/processFilterHelpers.ts";
+        export * as splitLaneMod from "./src/splitLaneHelpers.ts";
         export { createLineagePollScheduler } from "./src/components/ProcessLineagePanel.tsx";
       `,
       resolveDir: uiRoot,
@@ -49,6 +51,7 @@ before(async () => {
   connLog = mod.connLog;
   relaunch = mod.relaunch;
   processFilter = mod.processFilter;
+  splitLaneMod = mod.splitLaneMod;
   pollSchedulerMod = mod;
 });
 
@@ -92,12 +95,14 @@ describe("connectionDiagnostics", () => {
         {
           id: "rule-1",
           name: "Chrome",
+          enabled: true,
           allow_quic: false,
           action: { type: "proxy", proxy_id: "builtin" },
         },
         {
           id: "rule-http",
           name: "HttpApp",
+          enabled: true,
           allow_quic: false,
           mihomo_target: `antlane-custom-${httpProxyId.replace(/-/g, "")}`,
           action: { type: "proxy", proxy_id: "builtin" },
@@ -105,6 +110,7 @@ describe("connectionDiagnostics", () => {
         {
           id: "rule-no-udp",
           name: "NoUdpApp",
+          enabled: true,
           allow_quic: false,
           mihomo_target: `antlane-custom-${noUdpProxyId.replace(/-/g, "")}`,
           action: { type: "proxy", proxy_id: "builtin" },
@@ -112,6 +118,7 @@ describe("connectionDiagnostics", () => {
         {
           id: "rule-udp",
           name: "UdpApp",
+          enabled: true,
           allow_quic: false,
           mihomo_target: `antlane-custom-${udpProxyId.replace(/-/g, "")}`,
           action: { type: "proxy", proxy_id: "builtin" },
@@ -119,6 +126,7 @@ describe("connectionDiagnostics", () => {
         {
           id: "rule-split-http",
           name: "SplitHttpApp",
+          enabled: true,
           allow_quic: false,
           mihomo_target: null,
           action: { type: "proxy", proxy_id: "builtin" },
@@ -137,6 +145,7 @@ describe("connectionDiagnostics", () => {
         {
           id: "rule-http-split-auto",
           name: "HttpWithAutoLane",
+          enabled: true,
           allow_quic: false,
           mihomo_target: `antlane-custom-${httpProxyId.replace(/-/g, "")}`,
           action: { type: "proxy", proxy_id: "builtin" },
@@ -152,6 +161,7 @@ describe("connectionDiagnostics", () => {
         {
           id: "rule-split-direct",
           name: "SplitDirectApp",
+          enabled: true,
           allow_quic: false,
           mihomo_target: null,
           action: { type: "proxy", proxy_id: "builtin" },
@@ -167,6 +177,7 @@ describe("connectionDiagnostics", () => {
         {
           id: "rule-dup-lane-name",
           name: "DupLaneApp",
+          enabled: true,
           allow_quic: false,
           mihomo_target: `antlane-custom-${httpProxyId.replace(/-/g, "")}`,
           action: { type: "proxy", proxy_id: "builtin" },
@@ -516,6 +527,140 @@ describe("connectionDiagnostics", () => {
     );
     assert.ok(dupLegacy.actions.some((a) => a.kind === "allow_quic"));
     assert.equal(dupLegacy.descKey, "conn.diag.quic.desc");
+
+    // Round 5 P2-2: stale/disabled split lane & disabled/non-proxy rules never offer allow_quic (keep edit_rule)
+    const disabledAutoStatus = {
+      ...baseStatus,
+      config: {
+        ...baseStatus.config,
+        rules: [
+          ...baseStatus.config.rules,
+          {
+            id: "rule-http-disabled-auto",
+            name: "HttpDisabledAuto",
+            enabled: true,
+            allow_quic: false,
+            mihomo_target: `antlane-custom-${httpProxyId.replace(/-/g, "")}`,
+            action: { type: "proxy", proxy_id: "builtin" },
+            split_lanes: [
+              { id: "lane-auto-off", name: "AutoOff", enabled: false, target: { type: "builtin_auto" } },
+            ],
+          },
+          {
+            id: "rule-direct-now",
+            name: "NowDirect",
+            enabled: true,
+            allow_quic: false,
+            action: { type: "direct" },
+          },
+          {
+            id: "rule-disabled-now",
+            name: "NowDisabled",
+            enabled: false,
+            allow_quic: false,
+            mihomo_target: null,
+            action: { type: "proxy", proxy_id: "builtin" },
+          },
+        ],
+      },
+    };
+    const disabledAutoRes = diag.diagnoseConnectionEvent(
+      {
+        ...baseEv,
+        rule_id: "rule-http-disabled-auto",
+        split_lane_id: "lane-auto-off",
+        split_lane_name: "AutoOff",
+        dst_port: 443,
+        protocol: "UDP",
+        diagnostic_code: "quic_fallback_drop",
+      },
+      disabledAutoStatus,
+      activePresetId,
+    );
+    assert.ok(!disabledAutoRes.actions.some((a) => a.kind === "allow_quic"));
+    assert.ok(disabledAutoRes.actions.some((a) => a.kind === "edit_rule"));
+
+    const deletedLaneRes = diag.diagnoseConnectionEvent(
+      {
+        ...baseEv,
+        rule_id: "rule-1",
+        split_lane_id: "lane-deleted-uuid",
+        split_lane_name: "Deleted",
+        dst_port: 443,
+        protocol: "UDP",
+        diagnostic_code: "quic_fallback_drop",
+      },
+      disabledAutoStatus,
+      activePresetId,
+    );
+    assert.ok(!deletedLaneRes.actions.some((a) => a.kind === "allow_quic"));
+    assert.ok(deletedLaneRes.actions.some((a) => a.kind === "edit_rule"));
+
+    for (const rid of ["rule-direct-now", "rule-disabled-now"]) {
+      const res = diag.diagnoseConnectionEvent(
+        {
+          ...baseEv,
+          rule_id: rid,
+          dst_port: 443,
+          protocol: "UDP",
+          diagnostic_code: "quic_fallback_drop",
+        },
+        disabledAutoStatus,
+        activePresetId,
+      );
+      assert.ok(!res.actions.some((a) => a.kind === "allow_quic"), `must not offer allow_quic for ${rid}`);
+      assert.ok(res.actions.some((a) => a.kind === "edit_rule"), `should keep edit_rule for ${rid}`);
+    }
+
+    // Round 5 P2-3: draft-merge save chain (HTTP main + sole enabled builtin_auto lane + allowQuic=true)
+    const httpTarget = `antlane-custom-${httpProxyId.replace(/-/g, "")}`;
+    const existingLanes = [
+      {
+        id: "lane-sole-auto",
+        name: "Auto",
+        enabled: true,
+        child_processes: ["node.exe"],
+        domains: [],
+        combine_mode: "any",
+        target: { type: "builtin_auto" },
+      },
+    ];
+    const draftToHttp = splitLaneMod.resolveSplitLanesForRuleSave(
+      existingLanes,
+      {
+        id: "lane-sole-auto",
+        name: "Auto",
+        enabled: true,
+        childProcessesText: "node.exe",
+        domainsText: "",
+        domainPresets: [],
+        combineMode: "any",
+        targetType: "proxy",
+        proxyTarget: httpTarget,
+      },
+      { parentKillSwitch: false, preserveExistingEnabled: true },
+    );
+    assert.equal(draftToHttp.ok, true);
+    assert.equal(
+      diag.resolveFinalAllowQuicForRuleSave({
+        actionType: "proxy",
+        allowQuic: true,
+        mihomoTarget: httpTarget,
+        splitLanes: draftToHttp.lanes,
+        proxies: baseStatus.config.proxies,
+      }),
+      false,
+    );
+    assert.equal(
+      diag.resolveFinalAllowQuicForRuleSave({
+        actionType: "proxy",
+        allowQuic: true,
+        mihomoTarget: httpTarget,
+        splitLanes: existingLanes,
+        proxies: baseStatus.config.proxies,
+      }),
+      true,
+    );
   });
 
   it("falls back to inferring diagnostic code for legacy events without diagnostic_code", () => {
