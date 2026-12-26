@@ -287,6 +287,26 @@ jobs:
             }
           }
 
+          if (Test-Path "scripts\generate-release-manifest.ps1") {
+            $manifestPath = "dist\releases-manifest.json"
+            $manifestArgs = @(
+              "-Tag", $tag,
+              "-ZipPath", $zipPath,
+              "-SumsPath", $sumsPath,
+              "-OutputPath", $manifestPath
+            )
+            if ($hasNotes) {
+              $manifestArgs += @("-NotesPath", $notesPath)
+            }
+            & "scripts\generate-release-manifest.ps1" @manifestArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "generate-release-manifest.ps1 failed with exit code $LASTEXITCODE"
+            }
+            if (Test-Path $manifestPath) {
+              $uploadAssets.Add($manifestPath)
+            }
+          }
+
           $isDraft = gh release view $tag --json isDraft --jq .isDraft 2>$null
           if ($LASTEXITCODE -eq 0) {
             if ($isDraft -ne "true") {
