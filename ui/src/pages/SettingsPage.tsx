@@ -232,7 +232,8 @@ function normalizeAndValidateBundledBinaryName(
 export type SettingsFocusTarget =
   | "block-ipv6"
   | "dns-scope"
-  | "mihomo-enable";
+  | "mihomo-enable"
+  | "mihomo-log-level";
 
 export interface SettingsFocusRequest {
   target: SettingsFocusTarget;
@@ -1100,7 +1101,6 @@ export function SettingsPage({
             <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
               <Button
                 size="sm"
-                variant="ghost"
                 disabled={desktopNotificationsPending}
                 onClick={() => void onSendTestNotification()}
               >
@@ -1922,7 +1922,6 @@ export function SettingsPage({
                     </Button>
                     <Button
                       size="sm"
-                      variant="ghost"
                       onClick={onGoInbounds}
                     >
                       <span>{t("settings.mihomoManageInboundsBtn")}</span>
@@ -2061,6 +2060,8 @@ export function SettingsPage({
           }
         />
         <SettingRow
+          id={settingRowId("mihomo-log-level")}
+          highlighted={highlightedTarget === "mihomo-log-level"}
           icon={<TerminalIcon />}
           iconTone="neutral"
           title={t("settings.mihomoLogLevelTitle")}

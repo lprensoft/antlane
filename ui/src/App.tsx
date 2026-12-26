@@ -43,6 +43,7 @@ import {
 import {
   SettingsPage,
   type SettingsFocusRequest,
+  type SettingsFocusTarget,
 } from "./pages/SettingsPage";
 import { SystemLogsPage, type SystemLogsTab } from "./pages/SystemLogsPage";
 import {
@@ -423,6 +424,13 @@ export default function App() {
     () => setSettingsFocusRequest(null),
     [],
   );
+  const focusSettingsTarget = useCallback((target: SettingsFocusTarget) => {
+    settingsFocusSeqRef.current += 1;
+    setSettingsFocusRequest({
+      target,
+      seq: settingsFocusSeqRef.current,
+    });
+  }, []);
 
   // Auto-update state
   const [autoCheckUpdate, setAutoCheckUpdate] = useState<boolean>(
@@ -3288,11 +3296,7 @@ export default function App() {
                     setOpenAddProfileSignal((prev) => prev + 1);
                   }
                   if (opts?.settingsTarget) {
-                    settingsFocusSeqRef.current += 1;
-                    setSettingsFocusRequest({
-                      target: opts.settingsTarget,
-                      seq: settingsFocusSeqRef.current,
-                    });
+                    focusSettingsTarget(opts.settingsTarget);
                   }
                 }}
               />
@@ -3520,7 +3524,10 @@ export default function App() {
               appVersion={appVersion}
               locale={locale}
               t={t}
-              onOpenSettings={() => setPage("settings")}
+              onOpenSettings={() => {
+                setPage("settings");
+                focusSettingsTarget("mihomo-log-level");
+              }}
               onError={setErrorMsg}
               onScrollContainerChange={handlePageScrollContainerChange}
               onDataReadyChange={setLogsDataReady}
