@@ -528,7 +528,7 @@ describe("pollingHelpers", () => {
       let events = makeEvents(1, 400);
       let backendMaxId = 400;
       let lastEventId = 400;
-      const recordedLimits = [];
+      const recordedRequests = [];
       const pendingResolvers = [];
 
       const tracker = createResumeSnapshotTracker();
@@ -544,13 +544,15 @@ describe("pollingHelpers", () => {
           minPendingId: null,
           needsResumeSnapshot,
         });
-        recordedLimits.push(limit);
+        recordedRequests.push({ sinceId, limit });
         const items = await new Promise((resolve) => {
           const snapshotMax = backendMaxId;
-          pendingResolvers.push(() => {
-            resolve(makeEvents(sinceId + 1, snapshotMax).slice(-limit));
+          pendingResolvers.push((readLate = false) => {
+            const effectiveMax = readLate ? backendMaxId : snapshotMax;
+            resolve(makeEvents(sinceId + 1, effectiveMax).slice(-limit));
           });
         });
+        if (!tracker.isCurrent(version)) return;
         tracker.completeFetch(version);
         if (items.length > 0) {
           events = mergeEvents(events, items);
@@ -583,14 +585,14 @@ describe("pollingHelpers", () => {
         hidden = false;
         onVisibilityChange();
         await clock.flushMicrotasks();
-        assert.deepEqual(recordedLimits, [400]);
+        assert.deepEqual(recordedRequests, [{ sinceId: 400, limit: 400 }]);
         pendingResolvers.shift()();
         await clock.flushMicrotasks();
       } else if (mode === "stale-resolves-before-show") {
         // Start steady-state incremental fetch (limit 200)
         poller.triggerNow();
         await clock.flushMicrotasks();
-        assert.deepEqual(recordedLimits, [200]);
+        assert.deepEqual(recordedRequests, [{ sinceId: 400, limit: 200 }]);
 
         // Hide while incremental request is in flight
         hidden = true;
@@ -605,14 +607,16 @@ describe("pollingHelpers", () => {
         hidden = false;
         onVisibilityChange();
         await clock.flushMicrotasks();
-        assert.deepEqual(recordedLimits, [200, 400]);
+        assert.deepEqual(recordedRequests, [
+          { sinceId: 400, limit: 200 },
+          { sinceId: 400, limit: 400 },
+        ]);
         pendingResolvers.shift()();
         await clock.flushMicrotasks();
-      } else {
-        // stale-resolves-after-show
+      } else if (mode === "stale-resolves-after-show") {
         poller.triggerNow();
         await clock.flushMicrotasks();
-        assert.deepEqual(recordedLimits, [200]);
+        assert.deepEqual(recordedRequests, [{ sinceId: 400, limit: 200 }]);
 
         // Hide while incremental request is in flight
         hidden = true;
@@ -626,7 +630,39 @@ describe("pollingHelpers", () => {
         // Queued trigger runs immediately once stale request resolves
         pendingResolvers.shift()();
         await clock.flushMicrotasks();
-        assert.deepEqual(recordedLimits, [200, 400]);
+        assert.deepEqual(recordedRequests, [
+          { sinceId: 400, limit: 200 },
+          { sinceId: 400, limit: 400 },
+        ]);
+        pendingResolvers.shift()();
+        await clock.flushMicrotasks();
+      } else {
+        // stale-reads-backend-after-burst: stale 200-item fetch reads backend AFTER
+        // 300 new events arrived, returning 501..700. Must be discarded without advancing cursor.
+        poller.triggerNow();
+        await clock.flushMicrotasks();
+        assert.deepEqual(recordedRequests, [{ sinceId: 400, limit: 200 }]);
+
+        // Hide while incremental request has not yet read backend
+        hidden = true;
+        onVisibilityChange();
+
+        // Burst of 300 events arrives, then window returns visible
+        backendMaxId = 700;
+        hidden = false;
+        onVisibilityChange();
+        await clock.flushMicrotasks();
+
+        // Stale request reads CURRENT backend (returns 501..700) and resolves
+        pendingResolvers.shift()(true);
+        await clock.flushMicrotasks();
+
+        // Cursor must still be 400 and resume request must ask for sinceId=400, limit=400
+        assert.equal(lastEventId, 400);
+        assert.deepEqual(recordedRequests, [
+          { sinceId: 400, limit: 200 },
+          { sinceId: 400, limit: 400 },
+        ]);
         pendingResolvers.shift()();
         await clock.flushMicrotasks();
       }
@@ -640,7 +676,10 @@ describe("pollingHelpers", () => {
 
       // Next steady-state poll returns to incremental 200-item limit
       await clock.advanceBy(EVENTS_POLL_INTERVAL_MS);
-      assert.equal(recordedLimits[recordedLimits.length - 1], 200);
+      assert.deepEqual(recordedRequests[recordedRequests.length - 1], {
+        sinceId: 700,
+        limit: 200,
+      });
       pendingResolvers.shift()();
       await clock.flushMicrotasks();
 
@@ -650,5 +689,6 @@ describe("pollingHelpers", () => {
     await runScenario("idle-hide");
     await runScenario("stale-resolves-before-show");
     await runScenario("stale-resolves-after-show");
+    await runScenario("stale-reads-backend-after-burst");
   });
 });

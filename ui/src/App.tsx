@@ -1921,7 +1921,7 @@ export default function App() {
           needsResumeSnapshot,
         });
         const items = await api.getRecentEvents(fetchSinceId, limit);
-        if (!active) return;
+        if (!active || !resumeTracker.isCurrent(version)) return;
         resumeTracker.completeFetch(version);
         const nowMs = Date.now();
         if (items.length > 0) {

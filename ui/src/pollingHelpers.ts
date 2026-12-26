@@ -52,6 +52,7 @@ export function resolveRecentEventsFetchParams(opts: {
 export interface ResumeSnapshotTracker {
   markNeedsResume: () => void;
   beginFetch: () => { version: number; needsResumeSnapshot: boolean };
+  isCurrent: (version: number) => boolean;
   completeFetch: (version: number) => void;
 }
 
@@ -66,6 +67,7 @@ export function createResumeSnapshotTracker(): ResumeSnapshotTracker {
       version: resumeVersion,
       needsResumeSnapshot: resumeVersion !== appliedVersion,
     }),
+    isCurrent: (version: number) => version === resumeVersion,
     completeFetch: (version: number) => {
       if (version > appliedVersion) {
         appliedVersion = version;
