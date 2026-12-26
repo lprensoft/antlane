@@ -329,28 +329,6 @@ enum UdpRelayStep<In> {
     Inbound(In),
 }
 
-#[cfg(test)]
-async fn next_udp_relay_step<ControlFut, InFut>(
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-    rx: &mut mpsc::Receiver<(Ipv4Addr, u16, Vec<u8>)>,
-    control_closed: ControlFut,
-    inbound_fut: InFut,
-) -> UdpRelayStep<InFut::Output>
-where
-    ControlFut: std::future::Future<Output = ()>,
-    InFut: std::future::Future,
-{
-    let mut prefer_inbound = false;
-    next_udp_relay_step_fair(
-        cancel_rx,
-        rx,
-        control_closed,
-        inbound_fut,
-        &mut prefer_inbound,
-    )
-    .await
-}
-
 async fn next_udp_relay_step_fair<ControlFut, InFut>(
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     rx: &mut mpsc::Receiver<(Ipv4Addr, u16, Vec<u8>)>,
@@ -365,7 +343,7 @@ where
     if *cancel_rx.borrow() {
         return UdpRelayStep::Cancelled;
     }
-    if *prefer_inbound {
+    if *prefer_inbound && !rx.is_closed() {
         tokio::select! {
             biased;
             _ = wait_udp_relay_cancelled(cancel_rx) => UdpRelayStep::Cancelled,
@@ -431,7 +409,7 @@ where
     RevokedFut: std::future::Future<Output = ()>,
     InFut: std::future::Future,
 {
-    if *prefer_inbound {
+    if *prefer_inbound && !rx.is_closed() {
         tokio::select! {
             biased;
             _ = control_closed => WslUdpRelayStep::ControlClosed,
@@ -21941,12 +21919,14 @@ mod tests {
         let forwarded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let forwarded_task = Arc::clone(&forwarded);
         let worker = tokio::spawn(async move {
+            let mut prefer_inbound = false;
             loop {
-                match next_udp_relay_step(
+                match next_udp_relay_step_fair(
                     &mut cancel_rx,
                     &mut rx,
                     std::future::pending::<()>(),
                     std::future::pending::<()>(),
+                    &mut prefer_inbound,
                 )
                 .await
                 {
@@ -22004,12 +21984,14 @@ mod tests {
         let forwarded = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let forwarded_task = Arc::clone(&forwarded);
         let worker = tokio::spawn(async move {
+            let mut prefer_inbound = false;
             loop {
-                match next_udp_relay_step(
+                match next_udp_relay_step_fair(
                     &mut cancel_rx,
                     &mut rx,
                     std::future::pending::<()>(),
                     std::future::pending::<()>(),
+                    &mut prefer_inbound,
                 )
                 .await
                 {
@@ -22144,12 +22126,14 @@ mod tests {
             let forwarded_task = Arc::clone(&forwarded);
             let worker = tokio::spawn(async move {
                 let _guard = reg_guard;
+                let mut prefer_inbound = false;
                 loop {
-                    match next_udp_relay_step(
+                    match next_udp_relay_step_fair(
                         &mut cancel_rx,
                         &mut rx,
                         std::future::pending::<()>(),
                         std::future::pending::<()>(),
+                        &mut prefer_inbound,
                     )
                     .await
                     {
@@ -22220,12 +22204,14 @@ mod tests {
             let forwarded_task = Arc::clone(&forwarded);
             let worker = tokio::spawn(async move {
                 let _guard = reg_guard;
+                let mut prefer_inbound = false;
                 loop {
-                    match next_udp_relay_step(
+                    match next_udp_relay_step_fair(
                         &mut cancel_rx,
                         &mut rx,
                         std::future::pending::<()>(),
                         std::future::pending::<()>(),
+                        &mut prefer_inbound,
                     )
                     .await
                     {
@@ -22270,12 +22256,14 @@ mod tests {
 
             state.clear_caches();
             assert!(*cancel_rx1.borrow());
+            let mut prefer_inbound1 = false;
             assert!(matches!(
-                next_udp_relay_step(
+                next_udp_relay_step_fair(
                     &mut cancel_rx1,
                     &mut rx1,
                     std::future::pending::<()>(),
                     std::future::pending::<()>(),
+                    &mut prefer_inbound1,
                 )
                 .await,
                 UdpRelayStep::Cancelled
@@ -23015,5 +23003,78 @@ mod tests {
                 WslUdpRelayStep::Revoked
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn udp_relay_graceful_close_drains_all_packets_even_when_inbound_errors() {
+        let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(16);
+        for i in 0..5u8 {
+            tx.try_send((Ipv4Addr::new(1, 1, 1, 1), 443, vec![i]))
+                .unwrap();
+        }
+        drop(tx);
+        let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let mut prefer_inbound = true; // even starting with prefer_inbound=true
+        let mut forwarded = Vec::new();
+        let mut inbound_seen = 0usize;
+
+        loop {
+            match next_udp_relay_step_fair(
+                &mut cancel_rx,
+                &mut rx,
+                std::future::pending::<()>(),
+                std::future::ready(Err::<(), ()>(())),
+                &mut prefer_inbound,
+            )
+            .await
+            {
+                UdpRelayStep::Cancelled | UdpRelayStep::ControlClosed => break,
+                UdpRelayStep::Outbound(Some((_, _, data))) => forwarded.push(data[0]),
+                UdpRelayStep::Outbound(None) => break,
+                UdpRelayStep::Inbound(Err(())) => {
+                    inbound_seen += 1;
+                    break;
+                }
+                UdpRelayStep::Inbound(Ok(())) => inbound_seen += 1,
+            }
+        }
+        assert_eq!(forwarded, vec![0, 1, 2, 3, 4]);
+        assert_eq!(inbound_seen, 0);
+    }
+
+    #[tokio::test]
+    async fn wsl_udp_relay_graceful_close_drains_all_packets_even_when_inbound_errors() {
+        let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(16);
+        for i in 0..5u8 {
+            tx.try_send((Ipv4Addr::new(8, 8, 8, 8), 53, vec![i]))
+                .unwrap();
+        }
+        drop(tx);
+        let mut prefer_inbound = true;
+        let mut forwarded = Vec::new();
+        let mut inbound_seen = 0usize;
+
+        loop {
+            match next_wsl_udp_relay_step_fair(
+                std::future::pending::<()>(),
+                std::future::pending::<()>(),
+                &mut rx,
+                std::future::ready(Err::<(), ()>(())),
+                &mut prefer_inbound,
+            )
+            .await
+            {
+                WslUdpRelayStep::ControlClosed | WslUdpRelayStep::Revoked => break,
+                WslUdpRelayStep::Outbound(Some((_, _, data))) => forwarded.push(data[0]),
+                WslUdpRelayStep::Outbound(None) => break,
+                WslUdpRelayStep::Inbound(Err(())) => {
+                    inbound_seen += 1;
+                    break;
+                }
+                WslUdpRelayStep::Inbound(Ok(())) => inbound_seen += 1,
+            }
+        }
+        assert_eq!(forwarded, vec![0, 1, 2, 3, 4]);
+        assert_eq!(inbound_seen, 0);
     }
 }
