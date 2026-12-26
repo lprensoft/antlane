@@ -56,10 +56,13 @@ import {
 } from "./relaunchViewState";
 import {
   getSilentFetchRetryDelay,
+  isWaitingMihomoSnapForExit,
+  resolveMissingPageRecoveryTargets,
   resolveSidebarRoutingRulesCount,
   shouldFetchMihomoRules,
   shouldFetchProxyProviders,
   shouldFetchRuleProviders,
+  shouldSkipDuplicateSilentFetch,
 } from "./reopenFetchHelpers";
 import {
   createActiveViewSyncController,
@@ -475,9 +478,19 @@ export default function App() {
   pageRef.current = page;
   const mihomoProxiesRetryCountRef = useRef(0);
   const mihomoProxiesRetryTimerRef = useRef<number | null>(null);
+  const mihomoProxiesInFlightTokenRef = useRef<string | null>(null);
   const mihomoRulesRetryCountRef = useRef(0);
   const mihomoRulesRetryTimerRef = useRef<number | null>(null);
+  const mihomoRulesInFlightKeyRef = useRef<string | null>(null);
   const mihomoRulesLoadedKeyRef = useRef<string | null>(null);
+  const mihomoProfilesLoadedOkRef = useRef(false);
+  const mihomoProfilesInFlightRef = useRef(false);
+  const routingTemplatesLoadedOkRef = useRef(false);
+  const routingTemplatesInFlightRef = useRef(false);
+  const presetsLoadedOkRef = useRef(false);
+  const presetsInFlightRef = useRef(false);
+  const automationLoadedOkRef = useRef(false);
+  const automationInFlightRef = useRef(false);
   const profileBindableNodesLoadedKeyRef = useRef<string | null>(null);
   const profileBindableNodesReqSeqRef = useRef(0);
   const [mihomoProxiesWaitingRetry, setMihomoProxiesWaitingRetry] = useState(false);
@@ -499,25 +512,37 @@ export default function App() {
 
   const refreshPresetsSnapshot = async () => {
     const seq = ++presetsReqSeqRef.current;
+    presetsInFlightRef.current = true;
     try {
       const snap = await api.listPresets();
       if (seq === presetsReqSeqRef.current) {
+        presetsLoadedOkRef.current = true;
         setPresetsSnapshot(snap);
       }
     } catch {
-      // ignore if service offline or unsupported
+      // ignore if service offline or unsupported; page-entry recovery retries
+    } finally {
+      if (seq === presetsReqSeqRef.current) {
+        presetsInFlightRef.current = false;
+      }
     }
   };
 
   const refreshAutomationSnapshot = async () => {
     const seq = ++automationReqSeqRef.current;
+    automationInFlightRef.current = true;
     try {
       const snap = await api.getAutomationStatus();
       if (seq === automationReqSeqRef.current) {
+        automationLoadedOkRef.current = true;
         setAutomationSnapshot(snap);
       }
     } catch {
-      // ignore if service offline or unsupported
+      // ignore if service offline or unsupported; page-entry recovery retries
+    } finally {
+      if (seq === automationReqSeqRef.current) {
+        automationInFlightRef.current = false;
+      }
     }
   };
 
@@ -571,6 +596,7 @@ export default function App() {
 
   const refreshMihomoProfiles = async (clearIgnoredIds?: string[]) => {
     const seq = ++mihomoProfilesReqSeqRef.current;
+    mihomoProfilesInFlightRef.current = true;
     if (clearIgnoredIds) {
       for (const id of clearIgnoredIds) {
         ignoredInitialProfileErrorsRef.current.delete(id);
@@ -605,12 +631,14 @@ export default function App() {
         ignoredInitialProfileErrorsRef.current.delete(p.id);
         return p;
       });
+      mihomoProfilesLoadedOkRef.current = true;
       setMihomoProfiles(items);
       setActiveProfileId(res.active_profile_id ?? null);
     } catch {
-      // ignore if service offline
+      // ignore if service offline; page-entry recovery retries
     } finally {
       if (seq === mihomoProfilesReqSeqRef.current) {
+        mihomoProfilesInFlightRef.current = false;
         setMihomoProfilesSettled(true);
       }
     }
@@ -634,17 +662,23 @@ export default function App() {
 
   const refreshRoutingTemplates = async () => {
     const seq = ++routingTemplatesReqSeqRef.current;
+    routingTemplatesInFlightRef.current = true;
     try {
       const res = await api.listRoutingTemplates();
       if (seq !== routingTemplatesReqSeqRef.current) {
         return;
       }
+      routingTemplatesLoadedOkRef.current = true;
       setRoutingTemplates(res.items);
       setActiveRoutingTemplateId(res.active_template_id ?? null);
       setSubscriptionRouting(res.subscription_routing ?? null);
       setRoutingTemplatesSettled(true);
     } catch {
-      // ignore if service offline
+      // ignore if service offline; page-entry recovery retries
+    } finally {
+      if (seq === routingTemplatesReqSeqRef.current) {
+        routingTemplatesInFlightRef.current = false;
+      }
     }
   };
 
@@ -677,11 +711,22 @@ export default function App() {
     silent = false,
     explicitSnapToken?: string,
   ) => {
+    const targetSnapToken = explicitSnapToken ?? currentMihomoSnapTokenRef.current;
+    if (
+      shouldSkipDuplicateSilentFetch({
+        silent,
+        inFlightKey: mihomoProxiesInFlightTokenRef.current,
+        targetKey: targetSnapToken,
+      })
+    ) {
+      return;
+    }
     clearMihomoProxiesRetryTimer();
     const seq = ++mihomoProxiesReqSeqRef.current;
-    const targetSnapToken = explicitSnapToken ?? currentMihomoSnapTokenRef.current;
+    mihomoProxiesInFlightTokenRef.current = targetSnapToken;
     if (!silent) {
       mihomoProxiesRetryCountRef.current = 0;
+      setMihomoProxiesWaitingRetry(false);
       setMihomoProxiesLoading(true);
     }
     try {
@@ -725,6 +770,7 @@ export default function App() {
       }
     } finally {
       if (seq === mihomoProxiesReqSeqRef.current) {
+        mihomoProxiesInFlightTokenRef.current = null;
         if (targetSnapToken === currentMihomoSnapTokenRef.current) {
           setMihomoProxiesSnapToken(targetSnapToken);
         }
@@ -737,6 +783,7 @@ export default function App() {
     clearMihomoRulesRetryTimer();
     if (serviceOfflineRef.current || !statusRef.current?.mihomo?.running) {
       mihomoRulesReqSeqRef.current += 1;
+      mihomoRulesInFlightKeyRef.current = null;
       mihomoRulesLoadedKeyRef.current = null;
       mihomoRulesRetryCountRef.current = 0;
       setMihomoRules(null);
@@ -744,7 +791,17 @@ export default function App() {
       return;
     }
     const targetRulesKey = explicitRulesKey ?? mihomoRulesFetchKeyRef.current;
+    if (
+      shouldSkipDuplicateSilentFetch({
+        silent,
+        inFlightKey: mihomoRulesInFlightKeyRef.current,
+        targetKey: targetRulesKey,
+      })
+    ) {
+      return;
+    }
     const seq = ++mihomoRulesReqSeqRef.current;
+    mihomoRulesInFlightKeyRef.current = targetRulesKey;
     if (!silent) {
       mihomoRulesRetryCountRef.current = 0;
       setMihomoRulesLoading(true);
@@ -793,6 +850,7 @@ export default function App() {
       }
     } finally {
       if (seq === mihomoRulesReqSeqRef.current) {
+        mihomoRulesInFlightKeyRef.current = null;
         setMihomoRulesLoading(false);
       }
     }
@@ -1048,12 +1106,21 @@ export default function App() {
     if (serviceOffline || !status) {
       clearMihomoProxiesRetryTimer();
       mihomoProxiesReqSeqRef.current += 1;
+      mihomoProxiesInFlightTokenRef.current = null;
       mihomoProfilesReqSeqRef.current += 1;
+      mihomoProfilesLoadedOkRef.current = false;
+      mihomoProfilesInFlightRef.current = false;
       profileBindableNodesReqSeqRef.current += 1;
       profileBindableNodesLoadedKeyRef.current = null;
       routingTemplatesReqSeqRef.current += 1;
+      routingTemplatesLoadedOkRef.current = false;
+      routingTemplatesInFlightRef.current = false;
       presetsReqSeqRef.current += 1;
+      presetsLoadedOkRef.current = false;
+      presetsInFlightRef.current = false;
       automationReqSeqRef.current += 1;
+      automationLoadedOkRef.current = false;
+      automationInFlightRef.current = false;
       mihomoProxiesRetryCountRef.current = 0;
       setMihomoProxiesWaitingRetry(false);
       setMihomoProxiesSnap(null);
@@ -1077,6 +1144,7 @@ export default function App() {
     } else {
       clearMihomoProxiesRetryTimer();
       mihomoProxiesReqSeqRef.current += 1;
+      mihomoProxiesInFlightTokenRef.current = null;
       mihomoProxiesRetryCountRef.current = 0;
       setMihomoProxiesWaitingRetry(false);
       setMihomoProxiesSnap(null);
@@ -1102,6 +1170,35 @@ export default function App() {
   ]);
 
   useEffect(() => {
+    const recovery = resolveMissingPageRecoveryTargets({
+      page,
+      serviceOffline,
+      hasStatus: Boolean(status),
+      profilesLoadedOk: mihomoProfilesLoadedOkRef.current,
+      profilesInFlight: mihomoProfilesInFlightRef.current,
+      routingTemplatesLoadedOk: routingTemplatesLoadedOkRef.current,
+      routingTemplatesInFlight: routingTemplatesInFlightRef.current,
+      presetsLoadedOk: presetsLoadedOkRef.current,
+      presetsInFlight: presetsInFlightRef.current,
+      automationLoadedOk: automationLoadedOkRef.current,
+      automationInFlight: automationInFlightRef.current,
+    });
+    if (recovery.profiles) {
+      void refreshMihomoProfiles();
+    }
+    if (recovery.routingTemplates) {
+      void refreshRoutingTemplates();
+    }
+    if (recovery.presets) {
+      void refreshPresetsSnapshot();
+    }
+    if (recovery.automation) {
+      void refreshAutomationSnapshot();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, Boolean(status), serviceOffline]);
+
+  useEffect(() => {
     if (serviceOffline || !status || page !== "rules") {
       return;
     }
@@ -1118,7 +1215,9 @@ export default function App() {
       serviceOffline ||
       !status?.mihomo?.running ||
       mihomoProxiesSnap !== null ||
-      mihomoProxiesLoading
+      mihomoProxiesLoading ||
+      mihomoProxiesWaitingRetry ||
+      mihomoProxiesInFlightTokenRef.current === currentMihomoSnapToken
     ) {
       return;
     }
@@ -1130,6 +1229,7 @@ export default function App() {
     serviceOffline,
     status?.mihomo?.running,
     mihomoProxiesSnap === null,
+    mihomoProxiesWaitingRetry,
     currentMihomoSnapToken,
   ]);
 
@@ -1166,6 +1266,7 @@ export default function App() {
   useEffect(() => {
     clearMihomoRulesRetryTimer();
     mihomoRulesReqSeqRef.current += 1;
+    mihomoRulesInFlightKeyRef.current = null;
     mihomoRulesLoadedKeyRef.current = null;
     mihomoRulesRetryCountRef.current = 0;
     setMihomoRules(null);
@@ -1264,15 +1365,17 @@ export default function App() {
   const mihomoGroupsKey = (mihomoProxiesSnap?.groups ?? [])
     .map((g) => `${g.name}=${g.now}`)
     .join("|");
-  const waitingMihomoSnap = Boolean(
-    !serviceOffline &&
-      status?.mihomo?.config.enabled &&
-      status.mihomo.running &&
-      mihomoModeForExit !== "direct" &&
-      (mihomoProxiesSnapToken !== currentMihomoSnapToken ||
-        (status.mihomo.runtime_config_generation === undefined &&
-          !mihomoProfilesSettled)),
-  );
+  const waitingMihomoSnap = isWaitingMihomoSnapForExit({
+    serviceOffline,
+    mihomoEnabled: Boolean(status?.mihomo?.config.enabled),
+    mihomoRunning: Boolean(status?.mihomo?.running),
+    mihomoMode: mihomoModeForExit,
+    snapToken: mihomoProxiesSnapToken,
+    currentSnapToken: currentMihomoSnapToken,
+    waitingRetry: mihomoProxiesWaitingRetry,
+    runtimeConfigGeneration: status?.mihomo?.runtime_config_generation,
+    profilesSettled: mihomoProfilesSettled,
+  });
   const canCacheExitIp = !(
     status?.mihomo?.config.enabled &&
     mihomoModeForExit !== "direct" &&

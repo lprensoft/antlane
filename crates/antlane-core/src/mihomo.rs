@@ -12838,6 +12838,12 @@ const LAN_FW_STATE_UNKNOWN: u8 = 0;
 const LAN_FW_STATE_REMOVED: u8 = 1;
 const LAN_FW_STATE_INSTALLED: u8 = 2;
 
+#[derive(Default)]
+struct CachedProxiesState {
+    snapshot: Option<Arc<MihomoProxiesSnapshot>>,
+    ttl_meta: Option<(Instant, MihomoMode)>,
+}
+
 pub struct MihomoManager {
     config_file_path: PathBuf,
     home_dir: PathBuf,
@@ -12940,8 +12946,7 @@ pub struct MihomoManager {
     has_auto_selector_groups: AtomicBool,
     has_proxy_providers: AtomicBool,
     last_dns_auto_recheck_at: Mutex<Option<Instant>>,
-    cached_proxies_snap: RwLock<Option<Arc<MihomoProxiesSnapshot>>>,
-    cached_proxies_meta: RwLock<Option<(Instant, MihomoMode)>>,
+    cached_proxies_state: RwLock<CachedProxiesState>,
     proxies_fetch_lock: AsyncMutex<()>,
     proxies_cache_epoch: AtomicU64,
     profile_bindable_nodes_cache: RwLock<HashMap<Uuid, (u64, u128, Vec<ProfileBindableNode>)>>,
@@ -13439,8 +13444,7 @@ impl MihomoManager {
             has_auto_selector_groups: AtomicBool::new(false),
             has_proxy_providers: AtomicBool::new(false),
             last_dns_auto_recheck_at: Mutex::new(None),
-            cached_proxies_snap: RwLock::new(None),
-            cached_proxies_meta: RwLock::new(None),
+            cached_proxies_state: RwLock::new(CachedProxiesState::default()),
             proxies_fetch_lock: AsyncMutex::new(()),
             proxies_cache_epoch: AtomicU64::new(0),
             profile_bindable_nodes_cache: RwLock::new(HashMap::new()),
@@ -15287,39 +15291,39 @@ impl MihomoManager {
     }
 
     pub fn has_cached_proxies_snapshot(&self) -> bool {
-        self.cached_proxies_snap.read().unwrap().is_some()
+        self.cached_proxies_state.read().unwrap().snapshot.is_some()
     }
 
     pub fn cached_proxies_snapshot(&self) -> Option<Arc<MihomoProxiesSnapshot>> {
-        self.cached_proxies_snap.read().unwrap().clone()
+        self.cached_proxies_state.read().unwrap().snapshot.clone()
     }
 
     pub fn update_cached_proxies_snapshot(&self, snap: MihomoProxiesSnapshot) {
-        *self.cached_proxies_snap.write().unwrap() = Some(Arc::new(snap));
+        let mut guard = self.cached_proxies_state.write().unwrap();
+        guard.snapshot = Some(Arc::new(snap));
+        guard.ttl_meta = None;
     }
 
     fn try_reuse_fresh_proxies_snapshot(&self, mode: MihomoMode) -> Option<MihomoProxiesSnapshot> {
-        let meta = *self.cached_proxies_meta.read().unwrap();
-        let (fetched_at, cached_mode) = meta?;
+        let guard = self.cached_proxies_state.read().unwrap();
+        let (fetched_at, cached_mode) = guard.ttl_meta?;
         if cached_mode != mode || fetched_at.elapsed() >= PROXIES_SNAPSHOT_REUSE_TTL {
             return None;
         }
-        self.cached_proxies_snap
-            .read()
-            .unwrap()
-            .as_deref()
-            .cloned()
+        guard.snapshot.as_deref().cloned()
     }
 
     fn invalidate_proxies_reuse_ttl(&self) {
-        *self.cached_proxies_meta.write().unwrap() = None;
+        let mut guard = self.cached_proxies_state.write().unwrap();
+        guard.ttl_meta = None;
+        self.proxies_cache_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     fn invalidate_cached_proxies_snapshot(&self) {
-        let mut guard = self.cached_proxies_snap.write().unwrap();
-        *self.cached_proxies_meta.write().unwrap() = None;
+        let mut guard = self.cached_proxies_state.write().unwrap();
+        guard.snapshot = None;
+        guard.ttl_meta = None;
         self.proxies_cache_epoch.fetch_add(1, Ordering::AcqRel);
-        *guard = None;
     }
 
     pub fn update_cached_proxies_snapshot_if_epoch(
@@ -15327,11 +15331,12 @@ impl MihomoManager {
         expected_epoch: u64,
         snap: MihomoProxiesSnapshot,
     ) -> bool {
-        let mut guard = self.cached_proxies_snap.write().unwrap();
+        let mut guard = self.cached_proxies_state.write().unwrap();
         if self.proxies_cache_epoch.load(Ordering::Acquire) != expected_epoch {
             return false;
         }
-        *guard = Some(Arc::new(snap));
+        guard.snapshot = Some(Arc::new(snap));
+        guard.ttl_meta = None;
         true
     }
 
@@ -15341,12 +15346,12 @@ impl MihomoManager {
         snap: MihomoProxiesSnapshot,
         mode: MihomoMode,
     ) -> bool {
-        let mut guard = self.cached_proxies_snap.write().unwrap();
+        let mut guard = self.cached_proxies_state.write().unwrap();
         if self.proxies_cache_epoch.load(Ordering::Acquire) != expected_epoch {
             return false;
         }
-        *guard = Some(Arc::new(snap));
-        *self.cached_proxies_meta.write().unwrap() = Some((Instant::now(), mode));
+        guard.snapshot = Some(Arc::new(snap));
+        guard.ttl_meta = Some((Instant::now(), mode));
         true
     }
 
@@ -23260,15 +23265,19 @@ impl MihomoManager {
                 return Err(err);
             }
         }
-        if let Some(cached_arc) = self.cached_proxies_snap.write().unwrap().as_mut() {
-            let cached = Arc::make_mut(cached_arc);
-            for grp in &mut cached.groups {
-                if grp.name == group {
-                    grp.now = proxy.to_string();
+        {
+            let mut cache_guard = self.cached_proxies_state.write().unwrap();
+            cache_guard.ttl_meta = None;
+            if let Some(cached_arc) = cache_guard.snapshot.as_mut() {
+                let cached = Arc::make_mut(cached_arc);
+                for grp in &mut cached.groups {
+                    if grp.name == group {
+                        grp.now = proxy.to_string();
+                    }
                 }
-            }
-            if let Some(node) = cached.nodes.get_mut(group) {
-                node.now = Some(proxy.to_string());
+                if let Some(node) = cached.nodes.get_mut(group) {
+                    node.now = Some(proxy.to_string());
+                }
             }
         }
         Ok(SelectProxyOutcome {
@@ -68652,9 +68661,7 @@ rules:
             "self.group_selections must be synced to live NodeB after hot-switch rollback"
         );
         let cached_now = mgr
-            .cached_proxies_snap
-            .read()
-            .unwrap()
+            .cached_proxies_snapshot()
             .as_ref()
             .and_then(|s| s.groups.iter().find(|g| g.name == "Proxy"))
             .map(|g| g.now.clone());
@@ -80318,6 +80325,146 @@ target:
         assert_eq!(third[0].nodes.len(), 2);
         assert_eq!(mgr.bindable_nodes_parse_count.load(Ordering::Relaxed), 2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn update_cached_proxies_snapshot_if_epoch_invalidates_ttl_so_bindable_nodes_are_not_lost(
+    ) {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-proxies-bindable-ttl-{}", Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let mock = MockControllerServerGuard::spawn(move |mut stream| {
+            let hits_inner = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /proxies ") {
+                    hits_inner.fetch_add(1, Ordering::SeqCst);
+                }
+                let body = r#"{"proxies":{"GLOBAL":{"type":"Selector","all":["Proxy"],"now":"Proxy"},"Proxy":{"type":"Selector","all":["HK-01"],"now":"HK-01"},"HK-01":{"type":"Shadowsocks"}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        });
+
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let yaml = "proxies:\n  - { name: HK-01, type: ss, server: 198.51.100.1, port: 443, cipher: aes-128-gcm, password: p }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [HK-01] }\n";
+        mgr.import_local_yaml("SubA".into(), yaml.into(), false)
+            .await
+            .unwrap();
+        mgr.config.write().unwrap().enabled = true;
+        mgr.published_pid.store(9999, Ordering::Relaxed);
+        *mgr.published_controller.write().unwrap() = Some((mock.port, "sec".into()));
+
+        // Initial fetch populates bindable_nodes and arms 3s TTL.
+        let first = mgr.get_proxies().await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(first.bindable_nodes.iter().any(|n| n == "HK-01"));
+
+        // Simulate same-mode preset hot-switch writing a controller snapshot without bindable_nodes.
+        let cur_epoch = mgr.proxies_cache_epoch.load(Ordering::Acquire);
+        let stripped = MihomoProxiesSnapshot {
+            mode: MihomoMode::Rule,
+            groups: first.groups.clone(),
+            nodes: first.nodes.clone(),
+            bindable_nodes: Vec::new(),
+        };
+        assert!(mgr.update_cached_proxies_snapshot_if_epoch(cur_epoch, stripped));
+
+        // Follow-up get_proxies() must NOT hit the stripped TTL entry; it must re-fetch and preserve bindable_nodes.
+        let second = mgr.get_proxies().await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(second.bindable_nodes.iter().any(|n| n == "HK-01"));
+
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn in_flight_get_proxies_cannot_rearm_ttl_after_invalidate_proxies_reuse_ttl() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-proxies-inflight-ttl-{}", Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let mock = MockControllerServerGuard::spawn(move |mut stream| {
+            let hits_inner = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap_or(0);
+                let hit_no = hits_inner.fetch_add(1, Ordering::SeqCst) + 1;
+                let selected = if hit_no == 1 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    "OldNode"
+                } else {
+                    "NewNode"
+                };
+                let body = format!(
+                    r#"{{"proxies":{{"GLOBAL":{{"type":"Selector","all":["Proxy"],"now":"Proxy"}},"Proxy":{{"type":"Selector","all":["OldNode","NewNode"],"now":"{selected}"}},"OldNode":{{"type":"Shadowsocks"}},"NewNode":{{"type":"Shadowsocks"}}}}}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        });
+
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        mgr.config.write().unwrap().enabled = true;
+        mgr.published_pid.store(9999, Ordering::Relaxed);
+        *mgr.published_controller.write().unwrap() = Some((mock.port, "sec".into()));
+
+        // Seed an existing snapshot so we also confirm invalidate_proxies_reuse_ttl keeps it intact.
+        mgr.update_cached_proxies_snapshot(MihomoProxiesSnapshot::default());
+        assert!(mgr.has_cached_proxies_snapshot());
+
+        let mgr_bg = Arc::clone(&mgr);
+        let first_task = tokio::spawn(async move { mgr_bg.get_proxies().await });
+
+        // Wait until request #1 is in-flight, then simulate node switch invalidating TTL.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        mgr.invalidate_proxies_reuse_ttl();
+        assert!(
+            mgr.has_cached_proxies_snapshot(),
+            "invalidate_proxies_reuse_ttl must keep existing snapshot for internal readers"
+        );
+
+        let first = first_task.await.unwrap().unwrap();
+        assert_eq!(
+            first
+                .groups
+                .iter()
+                .find(|g| g.name == "Proxy")
+                .map(|g| g.now.as_str()),
+            Some("OldNode")
+        );
+
+        // Request #1 must NOT have re-armed TTL with stale OldNode; immediate #2 fetches NewNode.
+        let second = mgr.get_proxies().await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            second
+                .groups
+                .iter()
+                .find(|g| g.name == "Proxy")
+                .map(|g| g.now.as_str()),
+            Some("NewNode")
+        );
+
+        drop(mock);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

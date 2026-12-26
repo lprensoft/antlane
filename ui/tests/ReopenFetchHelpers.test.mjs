@@ -19,6 +19,9 @@ let resolveSidebarRoutingRulesCount;
 let shouldFetchMihomoRules;
 let shouldFetchProxyProviders;
 let shouldFetchRuleProviders;
+let isWaitingMihomoSnapForExit;
+let shouldSkipDuplicateSilentFetch;
+let resolveMissingPageRecoveryTargets;
 
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-reopen-fetch-test-"));
@@ -33,6 +36,9 @@ before(async () => {
           shouldFetchMihomoRules,
           shouldFetchProxyProviders,
           shouldFetchRuleProviders,
+          isWaitingMihomoSnapForExit,
+          shouldSkipDuplicateSilentFetch,
+          resolveMissingPageRecoveryTargets,
         } from "./src/reopenFetchHelpers.ts";
       `,
       resolveDir: uiRoot,
@@ -51,6 +57,9 @@ before(async () => {
   shouldFetchMihomoRules = mod.shouldFetchMihomoRules;
   shouldFetchProxyProviders = mod.shouldFetchProxyProviders;
   shouldFetchRuleProviders = mod.shouldFetchRuleProviders;
+  isWaitingMihomoSnapForExit = mod.isWaitingMihomoSnapForExit;
+  shouldSkipDuplicateSilentFetch = mod.shouldSkipDuplicateSilentFetch;
+  resolveMissingPageRecoveryTargets = mod.resolveMissingPageRecoveryTargets;
 });
 
 after(() => {
@@ -145,5 +154,116 @@ describe("reopenFetchHelpers", () => {
     assert.equal(shouldFetchRuleProviders({ page: "dashboard", baseToken: "tok" }), false);
     assert.equal(shouldFetchRuleProviders({ page: "routing", baseToken: "tok" }), true);
     assert.equal(shouldFetchRuleProviders({ page: "routing", baseToken: null }), false);
+  });
+
+  it("keeps waitingMihomoSnap true during retry backoff and releases once settled", () => {
+    const base = {
+      serviceOffline: false,
+      mihomoEnabled: true,
+      mihomoRunning: true,
+      mihomoMode: "rule",
+      snapToken: "tok-1",
+      currentSnapToken: "tok-1",
+      waitingRetry: false,
+      runtimeConfigGeneration: 1,
+      profilesSettled: true,
+    };
+    assert.equal(isWaitingMihomoSnapForExit(base), false);
+    assert.equal(isWaitingMihomoSnapForExit({ ...base, waitingRetry: true }), true);
+    assert.equal(isWaitingMihomoSnapForExit({ ...base, snapToken: "tok-0" }), true);
+    assert.equal(
+      isWaitingMihomoSnapForExit({ ...base, waitingRetry: true, mihomoMode: "direct" }),
+      false,
+    );
+    assert.equal(
+      isWaitingMihomoSnapForExit({ ...base, waitingRetry: true, mihomoRunning: false }),
+      false,
+    );
+  });
+
+  it("deduplicates only matching silent in-flight fetches", () => {
+    assert.equal(
+      shouldSkipDuplicateSilentFetch({
+        silent: true,
+        inFlightKey: "tok-1",
+        targetKey: "tok-1",
+      }),
+      true,
+    );
+    assert.equal(
+      shouldSkipDuplicateSilentFetch({
+        silent: false,
+        inFlightKey: "tok-1",
+        targetKey: "tok-1",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldSkipDuplicateSilentFetch({
+        silent: true,
+        inFlightKey: "tok-1",
+        targetKey: "tok-2",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldSkipDuplicateSilentFetch({
+        silent: true,
+        inFlightKey: null,
+        targetKey: "tok-1",
+      }),
+      false,
+    );
+  });
+
+  it("recovers missing page data without refetching loaded or in-flight resources", () => {
+    const base = {
+      serviceOffline: false,
+      hasStatus: true,
+      profilesLoadedOk: false,
+      profilesInFlight: false,
+      routingTemplatesLoadedOk: false,
+      routingTemplatesInFlight: false,
+      presetsLoadedOk: false,
+      presetsInFlight: false,
+      automationLoadedOk: false,
+      automationInFlight: false,
+    };
+    assert.deepEqual(
+      resolveMissingPageRecoveryTargets({ ...base, page: "profiles" }),
+      { profiles: true, routingTemplates: false, presets: false, automation: false },
+    );
+    assert.deepEqual(
+      resolveMissingPageRecoveryTargets({
+        ...base,
+        page: "profiles",
+        profilesLoadedOk: true,
+      }),
+      { profiles: false, routingTemplates: false, presets: false, automation: false },
+    );
+    assert.deepEqual(
+      resolveMissingPageRecoveryTargets({
+        ...base,
+        page: "profiles",
+        profilesInFlight: true,
+      }),
+      { profiles: false, routingTemplates: false, presets: false, automation: false },
+    );
+    assert.deepEqual(
+      resolveMissingPageRecoveryTargets({ ...base, page: "presets" }),
+      { profiles: true, routingTemplates: true, presets: true, automation: true },
+    );
+    assert.deepEqual(
+      resolveMissingPageRecoveryTargets({ ...base, page: "routing" }),
+      { profiles: false, routingTemplates: true, presets: false, automation: false },
+    );
+    assert.deepEqual(
+      resolveMissingPageRecoveryTargets({ ...base, page: "automation" }),
+      { profiles: false, routingTemplates: false, presets: true, automation: true },
+    );
+    assert.deepEqual(
+      resolveMissingPageRecoveryTargets({ ...base, page: "presets", serviceOffline: true }),
+      { profiles: false, routingTemplates: false, presets: false, automation: false },
+    );
   });
 });
