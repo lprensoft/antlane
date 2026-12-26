@@ -334,6 +334,8 @@ pub struct ShimCommandCandidate {
 pub struct ShimSaveInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_name: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
     pub config: ShimConfig,
     #[serde(default)]
     pub auto_detect_target: bool,

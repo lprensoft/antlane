@@ -2,16 +2,19 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  SHIM_ROUTE_MIHOMO_PREFIX,
+  SHIM_ROUTE_PROXY_PREFIX,
   decodeShimRouteSelection,
   encodeShimRouteSelection,
   filterUnshimmedDiscoveredTools,
   formatShimModeTags,
   getShimHealthFlags,
+  makeShimMihomoRouteOptionValue,
+  makeShimProxyRouteOptionValue,
   validateShimName,
 } from "../shimHelpers";
 import {
   crossProfileNodeMihomoName,
-  customProxyMihomoName,
   isCrossProfileMihomoName,
   parseCrossProfileNodeMihomoName,
   parseCustomProxyMihomoName,
@@ -147,17 +150,17 @@ export function ShimsTabPanel({
     const opts: SelectOption[] = [
       { value: "", label: t("shims.routeDefault") },
       ...proxies.map((p) => ({
-        value: customProxyMihomoName(p.id),
+        value: makeShimProxyRouteOptionValue(p.id),
         group: t("rules.customProxyOptGroup"),
         label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
       })),
       ...groups.map((g) => ({
-        value: g.name,
+        value: makeShimMihomoRouteOptionValue(g.name),
         group: t("rules.mihomoGroupOptGroup"),
         label: g.name,
       })),
       ...bindableNodes.map((n) => ({
-        value: n,
+        value: makeShimMihomoRouteOptionValue(n),
         group: t("rules.mihomoNodeOptGroup"),
         label: n,
       })),
@@ -169,7 +172,7 @@ export function ShimsTabPanel({
         const encoded = crossProfileNodeMihomoName(entry.profile_id, node.name);
         if (!encoded) continue;
         opts.push({
-          value: encoded,
+          value: makeShimMihomoRouteOptionValue(encoded),
           group: `${entry.profile_name} (${t("shims.crossProfileTag")})`,
           label: node.name,
         });
@@ -177,10 +180,15 @@ export function ShimsTabPanel({
     }
 
     if (formRoute && !opts.some((o) => o.value === formRoute)) {
+      const displayLabel = formRoute.startsWith(SHIM_ROUTE_PROXY_PREFIX)
+        ? `${formRoute.slice(SHIM_ROUTE_PROXY_PREFIX.length)} (${t("rules.customProxyOptGroup")})`
+        : formRoute.startsWith(SHIM_ROUTE_MIHOMO_PREFIX)
+          ? formRoute.slice(SHIM_ROUTE_MIHOMO_PREFIX.length)
+          : formRoute;
       opts.push({
         value: formRoute,
         group: t("shims.routeSavedGroup"),
-        label: formRoute,
+        label: displayLabel,
       });
     }
     return opts;
@@ -319,6 +327,7 @@ export function ShimsTabPanel({
     try {
       const next = await api.saveShim({
         original_name: editingOriginalName,
+        overwrite: false,
         auto_detect_target: trimmedTarget.length === 0,
         config: {
           name: normalized,

@@ -14,8 +14,15 @@ use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    LockFileEx, MoveFileExW, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH,
+};
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
@@ -26,6 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const SHIMS_MANIFEST_FILE: &str = "shims.json";
+pub const SHIMS_LOCK_FILE: &str = "shims.lock";
 const ENV_SUBKEY_USER: &str = "Environment";
 const ENV_SUBKEY_SYSTEM: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 
@@ -505,29 +513,95 @@ pub fn save_manifest_to(shims_dir: &Path, manifest: &ShimManifest) -> Result<(),
     })
 }
 
+struct ManifestLockGuard {
+    file: fs::File,
+}
+
+impl ManifestLockGuard {
+    fn acquire(shims_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(shims_dir)
+            .map_err(|e| format!("创建垫片目录 '{}' 失败: {e}", shims_dir.display()))?;
+        let lock_path = shims_dir.join(SHIMS_LOCK_FILE);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("打开垫片锁文件 '{}' 失败: {e}", lock_path.display()))?;
+
+        use std::os::windows::io::AsRawHandle;
+        let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            LockFileEx(
+                handle,
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "获取垫片清单排他锁 '{}' 失败: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for ManifestLockGuard {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        let handle = self.file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        unsafe {
+            let _ = UnlockFileEx(handle, 0, u32::MAX, u32::MAX, &mut overlapped);
+        }
+    }
+}
+
 fn replace_file_with_retry(src: &Path, dest: &Path) -> Result<(), std::io::Error> {
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dest_w: Vec<u16> = dest
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
     let delays_ms = [0u64, 40, 100, 220, 400];
     let mut last_err = None;
     for delay in delays_ms {
         if delay > 0 {
             std::thread::sleep(Duration::from_millis(delay));
         }
-        match fs::rename(src, dest) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                // On Windows, `rename` may fail if destination exists and is temporarily locked or
-                // older FS semantics apply; try removing destination first only if it's writable.
-                if dest.exists() {
-                    let _ = fs::remove_file(dest);
-                    if fs::rename(src, dest).is_ok() {
-                        return Ok(());
-                    }
-                }
-                last_err = Some(e);
-            }
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dest_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let raw = err.raw_os_error().unwrap_or(0) as u32;
+        last_err = Some(err);
+        if raw != ERROR_SHARING_VIOLATION && raw != ERROR_LOCK_VIOLATION && raw != ERROR_ACCESS_DENIED
+        {
+            break;
         }
     }
-    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("MoveFileExW failed")))
 }
 
 pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
@@ -849,6 +923,15 @@ pub fn save_shim_in_dir(
     input: ShimSaveInput,
     source_binary_override: Option<&Path>,
 ) -> Result<ShimManifest, String> {
+    save_shim_in_dir_with_saver(shims_dir, input, source_binary_override, save_manifest_to)
+}
+
+fn save_shim_in_dir_with_saver(
+    shims_dir: &Path,
+    input: ShimSaveInput,
+    source_binary_override: Option<&Path>,
+    save_manifest: impl FnOnce(&Path, &ShimManifest) -> Result<(), String>,
+) -> Result<ShimManifest, String> {
     let mut cfg = input.config;
     cfg.name = normalize_shim_name(&cfg.name)?;
 
@@ -865,6 +948,22 @@ pub fn save_shim_in_dir(
     }
     cfg = cfg.normalized()?;
 
+    // Validate and locate source CLI binary BEFORE mutating any files or manifest.
+    let source = source_binary_override
+        .map(PathBuf::from)
+        .or_else(locate_cli_source_binary)
+        .ok_or_else(|| {
+            "找不到用于生成垫片的 antlane.com（或开发模式下的 antlane-cli.exe）".to_string()
+        })?;
+    if !source.is_file() {
+        return Err(format!(
+            "源 CLI 二进制 '{}' 不存在",
+            source.display()
+        ));
+    }
+    let source_sha = compute_file_sha256(&source)?;
+
+    let _lock = ManifestLockGuard::acquire(shims_dir)?;
     let mut manifest = load_manifest_from(shims_dir)?;
     let now = now_ms();
 
@@ -875,56 +974,90 @@ pub fn save_shim_in_dir(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase());
 
-    if let Some(ref orig) = orig_name_norm {
-        if orig != &cfg.name {
-            if manifest.find(&cfg.name).is_some() {
-                return Err(format!("垫片 '{}' 已存在", cfg.name));
-            }
-            if let Some(existing) = manifest.find(orig) {
-                cfg.created_at_ms = existing.created_at_ms;
-            }
-            manifest.shims.retain(|s| !s.name.eq_ignore_ascii_case(orig));
-            let old_exe = shim_binary_path(shims_dir, orig);
-            if old_exe.is_file() {
-                let _ = fs::remove_file(&old_exe);
+    let mut old_exe_to_remove: Option<PathBuf> = None;
+
+    match orig_name_norm {
+        Some(ref orig) => {
+            // Explicit Edit mode: original shim must exist.
+            let Some(existing_created_at) = manifest.find(orig).map(|s| s.created_at_ms) else {
+                return Err(format!("未找到要编辑的垫片 '{orig}'"));
+            };
+            cfg.created_at_ms = if existing_created_at > 0 {
+                existing_created_at
+            } else {
+                now
+            };
+            cfg.updated_at_ms = now;
+
+            if orig != &cfg.name {
+                if manifest.find(&cfg.name).is_some() {
+                    return Err(format!("垫片 '{}' 已存在", cfg.name));
+                }
+                manifest.shims.retain(|s| !s.name.eq_ignore_ascii_case(orig));
+                manifest.shims.push(cfg.clone());
+                old_exe_to_remove = Some(shim_binary_path(shims_dir, orig));
+            } else if let Some(slot) = manifest.find_mut(&cfg.name) {
+                *slot = cfg.clone();
             }
         }
-    }
-
-    if let Some(existing) = manifest.find_mut(&cfg.name) {
-        cfg.created_at_ms = if existing.created_at_ms > 0 {
-            existing.created_at_ms
-        } else {
-            now
-        };
-        cfg.updated_at_ms = now;
-        *existing = cfg.clone();
-    } else {
-        cfg.created_at_ms = now;
-        cfg.updated_at_ms = now;
-        manifest.shims.push(cfg.clone());
+        None => {
+            if let Some(existing) = manifest.find_mut(&cfg.name) {
+                if !input.overwrite {
+                    return Err(format!(
+                        "垫片 '{}' 已存在；请改用编辑模式，或在命令行中添加 --force 覆盖",
+                        cfg.name
+                    ));
+                }
+                // Explicit UpsertOverwrite mode (--force)
+                cfg.created_at_ms = if existing.created_at_ms > 0 {
+                    existing.created_at_ms
+                } else {
+                    now
+                };
+                cfg.updated_at_ms = now;
+                *existing = cfg.clone();
+            } else {
+                // Create new shim
+                cfg.created_at_ms = now;
+                cfg.updated_at_ms = now;
+                manifest.shims.push(cfg.clone());
+            }
+        }
     }
     manifest.shims.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let source_opt = source_binary_override
-        .map(PathBuf::from)
-        .or_else(locate_cli_source_binary);
-    if let Some(src) = source_opt {
-        let sha = compute_file_sha256(&src).ok();
-        let dest = shim_binary_path(shims_dir, &cfg.name);
-        copy_shim_binary(&src, &dest, sha.as_deref())?;
-        if manifest.cli_sha256.is_none() {
-            manifest.cli_sha256 = sha;
-        }
-    } else {
-        return Err(
-            "找不到用于生成垫片的 antlane.com（或开发模式下的 antlane-cli.exe）".to_string(),
-        );
-    }
+    // Stage/write <new>.exe BEFORE saving shims.json or deleting old_exe.
+    let new_exe = shim_binary_path(shims_dir, &cfg.name);
+    let new_exe_existed = new_exe.is_file();
+    copy_shim_binary(&source, &new_exe, Some(&source_sha))?;
 
+    if manifest.cli_sha256.is_none() {
+        manifest.cli_sha256 = Some(source_sha);
+    }
     manifest.schema_version = SHIM_MANIFEST_SCHEMA_VERSION;
     manifest.cli_version = env!("CARGO_PKG_VERSION").to_string();
-    save_manifest_to(shims_dir, &manifest)?;
+
+    if let Err(err) = save_manifest(shims_dir, &manifest) {
+        // Roll back newly created executable if manifest save failed.
+        if !new_exe_existed {
+            let _ = fs::remove_file(&new_exe);
+        }
+        return Err(err);
+    }
+
+    // Only clean up old_exe after shims.json has been atomically committed.
+    if let Some(old_exe) = old_exe_to_remove {
+        if old_exe.is_file() {
+            if let Err(e) = fs::remove_file(&old_exe) {
+                return Err(format!(
+                    "已更新垫片清单并生成 '{}.exe'，但清理旧垫片文件 '{}' 失败: {e}",
+                    cfg.name,
+                    old_exe.display()
+                ));
+            }
+        }
+    }
+
     Ok(manifest)
 }
 
@@ -934,6 +1067,7 @@ pub fn toggle_shim_in_dir(
     enabled: bool,
 ) -> Result<ShimManifest, String> {
     let norm = normalize_shim_name(name)?;
+    let _lock = ManifestLockGuard::acquire(shims_dir)?;
     let mut manifest = load_manifest_from(shims_dir)?;
     let Some(entry) = manifest.find_mut(&norm) else {
         return Err(format!("未找到垫片 '{norm}'"));
@@ -946,18 +1080,19 @@ pub fn toggle_shim_in_dir(
 
 pub fn delete_shim_in_dir(shims_dir: &Path, name: &str) -> Result<ShimManifest, String> {
     let norm = name.trim().to_ascii_lowercase();
+    let _lock = ManifestLockGuard::acquire(shims_dir)?;
     let mut manifest = load_manifest_from(shims_dir)?;
     let before = manifest.shims.len();
     manifest.shims.retain(|s| !s.name.eq_ignore_ascii_case(&norm));
     if manifest.shims.len() == before {
         return Err(format!("未找到垫片 '{norm}'"));
     }
+    save_manifest_to(shims_dir, &manifest)?;
     let exe_path = shim_binary_path(shims_dir, &norm);
     if exe_path.is_file() {
         fs::remove_file(&exe_path)
-            .map_err(|e| format!("删除垫片可执行文件 '{}' 失败: {e}", exe_path.display()))?;
+            .map_err(|e| format!("已从清单移除垫片 '{norm}'，但删除可执行文件 '{}' 失败: {e}", exe_path.display()))?;
     }
-    save_manifest_to(shims_dir, &manifest)?;
     Ok(manifest)
 }
 
@@ -972,6 +1107,7 @@ pub fn sync_shims_in_dir(
             "找不到用于同步的 antlane.com（或开发模式下的 antlane-cli.exe）".to_string()
         })?;
     let source_sha = compute_file_sha256(&source)?;
+    let _lock = ManifestLockGuard::acquire(shims_dir)?;
     let mut manifest = load_manifest_from(shims_dir)?;
     let mut updated_count = 0usize;
 
@@ -1393,6 +1529,7 @@ fn execute_shim_add(shims_dir: &Path, opts: ShimAddOptions) -> i32 {
         shims_dir,
         ShimSaveInput {
             original_name: None,
+            overwrite: opts.force,
             config: cfg,
             auto_detect_target: auto_detect,
         },
@@ -1493,6 +1630,7 @@ fn execute_shim_edit(shims_dir: &Path, opts: ShimEditOptions) -> i32 {
         shims_dir,
         ShimSaveInput {
             original_name: Some(norm.clone()),
+            overwrite: false,
             config: cfg,
             auto_detect_target: false,
         },
@@ -1818,6 +1956,7 @@ mod tests {
             &shims_dir,
             ShimSaveInput {
                 original_name: None,
+                overwrite: false,
                 config: cfg,
                 auto_detect_target: false,
             },
@@ -1881,6 +2020,248 @@ mod tests {
             &[shims_dir.clone()],
         );
         assert!(err.is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_modes_enforce_no_silent_overwrite_and_atomic_rename_rollback() {
+        let root = make_temp_dir("save-modes");
+        let shims_dir = root.join("shims");
+        let tool_dir = root.join("tools");
+        fs::create_dir_all(&tool_dir).unwrap();
+
+        let fake_cli = root.join("antlane.com");
+        fs::write(&fake_cli, b"fake-cli-v1").unwrap();
+        let missing_cli = root.join("does-not-exist.com");
+        let tool_a = tool_dir.join("alpha.exe");
+        let tool_b = tool_dir.join("beta.exe");
+        fs::write(&tool_a, b"a").unwrap();
+        fs::write(&tool_b, b"b").unwrap();
+
+        let make_cfg = |name: &str, target: &Path, mihomo_target: Option<&str>| ShimConfig {
+            name: name.to_string(),
+            enabled: true,
+            target_command: target.to_string_lossy().to_string(),
+            mihomo_target: mihomo_target.map(str::to_string),
+            proxy_selector: None,
+            fail_closed: false,
+            include_children: true,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            extra_args: vec![],
+            cwd: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+
+        // 1. Initial create succeeds
+        let m1 = save_shim_in_dir(
+            &shims_dir,
+            ShimSaveInput {
+                original_name: None,
+                overwrite: false,
+                config: make_cfg("alpha", &tool_a, Some("JP")),
+                auto_detect_target: false,
+            },
+            Some(&fake_cli),
+        )
+        .unwrap();
+        let orig_created = m1.find("alpha").unwrap().created_at_ms;
+        assert!(shim_binary_path(&shims_dir, "alpha").is_file());
+
+        // 2. Create without overwrite rejects duplicate
+        let dup_err = save_shim_in_dir(
+            &shims_dir,
+            ShimSaveInput {
+                original_name: None,
+                overwrite: false,
+                config: make_cfg("alpha", &tool_a, Some("US")),
+                auto_detect_target: false,
+            },
+            Some(&fake_cli),
+        );
+        assert!(dup_err.is_err());
+        assert_eq!(
+            load_manifest_from(&shims_dir)
+                .unwrap()
+                .find("alpha")
+                .unwrap()
+                .mihomo_target
+                .as_deref(),
+            Some("JP")
+        );
+
+        // 3. UpsertOverwrite (--force) succeeds and preserves created_at_ms
+        let m2 = save_shim_in_dir(
+            &shims_dir,
+            ShimSaveInput {
+                original_name: None,
+                overwrite: true,
+                config: make_cfg("alpha", &tool_a, Some("SG")),
+                auto_detect_target: false,
+            },
+            Some(&fake_cli),
+        )
+        .unwrap();
+        assert_eq!(m2.find("alpha").unwrap().mihomo_target.as_deref(), Some("SG"));
+        assert_eq!(m2.find("alpha").unwrap().created_at_ms, orig_created);
+
+        // 4. Edit on non-existent original rejects
+        let missing_edit = save_shim_in_dir(
+            &shims_dir,
+            ShimSaveInput {
+                original_name: Some("ghost".to_string()),
+                overwrite: false,
+                config: make_cfg("ghost", &tool_a, None),
+                auto_detect_target: false,
+            },
+            Some(&fake_cli),
+        );
+        assert!(missing_edit.is_err());
+
+        // 5. Rename failure with missing source binary keeps old_exe and old manifest intact
+        let bad_rename = save_shim_in_dir(
+            &shims_dir,
+            ShimSaveInput {
+                original_name: Some("alpha".to_string()),
+                overwrite: false,
+                config: make_cfg("alpha2", &tool_a, Some("SG")),
+                auto_detect_target: false,
+            },
+            Some(&missing_cli),
+        );
+        assert!(bad_rename.is_err());
+        assert!(shim_binary_path(&shims_dir, "alpha").is_file());
+        assert!(!shim_binary_path(&shims_dir, "alpha2").exists());
+        assert!(load_manifest_from(&shims_dir).unwrap().find("alpha").is_some());
+
+        // 6. Rename failure when manifest save fails rolls back new_exe and preserves old_exe
+        let failed_save = save_shim_in_dir_with_saver(
+            &shims_dir,
+            ShimSaveInput {
+                original_name: Some("alpha".to_string()),
+                overwrite: false,
+                config: make_cfg("alpha-rolled", &tool_a, Some("SG")),
+                auto_detect_target: false,
+            },
+            Some(&fake_cli),
+            |_dir, _m| Err("simulated manifest write failure".to_string()),
+        );
+        assert!(failed_save.is_err());
+        assert!(
+            !shim_binary_path(&shims_dir, "alpha-rolled").exists(),
+            "newly created exe must be rolled back on manifest save failure"
+        );
+        assert!(shim_binary_path(&shims_dir, "alpha").is_file());
+        assert!(load_manifest_from(&shims_dir).unwrap().find("alpha").is_some());
+
+        // 7. Rename success cleans up old_exe and preserves created_at_ms
+        let m3 = save_shim_in_dir(
+            &shims_dir,
+            ShimSaveInput {
+                original_name: Some("alpha".to_string()),
+                overwrite: false,
+                config: make_cfg("alpha-new", &tool_a, Some("SG")),
+                auto_detect_target: false,
+            },
+            Some(&fake_cli),
+        )
+        .unwrap();
+        assert!(!shim_binary_path(&shims_dir, "alpha").exists());
+        assert!(shim_binary_path(&shims_dir, "alpha-new").is_file());
+        assert!(m3.find("alpha").is_none());
+        assert_eq!(m3.find("alpha-new").unwrap().created_at_ms, orig_created);
+
+        // 8. Rename onto existing shim name is rejected
+        save_shim_in_dir(
+            &shims_dir,
+            ShimSaveInput {
+                original_name: None,
+                overwrite: false,
+                config: make_cfg("beta", &tool_b, None),
+                auto_detect_target: false,
+            },
+            Some(&fake_cli),
+        )
+        .unwrap();
+        let collide = save_shim_in_dir(
+            &shims_dir,
+            ShimSaveInput {
+                original_name: Some("alpha-new".to_string()),
+                overwrite: false,
+                config: make_cfg("beta", &tool_a, None),
+                auto_detect_target: false,
+            },
+            Some(&fake_cli),
+        );
+        assert!(collide.is_err());
+        assert!(shim_binary_path(&shims_dir, "alpha-new").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_replace_preserves_dest_on_failure_and_lock_serializes_concurrent_saves() {
+        let root = make_temp_dir("atomic-lock");
+        let dest = root.join("target.bin");
+        let missing_src = root.join("missing.bin");
+        fs::write(&dest, b"original-contents").unwrap();
+
+        let err = replace_file_with_retry(&missing_src, &dest);
+        assert!(err.is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"original-contents");
+
+        // Concurrent saves under ManifestLockGuard must not lose any entry
+        let shims_dir = root.join("shims");
+        let fake_cli = root.join("antlane.com");
+        fs::write(&fake_cli, b"cli-bin").unwrap();
+        let tool_exe = root.join("tool.exe");
+        fs::write(&tool_exe, b"tool-bin").unwrap();
+
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let s_dir = shims_dir.clone();
+            let cli = fake_cli.clone();
+            let tool = tool_exe.clone();
+            handles.push(std::thread::spawn(move || {
+                save_shim_in_dir(
+                    &s_dir,
+                    ShimSaveInput {
+                        original_name: None,
+                        overwrite: false,
+                        config: ShimConfig {
+                            name: format!("tool-{idx}"),
+                            enabled: true,
+                            target_command: tool.to_string_lossy().to_string(),
+                            mihomo_target: None,
+                            proxy_selector: None,
+                            fail_closed: false,
+                            include_children: true,
+                            allow_quic: false,
+                            bypass_tailscale: false,
+                            bypass_lan_direct: false,
+                            extra_args: vec![],
+                            cwd: None,
+                            created_at_ms: 0,
+                            updated_at_ms: 0,
+                        },
+                        auto_detect_target: false,
+                    },
+                    Some(&cli),
+                )
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_manifest = load_manifest_from(&shims_dir).unwrap();
+        assert_eq!(final_manifest.shims.len(), 8);
+        for idx in 0..8 {
+            assert!(final_manifest.find(&format!("tool-{idx}")).is_some());
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

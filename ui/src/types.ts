@@ -1535,6 +1535,7 @@ export interface ShimCommandCandidate {
 
 export interface ShimSaveInput {
   original_name?: string | null;
+  overwrite?: boolean;
   config: ShimConfig;
   auto_detect_target: boolean;
 }

@@ -67,35 +67,65 @@ describe("shimHelpers", () => {
     assert.equal(shimHelpers.validateShimName("cmd").error, "reserved");
   });
 
-  it("encodes and decodes unified proxy route selections", () => {
+  it("encodes and decodes unified proxy route selections losslessly", () => {
     assert.deepEqual(shimHelpers.encodeShimRouteSelection(""), {
       mihomo_target: null,
       proxy_selector: null,
     });
-    assert.deepEqual(shimHelpers.encodeShimRouteSelection("Japan"), {
-      mihomo_target: "Japan",
-      proxy_selector: null,
-    });
-    const proxyId = "11111111-2222-4333-8444-555555555555";
-    const encodedCustom = types.customProxyMihomoName(proxyId);
-    assert.deepEqual(shimHelpers.encodeShimRouteSelection(encodedCustom), {
-      mihomo_target: null,
-      proxy_selector: proxyId,
-    });
-    assert.equal(
-      shimHelpers.decodeShimRouteSelection({
-        mihomo_target: null,
-        proxy_selector: proxyId,
-      }),
-      encodedCustom,
+    assert.deepEqual(
+      shimHelpers.encodeShimRouteSelection(
+        shimHelpers.makeShimMihomoRouteOptionValue("Japan"),
+      ),
+      {
+        mihomo_target: "Japan",
+        proxy_selector: null,
+      },
     );
     assert.equal(
       shimHelpers.decodeShimRouteSelection({
         mihomo_target: "US-Auto",
         proxy_selector: null,
       }),
-      "US-Auto",
+      shimHelpers.makeShimMihomoRouteOptionValue("US-Auto"),
     );
+
+    // UUID-based standalone proxy round-trip
+    const proxyId = "11111111-2222-4333-8444-555555555555";
+    const encodedUuid = shimHelpers.decodeShimRouteSelection({
+      mihomo_target: null,
+      proxy_selector: proxyId,
+    });
+    assert.equal(encodedUuid, shimHelpers.makeShimProxyRouteOptionValue(proxyId));
+    assert.deepEqual(shimHelpers.encodeShimRouteSelection(encodedUuid), {
+      mihomo_target: null,
+      proxy_selector: proxyId,
+    });
+
+    // Standalone proxy referenced by NAME (even if missing from live proxies list)
+    const encodedName = shimHelpers.decodeShimRouteSelection({
+      mihomo_target: null,
+      proxy_selector: "Tokyo-SOCKS",
+    });
+    assert.equal(encodedName, shimHelpers.makeShimProxyRouteOptionValue("Tokyo-SOCKS"));
+    assert.deepEqual(shimHelpers.encodeShimRouteSelection(encodedName), {
+      mihomo_target: null,
+      proxy_selector: "Tokyo-SOCKS",
+    });
+
+    // Legacy antlane-custom-<hex> string still decodes cleanly to proxy_selector
+    const encodedCustom = types.customProxyMihomoName(proxyId);
+    assert.deepEqual(shimHelpers.encodeShimRouteSelection(encodedCustom), {
+      mihomo_target: null,
+      proxy_selector: proxyId,
+    });
+  });
+
+  it("ui create save path passes overwrite: false and never silently overwrites", () => {
+    const src = fs.readFileSync(
+      path.join(uiRoot, "src/components/ShimsTabPanel.tsx"),
+      "utf8",
+    );
+    assert.match(src, /original_name:\s*editingOriginalName,\s*overwrite:\s*false/);
   });
 
   it("extracts health flags and mode micro-tags", () => {

@@ -1,5 +1,4 @@
 import {
-  customProxyMihomoName,
   parseCustomProxyMihomoName,
   type DiscoveredCliTool,
   type ShimConfig,
@@ -103,10 +102,22 @@ export function validateShimName(raw: string): {
   return { normalized, error: null };
 }
 
+export const SHIM_ROUTE_PROXY_PREFIX = "proxy:";
+export const SHIM_ROUTE_MIHOMO_PREFIX = "mihomo:";
+
+export function makeShimProxyRouteOptionValue(selector: string): string {
+  return `${SHIM_ROUTE_PROXY_PREFIX}${selector}`;
+}
+
+export function makeShimMihomoRouteOptionValue(target: string): string {
+  return `${SHIM_ROUTE_MIHOMO_PREFIX}${target}`;
+}
+
 /**
  * Encodes a unified route dropdown value into `mihomo_target` vs `proxy_selector`
- * for `ShimConfig`. Custom proxies use `antlane-custom-<hex>` in the dropdown
- * and map to `proxy_selector: <uuid>`.
+ * for `ShimConfig`. Explicit `proxy:` / `mihomo:` prefixes guarantee lossless
+ * round-trips even when a saved standalone proxy is referenced by name or is
+ * temporarily missing from the live proxy list.
  */
 export function encodeShimRouteSelection(selection: string): {
   mihomo_target: string | null;
@@ -116,6 +127,18 @@ export function encodeShimRouteSelection(selection: string): {
   if (!trimmed) {
     return { mihomo_target: null, proxy_selector: null };
   }
+  if (trimmed.startsWith(SHIM_ROUTE_PROXY_PREFIX)) {
+    const selector = trimmed.slice(SHIM_ROUTE_PROXY_PREFIX.length).trim();
+    return selector
+      ? { mihomo_target: null, proxy_selector: selector }
+      : { mihomo_target: null, proxy_selector: null };
+  }
+  if (trimmed.startsWith(SHIM_ROUTE_MIHOMO_PREFIX)) {
+    const target = trimmed.slice(SHIM_ROUTE_MIHOMO_PREFIX.length).trim();
+    return target
+      ? { mihomo_target: target, proxy_selector: null }
+      : { mihomo_target: null, proxy_selector: null };
+  }
   const customId = parseCustomProxyMihomoName(trimmed);
   if (customId) {
     return { mihomo_target: null, proxy_selector: customId };
@@ -124,19 +147,20 @@ export function encodeShimRouteSelection(selection: string): {
 }
 
 /**
- * Decodes a `ShimConfig` back into the unified route dropdown value.
+ * Decodes a `ShimConfig` back into the typed unified route dropdown value.
  */
 export function decodeShimRouteSelection(
   shim: Pick<ShimConfig, "mihomo_target" | "proxy_selector">,
 ): string {
   const proxySel = shim.proxy_selector?.trim();
   if (proxySel) {
-    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(proxySel)) {
-      return customProxyMihomoName(proxySel);
-    }
-    return proxySel;
+    return makeShimProxyRouteOptionValue(proxySel);
   }
-  return shim.mihomo_target?.trim() ?? "";
+  const target = shim.mihomo_target?.trim();
+  if (target) {
+    return makeShimMihomoRouteOptionValue(target);
+  }
+  return "";
 }
 
 export function getShimHealthFlags(
