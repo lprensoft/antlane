@@ -70,16 +70,220 @@ export function isWaitingMihomoSnapForExit(params: {
   );
 }
 
+export function buildMihomoSnapToken(params: {
+  activePresetId?: string | null;
+  presetsRevision?: number | null;
+  activeProfileId?: string | null;
+  activeRoutingTemplateId?: string | null;
+  runtimeConfigGeneration?: number | null;
+  mode?: string | null;
+}): string {
+  return `${params.activePresetId ?? ""}:${params.presetsRevision ?? 0}:${params.activeProfileId ?? ""}:${params.activeRoutingTemplateId ?? ""}:${params.runtimeConfigGeneration ?? 0}:${params.mode ?? "rule"}`;
+}
+
 export function shouldSkipDuplicateSilentFetch(params: {
   silent: boolean;
+  force?: boolean;
   inFlightKey: string | null;
   targetKey: string;
 }): boolean {
   return Boolean(
     params.silent &&
+      !params.force &&
       params.inFlightKey !== null &&
       params.inFlightKey === params.targetKey,
   );
+}
+
+export interface ProxiesSnapshotLifecycleState {
+  page: string;
+  serviceOffline: boolean;
+  mihomoRunning: boolean;
+  currentSnapToken: string;
+}
+
+export interface ProxiesSnapshotLifecycle<TSnap, TTimer = number> {
+  refresh: (
+    silent?: boolean,
+    explicitSnapToken?: string,
+    force?: boolean,
+  ) => Promise<void>;
+  ensureOnProxiesPage: () => void;
+  reset: (opts?: { clearWaitingRetry?: boolean }) => void;
+  dispose: () => void;
+  getRetryCount: () => number;
+  isWaitingRetry: () => boolean;
+  getInFlightToken: () => string | null;
+  _debugTimer?: () => TTimer | null;
+  _debugLastSnap?: () => TSnap | null;
+}
+
+export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
+  fetchProxies: () => Promise<TSnap>;
+  scheduleTimer: (fn: () => void, delayMs: number) => TTimer;
+  clearTimer: (id: TTimer) => void;
+  getState: () => ProxiesSnapshotLifecycleState;
+  onSnap: (snap: TSnap | null) => void;
+  onSnapToken: (token: string | null) => void;
+  onLoading: (loading: boolean) => void;
+  onWaitingRetry: (waiting: boolean) => void;
+}): ProxiesSnapshotLifecycle<TSnap, TTimer> {
+  let reqSeq = 0;
+  let retryCount = 0;
+  let retryTimer: TTimer | null = null;
+  let inFlightKey: string | null = null;
+  let lastTargetToken: string | null = null;
+  let lastSnap: TSnap | null = null;
+  let loading = false;
+  let waitingRetry = false;
+  let disposed = false;
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      opts.clearTimer(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const refresh = async (
+    silent = false,
+    explicitSnapToken?: string,
+    force = false,
+  ): Promise<void> => {
+    if (disposed) return;
+    const state = opts.getState();
+    const targetSnapToken = explicitSnapToken ?? state.currentSnapToken;
+    if (
+      shouldSkipDuplicateSilentFetch({
+        silent,
+        force,
+        inFlightKey,
+        targetKey: targetSnapToken,
+      })
+    ) {
+      return;
+    }
+    clearRetryTimer();
+    if (lastTargetToken !== targetSnapToken || !silent || force) {
+      lastTargetToken = targetSnapToken;
+      retryCount = 0;
+      waitingRetry = false;
+      opts.onWaitingRetry(false);
+    }
+    const seq = ++reqSeq;
+    inFlightKey = targetSnapToken;
+    if (!silent) {
+      loading = true;
+      opts.onLoading(true);
+    }
+    try {
+      const snap = await opts.fetchProxies();
+      if (disposed) return;
+      const latest = opts.getState();
+      if (seq === reqSeq && targetSnapToken === latest.currentSnapToken) {
+        retryCount = 0;
+        waitingRetry = false;
+        lastSnap = snap;
+        opts.onWaitingRetry(false);
+        opts.onSnap(snap);
+      }
+    } catch {
+      if (disposed) return;
+      const latest = opts.getState();
+      if (seq === reqSeq && targetSnapToken === latest.currentSnapToken) {
+        lastSnap = null;
+        opts.onSnap(null);
+        const delay =
+          silent && !latest.serviceOffline && latest.mihomoRunning
+            ? getSilentFetchRetryDelay(retryCount)
+            : null;
+        if (delay !== null) {
+          retryCount += 1;
+          waitingRetry = true;
+          opts.onWaitingRetry(true);
+          retryTimer = opts.scheduleTimer(() => {
+            retryTimer = null;
+            if (disposed) return;
+            const now = opts.getState();
+            if (
+              !now.serviceOffline &&
+              now.mihomoRunning &&
+              targetSnapToken === now.currentSnapToken
+            ) {
+              void refresh(true, targetSnapToken, false);
+            }
+          }, delay);
+        } else {
+          waitingRetry = false;
+          opts.onWaitingRetry(false);
+        }
+      }
+    } finally {
+      if (!disposed && seq === reqSeq) {
+        inFlightKey = null;
+        if (targetSnapToken === opts.getState().currentSnapToken) {
+          opts.onSnapToken(targetSnapToken);
+        }
+        loading = false;
+        opts.onLoading(false);
+      }
+    }
+  };
+
+  const ensureOnProxiesPage = () => {
+    if (disposed) return;
+    const state = opts.getState();
+    if (
+      state.page !== "proxies" ||
+      state.serviceOffline ||
+      !state.mihomoRunning ||
+      lastSnap !== null ||
+      loading ||
+      waitingRetry ||
+      inFlightKey === state.currentSnapToken
+    ) {
+      return;
+    }
+    retryCount = 0;
+    lastTargetToken = state.currentSnapToken;
+    void refresh(true, state.currentSnapToken, false);
+  };
+
+  const reset = () => {
+    clearRetryTimer();
+    reqSeq += 1;
+    inFlightKey = null;
+    lastTargetToken = null;
+    retryCount = 0;
+    lastSnap = null;
+    loading = false;
+    waitingRetry = false;
+    if (!disposed) {
+      opts.onWaitingRetry(false);
+      opts.onSnap(null);
+      opts.onSnapToken(null);
+      opts.onLoading(false);
+    }
+  };
+
+  const dispose = () => {
+    disposed = true;
+    clearRetryTimer();
+    reqSeq += 1;
+    inFlightKey = null;
+  };
+
+  return {
+    refresh,
+    ensureOnProxiesPage,
+    reset,
+    dispose,
+    getRetryCount: () => retryCount,
+    isWaitingRetry: () => waitingRetry,
+    getInFlightToken: () => inFlightKey,
+    _debugTimer: () => retryTimer,
+    _debugLastSnap: () => lastSnap,
+  };
 }
 
 export function resolveMissingPageRecoveryTargets(params: {

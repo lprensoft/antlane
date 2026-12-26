@@ -15302,6 +15302,7 @@ impl MihomoManager {
         let mut guard = self.cached_proxies_state.write().unwrap();
         guard.snapshot = Some(Arc::new(snap));
         guard.ttl_meta = None;
+        self.proxies_cache_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     fn try_reuse_fresh_proxies_snapshot(&self, mode: MihomoMode) -> Option<MihomoProxiesSnapshot> {
@@ -15337,6 +15338,7 @@ impl MihomoManager {
         }
         guard.snapshot = Some(Arc::new(snap));
         guard.ttl_meta = None;
+        self.proxies_cache_epoch.fetch_add(1, Ordering::AcqRel);
         true
     }
 
@@ -80462,6 +80464,105 @@ target:
                 .find(|g| g.name == "Proxy")
                 .map(|g| g.now.as_str()),
             Some("NewNode")
+        );
+
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn preset_hot_switch_update_cached_snapshot_blocks_delayed_pre_switch_get_proxies() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-proxies-preset-switch-race-{}",
+            Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let mock = MockControllerServerGuard::spawn(move |mut stream| {
+            let hits_inner = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap_or(0);
+                let hit_no = hits_inner.fetch_add(1, Ordering::SeqCst) + 1;
+                let selected = if hit_no == 1 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    "PreSwitchA"
+                } else {
+                    "PresetB"
+                };
+                let body = format!(
+                    r#"{{"proxies":{{"GLOBAL":{{"type":"Selector","all":["Proxy"],"now":"Proxy"}},"Proxy":{{"type":"Selector","all":["PreSwitchA","PresetB"],"now":"{selected}"}},"PreSwitchA":{{"type":"Shadowsocks"}},"PresetB":{{"type":"Shadowsocks"}}}}}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        });
+
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        mgr.config.write().unwrap().enabled = true;
+        mgr.published_pid.store(9999, Ordering::Relaxed);
+        *mgr.published_controller.write().unwrap() = Some((mock.port, "sec".into()));
+
+        // Spawn delayed GET /proxies (#1) that will return stale PreSwitchA.
+        let mgr_bg = Arc::clone(&mgr);
+        let delayed_get = tokio::spawn(async move { mgr_bg.get_proxies().await });
+
+        // Wait until #1 is in-flight, then simulate verified preset hot-switch publishing PresetB.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let cur_epoch = mgr.proxies_cache_epoch.load(Ordering::Acquire);
+        let preset_b_snap = MihomoProxiesSnapshot {
+            mode: MihomoMode::Rule,
+            groups: vec![MihomoProxyGroup {
+                name: "Proxy".to_string(),
+                group_type: "Selector".to_string(),
+                now: "PresetB".to_string(),
+                ..Default::default()
+            }],
+            nodes: HashMap::new(),
+            bindable_nodes: Vec::new(),
+        };
+        assert!(mgr.update_cached_proxies_snapshot_if_epoch(cur_epoch, preset_b_snap));
+
+        // Let delayed GET #1 finish; it MUST be rejected by epoch bump.
+        let first = delayed_get.await.unwrap().unwrap();
+        assert_eq!(
+            first
+                .groups
+                .iter()
+                .find(|g| g.name == "Proxy")
+                .map(|g| g.now.as_str()),
+            Some("PreSwitchA")
+        );
+        assert_eq!(
+            mgr.cached_proxies_snapshot()
+                .as_ref()
+                .and_then(|s| s.groups.iter().find(|g| g.name == "Proxy"))
+                .map(|g| g.now.as_str()),
+            Some("PresetB"),
+            "delayed GET must not overwrite authoritative preset hot-switch snapshot"
+        );
+        assert!(
+            mgr.try_reuse_fresh_proxies_snapshot(MihomoMode::Rule)
+                .is_none(),
+            "delayed GET must not re-arm 3s TTL after authoritative preset hot-switch snapshot"
+        );
+
+        // Next get_proxies() hits controller (#2) and returns PresetB.
+        let second = mgr.get_proxies().await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            second
+                .groups
+                .iter()
+                .find(|g| g.name == "Proxy")
+                .map(|g| g.now.as_str()),
+            Some("PresetB")
         );
 
         drop(mock);

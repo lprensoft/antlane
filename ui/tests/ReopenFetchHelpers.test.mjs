@@ -22,6 +22,8 @@ let shouldFetchRuleProviders;
 let isWaitingMihomoSnapForExit;
 let shouldSkipDuplicateSilentFetch;
 let resolveMissingPageRecoveryTargets;
+let buildMihomoSnapToken;
+let createProxiesSnapshotLifecycle;
 
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-reopen-fetch-test-"));
@@ -39,6 +41,8 @@ before(async () => {
           isWaitingMihomoSnapForExit,
           shouldSkipDuplicateSilentFetch,
           resolveMissingPageRecoveryTargets,
+          buildMihomoSnapToken,
+          createProxiesSnapshotLifecycle,
         } from "./src/reopenFetchHelpers.ts";
       `,
       resolveDir: uiRoot,
@@ -60,6 +64,8 @@ before(async () => {
   isWaitingMihomoSnapForExit = mod.isWaitingMihomoSnapForExit;
   shouldSkipDuplicateSilentFetch = mod.shouldSkipDuplicateSilentFetch;
   resolveMissingPageRecoveryTargets = mod.resolveMissingPageRecoveryTargets;
+  buildMihomoSnapToken = mod.buildMihomoSnapToken;
+  createProxiesSnapshotLifecycle = mod.createProxiesSnapshotLifecycle;
 });
 
 after(() => {
@@ -265,5 +271,248 @@ describe("reopenFetchHelpers", () => {
       resolveMissingPageRecoveryTargets({ ...base, page: "presets", serviceOffline: true }),
       { profiles: false, routingTemplates: false, presets: false, automation: false },
     );
+  });
+
+  it("includes preset id and revision in buildMihomoSnapToken", () => {
+    const tokenA = buildMihomoSnapToken({
+      activePresetId: "preset-a",
+      presetsRevision: 1,
+      activeProfileId: "prof-1",
+      activeRoutingTemplateId: "tpl-1",
+      runtimeConfigGeneration: 5,
+      mode: "rule",
+    });
+    const tokenB = buildMihomoSnapToken({
+      activePresetId: "preset-b",
+      presetsRevision: 2,
+      activeProfileId: "prof-1",
+      activeRoutingTemplateId: "tpl-1",
+      runtimeConfigGeneration: 5,
+      mode: "rule",
+    });
+    assert.notEqual(tokenA, tokenB);
+    assert.equal(
+      shouldSkipDuplicateSilentFetch({
+        silent: true,
+        force: true,
+        inFlightKey: tokenA,
+        targetKey: tokenA,
+      }),
+      false,
+    );
+  });
+});
+
+function createFakeScheduler() {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    getNow: () => now,
+    scheduleTimer(fn, delayMs) {
+      const id = nextId++;
+      timers.set(id, { at: now + delayMs, fn });
+      return id;
+    },
+    clearTimer(id) {
+      timers.delete(id);
+    },
+    async advanceTo(targetMs) {
+      while (true) {
+        let earliestId = null;
+        let earliestAt = Infinity;
+        for (const [id, entry] of timers.entries()) {
+          if (entry.at <= targetMs && entry.at < earliestAt) {
+            earliestAt = entry.at;
+            earliestId = id;
+          }
+        }
+        if (earliestId === null) break;
+        const entry = timers.get(earliestId);
+        timers.delete(earliestId);
+        now = entry.at;
+        entry.fn();
+        // Flush microtasks so async refresh settles before next timer fires
+        for (let i = 0; i < 8; i++) {
+          await Promise.resolve();
+        }
+      }
+      now = targetMs;
+    },
+  };
+}
+
+describe("proxiesSnapshotLifecycle", () => {
+  it("stops retrying after 3 bounded attempts on proxies page without infinite loop", async () => {
+    const scheduler = createFakeScheduler();
+    const callTimes = [];
+    const state = {
+      page: "proxies",
+      serviceOffline: false,
+      mihomoRunning: true,
+      currentSnapToken: buildMihomoSnapToken({
+        activePresetId: "A",
+        presetsRevision: 1,
+        activeProfileId: "p1",
+        mode: "rule",
+      }),
+    };
+    let snap = null;
+    let snapToken = null;
+    let loading = false;
+    let waitingRetry = false;
+
+    const lifecycle = createProxiesSnapshotLifecycle({
+      fetchProxies: async () => {
+        callTimes.push(scheduler.getNow());
+        throw new Error("pipe busy");
+      },
+      scheduleTimer: scheduler.scheduleTimer,
+      clearTimer: scheduler.clearTimer,
+      getState: () => state,
+      onSnap: (s) => {
+        snap = s;
+      },
+      onSnapToken: (t) => {
+        snapToken = t;
+      },
+      onLoading: (l) => {
+        loading = l;
+      },
+      onWaitingRetry: (w) => {
+        waitingRetry = w;
+      },
+    });
+
+    await lifecycle.refresh(true, state.currentSnapToken);
+    assert.deepEqual(callTimes, [0]);
+    assert.equal(waitingRetry, true);
+    assert.equal(snap, null);
+    assert.equal(snapToken, state.currentSnapToken);
+
+    // During backoff, exit probe must stay blocked.
+    await scheduler.advanceTo(350);
+    assert.equal(
+      isWaitingMihomoSnapForExit({
+        serviceOffline: false,
+        mihomoEnabled: true,
+        mihomoRunning: true,
+        mihomoMode: "rule",
+        snapToken,
+        currentSnapToken: state.currentSnapToken,
+        waitingRetry,
+        runtimeConfigGeneration: 1,
+        profilesSettled: true,
+      }),
+      true,
+    );
+
+    // Advance well past all retries (500, 2000, 5000ms) -> must stop at 4 total calls.
+    await scheduler.advanceTo(20_000);
+    assert.deepEqual(callTimes, [0, 500, 2000, 5000]);
+    assert.equal(waitingRetry, false);
+    assert.equal(loading, false);
+
+    // Re-entering proxies page resets budget and tries again once.
+    state.page = "dashboard";
+    lifecycle.ensureOnProxiesPage();
+    assert.equal(callTimes.length, 4);
+    state.page = "proxies";
+    lifecycle.ensureOnProxiesPage();
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    assert.equal(callTimes.length, 5);
+    lifecycle.dispose();
+  });
+
+  it("deduplicates initial and proxies-page entry calls on direct reopen", async () => {
+    const scheduler = createFakeScheduler();
+    let calls = 0;
+    let resolveFetch;
+    const state = {
+      page: "proxies",
+      serviceOffline: false,
+      mihomoRunning: true,
+      currentSnapToken: buildMihomoSnapToken({ activePresetId: "A", presetsRevision: 1 }),
+    };
+    const lifecycle = createProxiesSnapshotLifecycle({
+      fetchProxies: () => {
+        calls += 1;
+        return new Promise((r) => {
+          resolveFetch = r;
+        });
+      },
+      scheduleTimer: scheduler.scheduleTimer,
+      clearTimer: scheduler.clearTimer,
+      getState: () => state,
+      onSnap: () => {},
+      onSnapToken: () => {},
+      onLoading: () => {},
+      onWaitingRetry: () => {},
+    });
+
+    const p = lifecycle.refresh(true, state.currentSnapToken);
+    lifecycle.ensureOnProxiesPage();
+    assert.equal(calls, 1);
+    resolveFetch({ mode: "rule", groups: [], nodes: {} });
+    await p;
+    lifecycle.dispose();
+  });
+
+  it("supersedes in-flight preset A request when switching to same-mode preset B", async () => {
+    const scheduler = createFakeScheduler();
+    const pending = [];
+    let snap = null;
+    const tokenA = buildMihomoSnapToken({
+      activePresetId: "preset-A",
+      presetsRevision: 1,
+      activeProfileId: "prof-1",
+      activeRoutingTemplateId: "tpl-1",
+      runtimeConfigGeneration: 10,
+      mode: "rule",
+    });
+    const tokenB = buildMihomoSnapToken({
+      activePresetId: "preset-B",
+      presetsRevision: 2,
+      activeProfileId: "prof-1",
+      activeRoutingTemplateId: "tpl-1",
+      runtimeConfigGeneration: 10,
+      mode: "rule",
+    });
+    const state = {
+      page: "proxies",
+      serviceOffline: false,
+      mihomoRunning: true,
+      currentSnapToken: tokenA,
+    };
+    const lifecycle = createProxiesSnapshotLifecycle({
+      fetchProxies: () =>
+        new Promise((resolve) => {
+          pending.push(resolve);
+        }),
+      scheduleTimer: scheduler.scheduleTimer,
+      clearTimer: scheduler.clearTimer,
+      getState: () => state,
+      onSnap: (s) => {
+        snap = s;
+      },
+      onSnapToken: () => {},
+      onLoading: () => {},
+      onWaitingRetry: () => {},
+    });
+
+    const pA = lifecycle.refresh(true, tokenA);
+    state.currentSnapToken = tokenB;
+    const pB = lifecycle.refresh(true, tokenB);
+    assert.equal(pending.length, 2);
+
+    // Resolve B first, then stale A arrives later.
+    pending[1]({ label: "PresetB" });
+    await pB;
+    assert.deepEqual(snap, { label: "PresetB" });
+
+    pending[0]({ label: "PresetA-Stale" });
+    await pA;
+    assert.deepEqual(snap, { label: "PresetB" });
+    lifecycle.dispose();
   });
 });
