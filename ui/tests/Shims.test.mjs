@@ -120,12 +120,15 @@ describe("shimHelpers", () => {
     });
   });
 
-  it("ui create save path passes overwrite: false and never silently overwrites", () => {
+  it("ui create save path passes overwrite: false and expected_updated_at_ms", () => {
     const src = fs.readFileSync(
       path.join(uiRoot, "src/components/ShimsTabPanel.tsx"),
       "utf8",
     );
-    assert.match(src, /original_name:\s*editingOriginalName,\s*overwrite:\s*false/);
+    assert.match(
+      src,
+      /original_name:\s*editingOriginalName,\s*overwrite:\s*false,\s*expected_updated_at_ms:\s*editingOriginalName\s*\?\s*editingExpectedUpdatedAtMs\s*:\s*null/,
+    );
   });
 
   it("extracts health flags and mode micro-tags", () => {

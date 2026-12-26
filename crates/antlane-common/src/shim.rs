@@ -336,6 +336,8 @@ pub struct ShimSaveInput {
     pub original_name: Option<String>,
     #[serde(default)]
     pub overwrite: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_updated_at_ms: Option<u64>,
     pub config: ShimConfig,
     #[serde(default)]
     pub auto_detect_target: bool,

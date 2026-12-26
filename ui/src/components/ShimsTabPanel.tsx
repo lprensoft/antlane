@@ -84,6 +84,7 @@ export function ShimsTabPanel({
   // Create / Edit form state
   const [showForm, setShowForm] = useState(false);
   const [editingOriginalName, setEditingOriginalName] = useState<string | null>(null);
+  const [editingExpectedUpdatedAtMs, setEditingExpectedUpdatedAtMs] = useState<number | null>(null);
   const [formName, setFormName] = useState("");
   const [formTargetCmd, setFormTargetCmd] = useState("");
   const [formRoute, setFormRoute] = useState("");
@@ -222,6 +223,7 @@ export function ShimsTabPanel({
 
   const resetForm = () => {
     setEditingOriginalName(null);
+    setEditingExpectedUpdatedAtMs(null);
     setFormName("");
     setFormTargetCmd("");
     setFormRoute("");
@@ -261,6 +263,7 @@ export function ShimsTabPanel({
   const openEditForm = (shim: ShimConfig) => {
     resetForm();
     setEditingOriginalName(shim.name);
+    setEditingExpectedUpdatedAtMs(shim.updated_at_ms);
     setFormName(shim.name);
     setFormTargetCmd(shim.target_command);
     setFormRoute(decodeShimRouteSelection(shim));
@@ -328,6 +331,7 @@ export function ShimsTabPanel({
       const next = await api.saveShim({
         original_name: editingOriginalName,
         overwrite: false,
+        expected_updated_at_ms: editingOriginalName ? editingExpectedUpdatedAtMs : null,
         auto_detect_target: trimmedTarget.length === 0,
         config: {
           name: normalized,
