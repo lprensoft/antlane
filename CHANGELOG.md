@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **设置页操作按钮样式统一**：将「发送测试通知」与「管理多入口」按钮统一为标准描边按钮样式，并移除「管理多入口」文案中多余的箭头符号。
 - **静默危险按钮字重统一与连接日志协议轻着色**：统一取消静默危险按钮（系统日志「清空视图」、仪表盘「停止」、配置删除等）常态下的加粗与深边框，并为连接日志「清空日志」补充悬停红色警示反馈；连接日志协议列保持 TCP 为中性灰，仅为 UDP 与 DNS 增加低饱和度的纯文字轻着色以提升排查辨识度。
 - **日志页实时刷新状态指示统一**：将连接日志与系统日志右上角的实时状态指示点统一为主题绿色，并将连接日志开关文案与系统日志对齐为「实时刷新 / 已暂停」。
+- **分流规则开关布局统一**：移除分流规则页「隐藏应用绑定」开关的外层描边容器，并将「隐藏应用绑定」与自定义规则 `no-resolve` 开关统一调整为「文案在左、开关在右」的布局，与全站其他开关控件保持一致。
 
 #### 修复
 
@@ -36,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Unified Settings Action Buttons**: Changed the "Send Test Notification" and "Manage Inbounds" buttons in Settings to standard bordered buttons matching other inline actions, and removed the redundant arrow from the "Manage Inbounds" label.
 - **Unified Quiet-Destructive Buttons & Subtle Connection Protocol Tints**: Removed bold font weight and heavier resting borders from quiet-destructive buttons (such as System Logs "Clear View", Dashboard "Stop", and Profile "Delete"), added hover danger styling to the Connection Logs "Clear Logs" button, and added understated text-only color accents for UDP and DNS in the Connection Logs protocol column while keeping TCP neutral.
 - **Unified Live Refresh Indicator Across Log Pages**: Unified the live status indicator dot on both Connection Logs and System Logs to the accent green color, and aligned the Connection Logs toggle wording with System Logs ("Live" / "Paused").
+- **Unified Routing Rules Toggle Layout**: Removed the outer bordered box around the "Hide App Bindings" toggle on the Routing Rules page and aligned both "Hide App Bindings" and the custom-rule `no-resolve` toggle to the app-wide label-left, switch-right layout.
 
 #### Fixed
 
