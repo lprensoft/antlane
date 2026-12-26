@@ -926,7 +926,7 @@ struct ActiveRunSessionEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BroadJobSuppressionKind {
-    Owned,
+    Owned { owner_pid: u32, owner_ct: u64 },
     Disqualified,
     UpgradedTo(Uuid),
 }
@@ -941,7 +941,7 @@ struct BroadJobSuppression {
 }
 
 enum NearestBroadOwner {
-    OwnedByBroad,
+    OwnedByBroad { owner_pid: u32, owner_ct: u64 },
     Superseded {
         p_idx: usize,
         p_entry: ActiveRuleEntry,
@@ -1163,7 +1163,7 @@ impl ProcessTreeTracker {
                 .get(broad_id)
                 .is_some_and(|g| g.generation == *broad_gen)
                 && match sup.kind {
-                    BroadJobSuppressionKind::Owned => entry_by_id
+                    BroadJobSuppressionKind::Owned { .. } => entry_by_id
                         .get(broad_id)
                         .is_some_and(|e| e.rule.enabled && e.rule.include_children),
                     BroadJobSuppressionKind::Disqualified
@@ -2316,9 +2316,29 @@ impl ProcessTreeTracker {
         }
     }
 
-    fn make_owned_job_entry(entry: &ActiveRuleEntry) -> BroadJobSuppression {
+    fn is_job_owner_still_alive(owner_pid: u32, owner_ct: u64) -> bool {
+        if owner_pid <= 4 || owner_ct == 0 {
+            return false;
+        }
+        if probe_process_exit_status(owner_pid, owner_ct) == ProcessExitStatus::ConfirmedExited {
+            return false;
+        }
+        match query_live_process(owner_pid) {
+            Some(live) => live.creation_time == owner_ct,
+            None => false,
+        }
+    }
+
+    fn make_owned_job_entry(
+        entry: &ActiveRuleEntry,
+        owner_pid: u32,
+        owner_ct: u64,
+    ) -> BroadJobSuppression {
         BroadJobSuppression {
-            kind: BroadJobSuppressionKind::Owned,
+            kind: BroadJobSuppressionKind::Owned {
+                owner_pid,
+                owner_ct,
+            },
             filtered_rule_id: None,
             filtered_base: rule_base_target(&entry.rule),
             filtered_filter: entry.rule.process_filter.clone(),
@@ -2356,7 +2376,7 @@ impl ProcessTreeTracker {
             return false;
         }
         match sup.kind {
-            BroadJobSuppressionKind::Owned => rule_map
+            BroadJobSuppressionKind::Owned { .. } => rule_map
                 .get(&broad_id)
                 .is_some_and(|e| e.rule.enabled && e.rule.include_children),
             BroadJobSuppressionKind::Disqualified | BroadJobSuppressionKind::UpgradedTo(_) => sup
@@ -2462,9 +2482,17 @@ impl ProcessTreeTracker {
                 )) {
                     let sup_val = sup.value().clone();
                     drop(sup);
-                    if sup_val.kind == BroadJobSuppressionKind::Owned {
-                        if parent_rec.exited {
-                            return NearestBroadOwner::OwnedByBroad;
+                    if let BroadJobSuppressionKind::Owned {
+                        owner_pid,
+                        owner_ct,
+                    } = sup_val.kind
+                    {
+                        if parent_rec.exited || !Self::is_job_owner_still_alive(owner_pid, owner_ct)
+                        {
+                            return NearestBroadOwner::OwnedByBroad {
+                                owner_pid,
+                                owner_ct,
+                            };
                         }
                     } else {
                         return NearestBroadOwner::InheritedSuppression(sup_val);
@@ -2496,7 +2524,10 @@ impl ProcessTreeTracker {
                     // STOP at the FIRST (nearest) live ancestor matching `cand_entry`.
                     if let Some((p_idx, p_entry)) = parent_direct {
                         if p_entry.rule.id == cand_rule_id {
-                            return NearestBroadOwner::OwnedByBroad;
+                            return NearestBroadOwner::OwnedByBroad {
+                                owner_pid: parent_rec.pid,
+                                owner_ct: parent_rec.creation_time,
+                            };
                         }
                         return NearestBroadOwner::Superseded {
                             p_idx,
@@ -2505,7 +2536,10 @@ impl ProcessTreeTracker {
                             ancestor_ct: parent_rec.creation_time,
                         };
                     }
-                    return NearestBroadOwner::OwnedByBroad;
+                    return NearestBroadOwner::OwnedByBroad {
+                        owner_pid: parent_rec.pid,
+                        owner_ct: parent_rec.creation_time,
+                    };
                 }
                 if !parent_was_queried && parent_rec.runtime_info_queried {
                     if let Some(mut cached_parent) = self.records.get_mut(&parent_rec.pid) {
@@ -2621,7 +2655,7 @@ impl ProcessTreeTracker {
                             if m_entry.rule.include_children {
                                 self.suppressed_broad_jobs.insert(
                                     (mpid, mct, cand_id, cand_gen),
-                                    Self::make_owned_job_entry(&m_entry),
+                                    Self::make_owned_job_entry(&m_entry, mpid, mct),
                                 );
                             } else {
                                 self.suppressed_broad_jobs
@@ -2640,7 +2674,7 @@ impl ProcessTreeTracker {
                                 );
                                 self.suppressed_broad_jobs.insert(
                                     (mpid, mct, m_entry.rule.id, m_entry.job_generation),
-                                    Self::make_owned_job_entry(&m_entry),
+                                    Self::make_owned_job_entry(&m_entry, mpid, mct),
                                 );
                             }
                         }
@@ -2657,6 +2691,26 @@ impl ProcessTreeTracker {
                     }
                 }
 
+                // If this live member already carries a finalized `Owned` record whose actual
+                // owner has exited (even if held open as a zombie HANDLE), keep it intact across
+                // consecutive reloads so `resolve_nearest_job_owner` never walks past the zombie
+                // to a live filtered grandparent. When the owner IS still alive, re-evaluate fresh.
+                if let Some(sup_ref) = self
+                    .suppressed_broad_jobs
+                    .get(&(mpid, mct, cand_id, cand_gen))
+                {
+                    if let BroadJobSuppressionKind::Owned {
+                        owner_pid,
+                        owner_ct,
+                    } = sup_ref.value().kind
+                    {
+                        drop(sup_ref);
+                        if !Self::is_job_owner_still_alive(owner_pid, owner_ct) {
+                            continue;
+                        }
+                    }
+                }
+
                 match self.resolve_nearest_job_owner(
                     mpid,
                     member_rec.parent_pid,
@@ -2665,10 +2719,13 @@ impl ProcessTreeTracker {
                     active_entries,
                     &mut query_rt,
                 ) {
-                    NearestBroadOwner::OwnedByBroad => {
+                    NearestBroadOwner::OwnedByBroad {
+                        owner_pid,
+                        owner_ct,
+                    } => {
                         self.suppressed_broad_jobs.insert(
                             (mpid, mct, cand_id, cand_gen),
-                            Self::make_owned_job_entry(cand_entry),
+                            Self::make_owned_job_entry(cand_entry, owner_pid, owner_ct),
                         );
                     }
                     NearestBroadOwner::Superseded {
@@ -2707,12 +2764,12 @@ impl ProcessTreeTracker {
                                         p_entry.rule.id,
                                         p_entry.job_generation,
                                     ),
-                                    Self::make_owned_job_entry(&p_entry),
+                                    Self::make_owned_job_entry(&p_entry, ancestor_pid, ancestor_ct),
                                 );
                             }
                             self.suppressed_broad_jobs.insert(
                                 (mpid, mct, p_entry.rule.id, p_entry.job_generation),
-                                Self::make_owned_job_entry(&p_entry),
+                                Self::make_owned_job_entry(&p_entry, ancestor_pid, ancestor_ct),
                             );
                         }
                     }
@@ -2721,7 +2778,7 @@ impl ProcessTreeTracker {
                             BroadJobSuppressionKind::UpgradedTo(filt_id) => active_entries
                                 .iter()
                                 .find(|e| e.rule.id == filt_id && e.rule.include_children),
-                            BroadJobSuppressionKind::Owned
+                            BroadJobSuppressionKind::Owned { .. }
                             | BroadJobSuppressionKind::Disqualified => None,
                         };
                         self.suppressed_broad_jobs
@@ -2735,7 +2792,7 @@ impl ProcessTreeTracker {
                             );
                             self.suppressed_broad_jobs.insert(
                                 (mpid, mct, filt_entry.rule.id, filt_entry.job_generation),
-                                Self::make_owned_job_entry(filt_entry),
+                                Self::make_owned_job_entry(filt_entry, mpid, mct),
                             );
                         }
                     }
@@ -2796,7 +2853,7 @@ impl ProcessTreeTracker {
                     if ct != 0 {
                         self.suppressed_broad_jobs.insert(
                             (pid, ct, entry.rule.id, entry.job_generation),
-                            Self::make_owned_job_entry(&entry),
+                            Self::make_owned_job_entry(&entry, pid, ct),
                         );
                     }
                 }
@@ -3264,7 +3321,7 @@ impl ProcessTreeTracker {
                             &rule_map,
                         ) {
                             match sup.kind {
-                                BroadJobSuppressionKind::Owned => {
+                                BroadJobSuppressionKind::Owned { .. } => {
                                     best_job_winner = Some((cand_idx, cand_entry.clone(), false));
                                     break;
                                 }
@@ -3313,11 +3370,14 @@ impl ProcessTreeTracker {
                     &rules,
                     &mut query_runtime,
                 ) {
-                    NearestBroadOwner::OwnedByBroad => {
+                    NearestBroadOwner::OwnedByBroad {
+                        owner_pid,
+                        owner_ct,
+                    } => {
                         if creation_time != 0 {
                             self.suppressed_broad_jobs.insert(
                                 (pid, creation_time, cand_entry.rule.id, cand_entry.job_generation),
-                                Self::make_owned_job_entry(cand_entry),
+                                Self::make_owned_job_entry(cand_entry, owner_pid, owner_ct),
                             );
                         }
                         best_job_winner = Some((cand_idx, cand_entry.clone(), false));
@@ -3393,7 +3453,7 @@ impl ProcessTreeTracker {
                             );
                         }
                         match sup.kind {
-                            BroadJobSuppressionKind::Owned => {
+                            BroadJobSuppressionKind::Owned { .. } => {
                                 best_job_winner = Some((cand_idx, cand_entry.clone(), false));
                                 break;
                             }
@@ -3496,7 +3556,7 @@ impl ProcessTreeTracker {
                     if creation_time != 0 {
                         self.suppressed_broad_jobs.insert(
                             (pid, creation_time, entry.rule.id, entry.job_generation),
-                            Self::make_owned_job_entry(&entry),
+                            Self::make_owned_job_entry(&entry, pid, creation_time),
                         );
                     }
                 }
@@ -3581,8 +3641,10 @@ impl ProcessTreeTracker {
                                     entry.job_generation,
                                 )) {
                                     Some(sup) => {
-                                        sup.value().kind == BroadJobSuppressionKind::Owned
-                                            || !self.is_broad_job_suppression_still_valid(
+                                        matches!(
+                                            sup.value().kind,
+                                            BroadJobSuppressionKind::Owned { .. }
+                                        ) || !self.is_broad_job_suppression_still_valid(
                                                 sup.value(),
                                                 entry.rule.id,
                                                 entry.job_generation,
@@ -3622,8 +3684,10 @@ impl ProcessTreeTracker {
                                             e.job_generation,
                                         )) {
                                             Some(sup) => {
-                                                sup.value().kind == BroadJobSuppressionKind::Owned
-                                                    || !self.is_broad_job_suppression_still_valid(
+                                                matches!(
+                                                    sup.value().kind,
+                                                    BroadJobSuppressionKind::Owned { .. }
+                                                ) || !self.is_broad_job_suppression_still_valid(
                                                         sup.value(),
                                                         e.rule.id,
                                                         e.job_generation,
@@ -11973,7 +12037,7 @@ mod tests {
                     .suppressed_broad_jobs
                     .get(&(mid_pid, mid_ct, r1_id, r1_gen))
                     .map(|v| v.kind.clone()),
-                Some(BroadJobSuppressionKind::Owned)
+                Some(BroadJobSuppressionKind::Owned { .. })
             ),
             "middle parent must persist Owned for R1"
         );
@@ -12084,10 +12148,14 @@ mod tests {
         );
         tracker.suppressed_broad_jobs.insert(
             (mid_pid, mid_ct, r1_id, r1_gen),
-            ProcessTreeTracker::make_owned_job_entry(&ActiveRuleEntry {
-                rule: r1.clone(),
-                job_generation: r1_gen,
-            }),
+            ProcessTreeTracker::make_owned_job_entry(
+                &ActiveRuleEntry {
+                    rule: r1.clone(),
+                    job_generation: r1_gen,
+                },
+                mid_pid,
+                mid_ct,
+            ),
         );
         tracker.refresh_snapshot();
         assert!(!tracker.tombstones.contains_key(&(mid_pid, mid_ct)));
@@ -12244,7 +12312,7 @@ mod tests {
                 .suppressed_broad_jobs
                 .get(&(mid_pid, mid_ct, r1_id, r1_gen))
                 .map(|v| v.kind.clone()),
-            Some(BroadJobSuppressionKind::Owned)
+            Some(BroadJobSuppressionKind::Owned { .. })
         ));
 
         let mut gc_pids = Vec::new();
@@ -12311,22 +12379,53 @@ mod tests {
             r1_id
         );
 
-        // 4) Reload (R1, R2, R3) with handle still held open & grandparent alive -> gc_zombie STILL R1 (Block)
-        //    AND its ownership entry stays Owned (NOT Disqualified)!
+        // 4) Run 3 consecutive reloads (R1, R2, R3) with handle still held open & grandparent
+        //    alive -> gc_zombie MUST stay R1 (Block) AND keep Owned { owner_pid: mid_pid, owner_ct: mid_ct }!
+        for reload in 1..=3 {
+            tracker.update_rules(&[r1.clone(), r2.clone(), r3.clone()]);
+            assert_eq!(
+                tracker.resolve_record(query_live_process(gc_zombie).unwrap()).unwrap().rule.id,
+                r1_id,
+                "reload {reload}: gc_zombie must remain on R1 (Block)"
+            );
+            assert!(
+                matches!(
+                    tracker
+                        .suppressed_broad_jobs
+                        .get(&(gc_zombie, gc_zombie_ct, r1_id, r1_gen))
+                        .map(|v| v.kind.clone()),
+                    Some(BroadJobSuppressionKind::Owned { owner_pid, owner_ct })
+                        if owner_pid == mid_pid && owner_ct == mid_ct
+                ),
+                "reload {reload}: gc_zombie must keep Owned pointing to exited middle parent"
+            );
+        }
+
+        // 5) Backdate any tombstones by 601s -> refresh_snapshot() -> reload again:
+        //    gc_zombie MUST STILL hit R1 (Block) and stay Owned { owner_pid: mid_pid, owner_ct: mid_ct }!
+        for mut entry in tracker.tombstones.iter_mut() {
+            entry.last_seen = Instant::now() - Duration::from_secs(601);
+        }
+        tracker.refresh_snapshot();
         tracker.update_rules(&[r1.clone(), r2.clone(), r3.clone()]);
         assert_eq!(
             tracker.resolve_record(query_live_process(gc_zombie).unwrap()).unwrap().rule.id,
-            r1_id
+            r1_id,
+            "post-expiry reload: gc_zombie must remain on R1 (Block)"
         );
-        assert!(matches!(
-            tracker
-                .suppressed_broad_jobs
-                .get(&(gc_zombie, gc_zombie_ct, r1_id, r1_gen))
-                .map(|v| v.kind.clone()),
-            Some(BroadJobSuppressionKind::Owned)
-        ));
+        assert!(
+            matches!(
+                tracker
+                    .suppressed_broad_jobs
+                    .get(&(gc_zombie, gc_zombie_ct, r1_id, r1_gen))
+                    .map(|v| v.kind.clone()),
+                Some(BroadJobSuppressionKind::Owned { owner_pid, owner_ct })
+                    if owner_pid == mid_pid && owner_ct == mid_ct
+            ),
+            "post-expiry reload: gc_zombie must keep Owned pointing to exited middle parent"
+        );
 
-        // 5) Close handle on drop + clean up spawned processes.
+        // 6) Close handle on drop + clean up spawned processes.
         drop(_mid_handle_guard);
         drop(gp_stdin);
         let _ = gp.kill();
