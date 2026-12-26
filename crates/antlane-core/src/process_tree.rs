@@ -871,6 +871,7 @@ pub struct ResolvedProcess {
     pub exe_path: String,
     pub exe_name: String,
     pub rule: AppRule,
+    pub preset_id: Option<Uuid>,
     pub root_process_name: Option<String>,
     pub root_pid: Option<u32>,
     pub root_process_path: Option<String>,
@@ -1059,6 +1060,7 @@ pub struct ProcessTreeTracker {
 
 struct RuleSnapshot {
     epoch: u64,
+    preset_id: Option<Uuid>,
     entries: Vec<ActiveRuleEntry>,
 }
 
@@ -1096,6 +1098,7 @@ impl ProcessTreeTracker {
             tombstone_lineage_meta: DashMap::new(),
             rules: Mutex::new(RuleSnapshot {
                 epoch: 1,
+                preset_id: None,
                 entries: Vec::new(),
             }),
             run_sessions: Mutex::new(Vec::new()),
@@ -1122,6 +1125,16 @@ impl ProcessTreeTracker {
     }
 
     pub fn update_rules(&self, rules: &[AppRule]) {
+        self.update_rules_inner(rules, None);
+    }
+
+    /// Replaces the compiled persistent rule snapshot AND atomically binds it to `preset_id`
+    /// under the same `self.rules` mutex and `policy_epoch`.
+    pub fn update_rules_with_preset(&self, rules: &[AppRule], preset_id: Option<Uuid>) {
+        self.update_rules_inner(rules, Some(preset_id));
+    }
+
+    fn update_rules_inner(&self, rules: &[AppRule], new_preset_id: Option<Option<Uuid>>) {
         let enabled_rules: Vec<AppRule> = rules.iter().filter(|r| r.enabled).cloned().collect();
         let (keep_job_ids, active_entries): (std::collections::HashSet<Uuid>, Vec<ActiveRuleEntry>) = {
             let mut rules_guard = self.rules.lock().unwrap();
@@ -1202,6 +1215,9 @@ impl ProcessTreeTracker {
             self.has_runtime_filter_rules
                 .store(has_rt_rules, Ordering::Release);
             rules_guard.entries = next_entries.clone();
+            if let Some(pid_opt) = new_preset_id {
+                rules_guard.preset_id = pid_opt;
+            }
             rules_guard.epoch = self
                 .policy_epoch
                 .fetch_add(1, Ordering::AcqRel)
@@ -2220,6 +2236,7 @@ impl ProcessTreeTracker {
         pid: u32,
     ) -> (
         Option<Uuid>,
+        Option<Uuid>,
         Option<u32>,
         Option<String>,
         Option<String>,
@@ -2234,31 +2251,43 @@ impl ProcessTreeTracker {
         expected_ct: u64,
     ) -> (
         Option<Uuid>,
+        Option<Uuid>,
         Option<u32>,
         Option<String>,
         Option<String>,
         Option<LineageInheritanceSource>,
     ) {
         if pid <= 4 {
-            return (None, None, None, None, None);
+            return (None, None, None, None, None, None);
         }
         let current_epoch = self.policy_epoch.load(Ordering::Acquire);
         let Some(rec) = self.records.get(&pid) else {
-            return (None, None, None, None, None);
+            return (None, None, None, None, None, None);
         };
         if rec.exited || rec.evaluated_epoch != current_epoch {
-            return (None, None, None, None, None);
+            return (None, None, None, None, None, None);
         }
         if expected_ct != 0 && rec.creation_time != 0 && rec.creation_time != expected_ct {
-            return (None, None, None, None, None);
+            return (None, None, None, None, None, None);
         }
         let Some(rule_id) = rec.matched_rule_id else {
-            return (None, None, None, None, None);
+            return (None, None, None, None, None, None);
         };
         let rec_ct = rec.creation_time;
         drop(rec);
 
-        let shim_name = is_run_session_id(rule_id)
+        let is_session = is_run_session_id(rule_id);
+        let preset_id = if is_session {
+            None
+        } else {
+            let rules_guard = self.rules.lock().unwrap();
+            if rules_guard.epoch == current_epoch {
+                rules_guard.preset_id
+            } else {
+                return (None, None, None, None, None, None);
+            }
+        };
+        let shim_name = is_session
             .then(|| self.session_shim_names.get(&rule_id).map(|s| s.clone()))
             .flatten();
         let (root_pid, root_path, source) = self
@@ -2276,7 +2305,14 @@ impl ProcessTreeTracker {
                 )
             })
             .unwrap_or((None, None, None));
-        (Some(rule_id), root_pid, root_path, shim_name, source)
+        (
+            Some(rule_id),
+            preset_id,
+            root_pid,
+            root_path,
+            shim_name,
+            source,
+        )
     }
 
     pub fn active_job_count(&self) -> usize {
@@ -3908,6 +3944,7 @@ impl ProcessTreeTracker {
     pub(crate) fn lookup_cached_rule_for_record(
         &self,
         pid: u32,
+        creation_time: u64,
         exe_path: String,
         exe_name: String,
         root_process_name: Option<String>,
@@ -3943,7 +3980,7 @@ impl ProcessTreeTracker {
                         LineageInheritanceSource::CliRunSession
                     };
                     let (root_pid, root_process_path, inheritance_source) =
-                        self.lookup_lineage_meta(pid, 0, expected_epoch, fallback);
+                        self.lookup_lineage_meta(pid, creation_time, expected_epoch, fallback);
                     let root_pid = root_pid.or_else(|| {
                         (pid != s_entry.session.root_pid).then_some(s_entry.session.root_pid)
                     });
@@ -3956,12 +3993,13 @@ impl ProcessTreeTracker {
                         exe_path,
                         exe_name,
                         rule: s_entry.session.rule.clone(),
+                        preset_id: None,
                         root_process_name,
                         root_pid,
                         root_process_path,
                         shim_name: s_entry.session.shim_name.clone(),
                         inheritance_source,
-                        creation_time: 0,
+                        creation_time,
                     }))
                 } else {
                     let rules_guard = self.rules.lock().unwrap();
@@ -3985,18 +4023,19 @@ impl ProcessTreeTracker {
                         LineageInheritanceSource::DirectMatch
                     };
                     let (root_pid, root_process_path, inheritance_source) =
-                        self.lookup_lineage_meta(pid, 0, expected_epoch, fallback);
+                        self.lookup_lineage_meta(pid, creation_time, expected_epoch, fallback);
                     Some(Some(ResolvedProcess {
                         pid,
                         exe_path,
                         exe_name,
                         rule: effective_rule,
+                        preset_id: rules_guard.preset_id,
                         root_process_name,
                         root_pid,
                         root_process_path,
                         shim_name: None,
                         inheritance_source,
-                        creation_time: 0,
+                        creation_time,
                     }))
                 }
             }
@@ -4077,6 +4116,7 @@ impl ProcessTreeTracker {
                     }
                     if let Some(res) = self.lookup_cached_rule_for_record(
                         pid,
+                        live_ct,
                         exe_path,
                         exe_name,
                         root_process_name,
@@ -4166,6 +4206,7 @@ impl ProcessTreeTracker {
             {
                 if let Some(res) = self.lookup_cached_rule_for_record(
                     pid,
+                    live.creation_time,
                     exe_path,
                     exe_name,
                     root_process_name,
@@ -4179,11 +4220,16 @@ impl ProcessTreeTracker {
             }
         }
 
-        let (epoch, rules, sessions) = {
+        let (epoch, rules_preset_id, rules, sessions) = {
             let rules_guard = self.rules.lock().unwrap();
             let sessions_guard = self.run_sessions.lock().unwrap();
             let epoch = self.policy_epoch.load(Ordering::Acquire);
-            (epoch, rules_guard.entries.clone(), sessions_guard.clone())
+            (
+                epoch,
+                rules_guard.preset_id,
+                rules_guard.entries.clone(),
+                sessions_guard.clone(),
+            )
         };
         let roots_epoch = registered_windowsapps_roots_epoch();
         if rules.is_empty() && sessions.is_empty() {
@@ -4238,6 +4284,7 @@ impl ProcessTreeTracker {
                             exe_path: cached.exe_path.clone(),
                             exe_name: cached.exe_name.clone(),
                             rule: effective_rule,
+                            preset_id: rules_preset_id,
                             root_process_name: cached.root_process_name.clone(),
                             root_pid,
                             root_process_path,
@@ -4266,6 +4313,7 @@ impl ProcessTreeTracker {
                             exe_path: cached.exe_path.clone(),
                             exe_name: cached.exe_name.clone(),
                             rule: s_entry.session.rule.clone(),
+                            preset_id: None,
                             root_process_name: cached.root_process_name.clone(),
                             root_pid,
                             root_process_path,
@@ -4965,6 +5013,7 @@ impl ProcessTreeTracker {
                     exe_path: live.exe_path.clone(),
                     exe_name: live.exe_name.clone(),
                     rule: s_entry.session.rule.clone(),
+                    preset_id: None,
                     root_process_name: None,
                     root_pid: None,
                     root_process_path: None,
@@ -5016,6 +5065,7 @@ impl ProcessTreeTracker {
                     exe_path: live.exe_path.clone(),
                     exe_name: live.exe_name.clone(),
                     rule: s_entry.session.rule.clone(),
+                    preset_id: None,
                     root_process_name: root_name,
                     root_pid,
                     root_process_path: root_path,
@@ -5154,6 +5204,7 @@ impl ProcessTreeTracker {
                     exe_path: live.exe_path.clone(),
                     exe_name: live.exe_name.clone(),
                     rule: s_entry.session.rule.clone(),
+                    preset_id: None,
                     root_process_name: root_name,
                     root_pid,
                     root_process_path: root_path,
@@ -5670,11 +5721,20 @@ impl ProcessTreeTracker {
             roots_epoch,
         );
 
+        let rule_preset_id = {
+            let rules_guard = self.rules.lock().unwrap();
+            if rules_guard.epoch == epoch {
+                rules_guard.preset_id
+            } else {
+                None
+            }
+        };
         ResolvedProcess {
             pid,
             exe_path,
             exe_name,
             rule: effective_rule,
+            preset_id: rule_preset_id,
             root_process_name,
             root_pid,
             root_process_path,
@@ -7329,7 +7389,8 @@ mod tests {
         };
 
         let tracker = ProcessTreeTracker::new();
-        tracker.update_rules(&[rule]);
+        let preset_id = Uuid::new_v4();
+        tracker.update_rules_with_preset(&[rule], Some(preset_id));
         assert!(tracker.assign_pid_to_rule_job(root_pid, rule_id));
 
         let child_name = root.launch_idle_child("nested_job_child");
@@ -7380,7 +7441,8 @@ mod tests {
             exit_guard: None,
             process_filter: None,
         };
-        tracker.update_rules(&[rule]);
+        let preset_id = Uuid::new_v4();
+        tracker.update_rules_with_preset(&[rule], Some(preset_id));
 
         // Simulate exited intermediate cmd.exe (PID 999990) whose parent was cursor.exe (PID 999991)
         tracker.insert_tombstone_for_test(ProcessRecord {
@@ -7618,7 +7680,8 @@ mod tests {
             exit_guard: None,
             process_filter: None,
         };
-        tracker.update_rules(&[rule]);
+        let preset_id = Uuid::new_v4();
+        tracker.update_rules_with_preset(&[rule], Some(preset_id));
 
         // Even after MSIX upgrades to a brand-new version directory, the same PackageFamilyName matches
         let upgraded_rec = ProcessRecord {
@@ -7701,7 +7764,8 @@ mod tests {
             exit_guard: None,
             process_filter: None,
         };
-        tracker.update_rules(&[rule]);
+        let preset_id = Uuid::new_v4();
+        tracker.update_rules_with_preset(&[rule], Some(preset_id));
         let epoch = tracker.policy_epoch.load(Ordering::Acquire);
         let roots_epoch = registered_windowsapps_roots_epoch();
 
@@ -7738,6 +7802,8 @@ mod tests {
             )
             .expect("matched fast-path cache hit");
         assert_eq!(hit.rule.id, rule_id);
+        assert_eq!(hit.preset_id, Some(preset_id));
+        assert_eq!(hit.creation_time, 123_456);
         assert_eq!(hit.exe_name, "fastpath-matched.exe");
         assert_eq!(hit.root_process_name.as_deref(), Some("parent.exe"));
 
@@ -8237,7 +8303,8 @@ mod tests {
             exit_guard: None,
             process_filter: None,
         };
-        tracker.update_rules(&[rule]);
+        let preset_id = Uuid::new_v4();
+        tracker.update_rules_with_preset(&[rule], Some(preset_id));
 
         // 1. Before Appx volume refresh, path fallback yields package_family_name = None -> negative-cached.
         let mut live = ProcessRecord {
@@ -8401,7 +8468,8 @@ mod tests {
         };
 
         let tracker = ProcessTreeTracker::new();
-        tracker.update_rules(&[rule]);
+        let preset_id = Uuid::new_v4();
+        tracker.update_rules_with_preset(&[rule], Some(preset_id));
 
         assert!(tracker.assign_pid_to_rule_job(pid_a, rule_id));
         assert!(tracker.assign_pid_to_rule_job(pid_b, rule_id));
@@ -8824,7 +8892,8 @@ mod tests {
 
         let mut tracker = ProcessTreeTracker::new();
         tracker.max_jobs_per_rule = 2;
-        tracker.update_rules(&[rule]);
+        let preset_id = Uuid::new_v4();
+        tracker.update_rules_with_preset(&[rule], Some(preset_id));
         assert_eq!(tracker.find_job_for_pid(pid_a), Some(rule_id));
         assert_eq!(tracker.active_job_count(), 1);
 
@@ -8869,7 +8938,8 @@ mod tests {
             exit_guard: None,
             process_filter: None,
         };
-        tracker.update_rules(&[rule]);
+        let preset_id = Uuid::new_v4();
+        tracker.update_rules_with_preset(&[rule], Some(preset_id));
         let current_epoch = tracker.rules.lock().unwrap().epoch;
 
         // Stale tombstone parent written with an older epoch and old exe path must NOT be inherited.
@@ -9012,7 +9082,8 @@ mod tests {
         };
 
         let tracker = ProcessTreeTracker::new();
-        tracker.update_rules(&[rule]);
+        let preset_id = Uuid::new_v4();
+        tracker.update_rules_with_preset(&[rule], Some(preset_id));
         tracker.refresh_snapshot();
         assert_eq!(tracker.find_job_for_pid(reused_pid), None);
 
@@ -9109,7 +9180,8 @@ mod tests {
         };
 
         let tracker = ProcessTreeTracker::new();
-        tracker.update_rules(&[rule]);
+        let preset_id = Uuid::new_v4();
+        tracker.update_rules_with_preset(&[rule], Some(preset_id));
         assert_eq!(tracker.find_job_for_pid(reused_pid), None);
 
         // Simulate the window before refresh_snapshot retires the exited parent:
@@ -13986,7 +14058,8 @@ mod tests {
             exit_guard: None,
             process_filter: None,
         };
-        tracker.update_rules(&[rule]);
+        let preset_id = Uuid::new_v4();
+        tracker.update_rules_with_preset(&[rule], Some(preset_id));
 
         // Exited tombstone parent bridges to live child under the same rule
         tracker.insert_tombstone_for_test(ProcessRecord {
@@ -14200,13 +14273,13 @@ mod tests {
         // Cached lineage lookup matches while epoch and creation_time match
         let hit = tracker.lookup_cached_lineage_for_event_with_ct(7100, filetime_2026);
         assert_eq!(hit.0, Some(rule_id));
-        assert_eq!(hit.1, Some(7000));
-        assert_eq!(hit.2.as_deref(), Some(r"C:\parent.exe"));
-        assert_eq!(hit.4, Some(LineageInheritanceSource::ParentChain));
+        assert_eq!(hit.2, Some(7000));
+        assert_eq!(hit.3.as_deref(), Some(r"C:\parent.exe"));
+        assert_eq!(hit.5, Some(LineageInheritanceSource::ParentChain));
 
         // PID reuse with different creation_time MUST return all None
         let reused = tracker.lookup_cached_lineage_for_event_with_ct(7100, filetime_2026 + 50_000);
-        assert_eq!(reused, (None, None, None, None, None));
+        assert_eq!(reused, (None, None, None, None, None, None));
 
         // PID reuse filtering on event samples: event from before proc start or wrong exe_path is ignored
         let mut samples = HashMap::new();
@@ -14275,7 +14348,7 @@ mod tests {
         assert!(tracker.lineage_meta.is_empty());
         assert_eq!(
             tracker.lookup_cached_lineage_for_event(7100),
-            (None, None, None, None, None)
+            (None, None, None, None, None, None)
         );
 
         // Post-exit event timestamp bound on exited ProcessRecord

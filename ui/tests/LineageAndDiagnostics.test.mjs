@@ -134,6 +134,36 @@ describe("connectionDiagnostics", () => {
             },
           ],
         },
+        {
+          id: "rule-http-split-auto",
+          name: "HttpWithAutoLane",
+          allow_quic: false,
+          mihomo_target: `antlane-custom-${httpProxyId.replace(/-/g, "")}`,
+          action: { type: "proxy", proxy_id: "builtin" },
+          split_lanes: [
+            {
+              id: "lane-auto",
+              name: "AutoLane",
+              enabled: true,
+              target: { type: "builtin_auto" },
+            },
+          ],
+        },
+        {
+          id: "rule-split-direct",
+          name: "SplitDirectApp",
+          allow_quic: false,
+          mihomo_target: null,
+          action: { type: "proxy", proxy_id: "builtin" },
+          split_lanes: [
+            {
+              id: "lane-direct",
+              name: "DirectLane",
+              enabled: true,
+              target: { type: "direct" },
+            },
+          ],
+        },
       ],
     },
     mihomo: { running: false },
@@ -302,21 +332,51 @@ describe("connectionDiagnostics", () => {
       null,
     );
 
-    // Round 2 P1-2: strict CLI/shim session IPV6_BLOCK with block_ipv6_on_proxy=true never offers disable_block_ipv6
-    const strictShimV6 = diag.diagnoseConnectionEvent(
+    // Round 3 P2-4: non-strict CLI/shim session with backend ipv6_anti_leak_drop stays anti-leak & offers disable_block_ipv6
+    const nonStrictShimV6 = diag.diagnoseConnectionEvent(
+      {
+        ...baseEv,
+        decision: "IPV6_BLOCK",
+        dst_port: 443,
+        diagnostic_code: "ipv6_anti_leak_drop",
+        inheritance_source: "cli_run_session",
+        shim_name: "codex",
+      },
+      baseStatus,
+      activePresetId,
+    );
+    assert.equal(nonStrictShimV6.code, "ipv6_anti_leak_drop");
+    assert.ok(nonStrictShimV6.actions.some((a) => a.kind === "disable_block_ipv6"));
+
+    // Backend ipv6_strict_session_drop (and legacy error with "strict CLI session") stays strict without disable_block_ipv6
+    const strictBackendV6 = diag.diagnoseConnectionEvent(
+      {
+        ...baseEv,
+        decision: "IPV6_BLOCK",
+        dst_port: 443,
+        diagnostic_code: "ipv6_strict_session_drop",
+        inheritance_source: "shim_session",
+        shim_name: "codex",
+      },
+      baseStatus,
+      activePresetId,
+    );
+    assert.equal(strictBackendV6.code, "ipv6_strict_session_drop");
+    assert.ok(!strictBackendV6.actions.some((a) => a.kind === "disable_block_ipv6"));
+
+    const strictLegacyV6 = diag.diagnoseConnectionEvent(
       {
         ...baseEv,
         decision: "IPV6_BLOCK",
         dst_port: 443,
         diagnostic_code: null,
-        inheritance_source: "shim_session",
-        shim_name: "git",
+        error: "IPv6 blocked to enforce strict CLI session IPv4 proxy fallback",
       },
       baseStatus,
       activePresetId,
     );
-    assert.equal(strictShimV6.code, "ipv6_strict_session_drop");
-    assert.ok(!strictShimV6.actions.some((a) => a.kind === "disable_block_ipv6"));
+    assert.equal(strictLegacyV6.code, "ipv6_strict_session_drop");
+    assert.ok(!strictLegacyV6.actions.some((a) => a.kind === "disable_block_ipv6"));
 
     // Round 2 P2-7: split-lane HTTP proxy on UDP/443 (main rule auto-route, allow_quic=false) does NOT offer allow_quic
     const splitHttp = diag.diagnoseConnectionEvent(
@@ -332,6 +392,38 @@ describe("connectionDiagnostics", () => {
       activePresetId,
     );
     assert.ok(!splitHttp.actions.some((a) => a.kind === "allow_quic"));
+
+    // Round 3 P2-5: reverse split-lane QUIC test (main rule HTTP, split lane builtin_auto) DOES offer allow_quic with quic desc
+    const splitAuto = diag.diagnoseConnectionEvent(
+      {
+        ...baseEv,
+        rule_id: "rule-http-split-auto",
+        split_lane_name: "AutoLane",
+        dst_port: 443,
+        protocol: "UDP",
+        diagnostic_code: "quic_fallback_drop",
+      },
+      baseStatus,
+      activePresetId,
+    );
+    assert.ok(splitAuto.actions.some((a) => a.kind === "allow_quic"));
+    assert.equal(splitAuto.descKey, "conn.diag.quic.desc");
+
+    // Round 3 P2-5: direct split lane does not offer allow_quic and does not misreport upstream UDP unsupported
+    const splitDirect = diag.diagnoseConnectionEvent(
+      {
+        ...baseEv,
+        rule_id: "rule-split-direct",
+        split_lane_name: "DirectLane",
+        dst_port: 443,
+        protocol: "UDP",
+        diagnostic_code: "quic_fallback_drop",
+      },
+      baseStatus,
+      activePresetId,
+    );
+    assert.ok(!splitDirect.actions.some((a) => a.kind === "allow_quic"));
+    assert.equal(splitDirect.descKey, "conn.diag.quic.desc");
   });
 
   it("falls back to inferring diagnostic code for legacy events without diagnostic_code", () => {

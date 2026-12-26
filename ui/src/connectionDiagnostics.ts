@@ -142,10 +142,7 @@ export function inferDiagnosticCodeFromLegacyEvent(
     }
     if (
       errLc.includes("strict cli session") ||
-      errLc.includes("strict session") ||
-      ev.inheritance_source === "cli_run_session" ||
-      ev.inheritance_source === "shim_session" ||
-      Boolean(ev.shim_name)
+      errLc.includes("strict session")
     ) {
       return "ipv6_strict_session_drop";
     }
@@ -255,23 +252,35 @@ export function diagnoseConnectionEvent(
       const effectiveLane = ev.split_lane_name
         ? matchedRule?.split_lanes?.find((l) => l.name === ev.split_lane_name)
         : null;
-      const effectiveTarget =
-        effectiveLane && effectiveLane.target.type === "proxy"
-          ? effectiveLane.target.mihomo_target
-          : matchedRule?.mihomo_target;
-      const quicUnsupported =
-        matchedRule && effectiveTarget !== undefined
-          ? getRuleQuicUnsupportedReason(
-              { action: matchedRule.action, mihomo_target: effectiveTarget },
-              status?.config?.proxies,
-            )
-          : getRuleQuicUnsupportedReason(matchedRule, status?.config?.proxies);
+      let quicUnsupported = null;
+      let isDirectLane = false;
+      if (effectiveLane) {
+        if (effectiveLane.target.type === "builtin_auto") {
+          quicUnsupported = null;
+        } else if (effectiveLane.target.type === "proxy") {
+          quicUnsupported = getRuleQuicUnsupportedReason(
+            {
+              action: { type: "proxy", proxy_id: "builtin" },
+              mihomo_target: effectiveLane.target.mihomo_target,
+            },
+            status?.config?.proxies,
+          );
+        } else if (effectiveLane.target.type === "direct") {
+          isDirectLane = true;
+        }
+      } else {
+        quicUnsupported = getRuleQuicUnsupportedReason(
+          matchedRule,
+          status?.config?.proxies,
+        );
+      }
       const isUdp443 =
         ev.protocol.toUpperCase() === "UDP" && ev.dst_port === 443;
       if (
         isRuleMutable &&
         matchedRule &&
         isUdp443 &&
+        !isDirectLane &&
         !matchedRule.allow_quic &&
         quicUnsupported === null
       ) {
@@ -295,7 +304,7 @@ export function diagnoseConnectionEvent(
         tone: "info",
         titleKey: "conn.diag.quic.title",
         descKey:
-          quicUnsupported !== null
+          !isDirectLane && quicUnsupported !== null
             ? "conn.diag.upstreamUdp.desc"
             : "conn.diag.quic.desc",
         readOnlyHintKey,
@@ -323,19 +332,6 @@ export function diagnoseConnectionEvent(
     }
 
     case "ipv6_anti_leak_drop": {
-      const isStrictSession =
-        ev.inheritance_source === "cli_run_session" ||
-        ev.inheritance_source === "shim_session" ||
-        Boolean(ev.shim_name);
-      if (isStrictSession) {
-        return {
-          code: "ipv6_strict_session_drop",
-          tone: "warn",
-          titleKey: "conn.diag.ipv6StrictSession.title",
-          descKey: "conn.diag.ipv6StrictSession.desc",
-          actions: [],
-        };
-      }
       if (status?.config?.block_ipv6_on_proxy === true && ev.dst_port !== 53) {
         actions.push({
           kind: "disable_block_ipv6",

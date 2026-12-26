@@ -1361,7 +1361,10 @@ impl AntlaneEngine {
 
         let process_tree = Arc::new(ProcessTreeTracker::new());
         process_tree.set_block_ipv6_on_proxy(config.block_ipv6_on_proxy);
-        process_tree.update_rules(&config.rules);
+        process_tree.update_rules_with_preset(
+            &config.rules,
+            Some(startup_presets.presets.active_preset_id),
+        );
         let service_resolver = Arc::new(ServicePidResolver::new());
 
         let events = Arc::new(RingEventSink::new(1000));
@@ -1852,7 +1855,10 @@ impl AntlaneEngine {
 
         let process_tree = Arc::new(ProcessTreeTracker::new());
         process_tree.set_block_ipv6_on_proxy(config.block_ipv6_on_proxy);
-        process_tree.update_rules(&config.rules);
+        process_tree.update_rules_with_preset(
+            &config.rules,
+            Some(startup_presets.presets.active_preset_id),
+        );
         let initial_compiled_lan_targets =
             compile_valid_lan_targets(&config.direct_bypass.lan_targets);
         let events = Arc::new(RingEventSink::new(100));
@@ -11566,14 +11572,15 @@ impl AntlaneEngine {
         self.mihomo.clear_pending_deferred_post_apply();
         let mut new_app_cfg = prev_app_cfg.clone();
         materialize_app_config_from_preset(&mut new_app_cfg, &to_preset);
-        {
+        let next_active_preset_id = {
             let mut presets_guard = self.presets.write().unwrap();
             let mut cfg_guard = self.state.config.write().unwrap();
             let next_active_id = next_reg.active_preset_id;
             *presets_guard = next_reg;
             *cfg_guard = new_app_cfg.clone();
             self.state.set_active_preset_id(next_active_id);
-        }
+            next_active_id
+        };
 
         journal.stage = PresetSwitchStage::Committed;
         let mut post_commit_errors = Vec::new();
@@ -11581,7 +11588,9 @@ impl AntlaneEngine {
             post_commit_errors.push(format!("更新切换日志 Stage=Committed 失败: {e}"));
         }
 
-        self.state.process_tree.update_rules(&new_app_cfg.rules);
+        self.state
+            .process_tree
+            .update_rules_with_preset(&new_app_cfg.rules, Some(next_active_preset_id));
         let mut projections_ok = true;
         if let Err(e) = save_config(&self.config_path, &new_app_cfg) {
             projections_ok = false;
@@ -13344,9 +13353,16 @@ fn commit_restored_app_state_with_presets(
     *config_error.write().unwrap() = None;
     state.update_compiled_lan_targets(compiled_lan_targets);
     state.process_tree.set_block_ipv6_on_proxy(block_ipv6);
-    state.process_tree.update_rules(&rules_snapshot);
-    if let Some((presets_lock, _)) = presets_commit {
-        state.set_active_preset_id(presets_lock.read().unwrap().active_preset_id);
+    let restored_preset_id = presets_commit
+        .as_ref()
+        .map(|(presets_lock, _)| presets_lock.read().unwrap().active_preset_id);
+    if let Some(pid) = restored_preset_id {
+        state
+            .process_tree
+            .update_rules_with_preset(&rules_snapshot, Some(pid));
+        state.set_active_preset_id(pid);
+    } else {
+        state.process_tree.update_rules(&rules_snapshot);
     }
     state.clear_caches();
 }
