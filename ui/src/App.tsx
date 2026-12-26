@@ -57,6 +57,7 @@ import {
 import {
   buildMihomoSnapContextKey,
   buildMihomoSnapToken,
+  canCacheExitProbeForMihomo,
   createProxiesSnapshotLifecycle,
   getSilentFetchRetryDelay,
   isWaitingMihomoSnapForExit,
@@ -378,6 +379,9 @@ export default function App() {
   const [mihomoProxiesSnapToken, setMihomoProxiesSnapToken] = useState<string | null>(
     null,
   );
+  const [mihomoProxiesSettledToken, setMihomoProxiesSettledToken] = useState<
+    string | null
+  >(null);
   const [mihomoProxiesSnapContextKey, setMihomoProxiesSnapContextKey] = useState<
     string | null
   >(null);
@@ -746,6 +750,7 @@ export default function App() {
         }),
         onSnap: setMihomoProxiesSnap,
         onSnapToken: setMihomoProxiesSnapToken,
+        onSettledToken: setMihomoProxiesSettledToken,
         onSnapContextKey: setMihomoProxiesSnapContextKey,
         onLoading: setMihomoProxiesLoading,
         onWaitingRetry: setMihomoProxiesWaitingRetry,
@@ -1323,25 +1328,31 @@ export default function App() {
   ]);
 
   const mihomoModeForExit: MihomoMode = status?.mihomo?.config.mode ?? "rule";
-  const mihomoGroupsKey = (mihomoProxiesSnap?.groups ?? [])
-    .map((g) => `${g.name}=${g.now}`)
-    .join("|");
+  const mihomoSnapMatchesCurrent =
+    mihomoProxiesSnapToken !== null &&
+    mihomoProxiesSnapToken === currentMihomoSnapToken;
+  const mihomoGroupsKey = mihomoSnapMatchesCurrent
+    ? (mihomoProxiesSnap?.groups ?? []).map((g) => `${g.name}=${g.now}`).join("|")
+    : `stale:${currentMihomoSnapToken}`;
   const waitingMihomoSnap = isWaitingMihomoSnapForExit({
     serviceOffline,
     mihomoEnabled: Boolean(status?.mihomo?.config.enabled),
     mihomoRunning: Boolean(status?.mihomo?.running),
     mihomoMode: mihomoModeForExit,
     snapToken: mihomoProxiesSnapToken,
+    settledToken: mihomoProxiesSettledToken,
     currentSnapToken: currentMihomoSnapToken,
     waitingRetry: mihomoProxiesWaitingRetry,
     runtimeConfigGeneration: status?.mihomo?.runtime_config_generation,
     profilesSettled: mihomoProfilesSettled,
   });
-  const canCacheExitIp = !(
-    status?.mihomo?.config.enabled &&
-    mihomoModeForExit !== "direct" &&
-    mihomoProxiesSnap === null
-  );
+  const canCacheExitIp = canCacheExitProbeForMihomo({
+    mihomoEnabled: Boolean(status?.mihomo?.config.enabled),
+    mihomoMode: mihomoModeForExit,
+    hasSnapshot: mihomoProxiesSnap !== null,
+    snapToken: mihomoProxiesSnapToken,
+    currentSnapToken: currentMihomoSnapToken,
+  });
 
   let exitIpTriggerKey: string | null = null;
   if (!serviceOffline && status) {
@@ -3112,6 +3123,7 @@ export default function App() {
     mihomoRunning: Boolean(status?.mihomo?.running),
     snap: mihomoProxiesSnap,
     snapToken: mihomoProxiesSnapToken,
+    settledToken: mihomoProxiesSettledToken,
     snapContextKey: mihomoProxiesSnapContextKey,
     currentSnapToken: currentMihomoSnapToken,
     currentContextKey: currentMihomoSnapContextKey,
@@ -3295,7 +3307,7 @@ export default function App() {
             mihomoProxiesSnap === null &&
             (mihomoProxiesLoading ||
               mihomoProxiesWaitingRetry ||
-              mihomoProxiesSnapToken !== currentMihomoSnapToken),
+              mihomoProxiesSettledToken !== currentMihomoSnapToken),
         )}
         hasUpdate={Boolean(updateInfo?.has_update)}
         relaunchingAdmin={relaunchingAdmin}

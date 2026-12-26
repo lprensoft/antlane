@@ -24,6 +24,7 @@ let shouldSkipDuplicateSilentFetch;
 let resolveMissingPageRecoveryTargets;
 let buildMihomoSnapToken;
 let buildMihomoSnapContextKey;
+let canCacheExitProbeForMihomo;
 let createProxiesSnapshotLifecycle;
 let resolveProxiesPanelViewState;
 
@@ -45,6 +46,7 @@ before(async () => {
           resolveMissingPageRecoveryTargets,
           buildMihomoSnapToken,
           buildMihomoSnapContextKey,
+          canCacheExitProbeForMihomo,
           createProxiesSnapshotLifecycle,
           resolveProxiesPanelViewState,
         } from "./src/reopenFetchHelpers.ts";
@@ -70,6 +72,7 @@ before(async () => {
   resolveMissingPageRecoveryTargets = mod.resolveMissingPageRecoveryTargets;
   buildMihomoSnapToken = mod.buildMihomoSnapToken;
   buildMihomoSnapContextKey = mod.buildMihomoSnapContextKey;
+  canCacheExitProbeForMihomo = mod.canCacheExitProbeForMihomo;
   createProxiesSnapshotLifecycle = mod.createProxiesSnapshotLifecycle;
   resolveProxiesPanelViewState = mod.resolveProxiesPanelViewState;
 });
@@ -365,6 +368,7 @@ describe("proxiesSnapshotLifecycle", () => {
     };
     let snap = null;
     let snapToken = null;
+    let settledToken = null;
     let loading = false;
     let waitingRetry = false;
 
@@ -382,6 +386,9 @@ describe("proxiesSnapshotLifecycle", () => {
       onSnapToken: (t) => {
         snapToken = t;
       },
+      onSettledToken: (t) => {
+        settledToken = t;
+      },
       onLoading: (l) => {
         loading = l;
       },
@@ -394,7 +401,8 @@ describe("proxiesSnapshotLifecycle", () => {
     assert.deepEqual(callTimes, [0]);
     assert.equal(waitingRetry, true);
     assert.equal(snap, null);
-    assert.equal(snapToken, state.currentSnapToken);
+    assert.equal(snapToken, null);
+    assert.equal(settledToken, null);
 
     // During backoff, exit probe must stay blocked.
     await scheduler.advanceTo(350);
@@ -405,6 +413,7 @@ describe("proxiesSnapshotLifecycle", () => {
         mihomoRunning: true,
         mihomoMode: "rule",
         snapToken,
+        settledToken,
         currentSnapToken: state.currentSnapToken,
         waitingRetry,
         runtimeConfigGeneration: 1,
@@ -418,6 +427,8 @@ describe("proxiesSnapshotLifecycle", () => {
     assert.deepEqual(callTimes, [0, 500, 2000, 5000]);
     assert.equal(waitingRetry, false);
     assert.equal(loading, false);
+    assert.equal(snapToken, null);
+    assert.equal(settledToken, state.currentSnapToken);
 
     // Re-entering proxies page resets budget and tries again once.
     state.page = "dashboard";
@@ -766,7 +777,7 @@ describe("proxiesSnapshotLifecycle", () => {
     resolveB();
     await pB;
     assert.equal(snap, null);
-    assert.equal(snapToken, tokenB);
+    assert.equal(snapToken, null);
     assert.equal(waitingRetry, true);
     assert.deepEqual(
       resolveProxiesPanelViewState({
@@ -780,7 +791,7 @@ describe("proxiesSnapshotLifecycle", () => {
         loading,
         waitingRetry,
       }),
-      { snapshot: null, loading: true, stale: false, contextStale: true },
+      { snapshot: null, loading: true, stale: true, contextStale: true },
     );
 
     // Retry at 500ms recovers preset B.
@@ -1015,6 +1026,244 @@ describe("proxiesSnapshotLifecycle", () => {
     assert.equal(globalError, "preset conflict");
     assert.equal(clearedErrors.length, 1);
     assert.equal(clearedErrors[0], ipcErr);
+    lifecycle.dispose();
+  });
+
+  it("never stamps stale snapshot with new revision token on failure and disables exit cache until synced", async () => {
+    const scheduler = createFakeScheduler();
+    const tokenRev1 = buildMihomoSnapToken({
+      activePresetId: "preset-A",
+      presetsRevision: 1,
+      activeProfileId: "prof-1",
+      activeRoutingTemplateId: "tpl-1",
+      runtimeConfigGeneration: 5,
+      mode: "rule",
+    });
+    const tokenRev2 = buildMihomoSnapToken({
+      activePresetId: "preset-A",
+      presetsRevision: 2,
+      activeProfileId: "prof-1",
+      activeRoutingTemplateId: "tpl-1",
+      runtimeConfigGeneration: 5,
+      mode: "rule",
+    });
+    const contextA = buildMihomoSnapContextKey({
+      activePresetId: "preset-A",
+      activeProfileId: "prof-1",
+      activeRoutingTemplateId: "tpl-1",
+      runtimeConfigGeneration: 5,
+      mode: "rule",
+    });
+    const state = {
+      page: "proxies",
+      serviceOffline: false,
+      mihomoRunning: true,
+      currentSnapToken: tokenRev1,
+      currentContextKey: contextA,
+    };
+    let snap = null;
+    let snapToken = null;
+    let settledToken = null;
+    let snapContextKey = null;
+    let loading = false;
+    let waitingRetry = false;
+    let failRev2 = true;
+    const callTimes = [];
+
+    const lifecycle = createProxiesSnapshotLifecycle({
+      fetchProxies: async () => {
+        callTimes.push(scheduler.getNow());
+        if (state.currentSnapToken === tokenRev1) {
+          return { node: "Node0" };
+        }
+        if (failRev2) {
+          throw new Error("rev2 ipc failed");
+        }
+        return { node: "Node1" };
+      },
+      scheduleTimer: scheduler.scheduleTimer,
+      clearTimer: scheduler.clearTimer,
+      getState: () => state,
+      onSnap: (s) => {
+        snap = s;
+      },
+      onSnapToken: (t) => {
+        snapToken = t;
+      },
+      onSettledToken: (t) => {
+        settledToken = t;
+      },
+      onSnapContextKey: (k) => {
+        snapContextKey = k;
+      },
+      onLoading: (l) => {
+        loading = l;
+      },
+      onWaitingRetry: (w) => {
+        waitingRetry = w;
+      },
+    });
+
+    // 1. Initial load for rev1 (Node0) succeeds.
+    await lifecycle.refresh(true, tokenRev1);
+    assert.deepEqual(snap, { node: "Node0" });
+    assert.equal(snapToken, tokenRev1);
+    assert.equal(settledToken, tokenRev1);
+    assert.equal(
+      canCacheExitProbeForMihomo({
+        mihomoEnabled: true,
+        mihomoMode: "rule",
+        hasSnapshot: snap !== null,
+        snapToken,
+        currentSnapToken: tokenRev1,
+      }),
+      true,
+    );
+
+    // 2. Revision bumps to rev2 (Node1 on backend, same context), fetch fails continuously.
+    state.currentSnapToken = tokenRev2;
+    callTimes.length = 0;
+    await lifecycle.refresh(true, tokenRev2);
+    assert.deepEqual(snap, { node: "Node0" });
+    assert.equal(snapToken, tokenRev1);
+    assert.equal(settledToken, null);
+    assert.equal(waitingRetry, true);
+    assert.deepEqual(
+      resolveProxiesPanelViewState({
+        serviceOffline: false,
+        mihomoRunning: true,
+        snap,
+        snapToken,
+        settledToken,
+        snapContextKey,
+        currentSnapToken: tokenRev2,
+        currentContextKey: contextA,
+        loading,
+        waitingRetry,
+      }),
+      {
+        snapshot: { node: "Node0" },
+        loading: true,
+        stale: true,
+        contextStale: false,
+      },
+    );
+    assert.equal(
+      isWaitingMihomoSnapForExit({
+        serviceOffline: false,
+        mihomoEnabled: true,
+        mihomoRunning: true,
+        mihomoMode: "rule",
+        snapToken,
+        settledToken,
+        currentSnapToken: tokenRev2,
+        waitingRetry,
+        runtimeConfigGeneration: 5,
+        profilesSettled: true,
+      }),
+      true,
+    );
+    assert.equal(
+      canCacheExitProbeForMihomo({
+        mihomoEnabled: true,
+        mihomoMode: "rule",
+        hasSnapshot: snap !== null,
+        snapToken,
+        currentSnapToken: tokenRev2,
+      }),
+      false,
+    );
+
+    // 3. After all 3 retries exhaust, snapshot stays Node0 with snapToken STILL rev1 (never rev2),
+    // settledToken marks rev2 exhausted so UI unlocks manual refresh, and exit cache stays disabled.
+    await scheduler.advanceTo(20_000);
+    assert.deepEqual(callTimes, [0, 500, 2000, 5000]);
+    assert.deepEqual(snap, { node: "Node0" });
+    assert.equal(snapToken, tokenRev1);
+    assert.equal(settledToken, tokenRev2);
+    assert.equal(waitingRetry, false);
+    assert.deepEqual(
+      resolveProxiesPanelViewState({
+        serviceOffline: false,
+        mihomoRunning: true,
+        snap,
+        snapToken,
+        settledToken,
+        snapContextKey,
+        currentSnapToken: tokenRev2,
+        currentContextKey: contextA,
+        loading,
+        waitingRetry,
+      }),
+      {
+        snapshot: { node: "Node0" },
+        loading: false,
+        stale: true,
+        contextStale: false,
+      },
+    );
+    assert.equal(
+      isWaitingMihomoSnapForExit({
+        serviceOffline: false,
+        mihomoEnabled: true,
+        mihomoRunning: true,
+        mihomoMode: "rule",
+        snapToken,
+        settledToken,
+        currentSnapToken: tokenRev2,
+        waitingRetry,
+        runtimeConfigGeneration: 5,
+        profilesSettled: true,
+      }),
+      false,
+    );
+    assert.equal(
+      canCacheExitProbeForMihomo({
+        mihomoEnabled: true,
+        mihomoMode: "rule",
+        hasSnapshot: snap !== null,
+        snapToken,
+        currentSnapToken: tokenRev2,
+      }),
+      false,
+    );
+
+    // 4. Subsequent manual refresh succeeds with Node1 -> token & cache become valid again.
+    failRev2 = false;
+    await lifecycle.refresh(false, tokenRev2);
+    assert.deepEqual(snap, { node: "Node1" });
+    assert.equal(snapToken, tokenRev2);
+    assert.equal(settledToken, tokenRev2);
+    assert.deepEqual(
+      resolveProxiesPanelViewState({
+        serviceOffline: false,
+        mihomoRunning: true,
+        snap,
+        snapToken,
+        settledToken,
+        snapContextKey,
+        currentSnapToken: tokenRev2,
+        currentContextKey: contextA,
+        loading,
+        waitingRetry,
+      }),
+      {
+        snapshot: { node: "Node1" },
+        loading: false,
+        stale: false,
+        contextStale: false,
+      },
+    );
+    assert.equal(
+      canCacheExitProbeForMihomo({
+        mihomoEnabled: true,
+        mihomoMode: "rule",
+        hasSnapshot: snap !== null,
+        snapToken,
+        currentSnapToken: tokenRev2,
+      }),
+      true,
+    );
     lifecycle.dispose();
   });
 });

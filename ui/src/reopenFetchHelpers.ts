@@ -53,20 +53,40 @@ export function isWaitingMihomoSnapForExit(params: {
   mihomoRunning: boolean;
   mihomoMode: string;
   snapToken: string | null;
+  settledToken?: string | null;
   currentSnapToken: string;
   waitingRetry: boolean;
   runtimeConfigGeneration: number | undefined;
   profilesSettled: boolean;
 }): boolean {
+  const effectiveSettledToken =
+    params.settledToken !== undefined ? params.settledToken : params.snapToken;
   return Boolean(
     !params.serviceOffline &&
       params.mihomoEnabled &&
       params.mihomoRunning &&
       params.mihomoMode !== "direct" &&
-      (params.snapToken !== params.currentSnapToken ||
+      (effectiveSettledToken !== params.currentSnapToken ||
         params.waitingRetry ||
         (params.runtimeConfigGeneration === undefined &&
           !params.profilesSettled)),
+  );
+}
+
+export function canCacheExitProbeForMihomo(params: {
+  mihomoEnabled: boolean;
+  mihomoMode: string;
+  hasSnapshot: boolean;
+  snapToken: string | null;
+  currentSnapToken: string;
+}): boolean {
+  if (!params.mihomoEnabled || params.mihomoMode === "direct") {
+    return true;
+  }
+  return (
+    params.hasSnapshot &&
+    params.snapToken !== null &&
+    params.snapToken === params.currentSnapToken
   );
 }
 
@@ -142,6 +162,7 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
   getState: () => ProxiesSnapshotLifecycleState;
   onSnap: (snap: TSnap | null) => void;
   onSnapToken: (token: string | null) => void;
+  onSettledToken?: (token: string | null) => void;
   onSnapContextKey?: (contextKey: string | null) => void;
   onLoading: (loading: boolean) => void;
   onWaitingRetry: (waiting: boolean) => void;
@@ -209,6 +230,9 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
     }
     const seq = ++reqSeq;
     inFlightKey = targetSnapToken;
+    if (lastSnapToken !== targetSnapToken) {
+      opts.onSettledToken?.(null);
+    }
     if (!silent) {
       clearReportedError();
       loading = true;
@@ -226,6 +250,8 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
         lastSnapContextKey = targetContextKey;
         clearReportedError();
         opts.onWaitingRetry(false);
+        opts.onSnapToken(targetSnapToken);
+        opts.onSettledToken?.(targetSnapToken);
         opts.onSnapContextKey?.(targetContextKey);
         opts.onSnap(snap);
       }
@@ -242,6 +268,7 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
           lastSnap = null;
           lastSnapToken = null;
           lastSnapContextKey = null;
+          opts.onSnapToken(null);
           opts.onSnapContextKey?.(null);
           opts.onSnap(null);
         }
@@ -273,14 +300,12 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
         } else {
           waitingRetry = false;
           opts.onWaitingRetry(false);
+          opts.onSettledToken?.(targetSnapToken);
         }
       }
     } finally {
       if (!disposed && seq === reqSeq) {
         inFlightKey = null;
-        if (targetSnapToken === opts.getState().currentSnapToken) {
-          opts.onSnapToken(targetSnapToken);
-        }
         loading = false;
         opts.onLoading(false);
       }
@@ -323,6 +348,7 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
       opts.onSnapContextKey?.(null);
       opts.onSnap(null);
       opts.onSnapToken(null);
+      opts.onSettledToken?.(null);
       opts.onLoading(false);
     }
   };
@@ -352,6 +378,7 @@ export function resolveProxiesPanelViewState<TSnap>(params: {
   mihomoRunning: boolean;
   snap: TSnap | null;
   snapToken: string | null;
+  settledToken?: string | null;
   snapContextKey?: string | null;
   currentSnapToken: string;
   currentContextKey?: string;
@@ -365,6 +392,11 @@ export function resolveProxiesPanelViewState<TSnap>(params: {
 } {
   const active = !params.serviceOffline && params.mihomoRunning;
   const stale = active && params.snapToken !== params.currentSnapToken;
+  const settled =
+    !active ||
+    (params.settledToken !== undefined
+      ? params.settledToken === params.currentSnapToken
+      : params.snapToken === params.currentSnapToken);
   const contextStale =
     active &&
     (params.currentContextKey !== undefined
@@ -373,7 +405,7 @@ export function resolveProxiesPanelViewState<TSnap>(params: {
   const snapshot = contextStale ? null : params.snap;
   const loading =
     params.loading ||
-    stale ||
+    (stale && !settled) ||
     (active && snapshot === null && params.waitingRetry);
   return { snapshot, loading, stale, contextStale };
 }
