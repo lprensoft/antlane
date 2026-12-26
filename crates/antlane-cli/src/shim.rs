@@ -984,7 +984,7 @@ fn save_shim_in_dir_with_saver(
     shims_dir: &Path,
     input: ShimSaveInput,
     source_binary_override: Option<&Path>,
-    save_manifest: impl FnOnce(&Path, &ShimManifest) -> Result<(), String>,
+    mut save_manifest: impl FnMut(&Path, &ShimManifest) -> Result<(), String>,
 ) -> Result<ShimManifest, String> {
     let mut cfg = input.config;
     cfg.name = normalize_shim_name(&cfg.name)?;
@@ -1114,23 +1114,36 @@ fn save_shim_in_dir_with_saver(
     if let Some(old_exe) = old_exe_to_remove {
         if old_exe.is_file() {
             if let Err(e) = remove_file_with_retry(&old_exe) {
-                let rollback_manifest = save_manifest_to(shims_dir, &prev_manifest);
-                if !new_exe_existed {
-                    let _ = remove_file_with_retry(&new_exe);
-                }
-                let rollback_note = match rollback_manifest {
-                    Ok(()) => "已回滚清单与新二进制文件",
-                    Err(re) => {
+                match save_manifest(shims_dir, &prev_manifest) {
+                    Ok(()) => {
+                        if !new_exe_existed {
+                            if let Err(ne) = remove_file_with_retry(&new_exe) {
+                                return Err(format!(
+                                    "重命名时清理旧垫片文件 '{}' 失败（可能正被占用）: {e}；已将清单回滚至原配置，但清理新二进制文件 '{}' 失败: {ne}（部分回滚）",
+                                    old_exe.display(),
+                                    new_exe.display()
+                                ));
+                            }
+                            return Err(format!(
+                                "重命名时清理旧垫片文件 '{}' 失败（可能正被占用）: {e}；已回滚清单并移除新二进制文件",
+                                old_exe.display()
+                            ));
+                        }
                         return Err(format!(
-                            "重命名时清理旧垫片文件 '{}' 失败 ({e})，且回滚清单失败 ({re})",
+                            "重命名时清理旧垫片文件 '{}' 失败（可能正被占用）: {e}；已回滚清单",
                             old_exe.display()
                         ));
                     }
-                };
-                return Err(format!(
-                    "重命名时清理旧垫片文件 '{}' 失败（可能正被占用）: {e}；{rollback_note}",
-                    old_exe.display()
-                ));
+                    Err(re) => {
+                        // Do NOT delete new_exe when manifest restore failed, so the committed
+                        // manifest referencing new_exe stays usable.
+                        return Err(format!(
+                            "重命名时清理旧垫片文件 '{}' 失败 ({e})，且回滚清单失败 ({re})；已保留新二进制文件 '{}' 以维持当前清单可用",
+                            old_exe.display(),
+                            new_exe.display()
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1286,7 +1299,9 @@ pub fn sync_shims_in_dir(
         })?;
     let source_sha = compute_file_sha256(&source)?;
     let _lock = ManifestLockGuard::acquire(shims_dir)?;
+    let manifest_existed = shim_manifest_path(shims_dir).is_file();
     let mut manifest = load_manifest_from(shims_dir)?;
+    let prev_cli_sha = manifest.cli_sha256.clone();
     let mut updated_count = 0usize;
 
     for shim in &manifest.shims {
@@ -1298,14 +1313,28 @@ pub fn sync_shims_in_dir(
 
     manifest.schema_version = SHIM_MANIFEST_SCHEMA_VERSION;
     manifest.cli_version = env!("CARGO_PKG_VERSION").to_string();
-    manifest.cli_sha256 = Some(source_sha);
+    manifest.cli_sha256 = Some(source_sha.clone());
     save_manifest_to(shims_dir, &manifest)?;
 
-    // Attempt to clean up any orphaned *.exe binaries left in shims_dir.
+    // ONLY auto-delete unreferenced *.exe when shims.json existed on disk AND the file's
+    // SHA-256 matches a known Antlane shim binary hash (source_sha or previous cli_sha256).
     let mut locked_orphans = Vec::new();
-    for orphan in find_orphan_shim_binaries(shims_dir, &manifest) {
-        if let Err(e) = remove_file_with_retry(&orphan) {
-            locked_orphans.push(format!("{} ({e})", orphan.display()));
+    if manifest_existed {
+        for orphan in find_orphan_shim_binaries(shims_dir, &manifest) {
+            let is_known_antlane_bin = compute_file_sha256(&orphan)
+                .map(|h| {
+                    h.eq_ignore_ascii_case(&source_sha)
+                        || prev_cli_sha
+                            .as_deref()
+                            .is_some_and(|p| h.eq_ignore_ascii_case(p))
+                })
+                .unwrap_or(false);
+            if !is_known_antlane_bin {
+                continue;
+            }
+            if let Err(e) = remove_file_with_retry(&orphan) {
+                locked_orphans.push(format!("{} ({e})", orphan.display()));
+            }
         }
     }
     if !locked_orphans.is_empty() {
@@ -1460,16 +1489,40 @@ pub fn build_doctor_report_in_dir(
             .file_stem()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase());
-        issues.push(ShimDiagnosticIssue {
-            severity: ShimIssueSeverity::Warning,
-            code: "orphan_binary".to_string(),
-            shim_name: stem,
-            message: format!(
-                "发现未在清单中登记的孤立垫片二进制: {}",
-                orphan.display()
-            ),
-            detail: Some("运行 `antlane shim sync` 可尝试清理".to_string()),
-        });
+        let is_antlane_owned = compute_file_sha256(&orphan)
+            .map(|h| {
+                source_sha
+                    .as_deref()
+                    .is_some_and(|s| h.eq_ignore_ascii_case(s))
+                    || manifest
+                        .cli_sha256
+                        .as_deref()
+                        .is_some_and(|m| h.eq_ignore_ascii_case(m))
+            })
+            .unwrap_or(false);
+        if is_antlane_owned {
+            issues.push(ShimDiagnosticIssue {
+                severity: ShimIssueSeverity::Warning,
+                code: "orphan_binary".to_string(),
+                shim_name: stem,
+                message: format!(
+                    "发现未在清单中登记的 Antlane 孤立垫片二进制: {}",
+                    orphan.display()
+                ),
+                detail: Some("运行 `antlane shim sync` 可尝试清理".to_string()),
+            });
+        } else {
+            issues.push(ShimDiagnosticIssue {
+                severity: ShimIssueSeverity::Warning,
+                code: "unverified_binary".to_string(),
+                shim_name: stem,
+                message: format!(
+                    "发现未在清单中登记且哈希不匹配的第三方/未知可执行文件: {}",
+                    orphan.display()
+                ),
+                detail: Some("`antlane shim sync` 不会自动删除此文件，请手动确认是否保留".to_string()),
+            });
+        }
     }
 
     let healthy = issues
@@ -2627,9 +2680,12 @@ mod tests {
         assert!(load_manifest_from(&shims_dir).unwrap().find("busytool").is_none());
         assert!(!busy_bin.exists());
 
-        // Doctor detects orphaned *.exe not in manifest; sync removes it
+        // Doctor distinguishes Antlane-owned orphan binary vs unverified third-party exe;
+        // sync ONLY cleans verified Antlane-owned orphans when shims.json exists.
         let orphan_exe = shim_binary_path(&shims_dir, "orphan");
-        fs::write(&orphan_exe, b"stale-orphan").unwrap();
+        let third_party_exe = shim_binary_path(&shims_dir, "unrelated-tool");
+        fs::write(&orphan_exe, b"cli-bin").unwrap(); // matches source_sha
+        fs::write(&third_party_exe, b"third-party-binary").unwrap();
         let manifest = load_manifest_from(&shims_dir).unwrap();
         let report = build_doctor_report_in_dir(
             &shims_dir,
@@ -2641,10 +2697,175 @@ mod tests {
         );
         assert!(
             report.issues.iter().any(|i| i.code == "orphan_binary" && i.shim_name.as_deref() == Some("orphan")),
-            "doctor must report orphan_binary warning"
+            "doctor must report orphan_binary warning for Antlane-owned orphan"
+        );
+        assert!(
+            report.issues.iter().any(|i| i.code == "unverified_binary" && i.shim_name.as_deref() == Some("unrelated-tool")),
+            "doctor must report unverified_binary warning for third-party exe"
         );
         sync_shims_in_dir(&shims_dir, Some(&fake_cli)).unwrap();
-        assert!(!orphan_exe.exists(), "sync must remove unlocked orphan binary");
+        assert!(!orphan_exe.exists(), "sync must remove verified Antlane-owned orphan binary");
+        assert!(third_party_exe.exists(), "sync must NEVER delete unverified third-party exe");
+
+        // Also test missing shims.json: even a matching binary must NOT be auto-deleted by sync
+        let no_manifest_dir = root.join("shims-no-manifest");
+        fs::create_dir_all(&no_manifest_dir).unwrap();
+        let matching_exe = shim_binary_path(&no_manifest_dir, "orphan-no-manifest");
+        fs::write(&matching_exe, b"cli-bin").unwrap();
+        sync_shims_in_dir(&no_manifest_dir, Some(&fake_cli)).unwrap();
+        assert!(
+            matching_exe.exists(),
+            "sync must NEVER delete any exe when shims.json did not exist beforehand"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_rollback_respects_manifest_restore_result() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = make_temp_dir("rename-rollback-order");
+        let shims_dir = root.join("shims");
+        let fake_cli = root.join("antlane.com");
+        fs::write(&fake_cli, b"cli-bin").unwrap();
+        let tool_exe = root.join("app.exe");
+        fs::write(&tool_exe, b"tool-bin").unwrap();
+
+        let make_cfg = |name: &str| ShimConfig {
+            name: name.to_string(),
+            enabled: true,
+            target_command: tool_exe.to_string_lossy().to_string(),
+            mihomo_target: Some("JP".to_string()),
+            proxy_selector: None,
+            fail_closed: false,
+            include_children: true,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            extra_args: vec![],
+            cwd: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+
+        // Case 1: old_exe locked AND manifest rollback fails -> new_exe MUST remain intact
+        save_shim_in_dir(
+            &shims_dir,
+            ShimSaveInput {
+                original_name: None,
+                overwrite: false,
+                expected_updated_at_ms: None,
+                config: make_cfg("orig"),
+                auto_detect_target: false,
+            },
+            Some(&fake_cli),
+        )
+        .unwrap();
+
+        let orig_bin = shim_binary_path(&shims_dir, "orig");
+        let new_bin = shim_binary_path(&shims_dir, "renamed-kept");
+        {
+            let _orig_lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&orig_bin)
+                .unwrap();
+            let mut calls = 0usize;
+            let err = save_shim_in_dir_with_saver(
+                &shims_dir,
+                ShimSaveInput {
+                    original_name: Some("orig".to_string()),
+                    overwrite: false,
+                    expected_updated_at_ms: None,
+                    config: make_cfg("renamed-kept"),
+                    auto_detect_target: false,
+                },
+                Some(&fake_cli),
+                |dir, m| {
+                    calls += 1;
+                    if calls == 1 {
+                        save_manifest_to(dir, m)
+                    } else {
+                        Err("simulated rollback write failure".to_string())
+                    }
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("已保留新二进制文件"));
+            assert!(new_bin.is_file(), "new_exe must stay when manifest rollback fails");
+            assert!(
+                load_manifest_from(&shims_dir)
+                    .unwrap()
+                    .find("renamed-kept")
+                    .is_some(),
+                "committed manifest must still reference renamed-kept"
+            );
+        }
+
+        // Case 2: old_exe locked AND manifest rollback succeeds AND new_exe locked -> partial rollback error
+        let shims_dir2 = root.join("shims2");
+        save_shim_in_dir(
+            &shims_dir2,
+            ShimSaveInput {
+                original_name: None,
+                overwrite: false,
+                expected_updated_at_ms: None,
+                config: make_cfg("orig2"),
+                auto_detect_target: false,
+            },
+            Some(&fake_cli),
+        )
+        .unwrap();
+        let orig2_bin = shim_binary_path(&shims_dir2, "orig2");
+        let new2_bin = shim_binary_path(&shims_dir2, "renamed-partial");
+        {
+            let _orig2_lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&orig2_bin)
+                .unwrap();
+
+            let mut new_lock_guard: Option<fs::File> = None;
+            let err = save_shim_in_dir_with_saver(
+                &shims_dir2,
+                ShimSaveInput {
+                    original_name: Some("orig2".to_string()),
+                    overwrite: false,
+                    expected_updated_at_ms: None,
+                    config: make_cfg("renamed-partial"),
+                    auto_detect_target: false,
+                },
+                Some(&fake_cli),
+                |dir, m| {
+                    // Right after committing new manifest, lock new2_bin before old_exe deletion fails
+                    if new_lock_guard.is_none() && new2_bin.is_file() {
+                        new_lock_guard = Some(
+                            fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .share_mode(0)
+                                .open(&new2_bin)
+                                .unwrap(),
+                        );
+                    }
+                    save_manifest_to(dir, m)
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("部分回滚"),
+                "expected partial rollback message, got: {err}"
+            );
+            assert!(
+                load_manifest_from(&shims_dir2).unwrap().find("orig2").is_some(),
+                "manifest must be restored to orig2"
+            );
+            assert!(new2_bin.is_file(), "locked new2_bin still exists");
+            drop(new_lock_guard);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
