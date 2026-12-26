@@ -3981,6 +3981,18 @@ tbody tr:hover td {
   border-color: var(--border-strong);
 }
 
+.process-picker-item.is-disabled,
+.process-picker-item:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
+.process-picker-item.is-disabled:hover,
+.process-picker-item:disabled:hover {
+  background: var(--pane-bg);
+  border-color: var(--border);
+}
+
 .process-picker-item .rule-app-icon,
 .process-picker-item .row-icon {
   width: 32px;

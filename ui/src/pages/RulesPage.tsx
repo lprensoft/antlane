@@ -68,9 +68,12 @@ import {
   MAX_PROCESS_FILTER_PATTERNS,
   MAX_PROCESS_FILTER_PATTERN_CHARS,
   buildAndValidateProcessFilter,
+  computeEffectiveProcessFilter,
   formatProcessFilterSummary,
   hasActiveProcessFilter,
   normalizeCwdPrefixInput,
+  normalizeProcessFilterArrays,
+  resolvePickerProcessAction,
   suggestProcessFilterFromInstance,
   type ProcessFilterValidationErrorCode,
 } from "../processFilterHelpers";
@@ -361,6 +364,20 @@ export function RulesPage({
   const [pfFormError, setPfFormError] = useState<string | null>(null);
   const [expandedPickerExes, setExpandedPickerExes] = useState<Record<string, boolean>>({});
   const [pickerForFilterOnly, setPickerForFilterOnly] = useState(false);
+
+  const effectiveProcessFilter = useMemo(
+    () =>
+      computeEffectiveProcessFilter({
+        cmdlinePatterns: pfCmdPatterns,
+        cmdlineInput: pfCmdInput,
+        cwdPrefixes: pfCwdPrefixes,
+        cwdInput: pfCwdInput,
+        combineMode: pfCombineMode,
+      }),
+    [pfCmdPatterns, pfCmdInput, pfCwdPrefixes, pfCwdInput, pfCombineMode],
+  );
+  const isRuleFormProcessFilterActive =
+    matchMode !== "package_family" && effectiveProcessFilter.isActive;
   const [splitLanes, setSplitLanes] = useState<AppSplitLaneRule[]>([]);
   const [showSplitLanes, setShowSplitLanes] = useState(false);
   const [editingSplitLaneId, setEditingSplitLaneId] = useState<string | null>(null);
@@ -1993,6 +2010,9 @@ export function RulesPage({
   };
 
   const handleSwitchPickerTab = (nextTab: "installed" | "processes") => {
+    if (pickerForFilterOnly && nextTab === "installed") {
+      return;
+    }
     setPickerTab(nextTab);
     if (nextTab === "processes" && !processesLoaded && !processPickerLoading) {
       void refreshProcessList();
@@ -2210,18 +2230,10 @@ export function RulesPage({
 
     let finalProcessFilter: AppRule["process_filter"] = undefined;
     if (matchMode !== "package_family") {
-      const mergedCmds = [
-        ...pfCmdPatterns,
-        ...(pfCmdInput.trim() ? [pfCmdInput.trim()] : []),
-      ];
-      const mergedCwds = [
-        ...pfCwdPrefixes,
-        ...(pfCwdInput.trim() ? [pfCwdInput.trim()] : []),
-      ];
       const pfRes = buildAndValidateProcessFilter({
-        cmdlinePatterns: mergedCmds,
-        cwdPrefixes: mergedCwds,
-        combineMode: pfCombineMode,
+        cmdlinePatterns: effectiveProcessFilter.cmdlinePatterns,
+        cwdPrefixes: effectiveProcessFilter.cwdPrefixes,
+        combineMode: effectiveProcessFilter.combineMode,
       });
       if (pfRes.errorCode) {
         const msg = formatProcessFilterError(pfRes.errorCode, pfRes.errorDetail);
@@ -2311,7 +2323,9 @@ export function RulesPage({
     setPattern(rule.pattern);
     setIncludeChildren(rule.include_children);
     setKillSwitch(rule.kill_switch);
-    const existingPf = rule.process_filter ?? null;
+    const existingPf = rule.process_filter
+      ? normalizeProcessFilterArrays(rule.process_filter)
+      : null;
     setPfCmdPatterns(existingPf?.cmdline_patterns ?? []);
     setPfCmdInput("");
     setPfCwdPrefixes(existingPf?.cwd_prefixes ?? []);
@@ -3159,9 +3173,8 @@ export function RulesPage({
               )}
 
               {matchMode !== "package_family" && (() => {
-                const activeCount = pfCmdPatterns.length + pfCwdPrefixes.length;
-                const hasBothPfCategories =
-                  pfCmdPatterns.length > 0 && pfCwdPrefixes.length > 0;
+                const activeCount = effectiveProcessFilter.activeCount;
+                const hasBothPfCategories = effectiveProcessFilter.hasBothCategories;
                 return (
                   <div className="rule-adv-net">
                     <button
@@ -3460,9 +3473,7 @@ export function RulesPage({
                     title={t("rules.killSwitchTitle")}
                     description={
                       actionType === "block"
-                        ? matchMode === "process_name" ||
-                            (matchMode !== "package_family" &&
-                              (pfCmdPatterns.length > 0 || pfCwdPrefixes.length > 0))
+                        ? matchMode === "process_name" || isRuleFormProcessFilterActive
                           ? t("rules.blockViaServiceTip")
                           : t("rules.killSwitchBlockAlwaysTip")
                         : t("rules.killSwitchDesc")
@@ -3481,9 +3492,7 @@ export function RulesPage({
 
               {actionType !== "direct" &&
                 killSwitch &&
-                (matchMode === "process_name" ||
-                  (matchMode !== "package_family" &&
-                    (pfCmdPatterns.length > 0 || pfCwdPrefixes.length > 0))) && (
+                (matchMode === "process_name" || isRuleFormProcessFilterActive) && (
                   <div className="inline-hint warn">
                     {matchMode === "process_name"
                       ? t("rules.processNameHint")
@@ -5075,27 +5084,30 @@ export function RulesPage({
                           <div className="rule-app-info">
                             <div className="rule-app-name" title={r.name}>
                               {r.name}
-                              {hasActiveProcessFilter(r.process_filter) && r.process_filter && (
-                                <span
-                                  className="rule-pf-row-badges"
-                                  title={formatProcessFilterSummary(r.process_filter)}
-                                >
-                                  {r.process_filter.cmdline_patterns.length > 0 && (
-                                    <span className="rule-pf-row-badge">
-                                      {t("rules.pfBadgeCmd", {
-                                        count: r.process_filter.cmdline_patterns.length,
-                                      })}
-                                    </span>
-                                  )}
-                                  {r.process_filter.cwd_prefixes.length > 0 && (
-                                    <span className="rule-pf-row-badge">
-                                      {t("rules.pfBadgeCwd", {
-                                        count: r.process_filter.cwd_prefixes.length,
-                                      })}
-                                    </span>
-                                  )}
-                                </span>
-                              )}
+                              {hasActiveProcessFilter(r.process_filter) && (() => {
+                                const pfNorm = normalizeProcessFilterArrays(r.process_filter);
+                                return (
+                                  <span
+                                    className="rule-pf-row-badges"
+                                    title={formatProcessFilterSummary(pfNorm)}
+                                  >
+                                    {pfNorm.cmdline_patterns.length > 0 && (
+                                      <span className="rule-pf-row-badge">
+                                        {t("rules.pfBadgeCmd", {
+                                          count: pfNorm.cmdline_patterns.length,
+                                        })}
+                                      </span>
+                                    )}
+                                    {pfNorm.cwd_prefixes.length > 0 && (
+                                      <span className="rule-pf-row-badge">
+                                        {t("rules.pfBadgeCwd", {
+                                          count: pfNorm.cwd_prefixes.length,
+                                        })}
+                                      </span>
+                                    )}
+                                  </span>
+                                );
+                              })()}
                             </div>
                             <div
                               className="rule-app-pattern mono"
@@ -6943,10 +6955,14 @@ export function RulesPage({
             value={pickerTab}
             onChange={handleSwitchPickerTab}
             ariaLabel={t("rules.appPickerTitle")}
-            tabs={[
-              { value: "installed", label: t("rules.appPickerTabInstalled") },
-              { value: "processes", label: t("rules.appPickerTabProcesses") },
-            ]}
+            tabs={
+              pickerForFilterOnly
+                ? [{ value: "processes", label: t("rules.appPickerTabProcesses") }]
+                : [
+                    { value: "installed", label: t("rules.appPickerTabInstalled") },
+                    { value: "processes", label: t("rules.appPickerTabProcesses") },
+                  ]
+            }
             extra={
               pickerTab === "installed" ? (
                 <SegmentedControl<"all" | "msix" | "desktop">
@@ -7131,14 +7147,24 @@ export function RulesPage({
                   const instances = proc.instances ?? [];
                   const hasInstances = instances.length > 0;
                   const isExpanded = Boolean(expandedPickerExes[proc.exe_path]);
+                  const rowAction = resolvePickerProcessAction(
+                    pickerForFilterOnly,
+                    instances.length,
+                  );
+                  const rowDisabled = rowAction === "disabled_no_instances";
                   return (
                     <div key={proc.exe_path} className="process-picker-group">
                       <div className="process-picker-row">
                         <button
                           type="button"
-                          className="process-picker-item"
+                          className={`process-picker-item${rowDisabled ? " is-disabled" : ""}`}
+                          disabled={rowDisabled}
+                          title={rowDisabled ? t("rules.procPickerNoInstancesHint") : undefined}
                           onClick={() => {
-                            if (pickerForFilterOnly && hasInstances) {
+                            if (rowAction === "disabled_no_instances") {
+                              return;
+                            }
+                            if (rowAction === "toggle_instances") {
                               setExpandedPickerExes((prev) => ({
                                 ...prev,
                                 [proc.exe_path]: !prev[proc.exe_path],

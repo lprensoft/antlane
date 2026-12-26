@@ -32,7 +32,7 @@ use crate::presets::{
     PresetSwitchJournal, PresetSwitchRollbackSnapshot, PresetSwitchStage,
 };
 use crate::process_tree::{
-    find_direct_rule, is_process_alive_with_creation_time, query_live_process,
+    find_direct_rule_for_record, is_process_alive_with_creation_time, query_live_process,
     query_process_user_sid, strict_persistent_rule_incompatibility, EphemeralRunSession,
     ProcessTreeTracker, StrictPersistentRuleIncompatibility,
 };
@@ -6536,7 +6536,7 @@ impl AntlaneEngine {
 
         let client_rec = query_live_process(client_pid)
             .ok_or_else(|| anyhow!("无法获取调用方 CLI 进程信息 (PID {client_pid})"))?;
-        let target_rec = query_live_process(target_pid)
+        let mut target_rec = query_live_process(target_pid)
             .ok_or_else(|| anyhow!("无法获取目标进程信息 (PID {target_pid})"))?;
 
         if target_rec.creation_time == 0 || target_rec.creation_time != creation_time {
@@ -6584,12 +6584,8 @@ impl AntlaneEngine {
             .resolve_run_session_policy(&policy, &cfg_snapshot, mihomo_mode, true)
             .await?;
 
-        let persistent_match = find_direct_rule(
-            &prev_persistent_rules,
-            &target_rec.exe_path,
-            &target_rec.exe_name,
-            target_rec.package_family_name.as_deref(),
-        );
+        let persistent_match =
+            find_direct_rule_for_record(&prev_persistent_rules, &mut target_rec);
         check_strict_run_persistent_rule_conflict(
             persistent_match.as_ref(),
             &policy,

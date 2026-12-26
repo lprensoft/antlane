@@ -1837,9 +1837,9 @@ pub enum ProcessFilterCombineMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ProcessRuntimeFilter {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub cmdline_patterns: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub cwd_prefixes: Vec<String>,
     #[serde(default)]
     pub combine_mode: ProcessFilterCombineMode,
@@ -4460,5 +4460,31 @@ mod tests {
         assert_eq!(rule.process_filter, None);
         let serialized = serde_json::to_string(&rule).unwrap();
         assert!(!serialized.contains("process_filter"));
+
+        // Single-condition filters must always serialize both array keys.
+        let cmd_only = ProcessRuntimeFilter {
+            cmdline_patterns: vec!["codex".into()],
+            cwd_prefixes: Vec::new(),
+            combine_mode: ProcessFilterCombineMode::All,
+        };
+        let cmd_val: serde_json::Value = serde_json::to_value(&cmd_only).unwrap();
+        assert_eq!(cmd_val["cmdline_patterns"], serde_json::json!(["codex"]));
+        assert_eq!(cmd_val["cwd_prefixes"], serde_json::json!([]));
+
+        let cwd_only = ProcessRuntimeFilter {
+            cmdline_patterns: Vec::new(),
+            cwd_prefixes: vec![r"C:\Work\".into()],
+            combine_mode: ProcessFilterCombineMode::Any,
+        };
+        let cwd_val: serde_json::Value = serde_json::to_value(&cwd_only).unwrap();
+        assert_eq!(cwd_val["cmdline_patterns"], serde_json::json!([]));
+        assert_eq!(cwd_val["cwd_prefixes"], serde_json::json!([r"C:\Work\"]));
+
+        // Legacy/partial JSON missing either key still deserializes cleanly.
+        let partial: ProcessRuntimeFilter =
+            serde_json::from_str(r#"{"cmdline_patterns":["mcp"]}"#).unwrap();
+        assert_eq!(partial.cmdline_patterns, vec!["mcp"]);
+        assert!(partial.cwd_prefixes.is_empty());
+        assert_eq!(partial.combine_mode, ProcessFilterCombineMode::All);
     }
 }

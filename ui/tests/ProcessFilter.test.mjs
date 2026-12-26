@@ -177,4 +177,67 @@ test("all 4 locales include runtime filter i18n keys", () => {
     const matches = src.match(new RegExp(`"${key.replace(/\./g, "\\.")}":`, "g")) ?? [];
     assert.equal(matches.length, 4, `expected 4 locale entries for ${key}`);
   }
+  const noInstMatches = src.match(/"rules\.procPickerNoInstancesHint":/g) ?? [];
+  assert.equal(noInstMatches.length, 4, "expected 4 locale entries for procPickerNoInstancesHint");
+});
+
+test("defensive normalization handles cmdline-only, cwd-only, and missing-key legacy shapes", () => {
+  assert.deepEqual(norm(pf.normalizeProcessFilterArrays({ cmdline_patterns: ["codex"] })), {
+    cmdline_patterns: ["codex"],
+    cwd_prefixes: [],
+    combine_mode: "all",
+  });
+  assert.deepEqual(norm(pf.normalizeProcessFilterArrays({ cwd_prefixes: ["C:\\Work\\"] })), {
+    cmdline_patterns: [],
+    cwd_prefixes: ["C:\\Work\\"],
+    combine_mode: "all",
+  });
+  assert.deepEqual(norm(pf.normalizeProcessFilterArrays({})), {
+    cmdline_patterns: [],
+    cwd_prefixes: [],
+    combine_mode: "all",
+  });
+  assert.equal(pf.hasActiveProcessFilter({ cmdline_patterns: ["codex"] }), true);
+  assert.equal(pf.hasActiveProcessFilter({ cwd_prefixes: ["C:\\Work\\"] }), true);
+  assert.equal(pf.hasActiveProcessFilter({}), false);
+  assert.equal(pf.formatProcessFilterSummary({ cmdline_patterns: ["codex"] }), "CMD: codex");
+  assert.equal(pf.formatProcessFilterSummary({ cwd_prefixes: ["C:\\Work\\"] }), "CWD: C:\\Work\\");
+  assert.equal(pf.formatProcessFilterSummary({}), "");
+});
+
+test("resolvePickerProcessAction locks down filter-only mode against target overwrite", () => {
+  assert.equal(pf.resolvePickerProcessAction(false, 0), "select_target");
+  assert.equal(pf.resolvePickerProcessAction(false, 3), "select_target");
+  assert.equal(pf.resolvePickerProcessAction(true, 0), "disabled_no_instances");
+  assert.equal(pf.resolvePickerProcessAction(true, 2), "toggle_instances");
+});
+
+test("computeEffectiveProcessFilter merges pending uncommitted input text live", () => {
+  const eff = pf.computeEffectiveProcessFilter({
+    cmdlinePatterns: ["codex"],
+    cmdlineInput: "  mcp-server-*.js  ",
+    cwdPrefixes: [],
+    cwdInput: "C:/Work/ProjA",
+    combineMode: "any",
+  });
+  assert.deepEqual(norm(eff), {
+    cmdlinePatterns: ["codex", "mcp-server-*.js"],
+    cwdPrefixes: ["C:\\Work\\ProjA\\"],
+    combineMode: "any",
+    activeCount: 3,
+    hasBothCategories: true,
+    isActive: true,
+  });
+
+  // Duplicate pending input does not double-count
+  const dedup = pf.computeEffectiveProcessFilter({
+    cmdlinePatterns: ["codex"],
+    cmdlineInput: "CODEX",
+    cwdPrefixes: [],
+    cwdInput: "   ",
+    combineMode: "all",
+  });
+  assert.equal(dedup.activeCount, 1);
+  assert.equal(dedup.hasBothCategories, false);
+  assert.equal(dedup.isActive, true);
 });

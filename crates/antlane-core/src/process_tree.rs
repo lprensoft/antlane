@@ -1072,11 +1072,9 @@ impl ProcessTreeTracker {
                 });
             }
 
-            // Ensure more-specific rules WITH process_filter are evaluated BEFORE unfiltered
-            // broad rules targeting the same executable/process name, while preserving relative
-            // order within each tier.
-            next_entries.sort_by_key(|e| !e.rule.has_process_filter());
-
+            // Preserve exact original user rule order so Job-inheritance precedence
+            // (e.g., Rule 1 Block overriding Rule 2 Proxy+include_children job) is never inverted.
+            // Same-base-target specificity for `process_filter` rules is handled during direct matching.
             let has_pfn_rules = next_entries
                 .iter()
                 .any(|e| e.rule.match_mode == MatchMode::PackageFamily);
@@ -4039,11 +4037,12 @@ fn rule_matches_process(
     true
 }
 
-fn find_direct_rule_index_and_entry_with_runtime<F>(
-    entries: &[ActiveRuleEntry],
+fn find_direct_rule_slice_with_runtime<'a, R, F>(
+    items: &'a [R],
+    rule_of: impl Fn(&'a R) -> &'a AppRule,
     rec: &mut ProcessRecord,
     mut query_runtime: F,
-) -> Option<(usize, ActiveRuleEntry)>
+) -> Option<(usize, &'a R)>
 where
     F: FnMut(u32, u64) -> (Option<String>, Option<String>),
 {
@@ -4053,26 +4052,85 @@ where
         .package_family_name
         .as_deref()
         .map(|p| p.trim().to_ascii_lowercase());
-    for (idx, entry) in entries.iter().enumerate() {
-        if !rule_matches_process_base(&entry.rule, &norm_path, &norm_name, norm_pfn.as_deref()) {
+    let mut ensure_runtime = |target_rec: &mut ProcessRecord| {
+        if !target_rec.runtime_info_queried {
+            let (cmdline, cwd) = query_runtime(target_rec.pid, target_rec.creation_time);
+            target_rec.cmdline = cmdline;
+            target_rec.cwd = cwd;
+            target_rec.runtime_info_queried = true;
+        }
+    };
+
+    for (idx, item) in items.iter().enumerate() {
+        let rule = rule_of(item);
+        if !rule_matches_process_base(rule, &norm_path, &norm_name, norm_pfn.as_deref()) {
             continue;
         }
-        if let Some(ref filter) = entry.rule.process_filter {
+        if let Some(ref filter) = rule.process_filter {
             if !filter.is_empty() {
-                if !rec.runtime_info_queried {
-                    let (cmdline, cwd) = query_runtime(rec.pid, rec.creation_time);
-                    rec.cmdline = cmdline;
-                    rec.cwd = cwd;
-                    rec.runtime_info_queried = true;
+                ensure_runtime(rec);
+                if filter.matches(rec.cmdline.as_deref(), rec.cwd.as_deref()) {
+                    return Some((idx, item));
                 }
-                if !filter.matches(rec.cmdline.as_deref(), rec.cwd.as_deref()) {
-                    continue;
+                continue;
+            }
+        }
+        // Unfiltered rule matched at `idx`: check whether any subsequent rule with
+        // `process_filter` shares the exact same normalized base target and also matches.
+        let base_target = (
+            rule.match_mode,
+            AppConfig::normalize_pattern(rule.match_mode, &rule.pattern),
+        );
+        for (j, cand_item) in items.iter().enumerate().skip(idx + 1) {
+            let cand = rule_of(cand_item);
+            if !cand.enabled || !cand.has_process_filter() {
+                continue;
+            }
+            if cand.match_mode != base_target.0
+                || AppConfig::normalize_pattern(cand.match_mode, &cand.pattern) != base_target.1
+            {
+                continue;
+            }
+            if let Some(ref cand_filter) = cand.process_filter {
+                if !cand_filter.is_empty() {
+                    ensure_runtime(rec);
+                    if cand_filter.matches(rec.cmdline.as_deref(), rec.cwd.as_deref()) {
+                        return Some((j, cand_item));
+                    }
                 }
             }
         }
-        return Some((idx, entry.clone()));
+        return Some((idx, item));
     }
     None
+}
+
+fn find_direct_rule_index_and_entry_with_runtime<F>(
+    entries: &[ActiveRuleEntry],
+    rec: &mut ProcessRecord,
+    query_runtime: F,
+) -> Option<(usize, ActiveRuleEntry)>
+where
+    F: FnMut(u32, u64) -> (Option<String>, Option<String>),
+{
+    find_direct_rule_slice_with_runtime(entries, |e| &e.rule, rec, query_runtime)
+        .map(|(idx, entry)| (idx, entry.clone()))
+}
+
+pub fn find_direct_rule_for_record_with_runtime<F>(
+    rules: &[AppRule],
+    rec: &mut ProcessRecord,
+    query_runtime: F,
+) -> Option<AppRule>
+where
+    F: FnMut(u32, u64) -> (Option<String>, Option<String>),
+{
+    find_direct_rule_slice_with_runtime(rules, |r| r, rec, query_runtime)
+        .map(|(_, rule)| rule.clone())
+}
+
+pub fn find_direct_rule_for_record(rules: &[AppRule], rec: &mut ProcessRecord) -> Option<AppRule> {
+    find_direct_rule_for_record_with_runtime(rules, rec, query_process_runtime_info)
 }
 
 fn find_direct_rule_index_and_entry(
@@ -8592,5 +8650,247 @@ mod tests {
             )
             .expect("cached filtered rule matches");
         assert_eq!(r1_cached.rule.id, filtered_id);
+    }
+
+    #[test]
+    fn higher_priority_block_overrides_lower_priority_filtered_job_inheritance() {
+        use antlane_common::{ProcessFilterCombineMode, RuleAction, BUILTIN_MIHOMO_PROXY_ID};
+
+        let tracker = ProcessTreeTracker::new();
+        let git_block_id = Uuid::new_v4();
+        let node_codex_id = Uuid::new_v4();
+
+        let git_block = AppRule {
+            id: git_block_id,
+            name: "Git Block".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "git.exe".into(),
+            include_children: false,
+            kill_switch: true,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+        };
+        let node_codex = AppRule {
+            id: node_codex_id,
+            name: "Node Codex".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "node.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("US".into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: Some(ProcessRuntimeFilter {
+                cmdline_patterns: vec!["codex".into()],
+                cwd_prefixes: Vec::new(),
+                combine_mode: ProcessFilterCombineMode::All,
+            }),
+        };
+
+        // Rule order MUST stay [git_block (idx 0), node_codex (idx 1)].
+        tracker.update_rules(&[git_block.clone(), node_codex.clone()]);
+        {
+            let guard = tracker.rules.lock().unwrap();
+            assert_eq!(guard.entries[0].rule.id, git_block_id);
+            assert_eq!(guard.entries[1].rule.id, node_codex_id);
+        }
+
+        // Seed parent node.exe matching node_codex and assign current process PID to node_codex job
+        // to simulate a child git.exe inheriting Rule 2's Job Object.
+        let child_pid = std::process::id();
+        let node_gen = tracker.jobs.get(&node_codex_id).map(|g| g.generation);
+        tracker.assign_pid_to_rule_job_inner(child_pid, None, node_codex_id, node_gen);
+
+        let git_rec = ProcessRecord {
+            pid: child_pid,
+            creation_time: 555_001,
+            parent_pid: 4,
+            exe_path: r"c:\program files\git\cmd\git.exe".into(),
+            exe_name: "git.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
+            matched_rule_id: None,
+            strict_conflict_blocked: false,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        let resolved = tracker
+            .resolve_record_with_runtime_query(git_rec, |_, _| (None, None))
+            .expect("git.exe must match Rule 1 Block despite inheriting Rule 2 Job");
+        assert_eq!(resolved.rule.id, git_block_id);
+        assert!(matches!(resolved.rule.action, RuleAction::Block));
+    }
+
+    #[test]
+    fn find_direct_rule_for_record_matches_filtered_rules_consistently() {
+        use antlane_common::{ProcessFilterCombineMode, RuleAction, BUILTIN_MIHOMO_PROXY_ID};
+
+        let broad_id = Uuid::new_v4();
+        let filtered_id = Uuid::new_v4();
+        let rules = vec![
+            AppRule {
+                id: broad_id,
+                name: "Node Broad".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "node.exe".into(),
+                include_children: false,
+                kill_switch: false,
+                action: RuleAction::Direct,
+                mihomo_target: None,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+                split_lanes: Vec::new(),
+                exit_guard: None,
+                process_filter: None,
+            },
+            AppRule {
+                id: filtered_id,
+                name: "Node Codex Block".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "node.exe".into(),
+                include_children: true,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some("US".into()),
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+                split_lanes: Vec::new(),
+                exit_guard: None,
+                process_filter: Some(ProcessRuntimeFilter {
+                    cmdline_patterns: vec!["codex".into()],
+                    cwd_prefixes: vec![r"C:\Work\".into()],
+                    combine_mode: ProcessFilterCombineMode::All,
+                }),
+            },
+        ];
+
+        let mut matching = ProcessRecord {
+            pid: 920_001,
+            creation_time: 100,
+            parent_pid: 4,
+            exe_path: r"c:\program files\nodejs\node.exe".into(),
+            exe_name: "node.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
+            matched_rule_id: None,
+            strict_conflict_blocked: false,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        let hit = find_direct_rule_for_record_with_runtime(&rules, &mut matching, |_, _| {
+            (Some("node.exe codex".into()), Some(r"C:\Work\proj".into()))
+        })
+        .expect("filtered rule matches");
+        assert_eq!(hit.id, filtered_id);
+
+        let mut non_matching = ProcessRecord {
+            pid: 920_002,
+            creation_time: 100,
+            parent_pid: 4,
+            exe_path: r"c:\program files\nodejs\node.exe".into(),
+            exe_name: "node.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
+            matched_rule_id: None,
+            strict_conflict_blocked: false,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        let fallback =
+            find_direct_rule_for_record_with_runtime(&rules, &mut non_matching, |_, _| {
+                (Some("node.exe server.js".into()), Some(r"C:\Other".into()))
+            })
+            .expect("broad rule fallback");
+        assert_eq!(fallback.id, broad_id);
+
+        // Filtered-only rule must match on registration when cmdline/CWD matches and return None otherwise.
+        let filtered_only = &rules[1..2];
+        let mut reg_hit = ProcessRecord {
+            pid: 920_003,
+            creation_time: 100,
+            parent_pid: 4,
+            exe_path: r"c:\program files\nodejs\node.exe".into(),
+            exe_name: "node.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
+            matched_rule_id: None,
+            strict_conflict_blocked: false,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        assert_eq!(
+            find_direct_rule_for_record_with_runtime(filtered_only, &mut reg_hit, |_, _| {
+                (Some("node.exe codex".into()), Some(r"C:\Work\proj".into()))
+            })
+            .map(|r| r.id),
+            Some(filtered_id)
+        );
+        let mut reg_miss = ProcessRecord {
+            pid: 920_004,
+            creation_time: 100,
+            parent_pid: 4,
+            exe_path: r"c:\program files\nodejs\node.exe".into(),
+            exe_name: "node.exe".into(),
+            package_family_name: None,
+            kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
+            matched_rule_id: None,
+            strict_conflict_blocked: false,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        assert!(find_direct_rule_for_record_with_runtime(filtered_only, &mut reg_miss, |_, _| {
+            (Some("node.exe other.js".into()), Some(r"C:\Other".into()))
+        })
+        .is_none());
     }
 }

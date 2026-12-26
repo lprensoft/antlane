@@ -49,16 +49,114 @@ export function isSharedRuntimeTarget(matchMode: MatchMode, pattern: string): bo
 }
 
 /**
+ * Defensively normalizes a ProcessRuntimeFilter (including legacy/partial payloads
+ * that may omit `cmdline_patterns` or `cwd_prefixes`).
+ */
+export function normalizeProcessFilterArrays(
+  filter: Partial<ProcessRuntimeFilter> | null | undefined,
+): {
+  cmdline_patterns: string[];
+  cwd_prefixes: string[];
+  combine_mode: ProcessFilterCombineMode;
+} {
+  return {
+    cmdline_patterns: Array.isArray(filter?.cmdline_patterns)
+      ? filter!.cmdline_patterns
+      : [],
+    cwd_prefixes: Array.isArray(filter?.cwd_prefixes) ? filter!.cwd_prefixes : [],
+    combine_mode: filter?.combine_mode === "any" ? "any" : "all",
+  };
+}
+
+/**
  * Returns true when a ProcessRuntimeFilter has at least one cmdline pattern or CWD prefix.
  */
 export function hasActiveProcessFilter(
-  filter: ProcessRuntimeFilter | null | undefined,
+  filter: Partial<ProcessRuntimeFilter> | null | undefined,
 ): boolean {
   if (!filter) return false;
+  const norm = normalizeProcessFilterArrays(filter);
   return (
-    (filter.cmdline_patterns?.some((p) => p.trim().length > 0) ?? false) ||
-    (filter.cwd_prefixes?.some((p) => p.trim().length > 0) ?? false)
+    norm.cmdline_patterns.some((p) => p.trim().length > 0) ||
+    norm.cwd_prefixes.some((p) => p.trim().length > 0)
   );
+}
+
+/**
+ * Computes the live effective process filter state by merging already-added chips
+ * with any pending uncommitted input box text (matching save-time merge behavior).
+ */
+export function computeEffectiveProcessFilter(draft: {
+  cmdlinePatterns: readonly string[];
+  cmdlineInput: string;
+  cwdPrefixes: readonly string[];
+  cwdInput: string;
+  combineMode: ProcessFilterCombineMode;
+}): {
+  cmdlinePatterns: string[];
+  cwdPrefixes: string[];
+  combineMode: ProcessFilterCombineMode;
+  activeCount: number;
+  hasBothCategories: boolean;
+  isActive: boolean;
+} {
+  const cmdlinePatterns: string[] = [];
+  const seenCmd = new Set<string>();
+  const rawCmds = [
+    ...draft.cmdlinePatterns,
+    ...(draft.cmdlineInput.trim() ? [draft.cmdlineInput.trim()] : []),
+  ];
+  for (const raw of rawCmds) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (!seenCmd.has(key)) {
+      seenCmd.add(key);
+      cmdlinePatterns.push(trimmed);
+    }
+  }
+
+  const cwdPrefixes: string[] = [];
+  const seenCwd = new Set<string>();
+  const rawCwds = [
+    ...draft.cwdPrefixes,
+    ...(draft.cwdInput.trim() ? [draft.cwdInput.trim()] : []),
+  ];
+  for (const raw of rawCwds) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const norm = normalizeCwdPrefixInput(trimmed);
+    const val = norm.error ? trimmed : norm.value;
+    const key = val.toLowerCase();
+    if (!seenCwd.has(key)) {
+      seenCwd.add(key);
+      cwdPrefixes.push(val);
+    }
+  }
+
+  return {
+    cmdlinePatterns,
+    cwdPrefixes,
+    combineMode: draft.combineMode,
+    activeCount: cmdlinePatterns.length + cwdPrefixes.length,
+    hasBothCategories: cmdlinePatterns.length > 0 && cwdPrefixes.length > 0,
+    isActive: cmdlinePatterns.length > 0 || cwdPrefixes.length > 0,
+  };
+}
+
+/**
+ * Resolves what action clicking a process row in the Running Processes picker should take.
+ * In `filter_only` mode, rows without inspectable `instances` are disabled and can NEVER
+ * invoke target selection (preventing accidental overwrite of exe_path / match_mode).
+ */
+export function resolvePickerProcessAction(
+  pickerForFilterOnly: boolean,
+  instanceCount: number,
+): "select_target" | "toggle_instances" | "disabled_no_instances" {
+  if (!pickerForFilterOnly) {
+    return "select_target";
+  }
+  return instanceCount > 0 ? "toggle_instances" : "disabled_no_instances";
 }
 
 /**
@@ -307,16 +405,17 @@ export function suggestProcessFilterFromInstance(
  * Builds a concise single-line tooltip summary listing active cmdline patterns and CWD prefixes.
  */
 export function formatProcessFilterSummary(
-  filter: ProcessRuntimeFilter | null | undefined,
+  filter: Partial<ProcessRuntimeFilter> | null | undefined,
 ): string {
   if (!hasActiveProcessFilter(filter) || !filter) return "";
+  const norm = normalizeProcessFilterArrays(filter);
   const parts: string[] = [];
-  if (filter.cmdline_patterns.length > 0) {
-    parts.push(`CMD: ${filter.cmdline_patterns.join(", ")}`);
+  if (norm.cmdline_patterns.length > 0) {
+    parts.push(`CMD: ${norm.cmdline_patterns.join(", ")}`);
   }
-  if (filter.cwd_prefixes.length > 0) {
-    parts.push(`CWD: ${filter.cwd_prefixes.join(", ")}`);
+  if (norm.cwd_prefixes.length > 0) {
+    parts.push(`CWD: ${norm.cwd_prefixes.join(", ")}`);
   }
-  const joiner = filter.combine_mode === "any" ? " | " : " & ";
+  const joiner = norm.combine_mode === "any" ? " | " : " & ";
   return parts.join(joiner);
 }
