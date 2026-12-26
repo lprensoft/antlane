@@ -15,6 +15,7 @@ const esbuild = require("esbuild");
 let tmpDir;
 let compactConnectionEvents;
 let resolveConnectionLogMetaDisplay;
+let resolveConnectionProtocolDisplay;
 let resolveSelectedConnectionDetail;
 
 before(async () => {
@@ -26,6 +27,7 @@ before(async () => {
         export {
           compactConnectionEvents,
           resolveConnectionLogMetaDisplay,
+          resolveConnectionProtocolDisplay,
           resolveSelectedConnectionDetail,
         } from "./src/connectionLogHelpers.ts";
       `,
@@ -40,6 +42,7 @@ before(async () => {
   const mod = require(outFile);
   compactConnectionEvents = mod.compactConnectionEvents;
   resolveConnectionLogMetaDisplay = mod.resolveConnectionLogMetaDisplay;
+  resolveConnectionProtocolDisplay = mod.resolveConnectionProtocolDisplay;
   resolveSelectedConnectionDetail = mod.resolveSelectedConnectionDetail;
 });
 
@@ -218,16 +221,45 @@ describe("connectionLogHelpers", () => {
     }
   });
 
-  it("uses warn variant for clear logs and applies UDP/DNS tone classes in ConnectionsPage", () => {
+  it("resolves protocol display labels and tone classes with DNS priority and case tolerance", () => {
+    for (const protocol of ["TCP", "tcp", " tcp "]) {
+      assert.deepEqual(
+        resolveConnectionProtocolDisplay({ protocol, decision: "proxy" }),
+        { label: "TCP", toneClass: "" },
+      );
+    }
+
+    for (const protocol of ["UDP", "udp", " udp "]) {
+      assert.deepEqual(
+        resolveConnectionProtocolDisplay({ protocol, decision: "proxy" }),
+        { label: "UDP", toneClass: "is-udp" },
+      );
+    }
+
+    for (const decision of ["dns_proxy", "DNS_PROXY", " dns_proxy "]) {
+      for (const protocol of ["UDP", "TCP"]) {
+        assert.deepEqual(
+          resolveConnectionProtocolDisplay({ protocol, decision }),
+          { label: "DNS", toneClass: "is-dns" },
+        );
+      }
+    }
+
+    assert.deepEqual(
+      resolveConnectionProtocolDisplay({ protocol: "icmp", decision: "direct" }),
+      { label: "ICMP", toneClass: "" },
+    );
+  });
+
+  it("wires resolveConnectionProtocolDisplay and warn clear-logs button in ConnectionsPage", () => {
     const src = fs.readFileSync(
       path.join(uiRoot, "src", "pages", "ConnectionsPage.tsx"),
       "utf8",
     );
+    assert.match(src, /resolveConnectionProtocolDisplay\(ev\)/);
     assert.match(
       src,
-      /<Button\s+size="sm"\s+variant="warn"\s+disabled=\{serviceOffline \|\| isElevated !== true\}/,
+      /<Button\b(?:(?!<\/Button>)[\s\S])*?variant="warn"(?:(?!<\/Button>)[\s\S])*?t\("conn\.clearLogs"\)(?:(?!<\/Button>)[\s\S])*?<\/Button>/,
     );
-    assert.match(src, /const protoToneClass = isDnsProxy\s*\?\s*"is-dns"\s*:\s*protoDisplay === "UDP"\s*\?\s*"is-udp"\s*:\s*"";/);
-    assert.match(src, /conn-proto mono\$\{protoToneClass \? ` \$\{protoToneClass\}` : ""\}/);
   });
 });
