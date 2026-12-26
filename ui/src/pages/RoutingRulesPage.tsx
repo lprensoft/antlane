@@ -1195,23 +1195,25 @@ export function RoutingRulesPage({
                     onChange={setTargetFilter}
                   />
                   <div className="routing-hide-injected-toggle">
-                    <label className="routing-hide-injected-label">
-                      <ToggleSwitch
-                        size="sm"
-                        checked={hideAntlaneInjected}
-                        onChange={setHideAntlaneInjected}
-                        ariaLabel={t("routing.hideInjectedLabel")}
-                      />
-                      <span>
-                        {injectedCount > 0
-                          ? `${t("routing.hideInjectedLabel")} (${injectedCount})`
-                          : t("routing.hideInjectedLabel")}
-                      </span>
+                    <label
+                      className="routing-hide-injected-label"
+                      htmlFor="routing-hide-injected-switch"
+                    >
+                      {injectedCount > 0
+                        ? `${t("routing.hideInjectedLabel")} (${injectedCount})`
+                        : t("routing.hideInjectedLabel")}
                     </label>
                     <HelpTooltip
                       title={t("routing.hideInjectedTipTitle")}
                       description={t("routing.hideInjectedTipDesc")}
                       ariaLabel={t("routing.hideInjectedTipAria")}
+                    />
+                    <ToggleSwitch
+                      id="routing-hide-injected-switch"
+                      size="sm"
+                      checked={hideAntlaneInjected}
+                      onChange={setHideAntlaneInjected}
+                      ariaLabel={t("routing.hideInjectedLabel")}
                     />
                   </div>
                 </div>
@@ -1939,6 +1941,7 @@ export function RoutingRulesPage({
                   )}
                   {supportsNoResolve && (
                     <label className="routing-no-resolve-toggle">
+                      <span className="mono">{t("routing.noResolveLabel")}</span>
                       <ToggleSwitch
                         size="sm"
                         checked={noResolveChecked}
@@ -1946,7 +1949,6 @@ export function RoutingRulesPage({
                         onChange={setNoResolveChecked}
                         ariaLabel={t("routing.noResolveLabel")}
                       />
-                      <span className="mono">{t("routing.noResolveLabel")}</span>
                     </label>
                   )}
                 </div>

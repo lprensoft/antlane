@@ -23,6 +23,7 @@ export {
 };
 
 interface ToggleSwitchProps {
+  id?: string;
   checked: boolean;
   onChange: (next: boolean) => void;
   disabled?: boolean;
@@ -32,6 +33,7 @@ interface ToggleSwitchProps {
 }
 
 export function ToggleSwitch({
+  id,
   checked,
   onChange,
   disabled,
@@ -41,6 +43,7 @@ export function ToggleSwitch({
 }: ToggleSwitchProps) {
   return (
     <button
+      id={id}
       type="button"
       role="switch"
       aria-checked={checked}
