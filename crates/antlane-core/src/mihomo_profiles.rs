@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::warn;
 use uuid::Uuid;
 
-pub const DEFAULT_SUBSCRIPTION_UA: &str = "clash.meta/v1.19.35";
+pub const DEFAULT_SUBSCRIPTION_UA: &str = "clash.meta/v1.19.36";
 pub const MAX_SUBSCRIPTION_YAML_BYTES: usize = 6 * 1024 * 1024;
 pub const MAX_PROFILES: usize = 64;
 pub const MAX_PROFILE_NAME_CHARS: usize = 120;
@@ -1087,7 +1087,7 @@ mod tests {
         assert!(validate_http_url(&long_url).is_err());
         // UA control characters must be rejected
         assert!(validate_user_agent(Some("clash\r\nX-Injected: 1")).is_err());
-        assert!(validate_user_agent(Some("clash.meta/v1.19.35")).unwrap().as_deref() == Some("clash.meta/v1.19.35"));
+        assert!(validate_user_agent(Some("clash.meta/v1.19.36")).unwrap().as_deref() == Some("clash.meta/v1.19.36"));
 
         assert_eq!(
             redact_url_for_log("https://sub.example.com/api/v1/client?token=topsecret"),
