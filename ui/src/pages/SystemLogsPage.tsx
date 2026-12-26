@@ -767,7 +767,7 @@ export function SystemLogsPage({
           )}
 
           <div className={`conn-recording-toggle ${liveUpdates ? "is-recording" : ""}`}>
-            <span className="conn-recording-dot is-live-accent" />
+            <span className="conn-recording-dot" aria-hidden="true" />
             <span className="conn-recording-label">
               {liveUpdates ? t("logs.liveOn") : t("logs.livePaused")}
             </span>
