@@ -1029,32 +1029,6 @@ impl ProcessTreeTracker {
                         )
                     })
                     .collect();
-            let mut old_filtered_siblings: HashMap<
-                (u8, String),
-                Vec<(Uuid, Option<ProcessRuntimeFilter>)>,
-            > = HashMap::new();
-            for entry in &rules_guard.entries {
-                if entry.rule.has_process_filter() {
-                    let key = rule_base_target_key(&entry.rule);
-                    old_filtered_siblings
-                        .entry(key)
-                        .or_default()
-                        .push((entry.rule.id, entry.rule.process_filter.clone()));
-                }
-            }
-            let mut new_filtered_siblings: HashMap<
-                (u8, String),
-                Vec<(Uuid, Option<ProcessRuntimeFilter>)>,
-            > = HashMap::new();
-            for r in &enabled_rules {
-                if r.has_process_filter() {
-                    let key = rule_base_target_key(r);
-                    new_filtered_siblings
-                        .entry(key)
-                        .or_default()
-                        .push((r.id, r.process_filter.clone()));
-                }
-            }
             let keep_job_ids: std::collections::HashSet<Uuid> = enabled_rules
                 .iter()
                 .filter(|r| {
@@ -1062,22 +1036,13 @@ impl ProcessTreeTracker {
                         return false;
                     }
                     let base = rule_base_target(r);
-                    if old_targets.get(&r.id) != Some(&(base.0, base.1.clone(), r.process_filter.clone()))
-                    {
-                        return false;
-                    }
-                    // If an unfiltered broad rule has any change in filtered siblings sharing the
-                    // exact same normalized base target (added, edited, deleted, or reordered),
-                    // drop its old Job handles (no KILL_ON_JOB_CLOSE) so stale membership cannot
-                    // shadow the updated filtered rule set.
-                    let base_key = rule_base_target_key(r);
-                    if !r.has_process_filter()
-                        && old_filtered_siblings.get(&base_key)
-                            != new_filtered_siblings.get(&base_key)
-                    {
-                        return false;
-                    }
-                    true
+                    // Preserve each rule's existing RuleJobGroup whenever its OWN target and
+                    // `process_filter` are unchanged. In particular, unfiltered broad rules MUST
+                    // keep their Job handles across same-base-target filtered sibling changes so
+                    // surviving children of already-exited parents never lose protection.
+                    // Filtered rules whose own `process_filter` changed still drop their stale Job.
+                    old_targets.get(&r.id)
+                        == Some(&(base.0, base.1, r.process_filter.clone()))
                 })
                 .map(|r| r.id)
                 .collect();
@@ -2663,12 +2628,90 @@ impl ProcessTreeTracker {
                 direct_match.as_ref(),
             ) {
                 if let Some(entry) = rule_map.get(&rule_id) {
+                    // Live-parent race guard: if this child has no direct match and hit an
+                    // unfiltered broad rule's kept Job, check whether a live ancestor actually
+                    // matches a same-base-target filtered sibling rule (`include_children: true`)
+                    // that wasn't yet in this child's Job. If the parent has already exited,
+                    // keep the broad rule intact so surviving children stay protected.
+                    let mut effective_entry = entry.clone();
+                    if direct_match.is_none() && !entry.rule.has_process_filter() {
+                        let broad_base = rule_base_target(&entry.rule);
+                        let has_filtered_sibling = rules.iter().any(|cand| {
+                            cand.rule.enabled
+                                && cand.rule.include_children
+                                && cand.rule.has_process_filter()
+                                && rule_base_target(&cand.rule) == broad_base
+                        });
+                        if has_filtered_sibling {
+                            let mut cursor_pid = live.parent_pid;
+                            let mut child_creation = live.creation_time;
+                            let mut visited = Vec::with_capacity(16);
+                            visited.push(pid);
+                            for _ in 0..16 {
+                                if cursor_pid <= 4 || visited.contains(&cursor_pid) {
+                                    break;
+                                }
+                                visited.push(cursor_pid);
+                                let Some(mut parent_rec) =
+                                    self.lookup_process_for_parent(cursor_pid, child_creation)
+                                else {
+                                    break;
+                                };
+                                if !parent_rec.exited {
+                                    let parent_was_queried = parent_rec.runtime_info_queried;
+                                    let parent_direct =
+                                        find_direct_rule_index_and_entry_with_runtime(
+                                            &rules,
+                                            &mut parent_rec,
+                                            &mut query_runtime,
+                                        );
+                                    if !parent_was_queried && parent_rec.runtime_info_queried {
+                                        if let Some(mut cached_parent) =
+                                            self.records.get_mut(&parent_rec.pid)
+                                        {
+                                            if cached_parent.creation_time
+                                                == parent_rec.creation_time
+                                            {
+                                                cached_parent.cmdline = parent_rec.cmdline.clone();
+                                                cached_parent.cwd = parent_rec.cwd.clone();
+                                                cached_parent.runtime_info_queried = true;
+                                            }
+                                        }
+                                    }
+                                    if let Some((_, p_entry)) = parent_direct {
+                                        if p_entry.rule.include_children
+                                            && p_entry.rule.has_process_filter()
+                                            && rule_base_target(&p_entry.rule) == broad_base
+                                        {
+                                            self.assign_pid_to_rule_job_inner(
+                                                parent_rec.pid,
+                                                (parent_rec.creation_time != 0)
+                                                    .then_some(parent_rec.creation_time),
+                                                p_entry.rule.id,
+                                                Some(p_entry.job_generation),
+                                            );
+                                            self.assign_pid_to_rule_job_inner(
+                                                pid,
+                                                (creation_time != 0).then_some(creation_time),
+                                                p_entry.rule.id,
+                                                Some(p_entry.job_generation),
+                                            );
+                                            effective_entry = p_entry;
+                                            break;
+                                        }
+                                    }
+                                }
+                                child_creation = parent_rec.creation_time;
+                                cursor_pid = parent_rec.parent_pid;
+                            }
+                        }
+                    }
                     let root_name = self
                         .find_root_name_for_pid(&live)
-                        .or_else(|| Some(entry.rule.name.clone()));
+                        .or_else(|| Some(effective_entry.rule.name.clone()));
                     return Some(self.finalize_persistent_rule_match(
                         live,
-                        entry.rule.clone(),
+                        effective_entry.rule,
                         root_name,
                         &sessions,
                         &session_map,
@@ -4122,19 +4165,6 @@ fn create_strict_session_guard_job(include_children: bool) -> Result<OwnedJobHan
 fn rule_base_target(rule: &AppRule) -> (MatchMode, String) {
     (
         rule.match_mode,
-        AppConfig::normalize_pattern(rule.match_mode, &rule.pattern),
-    )
-}
-
-fn rule_base_target_key(rule: &AppRule) -> (u8, String) {
-    let tag = match rule.match_mode {
-        MatchMode::ExecutablePath => 0,
-        MatchMode::DirectoryPrefix => 1,
-        MatchMode::ProcessName => 2,
-        MatchMode::PackageFamily => 3,
-    };
-    (
-        tag,
         AppConfig::normalize_pattern(rule.match_mode, &rule.pattern),
     )
 }
@@ -9114,18 +9144,20 @@ mod tests {
         assert_eq!(initial.rule.id, broad_id);
 
         // Step 2 (Hot-add): add filtered Rule 2 targeting the same base ("node.exe").
-        // Fix 1 MUST invalidate broad Rule 1's old Job generation so stale membership cannot shadow Rule 2.
+        // Broad Rule 1's own target did not change, so its Job handle MUST be preserved
+        // (protecting surviving children of already-exited parents).
         tracker.update_rules(&[broad_rule.clone(), make_filtered("codex")]);
         let new_broad_gen = tracker
             .jobs
             .get(&broad_id)
-            .expect("broad job recreated")
+            .expect("broad job preserved")
             .generation;
-        assert_ne!(
+        assert_eq!(
             old_broad_gen, new_broad_gen,
-            "broad rule job must be invalidated when same-base filtered sibling is added"
+            "broad rule job must stay intact when same-base filtered sibling is added"
         );
-        // Even if the PID is forcibly in Rule 1's fresh real Job, Fix 2 MUST still let Rule 2 win!
+        // Even though the PID is in Rule 1's preserved real Job, find_rule_job_for_pid_respecting_filter
+        // skips same-base-target unfiltered Jobs when direct_match is a filtered rule, so Rule 2 wins!
         tracker.assign_pid_to_rule_job_inner(live_pid, None, broad_id, Some(new_broad_gen));
         let after_add = tracker
             .resolve_record_with_runtime_query(mk_node_rec(), |_, _| {
@@ -9186,5 +9218,283 @@ mod tests {
             .resolve_record_with_runtime_query(curl_child, |_, _| (None, None))
             .expect("inherited child must match a job");
         assert_eq!(inherited.rule.id, filtered_id);
+    }
+
+    #[test]
+    fn surviving_child_keeps_broad_block_job_across_filtered_sibling_changes() {
+        use antlane_common::{ProcessFilterCombineMode, RuleAction};
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        struct KillPidOnDrop(u32);
+        impl Drop for KillPidOnDrop {
+            fn drop(&mut self) {
+                unsafe {
+                    let h = OpenProcess(PROCESS_TERMINATE, 0, self.0);
+                    if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                        windows_sys::Win32::System::Threading::TerminateProcess(h, 0);
+                        CloseHandle(h);
+                    }
+                }
+            }
+        }
+
+        let tracker = ProcessTreeTracker::new();
+        let broad_id = Uuid::new_v4();
+        let filtered_id = Uuid::new_v4();
+
+        let broad_block = AppRule {
+            id: broad_id,
+            name: "PowerShell Broad Block".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "powershell.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+        };
+        let make_filtered = |pat: &str| AppRule {
+            id: filtered_id,
+            name: "PowerShell Filtered Direct".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "powershell.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: Some(ProcessRuntimeFilter {
+                cmdline_patterns: vec![pat.into()],
+                cwd_prefixes: Vec::new(),
+                combine_mode: ProcessFilterCombineMode::All,
+            }),
+        };
+
+        tracker.update_rules(&[broad_block.clone()]);
+        let broad_gen_initial = tracker
+            .jobs
+            .get(&broad_id)
+            .expect("broad job created")
+            .generation;
+
+        let pid_file = std::env::temp_dir().join(format!(
+            "antlane_pf_surviving_child_{}_{}.pid",
+            std::process::id(),
+            broad_id.simple()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+
+        // Spawn a real parent powershell.exe that waits for stdin, spawns a different-exe child
+        // (cmd.exe), writes child's PID to a temp file, and exits while cmd.exe stays alive.
+        let script = format!(
+            "$null = [Console]::In.ReadLine(); $p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/d','/c','powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 15' -NoNewWindow -PassThru; [System.IO.File]::WriteAllText('{}', [string]$p.Id)",
+            pid_file.to_string_lossy().replace('\'', "''")
+        );
+        let mut parent = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn powershell parent");
+
+        let parent_pid = parent.id();
+        tracker.assign_pid_to_rule_job_inner(parent_pid, None, broad_id, Some(broad_gen_initial));
+
+        // Release parent so it spawns ping.exe inside broad_id's real Windows Job, then exits.
+        {
+            let mut stdin = parent.stdin.take().expect("parent stdin");
+            stdin.write_all(b"go\n").expect("write go");
+            stdin.flush().expect("flush");
+        }
+
+        // Wait until parent has fully exited.
+        let _ = parent.wait();
+        let pid_text = std::fs::read_to_string(&pid_file).expect("read child pid file");
+        let _ = std::fs::remove_file(&pid_file);
+        let child_pid: u32 = pid_text.trim().parse().expect("valid child pid");
+        let _child_guard = KillPidOnDrop(child_pid);
+        let child_live = query_live_process(child_pid).expect("cmd.exe child must still be alive");
+        assert_eq!(child_live.exe_name, "cmd.exe");
+
+        // Verify surviving child matches broad Block rule before filtered sibling is added.
+        let before = tracker
+            .resolve_record_with_runtime_query(child_live.clone(), |_, _| (None, None))
+            .expect("surviving child must match broad block rule initially");
+        assert_eq!(before.rule.id, broad_id);
+        assert!(matches!(before.rule.action, RuleAction::Block));
+
+        // Hot-add unrelated same-base-target filtered rule: broad Job MUST stay intact!
+        tracker.update_rules(&[broad_block.clone(), make_filtered("unrelated-codex-tag")]);
+        assert_eq!(
+            tracker.jobs.get(&broad_id).expect("broad job kept").generation,
+            broad_gen_initial
+        );
+        let after_add = tracker
+            .resolve_record_with_runtime_query(child_live.clone(), |_, _| (None, None))
+            .expect("surviving child MUST still match broad block rule after hot-add");
+        assert_eq!(after_add.rule.id, broad_id);
+        assert!(matches!(after_add.rule.action, RuleAction::Block));
+
+        // Hot-edit the filtered sibling: surviving child MUST still match broad Block rule!
+        tracker.update_rules(&[broad_block.clone(), make_filtered("another-unrelated-tag")]);
+        assert_eq!(
+            tracker.jobs.get(&broad_id).expect("broad job kept").generation,
+            broad_gen_initial
+        );
+        let after_edit = tracker
+            .resolve_record_with_runtime_query(child_live.clone(), |_, _| (None, None))
+            .expect("surviving child MUST still match broad block rule after hot-edit");
+        assert_eq!(after_edit.rule.id, broad_id);
+
+        // Hot-delete the filtered sibling: surviving child MUST still match broad Block rule!
+        tracker.update_rules(&[broad_block]);
+        assert_eq!(
+            tracker.jobs.get(&broad_id).expect("broad job kept").generation,
+            broad_gen_initial
+        );
+        let after_delete = tracker
+            .resolve_record_with_runtime_query(child_live, |_, _| (None, None))
+            .expect("surviving child MUST still match broad block rule after hot-delete");
+        assert_eq!(after_delete.rule.id, broad_id);
+    }
+
+    #[test]
+    fn live_parent_race_upgrades_child_from_broad_job_to_matching_filtered_sibling() {
+        use antlane_common::{ProcessFilterCombineMode, RuleAction};
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        struct KillPidOnDrop(u32);
+        impl Drop for KillPidOnDrop {
+            fn drop(&mut self) {
+                unsafe {
+                    let h = OpenProcess(PROCESS_TERMINATE, 0, self.0);
+                    if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                        windows_sys::Win32::System::Threading::TerminateProcess(h, 0);
+                        CloseHandle(h);
+                    }
+                }
+            }
+        }
+
+        let tracker = ProcessTreeTracker::new();
+        let broad_id = Uuid::new_v4();
+        let filtered_id = Uuid::new_v4();
+
+        let broad_rule = AppRule {
+            id: broad_id,
+            name: "PowerShell Broad Direct".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "powershell.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+        };
+        let filtered_rule = AppRule {
+            id: filtered_id,
+            name: "PowerShell Codex Block".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "powershell.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: Some(ProcessRuntimeFilter {
+                cmdline_patterns: vec!["antlane-race-marker".into()],
+                cwd_prefixes: Vec::new(),
+                combine_mode: ProcessFilterCombineMode::All,
+            }),
+        };
+
+        tracker.update_rules(&[broad_rule.clone()]);
+        let broad_gen = tracker.jobs.get(&broad_id).unwrap().generation;
+
+        let pid_file = std::env::temp_dir().join(format!(
+            "antlane_pf_race_child_{}_{}.pid",
+            std::process::id(),
+            filtered_id.simple()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+
+        // Spawn a live parent powershell.exe whose REAL cmdline contains "antlane-race-marker"
+        // and waits on stdin before spawning cmd.exe (so cmd.exe deterministically inherits broad_id's Job).
+        let script = format!(
+            "$null = [Console]::In.ReadLine(); $p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/d','/c','powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 15' -NoNewWindow -PassThru; [System.IO.File]::WriteAllText('{}', [string]$p.Id); $null = [Console]::In.ReadLine() # antlane-race-marker",
+            pid_file.to_string_lossy().replace('\'', "''")
+        );
+        let mut parent = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn powershell parent");
+
+        let parent_pid = parent.id();
+        let _parent_guard = KillPidOnDrop(parent_pid);
+        // Only assign parent to broad rule's Job (simulating race before filtered rule existed).
+        tracker.assign_pid_to_rule_job_inner(parent_pid, None, broad_id, Some(broad_gen));
+
+        let mut parent_stdin = parent.stdin.take().expect("parent stdin");
+        parent_stdin.write_all(b"go\n").expect("write go");
+        parent_stdin.flush().expect("flush");
+
+        let mut child_pid_opt = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(txt) = std::fs::read_to_string(&pid_file) {
+                if let Ok(parsed) = txt.trim().parse::<u32>() {
+                    child_pid_opt = Some(parsed);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_file(&pid_file);
+        let child_pid = child_pid_opt.expect("child pid written by live parent");
+        let _child_guard = KillPidOnDrop(child_pid);
+
+        // Hot-add filtered rule while parent and child are both alive.
+        // Note: child_pid is in broad_id's Job, NOT filtered_id's Job, exercising the live-parent race walk.
+        tracker.update_rules(&[broad_rule, filtered_rule]);
+        let child_live = query_live_process(child_pid).expect("cmd.exe child alive");
+
+        // Resolving the child MUST detect the live matching ancestor and upgrade to filtered_id.
+        let resolved = tracker
+            .resolve_record(child_live)
+            .expect("child must resolve");
+        assert_eq!(resolved.rule.id, filtered_id);
+        assert!(matches!(resolved.rule.action, RuleAction::Block));
+
+        let _ = parent_stdin.write_all(b"done\n");
+        drop(parent_stdin);
+        let _ = parent.wait();
     }
 }
