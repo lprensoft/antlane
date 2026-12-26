@@ -921,21 +921,6 @@ where
     }))
 }
 
-async fn populate_web_assets_for_candidates(
-    current_ver: &semver::Version,
-    releases: &mut [GitHubRelease],
-    include_prerelease: bool,
-    proxy: Option<&UpdateProxySpec>,
-) -> WebAssetResolution {
-    populate_web_assets_for_candidates_with(
-        current_ver,
-        releases,
-        include_prerelease,
-        |tag| async move { fetch_expanded_assets(&tag, proxy).await },
-    )
-    .await
-}
-
 async fn fetch_latest_tag_via_redirect(
     proxy: Option<&UpdateProxySpec>,
 ) -> Result<String, GithubHttpError> {
@@ -1774,11 +1759,57 @@ async fn download_zip(
     ))
 }
 
-async fn resolve_releases_for_check(
-    state: &UpdaterState,
+trait ReleaseCheckSources {
+    fn fetch_manifest(
+        &self,
+        url: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<GitHubRelease>, GithubHttpError>> + Send;
+    fn fetch_atom(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<GitHubRelease>, GithubHttpError>> + Send;
+    fn fetch_expanded_assets(
+        &self,
+        tag: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<GitHubAsset>, GithubHttpError>> + Send;
+    fn fetch_latest_tag_redirect(
+        &self,
+    ) -> impl std::future::Future<Output = Result<String, GithubHttpError>> + Send;
+    fn fetch_api(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<GitHubRelease>, GithubHttpError>> + Send;
+}
+
+struct LiveReleaseSources<'a> {
+    state: &'a UpdaterState,
+    proxy: Option<&'a UpdateProxySpec>,
+}
+
+impl ReleaseCheckSources for LiveReleaseSources<'_> {
+    async fn fetch_manifest(&self, url: &str) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+        fetch_manifest_releases(self.state, url, self.proxy).await
+    }
+
+    async fn fetch_atom(&self) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+        fetch_atom_releases(self.proxy).await
+    }
+
+    async fn fetch_expanded_assets(&self, tag: &str) -> Result<Vec<GitHubAsset>, GithubHttpError> {
+        fetch_expanded_assets(tag, self.proxy).await
+    }
+
+    async fn fetch_latest_tag_redirect(&self) -> Result<String, GithubHttpError> {
+        fetch_latest_tag_via_redirect(self.proxy).await
+    }
+
+    async fn fetch_api(&self) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+        fetch_api_releases(self.state, self.proxy).await
+    }
+}
+
+async fn resolve_releases_for_check_with<S: ReleaseCheckSources>(
     current_ver: &semver::Version,
     include_prerelease: bool,
-    proxy: Option<&UpdateProxySpec>,
+    sources: &S,
 ) -> Result<(Vec<GitHubRelease>, &'static str), GithubHttpError> {
     let mut primary_err: Option<GithubHttpError> = None;
     let mut rate_limit_err: Option<GithubHttpError> = None;
@@ -1792,8 +1823,10 @@ async fn resolve_releases_for_check(
     };
 
     if !include_prerelease {
+        let mut atom_saw_newer_candidate = false;
+
         // Tier 1: static releases-manifest.json from latest stable release (0 API quota).
-        match fetch_manifest_releases(state, LATEST_MANIFEST_URL, proxy).await {
+        match sources.fetch_manifest(LATEST_MANIFEST_URL).await {
             Ok(releases) if !releases.is_empty() => return Ok((releases, "manifest")),
             Ok(_) => {
                 crate::app_log::warn("Static releases manifest was empty; falling back");
@@ -1808,16 +1841,22 @@ async fn resolve_releases_for_check(
         }
 
         // Tier 2: GitHub releases.atom + expanded_assets (0 API quota).
-        match fetch_atom_releases(proxy).await {
+        match sources.fetch_atom().await {
             Ok(mut releases) if !releases.is_empty() => {
-                match populate_web_assets_for_candidates(current_ver, &mut releases, false, proxy)
-                    .await
+                match populate_web_assets_for_candidates_with(
+                    current_ver,
+                    &mut releases,
+                    false,
+                    |tag| async move { sources.fetch_expanded_assets(&tag).await },
+                )
+                .await
                 {
                     WebAssetResolution::NoNewerCandidates
                     | WebAssetResolution::InstallableFound => {
                         return Ok((releases, "atom+web"));
                     }
                     WebAssetResolution::Failed(err) => {
+                        atom_saw_newer_candidate = true;
                         crate::app_log::warn(&format!(
                             "Atom candidates found but web asset resolution failed ({}); falling back",
                             err.message
@@ -1839,28 +1878,33 @@ async fn resolve_releases_for_check(
         }
 
         // Tier 2b: HEAD releases/latest redirect + expanded_assets (0 API quota).
-        match fetch_latest_tag_via_redirect(proxy).await {
+        match sources.fetch_latest_tag_redirect().await {
             Ok(tag) => {
                 let html_url = format!(
                     "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tag/{tag}"
                 );
                 match parse_release_semver(&tag) {
                     Some(ver) if ver <= *current_ver => {
-                        return Ok((
-                            vec![GitHubRelease {
-                                tag_name: tag.clone(),
-                                name: Some(format!("Antlane {tag}")),
-                                body: Some(String::new()),
-                                draft: false,
-                                prerelease: false,
-                                published_at: None,
-                                html_url,
-                                assets: Vec::new(),
-                            }],
-                            "redirect+web",
+                        if !atom_saw_newer_candidate {
+                            return Ok((
+                                vec![GitHubRelease {
+                                    tag_name: tag.clone(),
+                                    name: Some(format!("Antlane {tag}")),
+                                    body: Some(String::new()),
+                                    draft: false,
+                                    prerelease: false,
+                                    published_at: None,
+                                    html_url,
+                                    assets: Vec::new(),
+                                }],
+                                "redirect+web",
+                            ));
+                        }
+                        crate::app_log::warn(&format!(
+                            "Latest redirect tag {tag} is <= current v{current_ver}, but Atom saw a newer candidate; falling back to API"
                         ));
                     }
-                    Some(_) => match fetch_expanded_assets(&tag, proxy).await {
+                    Some(_) => match sources.fetch_expanded_assets(&tag).await {
                         Ok(assets) => {
                             let rel = GitHubRelease {
                                 tag_name: tag.clone(),
@@ -1892,14 +1936,13 @@ async fn resolve_releases_for_check(
         }
 
         // Tier 3: GitHub REST API with ETag / If-None-Match.
-        match fetch_api_releases(state, proxy).await {
+        match sources.fetch_api().await {
             Ok(releases) => return Ok((releases, "api")),
             Err(err) => record_err(err),
         }
     } else {
         // Prerelease flow: read Atom first (0 API quota), then try per-tag static manifest.
-        let mut atom_saw_newer_candidate = false;
-        match fetch_atom_releases(proxy).await {
+        match sources.fetch_atom().await {
             Ok(mut atom_releases) if !atom_releases.is_empty() => {
                 let newest_tag = atom_releases
                     .iter()
@@ -1911,7 +1954,7 @@ async fn resolve_releases_for_check(
                     let tag_manifest_url = format!(
                         "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag}/releases-manifest.json"
                     );
-                    match fetch_manifest_releases(state, &tag_manifest_url, proxy).await {
+                    match sources.fetch_manifest(&tag_manifest_url).await {
                         Ok(releases) if !releases.is_empty() => {
                             return Ok((releases, "tag-manifest"));
                         }
@@ -1925,11 +1968,11 @@ async fn resolve_releases_for_check(
                     }
                 }
 
-                match populate_web_assets_for_candidates(
+                match populate_web_assets_for_candidates_with(
                     current_ver,
                     &mut atom_releases,
                     true,
-                    proxy,
+                    |tag| async move { sources.fetch_expanded_assets(&tag).await },
                 )
                 .await
                 {
@@ -1938,7 +1981,6 @@ async fn resolve_releases_for_check(
                         return Ok((atom_releases, "atom+web"));
                     }
                     WebAssetResolution::Failed(err) => {
-                        atom_saw_newer_candidate = true;
                         crate::app_log::warn(&format!(
                             "Prerelease Atom candidates found but web asset resolution failed ({}); falling back to API",
                             err.message
@@ -1960,24 +2002,24 @@ async fn resolve_releases_for_check(
         }
 
         // Fallback to REST API with ETag caching so prereleases are not missed.
-        match fetch_api_releases(state, proxy).await {
+        match sources.fetch_api().await {
             Ok(releases) => return Ok((releases, "api")),
             Err(err) => record_err(err),
         }
 
-        // Last resort: latest stable manifest. Never return an older stable manifest as
-        // "up to date" when Atom already observed a newer prerelease candidate.
-        match fetch_manifest_releases(state, LATEST_MANIFEST_URL, proxy).await {
+        // Last resort: latest stable manifest. Because it is a snapshot taken when the latest
+        // stable release was published, it cannot prove no newer prerelease exists — only accept
+        // it when it provides a genuinely installable update.
+        match sources.fetch_manifest(LATEST_MANIFEST_URL).await {
             Ok(releases) if !releases.is_empty() => {
-                if !atom_saw_newer_candidate
-                    || select_updates(current_ver, releases.clone(), true)
-                        .latest_tag
-                        .is_some()
+                if select_updates(current_ver, releases.clone(), true)
+                    .latest_tag
+                    .is_some()
                 {
                     return Ok((releases, "manifest"));
                 }
                 crate::app_log::warn(
-                    "Latest stable manifest does not cover newer prerelease seen in Atom; surfacing error",
+                    "Latest stable manifest contains no newer update and prerelease sources failed; surfacing error",
                 );
             }
             Ok(_) => {}
@@ -1988,6 +2030,20 @@ async fn resolve_releases_for_check(
     Err(rate_limit_err
         .or(primary_err)
         .unwrap_or_else(|| GithubHttpError::other("Failed checking for updates")))
+}
+
+async fn resolve_releases_for_check(
+    state: &UpdaterState,
+    current_ver: &semver::Version,
+    include_prerelease: bool,
+    proxy: Option<&UpdateProxySpec>,
+) -> Result<(Vec<GitHubRelease>, &'static str), GithubHttpError> {
+    resolve_releases_for_check_with(
+        current_ver,
+        include_prerelease,
+        &LiveReleaseSources { state, proxy },
+    )
+    .await
 }
 
 async fn resolve_target_for_tag(
@@ -3174,5 +3230,149 @@ mod tests {
         .await;
         assert!(matches!(res_fallback, WebAssetResolution::InstallableFound));
         assert!(has_installable_assets(&two_newer[1]));
+    }
+
+    struct MockReleaseSources {
+        manifest: Result<Vec<GitHubRelease>, GithubHttpError>,
+        atom: Result<Vec<GitHubRelease>, GithubHttpError>,
+        expanded_assets: Result<Vec<GitHubAsset>, GithubHttpError>,
+        redirect: Result<String, GithubHttpError>,
+        api: Result<Vec<GitHubRelease>, GithubHttpError>,
+        api_called: AtomicBool,
+    }
+
+    impl MockReleaseSources {
+        fn rate_limit_err() -> GithubHttpError {
+            GithubHttpError {
+                is_rate_limit: true,
+                reset_minutes: Some(15),
+                message: "rate limited".to_string(),
+            }
+        }
+    }
+
+    impl ReleaseCheckSources for MockReleaseSources {
+        async fn fetch_manifest(&self, _url: &str) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+            self.manifest.clone()
+        }
+
+        async fn fetch_atom(&self) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+            self.atom.clone()
+        }
+
+        async fn fetch_expanded_assets(&self, _tag: &str) -> Result<Vec<GitHubAsset>, GithubHttpError> {
+            self.expanded_assets.clone()
+        }
+
+        async fn fetch_latest_tag_redirect(&self) -> Result<String, GithubHttpError> {
+            self.redirect.clone()
+        }
+
+        async fn fetch_api(&self) -> Result<Vec<GitHubRelease>, GithubHttpError> {
+            self.api_called.store(true, Ordering::SeqCst);
+            self.api.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_releases_stable_does_not_trust_stale_redirect_after_atom_saw_newer_candidate() {
+        let current = semver::Version::parse("1.6.1").unwrap();
+        let sources = MockReleaseSources {
+            manifest: Err(GithubHttpError::other("manifest 404")),
+            atom: Ok(vec![make_release("v1.6.2", false, false, false)]),
+            expanded_assets: Err(GithubHttpError::other("timeout")),
+            redirect: Ok("v1.6.1".to_string()),
+            api: Ok(vec![make_release("v1.6.2", false, true, true)]),
+            api_called: AtomicBool::new(false),
+        };
+
+        let (releases, via) = resolve_releases_for_check_with(&current, false, &sources)
+            .await
+            .unwrap();
+        assert_eq!(via, "api");
+        assert!(sources.api_called.load(Ordering::SeqCst));
+        let selected = select_updates(&current, releases, false);
+        assert_eq!(selected.latest_tag.as_deref(), Some("v1.6.2"));
+    }
+
+    #[tokio::test]
+    async fn resolve_releases_stable_surfaces_error_when_atom_saw_newer_redirect_stale_and_api_rate_limited() {
+        let current = semver::Version::parse("1.6.1").unwrap();
+        let sources = MockReleaseSources {
+            manifest: Err(GithubHttpError::other("manifest 404")),
+            atom: Ok(vec![make_release("v1.6.2", false, false, false)]),
+            expanded_assets: Err(GithubHttpError::other("timeout")),
+            redirect: Ok("v1.6.1".to_string()),
+            api: Err(MockReleaseSources::rate_limit_err()),
+            api_called: AtomicBool::new(false),
+        };
+
+        let err = resolve_releases_for_check_with(&current, false, &sources)
+            .await
+            .unwrap_err();
+        assert!(err.is_rate_limit);
+        assert!(sources.api_called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn resolve_releases_stable_allows_redirect_up_to_date_when_atom_failed() {
+        let current = semver::Version::parse("1.6.1").unwrap();
+        let sources = MockReleaseSources {
+            manifest: Err(GithubHttpError::other("manifest 404")),
+            atom: Err(GithubHttpError::other("atom timeout")),
+            expanded_assets: Err(GithubHttpError::other("unused")),
+            redirect: Ok("v1.6.1".to_string()),
+            api: Err(MockReleaseSources::rate_limit_err()),
+            api_called: AtomicBool::new(false),
+        };
+
+        let (releases, via) = resolve_releases_for_check_with(&current, false, &sources)
+            .await
+            .unwrap();
+        assert_eq!(via, "redirect+web");
+        assert!(!sources.api_called.load(Ordering::SeqCst));
+        assert!(select_updates(&current, releases, false).latest_tag.is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_releases_prerelease_does_not_report_up_to_date_from_stable_manifest_when_all_prerelease_sources_fail() {
+        let current = semver::Version::parse("1.6.1").unwrap();
+        let sources = MockReleaseSources {
+            manifest: Ok(vec![make_release("v1.6.1", false, true, true)]),
+            atom: Err(GithubHttpError::other("atom timeout")),
+            expanded_assets: Err(GithubHttpError::other("unused")),
+            redirect: Err(GithubHttpError::other("unused")),
+            api: Err(MockReleaseSources::rate_limit_err()),
+            api_called: AtomicBool::new(false),
+        };
+
+        let err = resolve_releases_for_check_with(&current, true, &sources)
+            .await
+            .unwrap_err();
+        assert!(err.is_rate_limit);
+        assert!(sources.api_called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn resolve_releases_prerelease_accepts_stable_manifest_last_resort_only_when_it_has_installable_update() {
+        let current = semver::Version::parse("1.6.1").unwrap();
+        let sources = MockReleaseSources {
+            manifest: Ok(vec![make_release("v1.6.2", false, true, true)]),
+            atom: Err(GithubHttpError::other("atom timeout")),
+            expanded_assets: Err(GithubHttpError::other("unused")),
+            redirect: Err(GithubHttpError::other("unused")),
+            api: Err(MockReleaseSources::rate_limit_err()),
+            api_called: AtomicBool::new(false),
+        };
+
+        let (releases, via) = resolve_releases_for_check_with(&current, true, &sources)
+            .await
+            .unwrap();
+        assert_eq!(via, "manifest");
+        assert!(sources.api_called.load(Ordering::SeqCst));
+        assert_eq!(
+            select_updates(&current, releases, true).latest_tag.as_deref(),
+            Some("v1.6.2")
+        );
     }
 }

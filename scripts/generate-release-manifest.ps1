@@ -130,11 +130,14 @@ if (-not [string]::IsNullOrWhiteSpace($PreviousReleasesJsonPath)) {
 
 if (-not [string]::IsNullOrWhiteSpace($rawPreviousJson)) {
     $parsedPrev = $rawPreviousJson | ConvertFrom-Json
-    # Support both a raw GitHub API array and an existing manifest object `{ releases: [...] }`.
+    # Support raw GitHub API arrays (including PS 5.1/7+ unwrapped single-element arrays)
+    # as well as an existing manifest object `{ releases: [...] }`.
     $prevItems = if ($parsedPrev -is [System.Array]) {
         $parsedPrev
     } elseif ($null -ne $parsedPrev -and $null -ne $parsedPrev.PSObject.Properties["releases"]) {
         @($parsedPrev.releases)
+    } elseif ($null -ne $parsedPrev -and $null -ne $parsedPrev.PSObject.Properties["tag_name"]) {
+        @($parsedPrev)
     } else {
         @()
     }
