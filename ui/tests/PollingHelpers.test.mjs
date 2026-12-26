@@ -22,6 +22,7 @@ let INCREMENTAL_RECENT_EVENTS_LIMIT;
 let resolveStatusPollIntervalMs;
 let shouldPollRecentEvents;
 let resolveRecentEventsFetchParams;
+let createResumeSnapshotTracker;
 let createSingleFlightRunner;
 let createPostCompletionPoller;
 
@@ -100,6 +101,7 @@ before(async () => {
           resolveStatusPollIntervalMs,
           shouldPollRecentEvents,
           resolveRecentEventsFetchParams,
+          createResumeSnapshotTracker,
           createSingleFlightRunner,
           createPostCompletionPoller,
         } from "./src/pollingHelpers.ts";
@@ -123,6 +125,7 @@ before(async () => {
   resolveStatusPollIntervalMs = mod.resolveStatusPollIntervalMs;
   shouldPollRecentEvents = mod.shouldPollRecentEvents;
   resolveRecentEventsFetchParams = mod.resolveRecentEventsFetchParams;
+  createResumeSnapshotTracker = mod.createResumeSnapshotTracker;
   createSingleFlightRunner = mod.createSingleFlightRunner;
   createPostCompletionPoller = mod.createPostCompletionPoller;
 });
@@ -494,5 +497,158 @@ describe("pollingHelpers", () => {
       mergedAfterClear.map((e) => e.id),
       [401, 402, 403, 404, 405],
     );
+  });
+
+  it("keeps resume snapshot intact across window hide/show races while an incremental fetch is in flight", async () => {
+    const makeEvents = (from, to) => {
+      const out = [];
+      for (let id = from; id <= to; id += 1) {
+        out.push({ id, timestamp_ms: id });
+      }
+      return out;
+    };
+
+    const mergeEvents = (prev, items) => {
+      if (prev.length === 0) return items.slice(-400);
+      const lastPrevId = prev[prev.length - 1].id;
+      if (items[0].id <= lastPrevId) {
+        const byId = new Map();
+        for (const ev of prev) byId.set(ev.id, ev);
+        for (const ev of items) byId.set(ev.id, ev);
+        return Array.from(byId.values())
+          .sort((a, b) => a.timestamp_ms - b.timestamp_ms || a.id - b.id)
+          .slice(-400);
+      }
+      return [...prev, ...items].slice(-400);
+    };
+
+    const runScenario = async (mode) => {
+      const clock = createFakeClock();
+      let hidden = false;
+      let events = makeEvents(1, 400);
+      let backendMaxId = 400;
+      let lastEventId = 400;
+      const recordedLimits = [];
+      const pendingResolvers = [];
+
+      const tracker = createResumeSnapshotTracker();
+      // Mark initial resume completed at id 400 so steady-state polls use 200
+      const initial = tracker.beginFetch();
+      tracker.completeFetch(initial.version);
+
+      const poll = async () => {
+        if (hidden) return;
+        const { version, needsResumeSnapshot } = tracker.beginFetch();
+        const { sinceId, limit } = resolveRecentEventsFetchParams({
+          lastEventId,
+          minPendingId: null,
+          needsResumeSnapshot,
+        });
+        recordedLimits.push(limit);
+        const items = await new Promise((resolve) => {
+          const snapshotMax = backendMaxId;
+          pendingResolvers.push(() => {
+            resolve(makeEvents(sinceId + 1, snapshotMax).slice(-limit));
+          });
+        });
+        tracker.completeFetch(version);
+        if (items.length > 0) {
+          events = mergeEvents(events, items);
+          lastEventId = Math.max(lastEventId, items[items.length - 1].id);
+        }
+      };
+
+      const poller = createPostCompletionPoller({
+        run: poll,
+        getDelayMs: () => (hidden ? null : EVENTS_POLL_INTERVAL_MS),
+        setTimer: clock.setTimer,
+        clearTimer: clock.clearTimer,
+      });
+
+      const onVisibilityChange = () => {
+        if (hidden) {
+          tracker.markNeedsResume();
+          poller.reschedule();
+        } else {
+          poller.triggerNow();
+        }
+      };
+
+      poller.start(false);
+
+      if (mode === "idle-hide") {
+        hidden = true;
+        onVisibilityChange();
+        backendMaxId = 700;
+        hidden = false;
+        onVisibilityChange();
+        await clock.flushMicrotasks();
+        assert.deepEqual(recordedLimits, [400]);
+        pendingResolvers.shift()();
+        await clock.flushMicrotasks();
+      } else if (mode === "stale-resolves-before-show") {
+        // Start steady-state incremental fetch (limit 200)
+        poller.triggerNow();
+        await clock.flushMicrotasks();
+        assert.deepEqual(recordedLimits, [200]);
+
+        // Hide while incremental request is in flight
+        hidden = true;
+        onVisibilityChange();
+
+        // Stale request resolves while hidden
+        pendingResolvers.shift()();
+        await clock.flushMicrotasks();
+
+        // 300 new events arrive, then window becomes visible
+        backendMaxId = 700;
+        hidden = false;
+        onVisibilityChange();
+        await clock.flushMicrotasks();
+        assert.deepEqual(recordedLimits, [200, 400]);
+        pendingResolvers.shift()();
+        await clock.flushMicrotasks();
+      } else {
+        // stale-resolves-after-show
+        poller.triggerNow();
+        await clock.flushMicrotasks();
+        assert.deepEqual(recordedLimits, [200]);
+
+        // Hide while incremental request is in flight
+        hidden = true;
+        onVisibilityChange();
+
+        // 300 new events arrive and window becomes visible BEFORE stale request resolves
+        backendMaxId = 700;
+        hidden = false;
+        onVisibilityChange();
+        await clock.flushMicrotasks();
+        // Queued trigger runs immediately once stale request resolves
+        pendingResolvers.shift()();
+        await clock.flushMicrotasks();
+        assert.deepEqual(recordedLimits, [200, 400]);
+        pendingResolvers.shift()();
+        await clock.flushMicrotasks();
+      }
+
+      // Contiguous 301..700 with zero missing IDs
+      assert.equal(events.length, 400);
+      assert.deepEqual(
+        events.map((e) => e.id),
+        makeEvents(301, 700).map((e) => e.id),
+      );
+
+      // Next steady-state poll returns to incremental 200-item limit
+      await clock.advanceBy(EVENTS_POLL_INTERVAL_MS);
+      assert.equal(recordedLimits[recordedLimits.length - 1], 200);
+      pendingResolvers.shift()();
+      await clock.flushMicrotasks();
+
+      poller.stop();
+    };
+
+    await runScenario("idle-hide");
+    await runScenario("stale-resolves-before-show");
+    await runScenario("stale-resolves-after-show");
   });
 });

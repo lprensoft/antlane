@@ -49,6 +49,31 @@ export function resolveRecentEventsFetchParams(opts: {
   return { sinceId, limit };
 }
 
+export interface ResumeSnapshotTracker {
+  markNeedsResume: () => void;
+  beginFetch: () => { version: number; needsResumeSnapshot: boolean };
+  completeFetch: (version: number) => void;
+}
+
+export function createResumeSnapshotTracker(): ResumeSnapshotTracker {
+  let resumeVersion = 1;
+  let appliedVersion = 0;
+  return {
+    markNeedsResume: () => {
+      resumeVersion += 1;
+    },
+    beginFetch: () => ({
+      version: resumeVersion,
+      needsResumeSnapshot: resumeVersion !== appliedVersion,
+    }),
+    completeFetch: (version: number) => {
+      if (version > appliedVersion) {
+        appliedVersion = version;
+      }
+    },
+  };
+}
+
 export interface SingleFlightRunner {
   run: (force?: boolean) => Promise<void>;
   isInFlight: () => boolean;

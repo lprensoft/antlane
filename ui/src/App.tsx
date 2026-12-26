@@ -78,6 +78,7 @@ import {
 } from "./scrollRestore";
 import {
   createPostCompletionPoller,
+  createResumeSnapshotTracker,
   createSingleFlightRunner,
   EVENTS_POLL_INTERVAL_MS,
   resolveRecentEventsFetchParams,
@@ -1892,7 +1893,7 @@ export default function App() {
       return;
     }
     let active = true;
-    let needsResumeSnapshot = true;
+    const resumeTracker = createResumeSnapshotTracker();
     const isHidden = () =>
       typeof document !== "undefined" && document.visibilityState === "hidden";
     const canPollNow = () =>
@@ -1913,6 +1914,7 @@ export default function App() {
             minPendingId = id;
           }
         }
+        const { version, needsResumeSnapshot } = resumeTracker.beginFetch();
         const { sinceId: fetchSinceId, limit } = resolveRecentEventsFetchParams({
           lastEventId: lastEventIdRef.current,
           minPendingId,
@@ -1920,7 +1922,7 @@ export default function App() {
         });
         const items = await api.getRecentEvents(fetchSinceId, limit);
         if (!active) return;
-        needsResumeSnapshot = false;
+        resumeTracker.completeFetch(version);
         const nowMs = Date.now();
         if (items.length > 0) {
           setEvents((prev) => {
@@ -1983,7 +1985,7 @@ export default function App() {
     poller.start(!isHidden());
     const onVisibilityChange = () => {
       if (isHidden()) {
-        needsResumeSnapshot = true;
+        resumeTracker.markNeedsResume();
         poller.reschedule();
       } else if (canPollNow()) {
         poller.triggerNow();
