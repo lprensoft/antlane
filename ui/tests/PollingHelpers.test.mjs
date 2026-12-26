@@ -17,8 +17,11 @@ let STATUS_POLL_VISIBLE_DASHBOARD_MS;
 let STATUS_POLL_VISIBLE_OTHER_MS;
 let STATUS_POLL_HIDDEN_MS;
 let EVENTS_POLL_INTERVAL_MS;
+let RESUME_RECENT_EVENTS_LIMIT;
+let INCREMENTAL_RECENT_EVENTS_LIMIT;
 let resolveStatusPollIntervalMs;
 let shouldPollRecentEvents;
+let resolveRecentEventsFetchParams;
 let createSingleFlightRunner;
 let createPostCompletionPoller;
 
@@ -92,8 +95,11 @@ before(async () => {
           STATUS_POLL_VISIBLE_OTHER_MS,
           STATUS_POLL_HIDDEN_MS,
           EVENTS_POLL_INTERVAL_MS,
+          RESUME_RECENT_EVENTS_LIMIT,
+          INCREMENTAL_RECENT_EVENTS_LIMIT,
           resolveStatusPollIntervalMs,
           shouldPollRecentEvents,
+          resolveRecentEventsFetchParams,
           createSingleFlightRunner,
           createPostCompletionPoller,
         } from "./src/pollingHelpers.ts";
@@ -112,8 +118,11 @@ before(async () => {
   STATUS_POLL_VISIBLE_OTHER_MS = mod.STATUS_POLL_VISIBLE_OTHER_MS;
   STATUS_POLL_HIDDEN_MS = mod.STATUS_POLL_HIDDEN_MS;
   EVENTS_POLL_INTERVAL_MS = mod.EVENTS_POLL_INTERVAL_MS;
+  RESUME_RECENT_EVENTS_LIMIT = mod.RESUME_RECENT_EVENTS_LIMIT;
+  INCREMENTAL_RECENT_EVENTS_LIMIT = mod.INCREMENTAL_RECENT_EVENTS_LIMIT;
   resolveStatusPollIntervalMs = mod.resolveStatusPollIntervalMs;
   shouldPollRecentEvents = mod.shouldPollRecentEvents;
+  resolveRecentEventsFetchParams = mod.resolveRecentEventsFetchParams;
   createSingleFlightRunner = mod.createSingleFlightRunner;
   createPostCompletionPoller = mod.createPostCompletionPoller;
 });
@@ -301,5 +310,189 @@ describe("pollingHelpers", () => {
     poller.stop();
     await clock.advanceBy(5000);
     assert.deepEqual(runTimes, [10000, 12000, 13000]);
+  });
+
+  it("serializes queued forced refresh with zero concurrency gap when run() is called right after await first", async () => {
+    const calls = [];
+    const resolvers = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    const runner = createSingleFlightRunner((force) => {
+      calls.push(force);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      return new Promise((resolve) => {
+        resolvers.push(() => {
+          inFlight -= 1;
+          resolve();
+        });
+      });
+    });
+
+    const first = runner.run(false);
+    const forced = runner.run(true);
+
+    resolvers.shift()();
+    await first;
+
+    // Immediately after `await first`, the forced batch must already own activeBatch
+    const next = runner.run(false);
+    assert.equal(next, forced);
+    assert.deepEqual(calls, [false, true]);
+    assert.equal(maxInFlight, 1);
+    assert.equal(runner.isInFlight(), true);
+
+    resolvers.shift()();
+    await Promise.all([forced, next]);
+    assert.equal(maxInFlight, 1);
+    assert.equal(runner.isInFlight(), false);
+  });
+
+  it("propagates rejection from first batch while still executing queued forced refresh serially", async () => {
+    const calls = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let rejectFirst;
+    let resolveForced;
+
+    const runner = createSingleFlightRunner((force) => {
+      calls.push(force);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (!force) {
+        return new Promise((_, reject) => {
+          rejectFirst = () => {
+            inFlight -= 1;
+            reject(new Error("boom"));
+          };
+        });
+      }
+      return new Promise((resolve) => {
+        resolveForced = () => {
+          inFlight -= 1;
+          resolve();
+        };
+      });
+    });
+
+    const first = runner.run(false);
+    const forced = runner.run(true);
+    rejectFirst();
+    await assert.rejects(() => first, /boom/);
+
+    // Immediately after rejection, forced run is already active
+    assert.equal(runner.isInFlight(), true);
+    assert.deepEqual(calls, [false, true]);
+    assert.equal(maxInFlight, 1);
+
+    resolveForced();
+    await forced;
+    assert.equal(runner.isInFlight(), false);
+    assert.equal(maxInFlight, 1);
+  });
+
+  it("ensures post-mutation forced refresh sees updated backend state after an in-flight stale poll", async () => {
+    let backendConfig = "old";
+    let uiConfig = "init";
+    let requestCount = 0;
+    let releaseFirstPoll;
+
+    const runner = createSingleFlightRunner(async () => {
+      requestCount += 1;
+      const snapshot = backendConfig;
+      if (requestCount === 1) {
+        await new Promise((resolve) => {
+          releaseFirstPoll = resolve;
+        });
+      }
+      uiConfig = snapshot;
+    });
+
+    const stalePoll = runner.run(false);
+    backendConfig = "new";
+    const mutationRefresh = runner.run(true);
+
+    releaseFirstPoll();
+    await Promise.all([stalePoll, mutationRefresh]);
+
+    assert.equal(requestCount, 2);
+    assert.equal(uiConfig, "new");
+  });
+
+  it("fetches a 400-event resume snapshot on reconnect/tab return without dropping middle IDs or resurrecting cleared events", () => {
+    const mergeEvents = (prev, items) => {
+      if (prev.length === 0) return items.slice(-400);
+      const lastPrevId = prev[prev.length - 1].id;
+      if (items[0].id <= lastPrevId) {
+        const byId = new Map();
+        for (const ev of prev) byId.set(ev.id, ev);
+        for (const ev of items) byId.set(ev.id, ev);
+        return Array.from(byId.values())
+          .sort((a, b) => a.timestamp_ms - b.timestamp_ms || a.id - b.id)
+          .slice(-400);
+      }
+      return [...prev, ...items].slice(-400);
+    };
+
+    const makeEvents = (from, to) => {
+      const out = [];
+      for (let id = from; id <= to; id += 1) {
+        out.push({ id, timestamp_ms: id });
+      }
+      return out;
+    };
+
+    // Backend has 1..700; UI had 1..400, switched away while 401..700 arrived.
+    const backendRing = makeEvents(1, 700);
+    const uiBeforeLeave = makeEvents(1, 400);
+    const lastEventId = 400;
+
+    const resumeParams = resolveRecentEventsFetchParams({
+      lastEventId,
+      minPendingId: null,
+      needsResumeSnapshot: true,
+    });
+    assert.deepEqual(resumeParams, {
+      sinceId: 400,
+      limit: RESUME_RECENT_EVENTS_LIMIT,
+    });
+
+    const resumeItems = backendRing
+      .filter((e) => e.id > resumeParams.sinceId)
+      .slice(-resumeParams.limit);
+    const merged = mergeEvents(uiBeforeLeave, resumeItems);
+    assert.equal(merged.length, 400);
+    assert.deepEqual(
+      merged.map((e) => e.id),
+      makeEvents(301, 700).map((e) => e.id),
+    );
+
+    // Steady-state polling drops back to 200-item incremental limit
+    const steadyParams = resolveRecentEventsFetchParams({
+      lastEventId: 700,
+      minPendingId: null,
+      needsResumeSnapshot: false,
+    });
+    assert.deepEqual(steadyParams, {
+      sinceId: 700,
+      limit: INCREMENTAL_RECENT_EVENTS_LIMIT,
+    });
+
+    // Locally cleared UI (events = [], lastEventId = 400) does not resurrect 1..400 on resume
+    const afterClearRing = makeEvents(1, 405);
+    const afterClearResume = resolveRecentEventsFetchParams({
+      lastEventId: 400,
+      minPendingId: null,
+      needsResumeSnapshot: true,
+    });
+    const afterClearItems = afterClearRing
+      .filter((e) => e.id > afterClearResume.sinceId)
+      .slice(-afterClearResume.limit);
+    const mergedAfterClear = mergeEvents([], afterClearItems);
+    assert.deepEqual(
+      mergedAfterClear.map((e) => e.id),
+      [401, 402, 403, 404, 405],
+    );
   });
 });

@@ -73,7 +73,6 @@ import {
 import {
   createActiveViewSyncController,
   createScrollRestoreController,
-  resolveRecentEventsFetchLimit,
   type ActiveViewSyncController,
   type ScrollRestoreController,
 } from "./scrollRestore";
@@ -81,6 +80,7 @@ import {
   createPostCompletionPoller,
   createSingleFlightRunner,
   EVENTS_POLL_INTERVAL_MS,
+  resolveRecentEventsFetchParams,
   resolveStatusPollIntervalMs,
   shouldPollRecentEvents,
   type PostCompletionPoller,
@@ -1854,7 +1854,7 @@ export default function App() {
     const applyStartupState = (next: BackendStartupStatus) => {
       setStartupState((prev) => (prev && next.seq < prev.seq ? prev : next));
       if (next.phase === "running") {
-        void refreshStatus();
+        void refreshStatus(true);
       }
     };
 
@@ -1892,6 +1892,7 @@ export default function App() {
       return;
     }
     let active = true;
+    let needsResumeSnapshot = true;
     const isHidden = () =>
       typeof document !== "undefined" && document.visibilityState === "hidden";
     const canPollNow = () =>
@@ -1912,16 +1913,14 @@ export default function App() {
             minPendingId = id;
           }
         }
-        const fetchSinceId =
-          minPendingId !== null
-            ? Math.max(0, minPendingId - 1)
-            : lastEventIdRef.current;
-        const limit =
-          minPendingId !== null
-            ? 400
-            : resolveRecentEventsFetchLimit(lastEventIdRef.current);
+        const { sinceId: fetchSinceId, limit } = resolveRecentEventsFetchParams({
+          lastEventId: lastEventIdRef.current,
+          minPendingId,
+          needsResumeSnapshot,
+        });
         const items = await api.getRecentEvents(fetchSinceId, limit);
         if (!active) return;
+        needsResumeSnapshot = false;
         const nowMs = Date.now();
         if (items.length > 0) {
           setEvents((prev) => {
@@ -1983,7 +1982,10 @@ export default function App() {
     });
     poller.start(!isHidden());
     const onVisibilityChange = () => {
-      if (canPollNow()) {
+      if (isHidden()) {
+        needsResumeSnapshot = true;
+        poller.reschedule();
+      } else if (canPollNow()) {
         poller.triggerNow();
       } else {
         poller.reschedule();
@@ -3002,7 +3004,7 @@ export default function App() {
     setErrorMsg(null);
     try {
       await api.startDaemonElevated();
-      await refreshStatus();
+      await refreshStatus(true);
     } catch (err) {
       if (!serviceOffline) {
         setErrorMsg(String(err));

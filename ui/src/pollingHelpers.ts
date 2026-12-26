@@ -2,6 +2,8 @@ export const STATUS_POLL_VISIBLE_DASHBOARD_MS = 1000;
 export const STATUS_POLL_VISIBLE_OTHER_MS = 2000;
 export const STATUS_POLL_HIDDEN_MS = 10000;
 export const EVENTS_POLL_INTERVAL_MS = 1000;
+export const RESUME_RECENT_EVENTS_LIMIT = 400;
+export const INCREMENTAL_RECENT_EVENTS_LIMIT = 200;
 
 export function resolveStatusPollIntervalMs(
   page: string,
@@ -29,55 +31,112 @@ export function shouldPollRecentEvents(opts: {
   );
 }
 
+export function resolveRecentEventsFetchParams(opts: {
+  lastEventId: number;
+  minPendingId: number | null;
+  needsResumeSnapshot: boolean;
+}): { sinceId: number; limit: number } {
+  const sinceId =
+    opts.minPendingId !== null
+      ? Math.max(0, opts.minPendingId - 1)
+      : opts.lastEventId;
+  const limit =
+    opts.needsResumeSnapshot ||
+    opts.minPendingId !== null ||
+    opts.lastEventId <= 0
+      ? RESUME_RECENT_EVENTS_LIMIT
+      : INCREMENTAL_RECENT_EVENTS_LIMIT;
+  return { sinceId, limit };
+}
+
 export interface SingleFlightRunner {
   run: (force?: boolean) => Promise<void>;
   isInFlight: () => boolean;
 }
 
+interface Deferred {
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (err: unknown) => void;
+}
+
+function createDeferred(): Deferred {
+  let resolve!: () => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 export function createSingleFlightRunner(
   runFetch: (force: boolean) => Promise<void>,
 ): SingleFlightRunner {
-  let inFlight: Promise<void> | null = null;
-  let queuedForce: Promise<void> | null = null;
+  let activeBatch: Deferred | null = null;
+  let queuedForceBatch: Deferred | null = null;
 
-  const start = (force: boolean): Promise<void> => {
-    let p!: Promise<void>;
-    p = (async () => {
-      try {
-        await runFetch(force);
-      } finally {
-        if (inFlight === p) {
-          inFlight = null;
+  const drain = (initialForce: boolean, initialBatch: Deferred): void => {
+    void (async () => {
+      let currentForce = initialForce;
+      let currentBatch = initialBatch;
+      while (true) {
+        let succeeded = false;
+        let error: unknown;
+        try {
+          await runFetch(currentForce);
+          succeeded = true;
+        } catch (err) {
+          error = err;
         }
+
+        const nextBatch = queuedForceBatch;
+        if (nextBatch !== null) {
+          // Promote the queued forced batch synchronously before settling the
+          // finished batch so callers resuming after `await first` never see a
+          // gap where a concurrent request could sneak in.
+          activeBatch = nextBatch;
+          queuedForceBatch = null;
+          if (succeeded) {
+            currentBatch.resolve();
+          } else {
+            currentBatch.reject(error);
+          }
+          currentForce = true;
+          currentBatch = nextBatch;
+          continue;
+        }
+
+        activeBatch = null;
+        if (succeeded) {
+          currentBatch.resolve();
+        } else {
+          currentBatch.reject(error);
+        }
+        return;
       }
     })();
-    inFlight = p;
-    return p;
   };
 
   const run = (force = false): Promise<void> => {
-    if (!inFlight) {
-      return start(force);
+    if (activeBatch === null) {
+      const batch = createDeferred();
+      activeBatch = batch;
+      drain(force, batch);
+      return batch.promise;
     }
     if (!force) {
-      return inFlight;
+      return activeBatch.promise;
     }
-    if (queuedForce) {
-      return queuedForce;
+    if (queuedForceBatch === null) {
+      queuedForceBatch = createDeferred();
     }
-    const followUp = inFlight
-      .catch(() => {})
-      .then(() => {
-        queuedForce = null;
-        return start(true);
-      });
-    queuedForce = followUp;
-    return followUp;
+    return queuedForceBatch.promise;
   };
 
   return {
     run,
-    isInFlight: () => inFlight !== null,
+    isInFlight: () => activeBatch !== null,
   };
 }
 
