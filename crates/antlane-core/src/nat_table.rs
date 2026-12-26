@@ -190,6 +190,8 @@ pub struct NatFlowEntry {
     pub root_process_name: Option<String>,
     pub direct_dns_port: Option<u16>,
     pub is_fake_ip_fallback: bool,
+    pub preset_id: Option<Uuid>,
+    pub process_creation_time: u64,
     pub created_at: Instant,
     pub lifecycle: Arc<FlowLifecycleState>,
 }
@@ -401,6 +403,17 @@ impl NatTable {
 
     pub fn len(&self) -> usize {
         self.flows.len()
+    }
+
+    pub fn active_connection_counts_by_pid(&self) -> std::collections::HashMap<u32, usize> {
+        let mut counts = std::collections::HashMap::new();
+        for entry in self.flows.iter() {
+            let flow = entry.value();
+            if flow.pid > 4 && !flow.is_closing() {
+                *counts.entry(flow.pid).or_insert(0) += 1;
+            }
+        }
+        counts
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1003,6 +1016,8 @@ mod tests {
                 root_process_name: Some("cursor.exe".into()),
                 direct_dns_port: None,
                 is_fake_ip_fallback: false,
+                preset_id: None,
+                process_creation_time: 0,
                 created_at: Instant::now(),
                 lifecycle: Arc::new(FlowLifecycleState::new()),
             },
@@ -1103,6 +1118,8 @@ mod tests {
                 root_process_name: None,
                 direct_dns_port: None,
                 is_fake_ip_fallback: false,
+                preset_id: None,
+                process_creation_time: 0,
                 created_at: old_created_at,
                 lifecycle: Arc::clone(&attached_flag),
             },
@@ -1129,6 +1146,8 @@ mod tests {
                 root_process_name: None,
                 direct_dns_port: None,
                 is_fake_ip_fallback: false,
+                preset_id: None,
+                process_creation_time: 0,
                 created_at: old_created_at,
                 lifecycle: Arc::new(FlowLifecycleState::new()),
             },
@@ -1571,6 +1590,8 @@ mod tests {
                 root_process_name: None,
                 direct_dns_port: None,
                 is_fake_ip_fallback: false,
+                preset_id: None,
+                process_creation_time: 0,
                 created_at: Instant::now(),
                 lifecycle: Arc::new(FlowLifecycleState::new()),
             },
@@ -1618,6 +1639,8 @@ mod tests {
             root_process_name: None,
             direct_dns_port: None,
             is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
             created_at: Instant::now(),
             lifecycle: Arc::new(FlowLifecycleState::new()),
         }

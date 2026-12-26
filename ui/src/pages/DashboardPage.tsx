@@ -101,6 +101,7 @@ interface DashboardPageProps {
   onSaveMihomoPatch: (patch: Partial<MihomoConfig>) => void;
   onSetMihomoMode: (mode: MihomoMode) => void;
   onProbeRuleExit?: (ruleId: string) => Promise<void>;
+  onOpenLineage?: (query?: string) => void;
   onNavigate: (
     page: "proxies" | "rules" | "profiles" | "presets" | "automation" | "settings",
     opts?: {
@@ -624,6 +625,7 @@ export function DashboardPage({
   onSaveMihomoPatch,
   onSetMihomoMode,
   onProbeRuleExit,
+  onOpenLineage,
   onNavigate,
 }: DashboardPageProps) {
   const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
@@ -1448,6 +1450,15 @@ export function DashboardPage({
             <span className="is-proxy">{t("dash.laneProxy")}</span>
             <span className="is-direct">{t("dash.laneDirect")}</span>
             <span className="is-block">{t("dash.laneBlock")}</span>
+            {!isStandardUserScope && onOpenLineage && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => onOpenLineage()}
+              >
+                <span>{t("dash.openLineageBtn")}</span>
+              </Button>
+            )}
             {!isStandardUserScope && (
               <Button
                 size="sm"

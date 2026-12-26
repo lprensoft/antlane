@@ -1272,6 +1272,79 @@ export interface ResolvedAppIcon {
 }
 export type Locale = "zh-CN" | "zh-TW" | "en" | "ru";
 
+export type LineageInheritanceSource =
+  | "direct_match"
+  | "parent_chain"
+  | "tombstone_bridge"
+  | "nested_job_object"
+  | "cli_run_session"
+  | "shim_session"
+  | "default_policy"
+  | "unmatched";
+
+export type ConnectionDiagnosticCode =
+  | "quic_fallback_drop"
+  | "upstream_udp_unsupported"
+  | "ipv6_anti_leak_drop"
+  | "ipv6_dns_redirect_drop"
+  | "ipv6_strict_session_drop"
+  | "kill_switch_core_offline"
+  | "kill_switch_direct_blocked"
+  | "stale_cross_profile_target"
+  | "exit_guard_tripped"
+  | "upstream_proxy_error"
+  | "dns_fail_closed_drop"
+  | "unmatched_direct";
+
+export type ProcessLineageTreeKind =
+  | "app_rule"
+  | "cli_run_session"
+  | "shim_session"
+  | "default_policy"
+  | "active_unmatched";
+
+export interface ProcessLineageNode {
+  pid: number;
+  ppid: number;
+  name: string;
+  exe_path: string;
+  alive: boolean;
+  cmdline_redacted?: string | null;
+  cwd?: string | null;
+  inheritance_source: LineageInheritanceSource;
+  effective_rule_id?: string | null;
+  effective_rule_name?: string | null;
+  effective_action: string;
+  effective_target?: string | null;
+  shim_name?: string | null;
+  kill_switch: boolean;
+  active_connections: number;
+  recent_blocked: number;
+  recent_domains?: string[];
+  children?: ProcessLineageNode[];
+}
+
+export interface ProcessLineageTree {
+  id: string;
+  kind: ProcessLineageTreeKind;
+  label: string;
+  rule_id?: string | null;
+  shim_name?: string | null;
+  effective_action: string;
+  effective_target?: string | null;
+  kill_switch: boolean;
+  total_live_processes: number;
+  total_active_connections: number;
+  total_recent_blocked: number;
+  roots: ProcessLineageNode[];
+}
+
+export interface ProcessLineageSnapshot {
+  generated_at_ms: number;
+  trees: ProcessLineageTree[];
+  truncated: boolean;
+}
+
 export interface ConnectionEvent {
   id: number;
   timestamp_ms: number;
@@ -1289,6 +1362,15 @@ export interface ConnectionEvent {
   mihomo_outbound?: string | null;
   mihomo_rule?: string | null;
   mihomo_chains?: string[] | null;
+  rule_id?: string | null;
+  root_pid?: number | null;
+  root_process_path?: string | null;
+  split_lane_id?: string | null;
+  split_lane_name?: string | null;
+  shim_name?: string | null;
+  inheritance_source?: LineageInheritanceSource | null;
+  diagnostic_code?: ConnectionDiagnosticCode | null;
+  preset_id?: string | null;
 }
 
 export interface ReleaseNoteEntry {

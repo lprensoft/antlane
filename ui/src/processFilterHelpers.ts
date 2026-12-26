@@ -354,6 +354,25 @@ function tokenizeCommandLine(cmdline: string): string[] {
 }
 
 const SCRIPT_EXT_RE = /\.(?:js|mjs|cjs|ts|tsx|py|pyw|jar|ps1|psm1|rb|go|lua)$/i;
+const PURE_WILDCARD_RE = /^[*?]+$/;
+
+/**
+ * Returns false for redacted placeholders (`***`, `[REDACTED]`) or tokens consisting solely of wildcards.
+ */
+export function isSafeCmdlineSuggestionToken(rawToken: string): boolean {
+  const stripped = rawToken
+    .replace(/^["']|["']$/g, "")
+    .replace(/\//g, "\\")
+    .split("\\")
+    .pop()
+    ?.trim() ?? "";
+  if (!stripped) return false;
+  if (stripped.includes("***") || stripped.toUpperCase().includes("[REDACTED]")) {
+    return false;
+  }
+  if (PURE_WILDCARD_RE.test(stripped)) return false;
+  return true;
+}
 
 /**
  * Extracts a concise, non-secret cmdline pattern and optional CWD prefix from a running instance.
@@ -369,23 +388,28 @@ export function suggestProcessFilterFromInstance(
     const args = tokens.slice(1);
     // Prefer a script/archive path or filename (e.g. mcp-server.js, worker.py, app.jar)
     const scriptTok = args.find(
-      (tok) => !tok.startsWith("-") && !tok.includes("***") && SCRIPT_EXT_RE.test(tok),
+      (tok) =>
+        !tok.startsWith("-") &&
+        isSafeCmdlineSuggestionToken(tok) &&
+        SCRIPT_EXT_RE.test(tok),
     );
     if (scriptTok) {
       const base = scriptTok.replace(/\//g, "\\").split("\\").pop()?.trim() ?? "";
       cmdlinePattern = base || scriptTok;
     } else {
-      // Fall back to first meaningful non-flag, non-redacted positional token
+      // Fall back to first meaningful non-flag, non-redacted, non-wildcard positional token
       const positional = args.find(
         (tok) =>
           !tok.startsWith("-") &&
           !tok.startsWith("/") &&
-          !tok.includes("***") &&
+          isSafeCmdlineSuggestionToken(tok) &&
           tok.length >= 2 &&
           tok.length <= 128,
       );
       if (positional) {
-        cmdlinePattern = positional.replace(/\//g, "\\").split("\\").pop()?.trim() || positional;
+        const candidate =
+          positional.replace(/\//g, "\\").split("\\").pop()?.trim() || positional;
+        cmdlinePattern = isSafeCmdlineSuggestionToken(candidate) ? candidate : null;
       }
     }
   }

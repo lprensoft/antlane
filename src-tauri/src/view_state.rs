@@ -15,6 +15,8 @@ pub struct RelaunchViewState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs_sub_tab: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connections_sub_tab: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic_tab: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic_range: Option<String>,
@@ -55,6 +57,10 @@ fn is_allowed_logs_sub_tab(tab: &str) -> bool {
     matches!(tab, "antlane" | "mihomo")
 }
 
+fn is_allowed_connections_sub_tab(tab: &str) -> bool {
+    matches!(tab, "logs" | "lineage")
+}
+
 fn is_allowed_traffic_tab(tab: &str) -> bool {
     matches!(tab, "rules" | "proxies" | "apps")
 }
@@ -84,6 +90,7 @@ impl RelaunchViewState {
             rules_sub_tab: None,
             routing_sub_tab: None,
             logs_sub_tab: None,
+            connections_sub_tab: None,
             traffic_tab: None,
             traffic_range: None,
             scroll_top: None,
@@ -128,6 +135,14 @@ impl RelaunchViewState {
             None
         };
 
+        let connections_sub_tab = if page == "connections" {
+            self.connections_sub_tab
+                .map(|s| s.trim().to_string())
+                .filter(|s| is_allowed_connections_sub_tab(s))
+        } else {
+            None
+        };
+
         let traffic_tab = if page == "traffic" {
             self.traffic_tab
                 .map(|s| s.trim().to_string())
@@ -152,6 +167,7 @@ impl RelaunchViewState {
             rules_sub_tab,
             routing_sub_tab,
             logs_sub_tab,
+            connections_sub_tab,
             traffic_tab,
             traffic_range,
             scroll_top,
@@ -172,6 +188,7 @@ impl RelaunchViewState {
             "rules" => clean.rules_sub_tab.as_deref(),
             "routing" => clean.routing_sub_tab.as_deref(),
             "logs" => clean.logs_sub_tab.as_deref(),
+            "connections" => clean.connections_sub_tab.as_deref(),
             "traffic" => clean.traffic_tab.as_deref(),
             _ => None,
         };
@@ -238,6 +255,7 @@ impl RelaunchViewState {
                 "rules" => is_allowed_rules_sub_tab(sub_val),
                 "routing" => is_allowed_routing_sub_tab(sub_val),
                 "logs" => is_allowed_logs_sub_tab(sub_val),
+                "connections" => is_allowed_connections_sub_tab(sub_val),
                 "traffic" => is_allowed_traffic_tab(sub_val),
                 _ => false,
             };
@@ -254,6 +272,7 @@ impl RelaunchViewState {
             rules_sub_tab: if page == "rules" { sub.clone() } else { None },
             routing_sub_tab: if page == "routing" { sub.clone() } else { None },
             logs_sub_tab: if page == "logs" { sub.clone() } else { None },
+            connections_sub_tab: if page == "connections" { sub.clone() } else { None },
             traffic_tab: if page == "traffic" { sub } else { None },
             traffic_range: range,
             scroll_top,
@@ -313,6 +332,7 @@ mod tests {
                 rules_sub_tab: Some("inbounds".to_string()),
                 routing_sub_tab: Some("templates".to_string()),
                 logs_sub_tab: Some("mihomo".to_string()),
+                connections_sub_tab: Some("lineage".to_string()),
                 traffic_tab: Some("apps".to_string()),
                 traffic_range: Some("last_30d".to_string()),
                 scroll_top: Some(250),
@@ -337,6 +357,10 @@ mod tests {
                 if page == "logs" { Some("mihomo") } else { None }
             );
             assert_eq!(
+                clean.connections_sub_tab.as_deref(),
+                if page == "connections" { Some("lineage") } else { None }
+            );
+            assert_eq!(
                 clean.traffic_tab.as_deref(),
                 if page == "traffic" { Some("apps") } else { None }
             );
@@ -358,6 +382,7 @@ mod tests {
             rules_sub_tab: None,
             routing_sub_tab: None,
             logs_sub_tab: None,
+            connections_sub_tab: None,
             traffic_tab: None,
             traffic_range: None,
             scroll_top: Some(0),
@@ -372,6 +397,7 @@ mod tests {
             rules_sub_tab: None,
             routing_sub_tab: None,
             logs_sub_tab: None,
+            connections_sub_tab: None,
             traffic_tab: None,
             traffic_range: None,
             scroll_top: Some(999_999),
@@ -390,6 +416,7 @@ mod tests {
                 rules_sub_tab: None,
                 routing_sub_tab: None,
                 logs_sub_tab: None,
+                connections_sub_tab: None,
                 traffic_tab: None,
                 traffic_range: None,
                 scroll_top: Some(120),
@@ -400,6 +427,7 @@ mod tests {
                 rules_sub_tab: Some("inbounds".to_string()),
                 routing_sub_tab: None,
                 logs_sub_tab: None,
+                connections_sub_tab: None,
                 traffic_tab: None,
                 traffic_range: None,
                 scroll_top: None,
@@ -410,6 +438,7 @@ mod tests {
                 rules_sub_tab: None,
                 routing_sub_tab: Some("custom".to_string()),
                 logs_sub_tab: None,
+                connections_sub_tab: None,
                 traffic_tab: None,
                 traffic_range: None,
                 scroll_top: None,
@@ -420,9 +449,21 @@ mod tests {
                 rules_sub_tab: None,
                 routing_sub_tab: None,
                 logs_sub_tab: Some("mihomo".to_string()),
+                connections_sub_tab: None,
                 traffic_tab: None,
                 traffic_range: None,
                 scroll_top: None,
+            },
+            RelaunchViewState {
+                page: "connections".to_string(),
+                proxy_sub_tab: None,
+                rules_sub_tab: None,
+                routing_sub_tab: None,
+                logs_sub_tab: None,
+                connections_sub_tab: Some("lineage".to_string()),
+                traffic_tab: None,
+                traffic_range: None,
+                scroll_top: Some(200),
             },
             RelaunchViewState {
                 page: "traffic".to_string(),
@@ -430,6 +471,7 @@ mod tests {
                 rules_sub_tab: None,
                 routing_sub_tab: None,
                 logs_sub_tab: None,
+                connections_sub_tab: None,
                 traffic_tab: Some("proxies".to_string()),
                 traffic_range: Some("last_month".to_string()),
                 scroll_top: Some(360),
@@ -440,6 +482,7 @@ mod tests {
                 rules_sub_tab: None,
                 routing_sub_tab: None,
                 logs_sub_tab: None,
+                connections_sub_tab: None,
                 traffic_tab: None,
                 traffic_range: None,
                 scroll_top: Some(480),
@@ -502,6 +545,13 @@ mod tests {
             "antlane.exe",
             "--takeover-instance",
             "--restore-view=page=settings,scroll=-10"
+        ])
+        .is_none());
+
+        assert!(parse_restore_view_from_args([
+            "antlane.exe",
+            "--takeover-instance",
+            "--restore-view=page=connections,sub=invalid"
         ])
         .is_none());
     }

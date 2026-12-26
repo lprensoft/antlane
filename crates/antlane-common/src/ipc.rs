@@ -228,6 +228,114 @@ pub struct ExitGuardAlertEvent {
     pub timestamp_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LineageInheritanceSource {
+    DirectMatch,
+    ParentChain,
+    TombstoneBridge,
+    NestedJobObject,
+    CliRunSession,
+    ShimSession,
+    DefaultPolicy,
+    #[default]
+    Unmatched,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionDiagnosticCode {
+    QuicFallbackDrop,
+    UpstreamUdpUnsupported,
+    Ipv6AntiLeakDrop,
+    Ipv6DnsRedirectDrop,
+    Ipv6StrictSessionDrop,
+    KillSwitchCoreOffline,
+    KillSwitchDirectBlocked,
+    StaleCrossProfileTarget,
+    ExitGuardTripped,
+    UpstreamProxyError,
+    DnsFailClosedDrop,
+    UnmatchedDirect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessLineageTreeKind {
+    AppRule,
+    CliRunSession,
+    ShimSession,
+    DefaultPolicy,
+    ActiveUnmatched,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessLineageNode {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub exe_path: String,
+    pub alive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmdline_redacted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub inheritance_source: LineageInheritanceSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_rule_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_rule_name: Option<String>,
+    pub effective_action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_name: Option<String>,
+    #[serde(default)]
+    pub kill_switch: bool,
+    #[serde(default)]
+    pub active_connections: usize,
+    #[serde(default)]
+    pub recent_blocked: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ProcessLineageNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessLineageTree {
+    pub id: String,
+    pub kind: ProcessLineageTreeKind,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_name: Option<String>,
+    pub effective_action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_target: Option<String>,
+    #[serde(default)]
+    pub kill_switch: bool,
+    #[serde(default)]
+    pub total_live_processes: usize,
+    #[serde(default)]
+    pub total_active_connections: usize,
+    #[serde(default)]
+    pub total_recent_blocked: usize,
+    #[serde(default)]
+    pub roots: Vec<ProcessLineageNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessLineageSnapshot {
+    pub generated_at_ms: u64,
+    #[serde(default)]
+    pub trees: Vec<ProcessLineageTree>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionEvent {
     pub id: u64,
@@ -253,6 +361,26 @@ pub struct ConnectionEvent {
     pub mihomo_rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mihomo_chains: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_process_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_lane_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_lane_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inheritance_source: Option<LineageInheritanceSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_code: Option<ConnectionDiagnosticCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_creation_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1640,6 +1768,7 @@ pub enum IpcRequest {
     SyncWfp,
     ReloadWinDivert,
     ListRunningProcesses,
+    GetProcessLineageSnapshot,
     OpenGitHubProxyBridge { proxy_id: Uuid },
     OpenUpdateGitHubProxyBridge,
     SaveMihomoConfig {
@@ -1832,10 +1961,18 @@ pub enum IpcRequest {
     },
     AcceptRuleExitBaseline {
         rule_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
     },
     PauseRuleExitGuard {
         rule_id: Uuid,
         duration_minutes: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
     },
     RegisterRunSession {
         pid: u32,
@@ -1988,6 +2125,7 @@ impl IpcRequest {
             | Self::GetMihomoLogs { .. }
             | Self::ClearMihomoLogs
             | Self::ListRunningProcesses
+            | Self::GetProcessLineageSnapshot
             | Self::ExportBackup { .. }
             | Self::InspectBackup { .. }
             | Self::PreviewBackup { .. }
@@ -2010,6 +2148,7 @@ pub enum IpcResponse {
     Events { items: Vec<ConnectionEvent> },
     ProxyTested { result: ProxyHealthStatus },
     RunningProcesses { items: Vec<RunningProcessInfo> },
+    ProcessLineageSnapshot { snapshot: ProcessLineageSnapshot },
     GitHubProxyBridge { port: u16, token: String },
     UpdateGitHubProxyBridge {
         port: u16,
@@ -2434,6 +2573,7 @@ mod tests {
             IpcRequest::GetMihomoLogs { limit: 50 },
             IpcRequest::ClearMihomoLogs,
             IpcRequest::ListRunningProcesses,
+            IpcRequest::GetProcessLineageSnapshot,
             IpcRequest::ExportBackup {
                 encrypted: false,
                 passphrase: None,
@@ -2452,10 +2592,16 @@ mod tests {
             },
             IpcRequest::OpenGitHubProxyBridge { proxy_id: dummy_id },
             IpcRequest::ProbeRuleExit { rule_id: dummy_id },
-            IpcRequest::AcceptRuleExitBaseline { rule_id: dummy_id },
+            IpcRequest::AcceptRuleExitBaseline {
+                rule_id: dummy_id,
+                expected_preset_id: None,
+                expected_revision: None,
+            },
             IpcRequest::PauseRuleExitGuard {
                 rule_id: dummy_id,
                 duration_minutes: 30,
+                expected_preset_id: None,
+                expected_revision: None,
             },
         ];
 
@@ -3232,5 +3378,167 @@ mod tests {
         let decoded: MinimalEngineStatus = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.custom_listeners, vec![item]);
         assert!(decoded.custom_listeners[0].blocked_by_fail_closed);
+    }
+
+    #[test]
+    fn lineage_snapshot_and_enriched_connection_event_serde_roundtrip() {
+        // Legacy ConnectionEvent without new optional fields must deserialize cleanly.
+        let legacy_ev_json = r#"{
+            "id": 1,
+            "timestamp_ms": 1700000000000,
+            "pid": 4242,
+            "process_name": "node.exe",
+            "process_path": "C:\\Program Files\\nodejs\\node.exe",
+            "protocol": "TCP",
+            "dst_ip": "1.1.1.1",
+            "dst_port": 443,
+            "decision": "PROXY"
+        }"#;
+        let legacy_ev: ConnectionEvent = serde_json::from_str(legacy_ev_json).unwrap();
+        assert_eq!(legacy_ev.rule_id, None);
+        assert_eq!(legacy_ev.root_pid, None);
+        assert_eq!(legacy_ev.root_process_path, None);
+        assert_eq!(legacy_ev.split_lane_id, None);
+        assert_eq!(legacy_ev.split_lane_name, None);
+        assert_eq!(legacy_ev.shim_name, None);
+        assert_eq!(legacy_ev.inheritance_source, None);
+        assert_eq!(legacy_ev.diagnostic_code, None);
+
+        // Optional empty fields stay omitted on serialization.
+        let re_encoded = serde_json::to_string(&legacy_ev).unwrap();
+        assert!(!re_encoded.contains("rule_id"));
+        assert!(!re_encoded.contains("split_lane_id"));
+        assert!(!re_encoded.contains("diagnostic_code"));
+        assert!(!re_encoded.contains("shim_name"));
+
+        // Enriched ConnectionEvent round-trips cleanly.
+        let rule_id = Uuid::new_v4();
+        let preset_id = Uuid::new_v4();
+        let split_lane_id = Uuid::new_v4();
+        let enriched = ConnectionEvent {
+            rule_id: Some(rule_id),
+            root_pid: Some(100),
+            root_process_path: Some(r"C:\Apps\Code.exe".to_string()),
+            split_lane_id: Some(split_lane_id),
+            split_lane_name: Some("OpenAI".to_string()),
+            shim_name: Some("git".to_string()),
+            inheritance_source: Some(LineageInheritanceSource::TombstoneBridge),
+            diagnostic_code: Some(ConnectionDiagnosticCode::StaleCrossProfileTarget),
+            preset_id: Some(preset_id),
+            process_creation_time: Some(133_000_000_000_000_000),
+            ..legacy_ev
+        };
+        let encoded_ev = serde_json::to_string(&enriched).unwrap();
+        let decoded_ev: ConnectionEvent = serde_json::from_str(&encoded_ev).unwrap();
+        assert_eq!(decoded_ev, enriched);
+        assert!(encoded_ev.contains("\"tombstone_bridge\""));
+        assert!(encoded_ev.contains("\"stale_cross_profile_target\""));
+
+        // ProcessLineageSnapshot round-trip.
+        let snap = ProcessLineageSnapshot {
+            generated_at_ms: 1700000000123,
+            truncated: true,
+            trees: vec![ProcessLineageTree {
+                id: format!("rule:{rule_id}"),
+                kind: ProcessLineageTreeKind::AppRule,
+                label: "Code".to_string(),
+                rule_id: Some(rule_id),
+                shim_name: None,
+                effective_action: "proxy".to_string(),
+                effective_target: Some("HK".to_string()),
+                kill_switch: true,
+                total_live_processes: 1,
+                total_active_connections: 3,
+                total_recent_blocked: 1,
+                roots: vec![ProcessLineageNode {
+                    pid: 100,
+                    ppid: 4,
+                    name: "Code.exe".to_string(),
+                    exe_path: r"C:\Apps\Code.exe".to_string(),
+                    alive: false,
+                    cmdline_redacted: Some("Code.exe --token=[REDACTED]".to_string()),
+                    cwd: Some(r"C:\repo".to_string()),
+                    inheritance_source: LineageInheritanceSource::DirectMatch,
+                    effective_rule_id: Some(rule_id),
+                    effective_rule_name: Some("Code".to_string()),
+                    effective_action: "proxy".to_string(),
+                    effective_target: Some("HK".to_string()),
+                    shim_name: None,
+                    kill_switch: true,
+                    active_connections: 0,
+                    recent_blocked: 0,
+                    recent_domains: vec!["api.openai.com".to_string()],
+                    children: vec![ProcessLineageNode {
+                        pid: 4242,
+                        ppid: 100,
+                        name: "node.exe".to_string(),
+                        exe_path: r"C:\Program Files\nodejs\node.exe".to_string(),
+                        alive: true,
+                        cmdline_redacted: None,
+                        cwd: None,
+                        inheritance_source: LineageInheritanceSource::TombstoneBridge,
+                        effective_rule_id: Some(rule_id),
+                        effective_rule_name: Some("Code".to_string()),
+                        effective_action: "proxy".to_string(),
+                        effective_target: Some("HK".to_string()),
+                        shim_name: None,
+                        kill_switch: true,
+                        active_connections: 3,
+                        recent_blocked: 1,
+                        recent_domains: vec!["api.openai.com".to_string()],
+                        children: Vec::new(),
+                    }],
+                }],
+            }],
+        };
+        let encoded_snap = serde_json::to_string(&snap).unwrap();
+        let decoded_snap: ProcessLineageSnapshot = serde_json::from_str(&encoded_snap).unwrap();
+        assert_eq!(decoded_snap, snap);
+
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(&serde_json::to_string(
+                &IpcRequest::AcceptRuleExitBaseline {
+                    rule_id,
+                    expected_preset_id: Some(preset_id),
+                    expected_revision: Some(7),
+                }
+            )
+            .unwrap())
+            .is_ok(),
+            true
+        );
+        // Legacy caller omitting expected_preset_id / expected_revision deserializes cleanly.
+        let legacy_accept: IpcRequest = serde_json::from_str(&format!(
+            r#"{{"cmd":"accept_rule_exit_baseline","rule_id":"{rule_id}"}}"#
+        ))
+        .unwrap();
+        assert!(matches!(
+            legacy_accept,
+            IpcRequest::AcceptRuleExitBaseline {
+                expected_preset_id: None,
+                expected_revision: None,
+                ..
+            }
+        ));
+        let legacy_pause: IpcRequest = serde_json::from_str(&format!(
+            r#"{{"cmd":"pause_rule_exit_guard","rule_id":"{rule_id}","duration_minutes":30}}"#
+        ))
+        .unwrap();
+        assert!(matches!(
+            legacy_pause,
+            IpcRequest::PauseRuleExitGuard {
+                expected_preset_id: None,
+                expected_revision: None,
+                ..
+            }
+        ));
+
+        // Request/response admin-only contract.
+        assert!(!IpcRequest::GetProcessLineageSnapshot.is_standard_user_allowed());
+        let req_json = serde_json::to_string(&IpcRequest::GetProcessLineageSnapshot).unwrap();
+        assert!(req_json.contains("get_process_lineage_snapshot"));
+        let resp_json =
+            serde_json::to_string(&IpcResponse::ProcessLineageSnapshot { snapshot: snap }).unwrap();
+        assert!(resp_json.contains("process_lineage_snapshot"));
     }
 }
