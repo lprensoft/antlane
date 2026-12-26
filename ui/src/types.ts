@@ -570,6 +570,14 @@ export type MatchMode =
   | "process_name"
   | "package_family";
 
+export type ProcessFilterCombineMode = "all" | "any";
+
+export interface ProcessRuntimeFilter {
+  cmdline_patterns: string[];
+  cwd_prefixes: string[];
+  combine_mode: ProcessFilterCombineMode;
+}
+
 export interface SystemUpdaterProxyConfig {
   enabled: boolean;
   target_override?: string | null;
@@ -736,6 +744,7 @@ export interface AppRule {
   bypass_lan_direct?: boolean;
   split_lanes?: AppSplitLaneRule[];
   exit_guard?: RuleExitGuardConfig | null;
+  process_filter?: ProcessRuntimeFilter | null;
 }
 
 export interface RuleSaveResult {
@@ -1097,6 +1106,12 @@ export interface WfpFilterRecord {
   legacy: boolean;
 }
 
+export interface RunningProcessInstance {
+  pid: number;
+  cmdline_preview?: string | null;
+  cwd?: string | null;
+}
+
 export interface RunningProcessInfo {
   pid: number;
   pids?: number[];
@@ -1104,6 +1119,7 @@ export interface RunningProcessInfo {
   exe_path: string;
   instance_count: number;
   package_family_name?: string | null;
+  instances?: RunningProcessInstance[];
 }
 
 export type InstalledAppKind = "msix" | "desktop";

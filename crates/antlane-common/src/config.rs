@@ -92,6 +92,32 @@ pub const EXIT_GUARD_ALLOWED_INTERVALS_MINUTES: &[u16] = &[5, 10, 15, 30];
 pub const EXIT_GUARD_MIN_ERROR_THRESHOLD: u8 = 1;
 pub const EXIT_GUARD_MAX_ERROR_THRESHOLD: u8 = 5;
 
+pub const MAX_PROCESS_FILTER_PATTERNS: usize = 16;
+pub const MAX_PROCESS_FILTER_PATTERN_CHARS: usize = 256;
+pub const MAX_PROCESS_FILTER_CWD_PREFIXES: usize = 16;
+pub const SHARED_RUNTIME_EXE_NAMES: &[&str] = &[
+    "node.exe",
+    "python.exe",
+    "pythonw.exe",
+    "bun.exe",
+    "deno.exe",
+    "uv.exe",
+    "pwsh.exe",
+    "powershell.exe",
+    "cmd.exe",
+    "java.exe",
+];
+
+pub fn is_shared_runtime_exe_name(name: &str) -> bool {
+    let base = name
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    SHARED_RUNTIME_EXE_NAMES.contains(&base.as_str())
+}
+
 pub const CUSTOM_PROXY_MIHOMO_PREFIX: &str = "antlane-custom-";
 pub const CROSS_PROFILE_NODE_PREFIX: &str = "antlane-xp-";
 pub const CROSS_PROFILE_NODE_KIND_PREFIX: &str = "antlane-xp-n-";
@@ -1801,6 +1827,607 @@ pub fn normalize_and_validate_exit_guard(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessFilterCombineMode {
+    #[default]
+    All,
+    Any,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProcessRuntimeFilter {
+    #[serde(default)]
+    pub cmdline_patterns: Vec<String>,
+    #[serde(default)]
+    pub cwd_prefixes: Vec<String>,
+    #[serde(default)]
+    pub combine_mode: ProcessFilterCombineMode,
+}
+
+impl ProcessRuntimeFilter {
+    pub fn is_empty(&self) -> bool {
+        self.cmdline_patterns.is_empty() && self.cwd_prefixes.is_empty()
+    }
+
+    pub fn matches(&self, cmdline: Option<&str>, cwd: Option<&str>) -> bool {
+        let has_cmd = !self.cmdline_patterns.is_empty();
+        let has_cwd = !self.cwd_prefixes.is_empty();
+        if !has_cmd && !has_cwd {
+            return true;
+        }
+        let cmd_ok = has_cmd
+            && cmdline.is_some_and(|cl| {
+                self.cmdline_patterns
+                    .iter()
+                    .any(|pat| match_cmdline_pattern(pat, cl))
+            });
+        let cwd_ok = has_cwd
+            && cwd.is_some_and(|dir| {
+                self.cwd_prefixes
+                    .iter()
+                    .any(|prefix| match_cwd_prefix(prefix, dir))
+            });
+        match (has_cmd, has_cwd) {
+            (true, false) => cmd_ok,
+            (false, true) => cwd_ok,
+            (true, true) => match self.combine_mode {
+                ProcessFilterCombineMode::All => cmd_ok && cwd_ok,
+                ProcessFilterCombineMode::Any => cmd_ok || cwd_ok,
+            },
+            (false, false) => true,
+        }
+    }
+}
+
+/// Iterative `*`/`?` glob matcher with zero recursion, unanchored (matches anywhere in `text`).
+fn wildcard_match_unanchored(pattern: &[char], text: &[char]) -> bool {
+    // Skip leading '*' because matching is unanchored.
+    let mut start = 0;
+    while start < pattern.len() && pattern[start] == '*' {
+        start += 1;
+    }
+    let mut end = pattern.len();
+    while end > start && pattern[end - 1] == '*' {
+        end -= 1;
+    }
+    let pat = &pattern[start..end];
+    if pat.is_empty() {
+        return true;
+    }
+    let mut p = 0usize;
+    let mut t = 0usize;
+    let mut star_idx: Option<usize> = Some(usize::MAX);
+    let mut match_idx = 0usize;
+
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == '?' || pat[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == '*' {
+            star_idx = Some(p);
+            match_idx = t;
+            p += 1;
+        } else if let Some(s) = star_idx {
+            if s == usize::MAX {
+                match_idx += 1;
+                t = match_idx;
+                p = 0;
+            } else {
+                p = s + 1;
+                match_idx += 1;
+                t = match_idx;
+            }
+        } else {
+            return false;
+        }
+        if p == pat.len() {
+            return true;
+        }
+    }
+    while p < pat.len() && pat[p] == '*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+/// Matches a command-line filter pattern against a process command line.
+/// Case-insensitive substring match when no `*`/`?` is present; otherwise
+/// unanchored glob wildcard match (`*` = 0+ chars, `?` = 1 char).
+pub fn match_cmdline_pattern(pattern: &str, cmdline: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let pat_lower = trimmed.to_lowercase();
+    let cmd_lower = cmdline.to_lowercase();
+    if !pat_lower.contains(['*', '?']) {
+        return cmd_lower.contains(&pat_lower);
+    }
+    let pat_chars: Vec<char> = pat_lower.chars().collect();
+    let cmd_chars: Vec<char> = cmd_lower.chars().collect();
+    wildcard_match_unanchored(&pat_chars, &cmd_chars)
+}
+
+fn strip_win_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path
+        .strip_prefix("\\\\?\\UNC\\")
+        .or_else(|| path.strip_prefix("\\\\?\\unc\\"))
+    {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = path.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+/// Validates and normalizes a Windows absolute directory prefix with a trailing `\`.
+pub fn normalize_cwd_prefix(raw: &str) -> Result<String, String> {
+    let mut s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s = s[1..s.len() - 1].trim();
+    }
+    if s.is_empty() {
+        return Err("工作目录前缀不能为空".to_string());
+    }
+    if s.chars().any(|c| c.is_control()) {
+        return Err("工作目录前缀不能包含控制字符".to_string());
+    }
+    let stripped = strip_win_verbatim_prefix(s).replace('/', "\\");
+    let is_unc = stripped.starts_with("\\\\");
+    let mut collapsed = String::with_capacity(stripped.len() + 1);
+    let body = if is_unc {
+        collapsed.push_str("\\\\");
+        stripped.trim_start_matches('\\')
+    } else {
+        stripped.as_str()
+    };
+    let mut prev_slash = false;
+    for ch in body.chars() {
+        if ch == '\\' {
+            if !prev_slash {
+                collapsed.push('\\');
+                prev_slash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    if collapsed.split('\\').any(|seg| seg == "..") {
+        return Err(format!("工作目录前缀「{}」不能包含 '..' 路径穿越", raw.trim()));
+    }
+    let is_valid_abs = if is_unc {
+        collapsed[2..].split('\\').filter(|p| !p.is_empty()).count() >= 2
+    } else {
+        let b = collapsed.as_bytes();
+        b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || b[2] == b'\\')
+    };
+    if !is_valid_abs {
+        return Err(format!(
+            "工作目录前缀「{}」必须是绝对 Windows 目录路径（如 C:\\Users\\me\\project\\）",
+            raw.trim()
+        ));
+    }
+    if !collapsed.ends_with('\\') {
+        collapsed.push('\\');
+    }
+    Ok(collapsed)
+}
+
+/// Case-insensitive Windows directory prefix match with trailing `\` boundary safety
+/// so `C:\work\app\` matches `C:\work\app` and `C:\work\app\sub`, not `C:\work\app2`.
+pub fn match_cwd_prefix(prefix: &str, cwd: &str) -> bool {
+    let Ok(norm_prefix) = normalize_cwd_prefix(prefix) else {
+        return false;
+    };
+    let Ok(norm_cwd) = normalize_cwd_prefix(cwd) else {
+        return false;
+    };
+    norm_cwd
+        .to_lowercase()
+        .starts_with(&norm_prefix.to_lowercase())
+}
+
+/// Normalizes and validates a `ProcessRuntimeFilter`.
+/// Returns `Ok(None)` when both pattern lists are empty after trimming.
+pub fn normalize_and_validate_process_filter(
+    filter: &ProcessRuntimeFilter,
+) -> Result<Option<ProcessRuntimeFilter>, String> {
+    let mut cmdline_patterns = Vec::new();
+    let mut seen_cmd = std::collections::HashSet::new();
+    for raw in &filter.cmdline_patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().any(|c| c.is_control()) {
+            return Err("命令行匹配模式不能包含控制字符".to_string());
+        }
+        if trimmed.chars().count() > MAX_PROCESS_FILTER_PATTERN_CHARS {
+            return Err(format!(
+                "单条命令行匹配模式不能超过 {MAX_PROCESS_FILTER_PATTERN_CHARS} 个字符"
+            ));
+        }
+        if seen_cmd.insert(trimmed.to_lowercase()) {
+            cmdline_patterns.push(trimmed.to_string());
+        }
+    }
+    if cmdline_patterns.len() > MAX_PROCESS_FILTER_PATTERNS {
+        return Err(format!(
+            "命令行匹配模式最多配置 {MAX_PROCESS_FILTER_PATTERNS} 条"
+        ));
+    }
+
+    let mut cwd_prefixes = Vec::new();
+    let mut seen_cwd = std::collections::HashSet::new();
+    for raw in &filter.cwd_prefixes {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let norm = normalize_cwd_prefix(raw)?;
+        if seen_cwd.insert(norm.to_lowercase()) {
+            cwd_prefixes.push(norm);
+        }
+    }
+    if cwd_prefixes.len() > MAX_PROCESS_FILTER_CWD_PREFIXES {
+        return Err(format!(
+            "工作目录前缀最多配置 {MAX_PROCESS_FILTER_CWD_PREFIXES} 条"
+        ));
+    }
+
+    if cmdline_patterns.is_empty() && cwd_prefixes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ProcessRuntimeFilter {
+        cmdline_patterns,
+        cwd_prefixes,
+        combine_mode: filter.combine_mode,
+    }))
+}
+
+fn is_secret_flag_name(flag: &str) -> bool {
+    let lower = flag.to_ascii_lowercase();
+    if lower == "-p" {
+        return true;
+    }
+    let Some(name) = lower.strip_prefix("--") else {
+        return false;
+    };
+    matches!(
+        name,
+        "api-key"
+            | "apikey"
+            | "api_key"
+            | "token"
+            | "access-token"
+            | "access_token"
+            | "auth-token"
+            | "auth_token"
+            | "refresh-token"
+            | "refresh_token"
+            | "bearer-token"
+            | "bearer_token"
+            | "password"
+            | "passwd"
+            | "pass"
+            | "secret"
+            | "client-secret"
+            | "client_secret"
+            | "api-secret"
+            | "api_secret"
+            | "private-key"
+            | "private_key"
+    ) || name.ends_with("-api-key")
+        || name.ends_with("_api_key")
+        || name.ends_with("-token")
+        || name.ends_with("_token")
+        || name.ends_with("-secret")
+        || name.ends_with("_secret")
+        || name.ends_with("-password")
+        || name.ends_with("_password")
+}
+
+fn is_secret_env_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let trimmed = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    if trimmed.is_empty() {
+        return false;
+    }
+    matches!(
+        trimmed,
+        "openai_api_key"
+            | "anthropic_api_key"
+            | "gemini_api_key"
+            | "google_api_key"
+            | "api_key"
+            | "apikey"
+            | "token"
+            | "access_token"
+            | "auth_token"
+            | "refresh_token"
+            | "gh_token"
+            | "github_token"
+            | "gitlab_token"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "client_secret"
+            | "private_key"
+            | "aws_secret_access_key"
+            | "aws_session_token"
+    ) || trimmed.ends_with("_api_key")
+        || trimmed.ends_with("_apikey")
+        || trimmed.ends_with("_token")
+        || trimmed.ends_with("_secret")
+        || trimmed.ends_with("_password")
+        || trimmed.ends_with("_passwd")
+        || trimmed.ends_with("_private_key")
+        || trimmed.ends_with("_auth_key")
+}
+
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=')
+}
+
+fn redact_known_secret_tokens_in_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let at_boundary = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+        if at_boundary {
+            // Check known credential prefixes
+            let rest: String = chars[i..].iter().take(16).collect();
+            let rest_lower = rest.to_ascii_lowercase();
+            let matched_prefix: Option<(&str, usize)> = if rest.starts_with("sk-") {
+                Some(("sk-", 12))
+            } else if rest.starts_with("github_pat_") {
+                Some(("github_pat_", 12))
+            } else if rest.starts_with("ghp_")
+                || rest.starts_with("gho_")
+                || rest.starts_with("ghu_")
+                || rest.starts_with("ghs_")
+                || rest.starts_with("ghr_")
+            {
+                Some((&rest[..4], 12))
+            } else if rest.starts_with("xoxb-") || rest.starts_with("xoxp-") {
+                Some((&rest[..5], 12))
+            } else if rest.starts_with("AIza") {
+                Some(("AIza", 16))
+            } else if rest.starts_with("AKIA") {
+                Some(("AKIA", 16))
+            } else if rest_lower.starts_with("bearer ") && rest.len() > 7 {
+                // Handled by preserving the scheme prefix
+                let mut k = i + 7;
+                while k < chars.len() && chars[k].is_whitespace() {
+                    k += 1;
+                }
+                let val_start = k;
+                while k < chars.len() && !chars[k].is_whitespace() && chars[k] != '"' && chars[k] != '\'' {
+                    k += 1;
+                }
+                if k > val_start {
+                    for ch in &chars[i..val_start] {
+                        out.push(*ch);
+                    }
+                    out.push_str("***");
+                    i = k;
+                    continue;
+                }
+                None
+            } else if rest_lower.starts_with("basic ") && rest.len() > 6 {
+                let mut k = i + 6;
+                while k < chars.len() && chars[k].is_whitespace() {
+                    k += 1;
+                }
+                let val_start = k;
+                while k < chars.len() && !chars[k].is_whitespace() && chars[k] != '"' && chars[k] != '\'' {
+                    k += 1;
+                }
+                if k - val_start >= 8 {
+                    for ch in &chars[i..val_start] {
+                        out.push(*ch);
+                    }
+                    out.push_str("***");
+                    i = k;
+                    continue;
+                }
+                None
+            } else {
+                None
+            };
+
+            if let Some((prefix, min_tail)) = matched_prefix {
+                let plen = prefix.len();
+                let mut k = i + plen;
+                while k < chars.len() && is_token_char(chars[k]) {
+                    k += 1;
+                }
+                if k - (i + plen) >= min_tail {
+                    out.push_str(prefix);
+                    out.push_str("***");
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    out
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("://") {
+        let authority_start = pos + 3;
+        out.push_str(&rest[..authority_start]);
+        let after = &rest[authority_start..];
+        let auth_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\''))
+            .unwrap_or(after.len());
+        let authority = &after[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if let Some(colon_pos) = userinfo.find(':') {
+                out.push_str(&userinfo[..=colon_pos]);
+                out.push_str("***");
+                out.push_str(&authority[at_pos..]);
+            } else {
+                out.push_str(authority);
+            }
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Redacts credentials, tokens, API keys, passwords, and Authorization headers
+/// from process command-line previews before exposing them in IPC or UI.
+pub fn redact_cmdline_secrets(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    let mut redact_next_token = false;
+
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+
+        // Read one shell token while preserving original quotes/delimiters
+        let tok_start = i;
+        let quote = if chars[i] == '"' || chars[i] == '\'' {
+            let q = chars[i];
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            Some(q)
+        } else {
+            while i < chars.len() && !chars[i].is_whitespace() {
+                if chars[i] == '"' || chars[i] == '\'' {
+                    let q = chars[i];
+                    i += 1;
+                    while i < chars.len() {
+                        if chars[i] == q {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            None
+        };
+        let tok: String = chars[tok_start..i].iter().collect();
+
+        if redact_next_token {
+            // Check if the next token is actually another flag rather than a value
+            let unquoted = tok
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| tok.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(&tok);
+            let is_long_flag = unquoted.starts_with("--") && unquoted.len() > 2;
+            redact_next_token = false;
+            if !is_long_flag {
+                if let Some(q) = quote {
+                    out.push(q);
+                    out.push_str("***");
+                    out.push(q);
+                } else {
+                    out.push_str("***");
+                }
+                continue;
+            }
+        }
+
+        let unquoted = if quote.is_some() && tok.len() >= 2 {
+            &tok[1..tok.len() - 1]
+        } else {
+            tok.as_str()
+        };
+
+        // Handle --flag=value or -p=value or ENV_KEY=value
+        if let Some(eq_pos) = unquoted.find('=') {
+            let key = &unquoted[..eq_pos];
+            if is_secret_flag_name(key) || is_secret_env_key(key) {
+                let val_part = &unquoted[eq_pos + 1..];
+                let masked_val = if val_part.starts_with('"') && val_part.ends_with('"') && val_part.len() >= 2 {
+                    "\"***\""
+                } else if val_part.starts_with('\'') && val_part.ends_with('\'') && val_part.len() >= 2 {
+                    "'***'"
+                } else {
+                    "***"
+                };
+                if let Some(q) = quote {
+                    out.push(q);
+                    out.push_str(key);
+                    out.push('=');
+                    out.push_str(masked_val);
+                    out.push(q);
+                } else {
+                    out.push_str(key);
+                    out.push('=');
+                    out.push_str(masked_val);
+                }
+                continue;
+            }
+        }
+
+        // Handle standalone -p<secret> without separator? Only skip if exact -p"secret" or -p'secret'
+        if let Some(rest) = unquoted
+            .strip_prefix("-p\"")
+            .or_else(|| unquoted.strip_prefix("-p'"))
+        {
+            let _ = rest;
+            let q = unquoted.chars().nth(2).unwrap_or('"');
+            out.push_str("-p");
+            out.push(q);
+            out.push_str("***");
+            out.push(q);
+            continue;
+        }
+
+        // Handle --flag <next_token> or -p <next_token>
+        if is_secret_flag_name(unquoted) {
+            out.push_str(&tok);
+            redact_next_token = true;
+            continue;
+        }
+
+        out.push_str(&tok);
+    }
+
+    let after_url = redact_url_userinfo(&out);
+    redact_known_secret_tokens_in_str(&after_url)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppRule {
     pub id: Uuid,
@@ -1826,6 +2453,16 @@ pub struct AppRule {
     pub split_lanes: Vec<AppSplitLaneRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_guard: Option<RuleExitGuardConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_filter: Option<ProcessRuntimeFilter>,
+}
+
+impl AppRule {
+    pub fn has_process_filter(&self) -> bool {
+        self.process_filter
+            .as_ref()
+            .is_some_and(|f| !f.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -3655,5 +4292,199 @@ mod tests {
         assert!(is_exit_guard_failover_binding_id(fid));
         assert!(!is_exit_guard_failover_binding_id(rid));
         assert_eq!(fid, exit_guard_failover_binding_id(rid));
+    }
+
+    #[test]
+    fn process_filter_validation_normalizes_and_enforces_limits() {
+        let raw = ProcessRuntimeFilter {
+            cmdline_patterns: vec![
+                "  codex  ".into(),
+                "CODEX".into(),
+                "".into(),
+                "mcp-server-*.js".into(),
+            ],
+            cwd_prefixes: vec![
+                "  C:/Work/MyApp  ".into(),
+                "c:\\work\\myapp\\".into(),
+                "\"D:\\Projects\\Demo\"".into(),
+            ],
+            combine_mode: ProcessFilterCombineMode::All,
+        };
+        let norm = normalize_and_validate_process_filter(&raw)
+            .unwrap()
+            .expect("non-empty filter");
+        assert_eq!(norm.cmdline_patterns, vec!["codex", "mcp-server-*.js"]);
+        assert_eq!(
+            norm.cwd_prefixes,
+            vec!["C:\\Work\\MyApp\\", "D:\\Projects\\Demo\\"]
+        );
+
+        let empty = ProcessRuntimeFilter {
+            cmdline_patterns: vec!["   ".into()],
+            cwd_prefixes: vec![],
+            combine_mode: ProcessFilterCombineMode::Any,
+        };
+        assert_eq!(normalize_and_validate_process_filter(&empty).unwrap(), None);
+
+        // Relative path rejected
+        let rel = ProcessRuntimeFilter {
+            cwd_prefixes: vec!["work\\app".into()],
+            ..Default::default()
+        };
+        assert!(normalize_and_validate_process_filter(&rel).is_err());
+
+        // Path traversal rejected
+        let trav = ProcessRuntimeFilter {
+            cwd_prefixes: vec!["C:\\work\\..\\secret".into()],
+            ..Default::default()
+        };
+        assert!(normalize_and_validate_process_filter(&trav).is_err());
+
+        // Control char rejected
+        let ctrl = ProcessRuntimeFilter {
+            cmdline_patterns: vec!["foo\nbar".into()],
+            ..Default::default()
+        };
+        assert!(normalize_and_validate_process_filter(&ctrl).is_err());
+
+        // Too long pattern rejected
+        let too_long = ProcessRuntimeFilter {
+            cmdline_patterns: vec!["a".repeat(MAX_PROCESS_FILTER_PATTERN_CHARS + 1)],
+            ..Default::default()
+        };
+        assert!(normalize_and_validate_process_filter(&too_long).is_err());
+
+        // Too many patterns rejected
+        let too_many = ProcessRuntimeFilter {
+            cmdline_patterns: (0..=MAX_PROCESS_FILTER_PATTERNS)
+                .map(|i| format!("pat-{i}"))
+                .collect(),
+            ..Default::default()
+        };
+        assert!(normalize_and_validate_process_filter(&too_many).is_err());
+    }
+
+    #[test]
+    fn process_filter_matching_cmdline_and_cwd() {
+        assert!(match_cmdline_pattern(
+            "codex",
+            r#""C:\Program Files\nodejs\node.exe" C:\tools\CODEX\cli.js"#
+        ));
+        assert!(match_cmdline_pattern(
+            "mcp-server-*.js",
+            r#"node.exe C:\apps\mcp-server-github.js --stdio"#
+        ));
+        assert!(match_cmdline_pattern(
+            "foo?bar",
+            r#"python.exe run.py --name fooxbar"#
+        ));
+        assert!(!match_cmdline_pattern(
+            "foo?bar",
+            r#"python.exe run.py --name foobar"#
+        ));
+        assert!(!match_cmdline_pattern(
+            "foo*bar",
+            r#"python.exe run.py bar foo"#
+        ));
+
+        assert!(match_cwd_prefix(r"C:\Work\App", r"C:\Work\App"));
+        assert!(match_cwd_prefix(r"C:\Work\App", r"c:/work/app/sub"));
+        assert!(!match_cwd_prefix(r"C:\Work\App", r"C:\Work\App2"));
+
+        let filter_all = ProcessRuntimeFilter {
+            cmdline_patterns: vec!["codex".into()],
+            cwd_prefixes: vec![r"C:\Work\ProjA\".into()],
+            combine_mode: ProcessFilterCombineMode::All,
+        };
+        assert!(filter_all.matches(Some("node codex.js"), Some(r"C:\Work\ProjA\sub")));
+        assert!(!filter_all.matches(Some("node codex.js"), Some(r"C:\Work\ProjB")));
+        assert!(!filter_all.matches(Some("node other.js"), Some(r"C:\Work\ProjA")));
+        assert!(!filter_all.matches(Some("node codex.js"), None));
+
+        let filter_any = ProcessRuntimeFilter {
+            cmdline_patterns: vec!["codex".into()],
+            cwd_prefixes: vec![r"C:\Work\ProjA\".into()],
+            combine_mode: ProcessFilterCombineMode::Any,
+        };
+        assert!(filter_any.matches(Some("node codex.js"), None));
+        assert!(filter_any.matches(None, Some(r"C:\Work\ProjA")));
+        assert!(!filter_any.matches(Some("node other.js"), Some(r"C:\Work\ProjB")));
+    }
+
+    #[test]
+    fn redact_cmdline_secrets_masks_flags_envs_headers_and_tokens() {
+        let s1 = redact_cmdline_secrets(
+            r#"node.exe cli.js --api-key sk-proj-1234567890abcdef --port 3000 -p "my pass" --token=tok_val"#,
+        );
+        assert!(s1.contains("--api-key ***"), "got: {s1}");
+        assert!(s1.contains("--port 3000"), "got: {s1}");
+        assert!(s1.contains("-p \"***\""), "got: {s1}");
+        assert!(s1.contains("--token=***"), "got: {s1}");
+        assert!(!s1.contains("sk-proj-1234567890abcdef"));
+        assert!(!s1.contains("my pass"));
+        assert!(!s1.contains("tok_val"));
+
+        let s2 = redact_cmdline_secrets(
+            r#"cmd.exe /c OPENAI_API_KEY=sk-1234567890123456 ANTHROPIC_API_KEY="sk-ant-abcdef1234567890" node app.js --header "Bearer eyJhbGciOiJIUzI1NiJ9.payload""#,
+        );
+        assert!(s2.contains("OPENAI_API_KEY=***"), "got: {s2}");
+        assert!(s2.contains("ANTHROPIC_API_KEY=\"***\""), "got: {s2}");
+        assert!(s2.contains("Bearer ***"), "got: {s2}");
+        assert!(!s2.contains("sk-1234567890123456"));
+        assert!(!s2.contains("sk-ant-abcdef1234567890"));
+        assert!(!s2.contains("eyJhbGciOiJIUzI1NiJ9"));
+
+        let s3 = redact_cmdline_secrets(
+            r#"curl.exe https://user:supersecret@example.com/api --data ghp_abcdefghijklmnopqrstuvwxyz123456"#,
+        );
+        assert!(s3.contains("https://user:***@example.com/api"), "got: {s3}");
+        assert!(s3.contains("ghp_***"), "got: {s3}");
+        assert!(!s3.contains("supersecret"));
+        assert!(!s3.contains("abcdefghijklmnopqrstuvwxyz"));
+
+        let s4 = redact_cmdline_secrets(r#"node.exe C:\my-project\server.js --profile dev"#);
+        assert_eq!(s4, r#"node.exe C:\my-project\server.js --profile dev"#);
+    }
+
+    #[test]
+    fn app_rule_serde_omits_and_defaults_process_filter() {
+        let legacy_json = r#"{
+            "id": "00000000-0000-4000-8000-000000000001",
+            "name": "Legacy",
+            "match_mode": "process_name",
+            "pattern": "node.exe",
+            "action": { "type": "direct" }
+        }"#;
+        let rule: AppRule = serde_json::from_str(legacy_json).unwrap();
+        assert!(!rule.has_process_filter());
+        assert_eq!(rule.process_filter, None);
+        let serialized = serde_json::to_string(&rule).unwrap();
+        assert!(!serialized.contains("process_filter"));
+
+        // Single-condition filters must always serialize both array keys.
+        let cmd_only = ProcessRuntimeFilter {
+            cmdline_patterns: vec!["codex".into()],
+            cwd_prefixes: Vec::new(),
+            combine_mode: ProcessFilterCombineMode::All,
+        };
+        let cmd_val: serde_json::Value = serde_json::to_value(&cmd_only).unwrap();
+        assert_eq!(cmd_val["cmdline_patterns"], serde_json::json!(["codex"]));
+        assert_eq!(cmd_val["cwd_prefixes"], serde_json::json!([]));
+
+        let cwd_only = ProcessRuntimeFilter {
+            cmdline_patterns: Vec::new(),
+            cwd_prefixes: vec![r"C:\Work\".into()],
+            combine_mode: ProcessFilterCombineMode::Any,
+        };
+        let cwd_val: serde_json::Value = serde_json::to_value(&cwd_only).unwrap();
+        assert_eq!(cwd_val["cmdline_patterns"], serde_json::json!([]));
+        assert_eq!(cwd_val["cwd_prefixes"], serde_json::json!([r"C:\Work\"]));
+
+        // Legacy/partial JSON missing either key still deserializes cleanly.
+        let partial: ProcessRuntimeFilter =
+            serde_json::from_str(r#"{"cmdline_patterns":["mcp"]}"#).unwrap();
+        assert_eq!(partial.cmdline_patterns, vec!["mcp"]);
+        assert!(partial.cwd_prefixes.is_empty());
+        assert_eq!(partial.combine_mode, ProcessFilterCombineMode::All);
     }
 }

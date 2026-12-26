@@ -283,6 +283,15 @@ pub struct WfpFilterRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningProcessInstance {
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmdline_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunningProcessInfo {
     pub pid: u32,
     #[serde(default)]
@@ -292,6 +301,8 @@ pub struct RunningProcessInfo {
     pub instance_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_family_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instances: Vec<RunningProcessInstance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2180,6 +2191,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let allowed = [
