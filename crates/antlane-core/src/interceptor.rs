@@ -1299,9 +1299,52 @@ pub fn classify_connection_diagnostic_code_ctx(
     }
 }
 
+const UDP_CACHE_PORT_LOCK_SHARDS: usize = 64;
+
+#[inline]
+fn udp_cache_port_shard(local_port: u16) -> usize {
+    (local_port as usize) & (UDP_CACHE_PORT_LOCK_SHARDS - 1)
+}
+
+type PortReverseShard<K> =
+    std::sync::Mutex<std::collections::HashMap<(u32, u16), std::collections::HashSet<K>>>;
+
+fn new_port_reverse_shards<K>() -> Box<[PortReverseShard<K>; UDP_CACHE_PORT_LOCK_SHARDS]> {
+    Box::new(std::array::from_fn(|_| {
+        std::sync::Mutex::new(std::collections::HashMap::new())
+    }))
+}
+
+fn reverse_shard_insert<K: Eq + std::hash::Hash>(
+    shard: &mut std::collections::HashMap<(u32, u16), std::collections::HashSet<K>>,
+    pid: u32,
+    local_port: u16,
+    key: K,
+) {
+    shard.entry((pid, local_port)).or_default().insert(key);
+}
+
+fn reverse_shard_remove<K: Eq + std::hash::Hash>(
+    shard: &mut std::collections::HashMap<(u32, u16), std::collections::HashSet<K>>,
+    pid: u32,
+    local_port: u16,
+    key: &K,
+) {
+    let bucket_key = (pid, local_port);
+    let remove_bucket = if let Some(bucket) = shard.get_mut(&bucket_key) {
+        bucket.remove(key);
+        bucket.is_empty()
+    } else {
+        false
+    };
+    if remove_bucket {
+        shard.remove(&bucket_key);
+    }
+}
+
 pub struct UdpPolicyCache {
     entries: DashMap<UdpPolicyKey, UdpBindPolicy>,
-    by_pid_port: DashMap<(u32, u16), std::collections::HashSet<UdpPolicyKey>>,
+    by_pid_port_shards: Box<[PortReverseShard<UdpPolicyKey>; UDP_CACHE_PORT_LOCK_SHARDS]>,
 }
 
 impl Default for UdpPolicyCache {
@@ -1314,8 +1357,21 @@ impl UdpPolicyCache {
     pub fn new() -> Self {
         Self {
             entries: DashMap::new(),
-            by_pid_port: DashMap::new(),
+            by_pid_port_shards: new_port_reverse_shards(),
         }
+    }
+
+    #[inline]
+    fn lock_port_shard(
+        &self,
+        local_port: u16,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<(u32, u16), std::collections::HashSet<UdpPolicyKey>>,
+    > {
+        self.by_pid_port_shards[udp_cache_port_shard(local_port)]
+            .lock()
+            .unwrap()
     }
 
     pub fn get(
@@ -1345,87 +1401,103 @@ impl UdpPolicyCache {
         self.entries.is_empty()
     }
 
-    fn remove_from_reverse(&self, pid: u32, local_port: u16, key: &UdpPolicyKey) {
-        let bucket_key = (pid, local_port);
-        if let Some(mut bucket) = self.by_pid_port.get_mut(&bucket_key) {
-            bucket.remove(key);
-            let empty = bucket.is_empty();
-            drop(bucket);
-            if empty {
-                self.by_pid_port.remove_if(&bucket_key, |_, s| s.is_empty());
-            }
-        }
-    }
-
     pub fn insert(&self, key: UdpPolicyKey, policy: UdpBindPolicy) -> Option<UdpBindPolicy> {
         let new_pid = policy.pid;
+        let mut rev = self.lock_port_shard(key.local_port);
         let prev = self.entries.insert(key, policy);
         let prev_pid = prev.as_ref().map(|p| p.pid);
         if let Some(old_pid) = prev_pid {
             if old_pid != new_pid {
-                self.remove_from_reverse(old_pid, key.local_port, &key);
+                reverse_shard_remove(&mut rev, old_pid, key.local_port, &key);
             }
         }
         if prev_pid != Some(new_pid) {
-            self.by_pid_port
-                .entry((new_pid, key.local_port))
-                .or_default()
-                .insert(key);
+            reverse_shard_insert(&mut rev, new_pid, key.local_port, key);
         }
+        drop(rev);
         prev
     }
 
     pub fn remove(&self, key: &UdpPolicyKey) -> Option<(UdpPolicyKey, UdpBindPolicy)> {
-        let removed = self.entries.remove(key)?;
-        if !self.entries.get(&removed.0).is_some_and(|cur| cur.pid == removed.1.pid) {
-            self.remove_from_reverse(removed.1.pid, removed.0.local_port, &removed.0);
+        let mut rev = self.lock_port_shard(key.local_port);
+        let removed = self.entries.remove(key);
+        if let Some((k, p)) = removed.as_ref() {
+            reverse_shard_remove(&mut rev, p.pid, k.local_port, k);
         }
-        Some(removed)
+        drop(rev);
+        removed
     }
 
     pub fn remove_if<F>(&self, key: &UdpPolicyKey, pred: F) -> Option<(UdpPolicyKey, UdpBindPolicy)>
     where
         F: FnOnce(&UdpPolicyKey, &UdpBindPolicy) -> bool,
     {
-        let removed = self.entries.remove_if(key, pred)?;
-        if !self.entries.get(&removed.0).is_some_and(|cur| cur.pid == removed.1.pid) {
-            self.remove_from_reverse(removed.1.pid, removed.0.local_port, &removed.0);
+        let mut rev = self.lock_port_shard(key.local_port);
+        let removed = self.entries.remove_if(key, pred);
+        if let Some((k, p)) = removed.as_ref() {
+            reverse_shard_remove(&mut rev, p.pid, k.local_port, k);
         }
-        Some(removed)
+        drop(rev);
+        removed
     }
 
     pub fn remove_for_socket(&self, pid: u32, local_port: u16, local_v4_filter: Option<Ipv4Addr>) {
         let bucket_key = (pid, local_port);
+        let mut rev = self.lock_port_shard(local_port);
         let keys: Vec<UdpPolicyKey> = if let Some(ip) = local_v4_filter {
-            let Some(mut bucket) = self.by_pid_port.get_mut(&bucket_key) else {
+            let remove_bucket = if let Some(bucket) = rev.get_mut(&bucket_key) {
+                let matched: Vec<UdpPolicyKey> =
+                    bucket.iter().copied().filter(|k| k.local_ip == ip).collect();
+                for k in &matched {
+                    bucket.remove(k);
+                }
+                if bucket.is_empty() {
+                    Some(matched)
+                } else {
+                    if matched.is_empty() {
+                        return;
+                    }
+                    let mut removed = Vec::with_capacity(matched.len());
+                    for key in matched {
+                        if let Some(val) = self.entries.remove_if(&key, |_, p| p.pid == pid) {
+                            removed.push(val);
+                        }
+                    }
+                    drop(rev);
+                    drop(removed);
+                    return;
+                }
+            } else {
                 return;
             };
-            let matched: Vec<UdpPolicyKey> =
-                bucket.iter().copied().filter(|k| k.local_ip == ip).collect();
-            for k in &matched {
-                bucket.remove(k);
-            }
-            let empty = bucket.is_empty();
-            drop(bucket);
-            if empty {
-                self.by_pid_port.remove_if(&bucket_key, |_, s| s.is_empty());
-            }
+            let matched = remove_bucket.unwrap();
+            rev.remove(&bucket_key);
             matched
         } else {
-            let Some((_, set)) = self.by_pid_port.remove(&bucket_key) else {
+            let Some(set) = rev.remove(&bucket_key) else {
                 return;
             };
             set.into_iter().collect()
         };
+        let mut removed = Vec::with_capacity(keys.len());
         for key in keys {
-            self.entries.remove_if(&key, |_, p| p.pid == pid);
+            if let Some(val) = self.entries.remove_if(&key, |_, p| p.pid == pid) {
+                removed.push(val);
+            }
         }
+        drop(rev);
+        drop(removed);
     }
 
     pub fn retain<F>(&self, mut f: F)
     where
         F: FnMut(&UdpPolicyKey, &mut UdpBindPolicy) -> bool,
     {
+        let mut guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
         let mut removed_keys: Vec<(u32, u16, UdpPolicyKey)> = Vec::new();
         self.entries.retain(|k, p| {
             let keep = f(k, p);
@@ -1435,20 +1507,41 @@ impl UdpPolicyCache {
             keep
         });
         for (pid, local_port, key) in removed_keys {
-            if !self.entries.get(&key).is_some_and(|cur| cur.pid == pid) {
-                self.remove_from_reverse(pid, local_port, &key);
-            }
+            reverse_shard_remove(
+                &mut guards[udp_cache_port_shard(local_port)],
+                pid,
+                local_port,
+                &key,
+            );
         }
+        drop(guards);
     }
 
     pub fn clear(&self) {
+        let mut guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
         self.entries.clear();
-        self.by_pid_port.clear();
+        for guard in &mut guards {
+            guard.clear();
+        }
+        drop(guards);
     }
 
     #[cfg(test)]
     fn reverse_index_len(&self) -> usize {
-        self.by_pid_port.iter().map(|e| e.value().len()).sum()
+        let guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
+        guards
+            .iter()
+            .flat_map(|g| g.values())
+            .map(|s| s.len())
+            .sum()
     }
 }
 
@@ -1457,7 +1550,7 @@ type Ipv6UdpBypassVal = (u32, u64, u64);
 
 pub struct Ipv6UdpBypassCache {
     entries: DashMap<Ipv6UdpBypassKey, Ipv6UdpBypassVal>,
-    by_pid_port: DashMap<(u32, u16), std::collections::HashSet<Ipv6UdpBypassKey>>,
+    by_pid_port_shards: Box<[PortReverseShard<Ipv6UdpBypassKey>; UDP_CACHE_PORT_LOCK_SHARDS]>,
 }
 
 impl Default for Ipv6UdpBypassCache {
@@ -1470,8 +1563,21 @@ impl Ipv6UdpBypassCache {
     pub fn new() -> Self {
         Self {
             entries: DashMap::new(),
-            by_pid_port: DashMap::new(),
+            by_pid_port_shards: new_port_reverse_shards(),
         }
+    }
+
+    #[inline]
+    fn lock_port_shard(
+        &self,
+        local_port: u16,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<(u32, u16), std::collections::HashSet<Ipv6UdpBypassKey>>,
+    > {
+        self.by_pid_port_shards[udp_cache_port_shard(local_port)]
+            .lock()
+            .unwrap()
     }
 
     pub fn get(
@@ -1501,46 +1607,35 @@ impl Ipv6UdpBypassCache {
         self.entries.is_empty()
     }
 
-    fn remove_from_reverse(&self, pid: u32, local_port: u16, key: &Ipv6UdpBypassKey) {
-        let bucket_key = (pid, local_port);
-        if let Some(mut bucket) = self.by_pid_port.get_mut(&bucket_key) {
-            bucket.remove(key);
-            let empty = bucket.is_empty();
-            drop(bucket);
-            if empty {
-                self.by_pid_port.remove_if(&bucket_key, |_, s| s.is_empty());
-            }
-        }
-    }
-
     pub fn insert(
         &self,
         key: Ipv6UdpBypassKey,
         val: Ipv6UdpBypassVal,
     ) -> Option<Ipv6UdpBypassVal> {
         let new_pid = val.0;
+        let mut rev = self.lock_port_shard(key.1);
         let prev = self.entries.insert(key, val);
         let prev_pid = prev.map(|v| v.0);
         if let Some(old_pid) = prev_pid {
             if old_pid != new_pid {
-                self.remove_from_reverse(old_pid, key.1, &key);
+                reverse_shard_remove(&mut rev, old_pid, key.1, &key);
             }
         }
         if prev_pid != Some(new_pid) {
-            self.by_pid_port
-                .entry((new_pid, key.1))
-                .or_default()
-                .insert(key);
+            reverse_shard_insert(&mut rev, new_pid, key.1, key);
         }
+        drop(rev);
         prev
     }
 
     pub fn remove(&self, key: &Ipv6UdpBypassKey) -> Option<(Ipv6UdpBypassKey, Ipv6UdpBypassVal)> {
-        let removed = self.entries.remove(key)?;
-        if !self.entries.get(&removed.0).is_some_and(|cur| cur.0 == removed.1 .0) {
-            self.remove_from_reverse(removed.1 .0, removed.0 .1, &removed.0);
+        let mut rev = self.lock_port_shard(key.1);
+        let removed = self.entries.remove(key);
+        if let Some((k, v)) = removed.as_ref() {
+            reverse_shard_remove(&mut rev, v.0, k.1, k);
         }
-        Some(removed)
+        drop(rev);
+        removed
     }
 
     pub fn remove_for_socket(&self, pid: u32, local_port: u16, local_ip: IpAddr) {
@@ -1548,34 +1643,41 @@ impl Ipv6UdpBypassCache {
             return;
         }
         let bucket_key = (pid, local_port);
-        let Some(mut bucket) = self.by_pid_port.get_mut(&bucket_key) else {
+        let mut rev = self.lock_port_shard(local_port);
+        let (matched, remove_bucket) = if let Some(bucket) = rev.get_mut(&bucket_key) {
+            let matched: Vec<Ipv6UdpBypassKey> = bucket
+                .iter()
+                .copied()
+                .filter(|k| match local_ip {
+                    IpAddr::V6(v6) => v6.is_unspecified() || k.0 == v6,
+                    IpAddr::V4(v4) => v4.is_unspecified(),
+                })
+                .collect();
+            for k in &matched {
+                bucket.remove(k);
+            }
+            (matched, bucket.is_empty())
+        } else {
             return;
         };
-        let matched: Vec<Ipv6UdpBypassKey> = bucket
-            .iter()
-            .copied()
-            .filter(|k| match local_ip {
-                IpAddr::V6(v6) => v6.is_unspecified() || k.0 == v6,
-                IpAddr::V4(v4) => v4.is_unspecified(),
-            })
-            .collect();
-        for k in &matched {
-            bucket.remove(k);
-        }
-        let empty = bucket.is_empty();
-        drop(bucket);
-        if empty {
-            self.by_pid_port.remove_if(&bucket_key, |_, s| s.is_empty());
+        if remove_bucket {
+            rev.remove(&bucket_key);
         }
         for key in matched {
             self.entries.remove_if(&key, |_, v| v.0 == pid);
         }
+        drop(rev);
     }
 
     pub fn retain<F>(&self, mut f: F)
     where
         F: FnMut(&Ipv6UdpBypassKey, &mut Ipv6UdpBypassVal) -> bool,
     {
+        let mut guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
         let mut removed_keys: Vec<(u32, u16, Ipv6UdpBypassKey)> = Vec::new();
         self.entries.retain(|k, v| {
             let keep = f(k, v);
@@ -1585,20 +1687,41 @@ impl Ipv6UdpBypassCache {
             keep
         });
         for (pid, local_port, key) in removed_keys {
-            if !self.entries.get(&key).is_some_and(|cur| cur.0 == pid) {
-                self.remove_from_reverse(pid, local_port, &key);
-            }
+            reverse_shard_remove(
+                &mut guards[udp_cache_port_shard(local_port)],
+                pid,
+                local_port,
+                &key,
+            );
         }
+        drop(guards);
     }
 
     pub fn clear(&self) {
+        let mut guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
         self.entries.clear();
-        self.by_pid_port.clear();
+        for guard in &mut guards {
+            guard.clear();
+        }
+        drop(guards);
     }
 
     #[cfg(test)]
     fn reverse_index_len(&self) -> usize {
-        self.by_pid_port.iter().map(|e| e.value().len()).sum()
+        let guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
+        guards
+            .iter()
+            .flat_map(|g| g.values())
+            .map(|s| s.len())
+            .sum()
     }
 }
 
@@ -1606,7 +1729,7 @@ type UdpRelayLaneMap = std::collections::HashMap<UdpOutboundLaneKey, UdpRelayCha
 
 pub struct UdpRelayCache {
     entries: DashMap<UdpSocketKey, UdpRelayLaneMap>,
-    by_pid_port: DashMap<(u32, u16), std::collections::HashSet<UdpSocketKey>>,
+    by_pid_port_shards: Box<[PortReverseShard<UdpSocketKey>; UDP_CACHE_PORT_LOCK_SHARDS]>,
 }
 
 impl Default for UdpRelayCache {
@@ -1619,8 +1742,21 @@ impl UdpRelayCache {
     pub fn new() -> Self {
         Self {
             entries: DashMap::new(),
-            by_pid_port: DashMap::new(),
+            by_pid_port_shards: new_port_reverse_shards(),
         }
+    }
+
+    #[inline]
+    fn lock_port_shard(
+        &self,
+        local_port: u16,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<(u32, u16), std::collections::HashSet<UdpSocketKey>>,
+    > {
+        self.by_pid_port_shards[udp_cache_port_shard(local_port)]
+            .lock()
+            .unwrap()
     }
 
     pub fn contains_key(&self, key: &UdpSocketKey) -> bool {
@@ -1656,44 +1792,33 @@ impl UdpRelayCache {
         self.entries.is_empty()
     }
 
-    fn index_key(&self, key: UdpSocketKey) {
-        self.by_pid_port
-            .entry((key.pid, key.client_port))
-            .or_default()
-            .insert(key);
-    }
-
-    fn remove_from_reverse(&self, key: &UdpSocketKey) {
-        let bucket_key = (key.pid, key.client_port);
-        if let Some(mut bucket) = self.by_pid_port.get_mut(&bucket_key) {
-            bucket.remove(key);
-            let empty = bucket.is_empty();
-            drop(bucket);
-            if empty {
-                self.by_pid_port.remove_if(&bucket_key, |_, s| s.is_empty());
-            }
-        }
-    }
-
     #[cfg(test)]
     pub fn insert(&self, key: UdpSocketKey, lanes: UdpRelayLaneMap) -> Option<UdpRelayLaneMap> {
+        let mut rev = self.lock_port_shard(key.client_port);
         let prev = self.entries.insert(key, lanes);
         if prev.is_none() {
-            self.index_key(key);
+            reverse_shard_insert(&mut rev, key.pid, key.client_port, key);
         }
+        drop(rev);
         prev
     }
 
-    pub fn insert_lane(&self, key: UdpSessionKey, channel: UdpRelayChannel) -> Option<UdpRelayChannel> {
-        let (is_new_socket, prev) = {
+    pub fn insert_lane(
+        &self,
+        key: UdpSessionKey,
+        channel: UdpRelayChannel,
+    ) -> Option<UdpRelayChannel> {
+        let mut rev = self.lock_port_shard(key.socket.client_port);
+        let prev = {
             let mut entry = self.entries.entry(key.socket).or_default();
             let was_empty = entry.is_empty();
             let prev = entry.insert(key.lane, channel);
-            (was_empty && prev.is_none(), prev)
+            if was_empty && prev.is_none() {
+                reverse_shard_insert(&mut rev, key.socket.pid, key.socket.client_port, key.socket);
+            }
+            prev
         };
-        if is_new_socket {
-            self.index_key(key.socket);
-        }
+        drop(rev);
         prev
     }
 
@@ -1703,87 +1828,107 @@ impl UdpRelayCache {
         expected_route: &UdpRelayRouteKey,
         pkt: (Ipv4Addr, u16, Vec<u8>),
     ) -> std::result::Result<(), (Ipv4Addr, u16, Vec<u8>)> {
-        let mut removed_socket = false;
-        let res = if let Entry::Occupied(mut entry) = self.entries.entry(key.socket) {
-            let lanes = entry.get_mut();
-            if let Some(existing) = lanes.get_mut(&key.lane) {
-                if existing.is_cancelled() {
-                    lanes.remove(&key.lane);
-                    if lanes.is_empty() {
-                        entry.remove();
-                        removed_socket = true;
+        // Fast path: reuse an active lane without acquiring the reverse-index shard lock.
+        let dead_pkt = {
+            let Some(mut entry) = self.entries.get_mut(&key.socket) else {
+                return Err(pkt);
+            };
+            let Some(existing) = entry.get_mut(&key.lane) else {
+                return Err(pkt);
+            };
+            if existing.is_cancelled() {
+                pkt
+            } else if existing.route == *expected_route {
+                match existing.tx.try_send(pkt) {
+                    Ok(()) => {
+                        existing.last_active = Instant::now();
+                        return Ok(());
                     }
-                    Err(pkt)
-                } else if existing.route == *expected_route {
-                    match existing.tx.try_send(pkt) {
-                        Ok(()) => {
-                            existing.last_active = Instant::now();
-                            Ok(())
-                        }
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            existing.last_active = Instant::now();
-                            Ok(())
-                        }
-                        Err(mpsc::error::TrySendError::Closed(returned_pkt)) => {
-                            lanes.remove(&key.lane);
-                            if lanes.is_empty() {
-                                entry.remove();
-                                removed_socket = true;
-                            }
-                            Err(returned_pkt)
-                        }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        existing.last_active = Instant::now();
+                        return Ok(());
                     }
-                } else {
-                    Err(pkt)
+                    Err(mpsc::error::TrySendError::Closed(returned_pkt)) => returned_pkt,
                 }
             } else {
-                Err(pkt)
+                return Err(pkt);
             }
-        } else {
-            Err(pkt)
         };
-        if removed_socket && !self.entries.contains_key(&key.socket) {
-            self.remove_from_reverse(&key.socket);
+        // Slow path: drop the `entries` guard first, then lock the port shard before removing.
+        let mut rev = self.lock_port_shard(key.socket.client_port);
+        let mut removed_channel = None;
+        if let Entry::Occupied(mut entry) = self.entries.entry(key.socket) {
+            let lanes = entry.get_mut();
+            if lanes
+                .get(&key.lane)
+                .is_some_and(|ch| ch.is_cancelled() || ch.tx.is_closed())
+            {
+                removed_channel = lanes.remove(&key.lane);
+                if lanes.is_empty() {
+                    entry.remove();
+                    reverse_shard_remove(
+                        &mut rev,
+                        key.socket.pid,
+                        key.socket.client_port,
+                        &key.socket,
+                    );
+                }
+            }
         }
-        res
+        drop(rev);
+        drop(removed_channel);
+        Err(dead_pkt)
     }
 
     pub fn remove_lane_if_matching(&self, key: &UdpSessionKey, relay_id: u64) {
-        let mut removed_socket = false;
+        let mut rev = self.lock_port_shard(key.socket.client_port);
+        let mut removed_channel = None;
         if let Entry::Occupied(mut entry) = self.entries.entry(key.socket) {
             let lanes = entry.get_mut();
             if lanes
                 .get(&key.lane)
                 .is_some_and(|ch| ch.relay_id == relay_id)
             {
-                lanes.remove(&key.lane);
+                removed_channel = lanes.remove(&key.lane);
                 if lanes.is_empty() {
                     entry.remove();
-                    removed_socket = true;
+                    reverse_shard_remove(
+                        &mut rev,
+                        key.socket.pid,
+                        key.socket.client_port,
+                        &key.socket,
+                    );
                 }
             }
         }
-        if removed_socket && !self.entries.contains_key(&key.socket) {
-            self.remove_from_reverse(&key.socket);
-        }
+        drop(rev);
+        drop(removed_channel);
     }
 
     pub fn remove(&self, key: &UdpSocketKey) -> Option<(UdpSocketKey, UdpRelayLaneMap)> {
-        let removed = self.entries.remove(key)?;
-        if !self.entries.contains_key(&removed.0) {
-            self.remove_from_reverse(&removed.0);
+        let mut rev = self.lock_port_shard(key.client_port);
+        let removed = self.entries.remove(key);
+        if let Some((k, _)) = removed.as_ref() {
+            reverse_shard_remove(&mut rev, k.pid, k.client_port, k);
         }
-        Some(removed)
+        drop(rev);
+        removed
     }
 
     pub fn remove_for_pid_port(&self, pid: u32, local_port: u16) {
-        let Some((_, keys)) = self.by_pid_port.remove(&(pid, local_port)) else {
+        let mut rev = self.lock_port_shard(local_port);
+        let Some(keys) = rev.remove(&(pid, local_port)) else {
             return;
         };
+        let mut removed = Vec::with_capacity(keys.len());
         for key in keys {
             // Graceful close: drop lanes without calling `cancel()` so queued outbound drains.
-            self.entries.remove(&key);
+            if let Some(val) = self.entries.remove(&key) {
+                removed.push(val);
+            }
         }
+        drop(rev);
+        drop(removed);
     }
 
     pub fn prune_lanes_for_socket<F>(&self, socket_key: &UdpSocketKey, mut keep_fn: F)
@@ -1793,24 +1938,27 @@ impl UdpRelayCache {
         if !self.entries.contains_key(socket_key) {
             return;
         }
-        let mut removed_socket = false;
+        let mut rev = self.lock_port_shard(socket_key.client_port);
         if let Entry::Occupied(mut entry) = self.entries.entry(*socket_key) {
             let lanes = entry.get_mut();
             lanes.retain(|lane_key, ch| keep_fn(lane_key, ch));
             if lanes.is_empty() {
                 entry.remove();
-                removed_socket = true;
+                reverse_shard_remove(&mut rev, socket_key.pid, socket_key.client_port, socket_key);
             }
         }
-        if removed_socket && !self.entries.contains_key(socket_key) {
-            self.remove_from_reverse(socket_key);
-        }
+        drop(rev);
     }
 
     pub fn retain<F>(&self, mut f: F)
     where
         F: FnMut(&UdpSocketKey, &mut UdpRelayLaneMap) -> bool,
     {
+        let mut guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
         let mut removed_keys: Vec<UdpSocketKey> = Vec::new();
         self.entries.retain(|k, lanes| {
             let keep = f(k, lanes);
@@ -1820,15 +1968,28 @@ impl UdpRelayCache {
             keep
         });
         for key in removed_keys {
-            if !self.entries.contains_key(&key) {
-                self.remove_from_reverse(&key);
-            }
+            reverse_shard_remove(
+                &mut guards[udp_cache_port_shard(key.client_port)],
+                key.pid,
+                key.client_port,
+                &key,
+            );
         }
+        drop(guards);
     }
 
     #[cfg(test)]
     fn reverse_index_len(&self) -> usize {
-        self.by_pid_port.iter().map(|e| e.value().len()).sum()
+        let guards: Vec<_> = self
+            .by_pid_port_shards
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
+        guards
+            .iter()
+            .flat_map(|g| g.values())
+            .map(|s| s.len())
+            .sum()
     }
 }
 
@@ -25552,7 +25713,7 @@ mod tests {
             created_at: Instant::now(),
             last_active_ms: last_ms,
         };
-        let make_channel = |id: u64, pid: u32| {
+        let make_channel = move |id: u64, pid: u32| {
             let (tx, _rx) = mpsc::channel(4);
             UdpRelayChannel::new(
                 id,
@@ -25657,5 +25818,156 @@ mod tests {
         assert_eq!(state.ipv6_udp_bypass.reverse_index_len(), 0);
         assert_eq!(state.udp_relays.len(), 0);
         assert_eq!(state.udp_relays.reverse_index_len(), 0);
+    }
+
+    #[test]
+    fn udp_reverse_index_concurrent_insert_remove_and_port_reuse_stays_consistent() {
+        let policy_cache = Arc::new(UdpPolicyCache::new());
+        let bypass_cache = Arc::new(Ipv6UdpBypassCache::new());
+        let relay_cache = Arc::new(UdpRelayCache::new());
+        let ports: [u16; 4] = [40000, 40001, 40002, 40003];
+        let pids: [u32; 4] = [1001, 1002, 1003, 1004];
+        let now_ms = monotonic_now_ms();
+        let rule_id = Uuid::new_v4();
+
+        let make_policy = move |pid: u32| UdpBindPolicy {
+            pid,
+            process_name: "app.exe".into(),
+            process_path: "C:\\app.exe".into(),
+            root_process_name: None,
+            rule_id,
+            rule_name: "r".into(),
+            mihomo_target: None,
+            action: RuleAction::Direct,
+            kill_switch: false,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            target_exempt_direct: false,
+            preset_id: None,
+            process_creation_time: 0,
+            event_logged: false,
+            roots_epoch: 1,
+            created_at: Instant::now(),
+            last_active_ms: now_ms,
+        };
+        let make_channel = move |id: u64, pid: u32| {
+            let (tx, _rx) = mpsc::channel(2);
+            UdpRelayChannel::new(
+                id,
+                UdpRelayRouteKey {
+                    pid,
+                    is_fake_ip: false,
+                    rule_id,
+                    roots_epoch: 1,
+                    ks_strict_epoch: 1,
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_host: "127.0.0.1".into(),
+                    proxy_port: 17890,
+                    proxy_username: None,
+                    proxy_password: None,
+                },
+                tx,
+            )
+            .0
+        };
+
+        let mut handles = Vec::new();
+        for tid in 0..6u32 {
+            let p_cache = Arc::clone(&policy_cache);
+            let b_cache = Arc::clone(&bypass_cache);
+            let r_cache = Arc::clone(&relay_cache);
+            handles.push(std::thread::spawn(move || {
+                let v4_a = Ipv4Addr::new(192, 168, 1, 10);
+                let v4_b = Ipv4Addr::new(192, 168, 1, 20);
+                let v6_a = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
+                let v6_b = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2);
+                let remote_v4 = Ipv4Addr::new(8, 8, 8, 8);
+                let remote_v6 = Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1);
+                let lane = UdpOutboundLaneKey {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_port: 17890,
+                };
+                for iter in 0..4000u32 {
+                    let seed = iter.wrapping_mul(31).wrapping_add(tid.wrapping_mul(97));
+                    let port = ports[(seed as usize) % ports.len()];
+                    let pid = pids[((seed >> 2) as usize) % pids.len()];
+                    let local_v4 = if (seed & 16) == 0 { v4_a } else { v4_b };
+                    let local_v6 = if (seed & 16) == 0 { v6_a } else { v6_b };
+
+                    let pk = UdpPolicyKey {
+                        local_ip: local_v4,
+                        local_port: port,
+                        remote_ip: remote_v4,
+                        remote_port: 443,
+                    };
+                    let bk = (local_v6, port, remote_v6, 443);
+                    let sk = UdpSocketKey {
+                        client_ip: local_v4,
+                        client_port: port,
+                        pid,
+                    };
+                    let session_key = UdpSessionKey { socket: sk, lane };
+
+                    match (seed >> 5) % 10 {
+                        0..=3 => {
+                            p_cache.insert(pk, make_policy(pid));
+                            b_cache.insert(bk, (pid, 1, now_ms));
+                            r_cache.insert_lane(
+                                session_key,
+                                make_channel((tid as u64) << 32 | iter as u64, pid),
+                            );
+                        }
+                        4..=5 => {
+                            p_cache.remove(&pk);
+                            b_cache.remove(&bk);
+                            r_cache.remove(&sk);
+                        }
+                        6..=7 => {
+                            p_cache.remove_for_socket(pid, port, Some(local_v4));
+                            b_cache.remove_for_socket(pid, port, IpAddr::V6(local_v6));
+                            r_cache.remove_for_pid_port(pid, port);
+                        }
+                        8 => {
+                            let target_pid = pids[(iter as usize) % pids.len()];
+                            p_cache.retain(|_, p| p.pid != target_pid);
+                            b_cache.retain(|_, v| v.0 != target_pid);
+                            r_cache.retain(|k, _| k.pid != target_pid);
+                        }
+                        _ => {
+                            if iter % 40 == 0 {
+                                p_cache.clear();
+                                b_cache.clear();
+                            }
+                            let _ = r_cache.remove_lane_if_matching(
+                                &session_key,
+                                (tid as u64) << 32 | iter as u64,
+                            );
+                        }
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker thread panicked");
+        }
+
+        assert_eq!(policy_cache.len(), policy_cache.reverse_index_len());
+        assert_eq!(bypass_cache.len(), bypass_cache.reverse_index_len());
+        assert_eq!(relay_cache.len(), relay_cache.reverse_index_len());
+
+        for &pid in &pids {
+            for &port in &ports {
+                policy_cache.remove_for_socket(pid, port, None);
+                bypass_cache.remove_for_socket(pid, port, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+                relay_cache.remove_for_pid_port(pid, port);
+            }
+        }
+        assert_eq!(policy_cache.len(), 0);
+        assert_eq!(policy_cache.reverse_index_len(), 0);
+        assert_eq!(bypass_cache.len(), 0);
+        assert_eq!(bypass_cache.reverse_index_len(), 0);
+        assert_eq!(relay_cache.len(), 0);
+        assert_eq!(relay_cache.reverse_index_len(), 0);
     }
 }
