@@ -68,6 +68,8 @@
   --lane-proxy: #38b778;
   --lane-direct: #5aa9e6;
   --lane-block: #e8794a;
+  --proto-udp: #a594d4;
+  --proto-dns: #5eb5b0;
   /* Ambient protection color; overridden by .app-layout[data-protect]. */
   --state-color: var(--accent);
   --radius-card: 12px;
@@ -128,6 +130,8 @@
   --lane-proxy: #189958;
   --lane-direct: #1f7fc4;
   --lane-block: #d0602e;
+  --proto-udp: #6d5cae;
+  --proto-dns: #247e7a;
   --state-color: var(--accent);
   --tooltip-bg: #ffffff;
   --tooltip-border: #cfd7d2;
@@ -1293,9 +1297,8 @@ textarea,
 /* Quiet destructive action: neutral at rest, reveals danger tone on hover. */
 .btn.is-warn {
   background: var(--input-bg);
-  border-color: var(--border-strong);
+  border-color: var(--border);
   color: var(--text);
-  font-weight: 600;
 }
 
 .btn.is-warn:hover:not(:disabled) {
@@ -2661,6 +2664,14 @@ select option {
   font-weight: 500;
   color: var(--muted);
   flex-shrink: 0;
+}
+
+.conn-proto.is-udp {
+  color: var(--proto-udp);
+}
+
+.conn-proto.is-dns {
+  color: var(--proto-dns);
 }
 
 .conn-log-app {
