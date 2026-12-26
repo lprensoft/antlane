@@ -55,6 +55,7 @@ import {
   sanitizeRelaunchViewState,
 } from "./relaunchViewState";
 import {
+  buildMihomoSnapContextKey,
   buildMihomoSnapToken,
   createProxiesSnapshotLifecycle,
   getSilentFetchRetryDelay,
@@ -375,6 +376,12 @@ export default function App() {
   const exitIpFailedAtRef = useRef<Map<string, number>>(new Map());
   const aiProbesFailedAtRef = useRef<Map<string, number>>(new Map());
   const [mihomoProxiesSnapToken, setMihomoProxiesSnapToken] = useState<string | null>(
+    null,
+  );
+  const [mihomoProxiesSnapContextKey, setMihomoProxiesSnapContextKey] = useState<
+    string | null
+  >(null);
+  const [mihomoProxiesErrorMsg, setMihomoProxiesErrorMsg] = useState<string | null>(
     null,
   );
   const [mihomoProfilesSettled, setMihomoProfilesSettled] = useState(false);
@@ -707,6 +714,15 @@ export default function App() {
   });
   const currentMihomoSnapTokenRef = useRef(currentMihomoSnapToken);
   currentMihomoSnapTokenRef.current = currentMihomoSnapToken;
+  const currentMihomoSnapContextKey = buildMihomoSnapContextKey({
+    activePresetId: status?.active_preset_id,
+    activeProfileId: status?.mihomo?.active_profile_id,
+    activeRoutingTemplateId: status?.mihomo?.active_routing_template_id,
+    runtimeConfigGeneration: status?.mihomo?.runtime_config_generation,
+    mode: status?.mihomo?.config.mode,
+  });
+  const currentMihomoSnapContextKeyRef = useRef(currentMihomoSnapContextKey);
+  currentMihomoSnapContextKeyRef.current = currentMihomoSnapContextKey;
 
   const clearMihomoRulesRetryTimer = () => {
     if (mihomoRulesRetryTimerRef.current !== null) {
@@ -726,13 +742,15 @@ export default function App() {
           serviceOffline: serviceOfflineRef.current,
           mihomoRunning: Boolean(statusRef.current?.mihomo?.running),
           currentSnapToken: currentMihomoSnapTokenRef.current,
+          currentContextKey: currentMihomoSnapContextKeyRef.current,
         }),
         onSnap: setMihomoProxiesSnap,
         onSnapToken: setMihomoProxiesSnapToken,
+        onSnapContextKey: setMihomoProxiesSnapContextKey,
         onLoading: setMihomoProxiesLoading,
         onWaitingRetry: setMihomoProxiesWaitingRetry,
-        onError: (err) => setErrorMsg(String(err)),
-        onClearError: () => setErrorMsg(null),
+        onError: (err) => setMihomoProxiesErrorMsg(String(err)),
+        onClearError: () => setMihomoProxiesErrorMsg(null),
       });
   }
 
@@ -3094,7 +3112,9 @@ export default function App() {
     mihomoRunning: Boolean(status?.mihomo?.running),
     snap: mihomoProxiesSnap,
     snapToken: mihomoProxiesSnapToken,
+    snapContextKey: mihomoProxiesSnapContextKey,
     currentSnapToken: currentMihomoSnapToken,
+    currentContextKey: currentMihomoSnapContextKey,
     loading: mihomoProxiesLoading,
     waitingRetry: mihomoProxiesWaitingRetry,
   });
@@ -3512,6 +3532,20 @@ export default function App() {
               description={<span className="mono">{lastUpdateError}</span>}
               actions={
                 <Button size="sm" onClick={() => setLastUpdateError(null)}>
+                  {t("common.close")}
+                </Button>
+              }
+            />
+          )}
+
+          {mihomoProxiesErrorMsg && (
+            <Banner
+              tone="danger"
+              icon={<AlertIcon />}
+              title={t("banner.errorTitle")}
+              description={<span className="mono">{mihomoProxiesErrorMsg}</span>}
+              actions={
+                <Button size="sm" onClick={() => setMihomoProxiesErrorMsg(null)}>
                   {t("common.close")}
                 </Button>
               }

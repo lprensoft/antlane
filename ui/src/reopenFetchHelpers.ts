@@ -81,6 +81,22 @@ export function buildMihomoSnapToken(params: {
   return `${params.activePresetId ?? ""}:${params.presetsRevision ?? 0}:${params.activeProfileId ?? ""}:${params.activeRoutingTemplateId ?? ""}:${params.runtimeConfigGeneration ?? 0}:${params.mode ?? "rule"}`;
 }
 
+export function buildMihomoSnapContextKey(params: {
+  activePresetId?: string | null;
+  activeProfileId?: string | null;
+  activeRoutingTemplateId?: string | null;
+  runtimeConfigGeneration?: number | null;
+  mode?: string | null;
+}): string {
+  return JSON.stringify([
+    params.activePresetId ?? "",
+    params.activeProfileId ?? "",
+    params.activeRoutingTemplateId ?? "",
+    params.runtimeConfigGeneration ?? 0,
+    params.mode ?? "rule",
+  ]);
+}
+
 export function shouldSkipDuplicateSilentFetch(params: {
   silent: boolean;
   force?: boolean;
@@ -100,6 +116,7 @@ export interface ProxiesSnapshotLifecycleState {
   serviceOffline: boolean;
   mihomoRunning: boolean;
   currentSnapToken: string;
+  currentContextKey?: string;
 }
 
 export interface ProxiesSnapshotLifecycle<TSnap, TTimer = number> {
@@ -125,10 +142,11 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
   getState: () => ProxiesSnapshotLifecycleState;
   onSnap: (snap: TSnap | null) => void;
   onSnapToken: (token: string | null) => void;
+  onSnapContextKey?: (contextKey: string | null) => void;
   onLoading: (loading: boolean) => void;
   onWaitingRetry: (waiting: boolean) => void;
   onError?: (err: unknown) => void;
-  onClearError?: () => void;
+  onClearError?: (reportedErr: unknown) => void;
 }): ProxiesSnapshotLifecycle<TSnap, TTimer> {
   let reqSeq = 0;
   let retryCount = 0;
@@ -137,10 +155,21 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
   let lastTargetToken: string | null = null;
   let lastSnap: TSnap | null = null;
   let lastSnapToken: string | null = null;
+  let lastSnapContextKey: string | null = null;
   let hasReportedError = false;
+  let lastReportedError: unknown = undefined;
   let loading = false;
   let waitingRetry = false;
   let disposed = false;
+
+  const clearReportedError = () => {
+    if (hasReportedError) {
+      const prevErr = lastReportedError;
+      hasReportedError = false;
+      lastReportedError = undefined;
+      opts.onClearError?.(prevErr);
+    }
+  };
 
   const clearRetryTimer = () => {
     if (retryTimer !== null) {
@@ -157,6 +186,10 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
     if (disposed) return;
     const state = opts.getState();
     const targetSnapToken = explicitSnapToken ?? state.currentSnapToken;
+    const targetContextKey =
+      targetSnapToken === state.currentSnapToken
+        ? (state.currentContextKey ?? targetSnapToken)
+        : targetSnapToken;
     if (
       shouldSkipDuplicateSilentFetch({
         silent,
@@ -177,10 +210,7 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
     const seq = ++reqSeq;
     inFlightKey = targetSnapToken;
     if (!silent) {
-      if (hasReportedError) {
-        hasReportedError = false;
-        opts.onClearError?.();
-      }
+      clearReportedError();
       loading = true;
       opts.onLoading(true);
     }
@@ -193,11 +223,10 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
         waitingRetry = false;
         lastSnap = snap;
         lastSnapToken = targetSnapToken;
-        if (hasReportedError) {
-          hasReportedError = false;
-          opts.onClearError?.();
-        }
+        lastSnapContextKey = targetContextKey;
+        clearReportedError();
         opts.onWaitingRetry(false);
+        opts.onSnapContextKey?.(targetContextKey);
         opts.onSnap(snap);
       }
     } catch (err) {
@@ -205,14 +234,20 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
       const latest = opts.getState();
       if (seq === reqSeq && targetSnapToken === latest.currentSnapToken) {
         const preserveExistingSnap =
-          lastSnap !== null && lastSnapToken === targetSnapToken;
+          lastSnap !== null &&
+          (lastSnapToken === targetSnapToken ||
+            (lastSnapContextKey !== null &&
+              lastSnapContextKey === targetContextKey));
         if (!preserveExistingSnap) {
           lastSnap = null;
           lastSnapToken = null;
+          lastSnapContextKey = null;
+          opts.onSnapContextKey?.(null);
           opts.onSnap(null);
         }
         if (!silent) {
           hasReportedError = true;
+          lastReportedError = err;
           opts.onError?.(err);
         }
         const delay =
@@ -279,11 +314,13 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
     retryCount = 0;
     lastSnap = null;
     lastSnapToken = null;
-    hasReportedError = false;
+    lastSnapContextKey = null;
+    clearReportedError();
     loading = false;
     waitingRetry = false;
     if (!disposed) {
       opts.onWaitingRetry(false);
+      opts.onSnapContextKey?.(null);
       opts.onSnap(null);
       opts.onSnapToken(null);
       opts.onLoading(false);
@@ -315,22 +352,30 @@ export function resolveProxiesPanelViewState<TSnap>(params: {
   mihomoRunning: boolean;
   snap: TSnap | null;
   snapToken: string | null;
+  snapContextKey?: string | null;
   currentSnapToken: string;
+  currentContextKey?: string;
   loading: boolean;
   waitingRetry: boolean;
 }): {
   snapshot: TSnap | null;
   loading: boolean;
   stale: boolean;
+  contextStale: boolean;
 } {
   const active = !params.serviceOffline && params.mihomoRunning;
   const stale = active && params.snapToken !== params.currentSnapToken;
-  const snapshot = stale ? null : params.snap;
+  const contextStale =
+    active &&
+    (params.currentContextKey !== undefined
+      ? params.snapContextKey !== params.currentContextKey
+      : stale);
+  const snapshot = contextStale ? null : params.snap;
   const loading =
     params.loading ||
     stale ||
     (active && snapshot === null && params.waitingRetry);
-  return { snapshot, loading, stale };
+  return { snapshot, loading, stale, contextStale };
 }
 
 export function resolveMissingPageRecoveryTargets(params: {

@@ -23,6 +23,7 @@ let isWaitingMihomoSnapForExit;
 let shouldSkipDuplicateSilentFetch;
 let resolveMissingPageRecoveryTargets;
 let buildMihomoSnapToken;
+let buildMihomoSnapContextKey;
 let createProxiesSnapshotLifecycle;
 let resolveProxiesPanelViewState;
 
@@ -43,6 +44,7 @@ before(async () => {
           shouldSkipDuplicateSilentFetch,
           resolveMissingPageRecoveryTargets,
           buildMihomoSnapToken,
+          buildMihomoSnapContextKey,
           createProxiesSnapshotLifecycle,
           resolveProxiesPanelViewState,
         } from "./src/reopenFetchHelpers.ts";
@@ -67,6 +69,7 @@ before(async () => {
   shouldSkipDuplicateSilentFetch = mod.shouldSkipDuplicateSilentFetch;
   resolveMissingPageRecoveryTargets = mod.resolveMissingPageRecoveryTargets;
   buildMihomoSnapToken = mod.buildMihomoSnapToken;
+  buildMihomoSnapContextKey = mod.buildMihomoSnapContextKey;
   createProxiesSnapshotLifecycle = mod.createProxiesSnapshotLifecycle;
   resolveProxiesPanelViewState = mod.resolveProxiesPanelViewState;
 });
@@ -661,14 +664,26 @@ describe("proxiesSnapshotLifecycle", () => {
       activeProfileId: "prof-1",
       mode: "rule",
     });
+    const contextA = buildMihomoSnapContextKey({
+      activePresetId: "preset-A",
+      activeProfileId: "prof-1",
+      mode: "rule",
+    });
+    const contextB = buildMihomoSnapContextKey({
+      activePresetId: "preset-B",
+      activeProfileId: "prof-1",
+      mode: "rule",
+    });
     const state = {
       page: "proxies",
       serviceOffline: false,
       mihomoRunning: true,
       currentSnapToken: tokenA,
+      currentContextKey: contextA,
     };
     let snap = null;
     let snapToken = null;
+    let snapContextKey = null;
     let loading = false;
     let waitingRetry = false;
     let resolveB;
@@ -696,6 +711,9 @@ describe("proxiesSnapshotLifecycle", () => {
       onSnapToken: (t) => {
         snapToken = t;
       },
+      onSnapContextKey: (k) => {
+        snapContextKey = k;
+      },
       onLoading: (l) => {
         loading = l;
       },
@@ -711,15 +729,23 @@ describe("proxiesSnapshotLifecycle", () => {
         mihomoRunning: true,
         snap,
         snapToken,
+        snapContextKey,
         currentSnapToken: tokenA,
+        currentContextKey: contextA,
         loading,
         waitingRetry,
       }),
-      { snapshot: { label: "PresetA" }, loading: false, stale: false },
+      {
+        snapshot: { label: "PresetA" },
+        loading: false,
+        stale: false,
+        contextStale: false,
+      },
     );
 
     // Switch to preset B while B's /proxies request is pending.
     state.currentSnapToken = tokenB;
+    state.currentContextKey = contextB;
     const pB = lifecycle.refresh(true, tokenB);
     assert.deepEqual(
       resolveProxiesPanelViewState({
@@ -727,11 +753,13 @@ describe("proxiesSnapshotLifecycle", () => {
         mihomoRunning: true,
         snap,
         snapToken,
+        snapContextKey,
         currentSnapToken: tokenB,
+        currentContextKey: contextB,
         loading,
         waitingRetry,
       }),
-      { snapshot: null, loading: true, stale: true },
+      { snapshot: null, loading: true, stale: true, contextStale: true },
     );
 
     // When B's first fetch fails transiently, stale A snapshot must be cleared (not preserved across token change).
@@ -746,11 +774,13 @@ describe("proxiesSnapshotLifecycle", () => {
         mihomoRunning: true,
         snap,
         snapToken,
+        snapContextKey,
         currentSnapToken: tokenB,
+        currentContextKey: contextB,
         loading,
         waitingRetry,
       }),
-      { snapshot: null, loading: true, stale: false },
+      { snapshot: null, loading: true, stale: false, contextStale: true },
     );
 
     // Retry at 500ms recovers preset B.
@@ -761,12 +791,230 @@ describe("proxiesSnapshotLifecycle", () => {
         mihomoRunning: true,
         snap,
         snapToken,
+        snapContextKey,
         currentSnapToken: tokenB,
+        currentContextKey: contextB,
         loading,
         waitingRetry,
       }),
-      { snapshot: { label: "PresetB" }, loading: false, stale: false },
+      {
+        snapshot: { label: "PresetB" },
+        loading: false,
+        stale: false,
+        contextStale: false,
+      },
     );
+    lifecycle.dispose();
+  });
+
+  it("keeps node list mounted during same-context presets_revision bump and preserves snapshot on transient failure", async () => {
+    const scheduler = createFakeScheduler();
+    const tokenRev1 = buildMihomoSnapToken({
+      activePresetId: "preset-A",
+      presetsRevision: 1,
+      activeProfileId: "prof-1",
+      activeRoutingTemplateId: "tpl-1",
+      runtimeConfigGeneration: 5,
+      mode: "rule",
+    });
+    const tokenRev2 = buildMihomoSnapToken({
+      activePresetId: "preset-A",
+      presetsRevision: 2,
+      activeProfileId: "prof-1",
+      activeRoutingTemplateId: "tpl-1",
+      runtimeConfigGeneration: 5,
+      mode: "rule",
+    });
+    const contextA = buildMihomoSnapContextKey({
+      activePresetId: "preset-A",
+      activeProfileId: "prof-1",
+      activeRoutingTemplateId: "tpl-1",
+      runtimeConfigGeneration: 5,
+      mode: "rule",
+    });
+    assert.notEqual(tokenRev1, tokenRev2);
+
+    const state = {
+      page: "proxies",
+      serviceOffline: false,
+      mihomoRunning: true,
+      currentSnapToken: tokenRev1,
+      currentContextKey: contextA,
+    };
+    let snap = null;
+    let snapToken = null;
+    let snapContextKey = null;
+    let loading = false;
+    let waitingRetry = false;
+    let rev2Attempts = 0;
+
+    const lifecycle = createProxiesSnapshotLifecycle({
+      fetchProxies: async () => {
+        if (state.currentSnapToken === tokenRev1) {
+          return { label: "PresetA-Rev1" };
+        }
+        rev2Attempts += 1;
+        if (rev2Attempts === 1) {
+          throw new Error("temporary failure after node select");
+        }
+        return { label: "PresetA-Rev2" };
+      },
+      scheduleTimer: scheduler.scheduleTimer,
+      clearTimer: scheduler.clearTimer,
+      getState: () => state,
+      onSnap: (s) => {
+        snap = s;
+      },
+      onSnapToken: (t) => {
+        snapToken = t;
+      },
+      onSnapContextKey: (k) => {
+        snapContextKey = k;
+      },
+      onLoading: (l) => {
+        loading = l;
+      },
+      onWaitingRetry: (w) => {
+        waitingRetry = w;
+      },
+    });
+
+    await lifecycle.refresh(true, tokenRev1);
+    assert.deepEqual(
+      resolveProxiesPanelViewState({
+        serviceOffline: false,
+        mihomoRunning: true,
+        snap,
+        snapToken,
+        snapContextKey,
+        currentSnapToken: tokenRev1,
+        currentContextKey: contextA,
+        loading,
+        waitingRetry,
+      }),
+      {
+        snapshot: { label: "PresetA-Rev1" },
+        loading: false,
+        stale: false,
+        contextStale: false,
+      },
+    );
+
+    // Normal node selection bumps presets_revision while keeping same context key.
+    state.currentSnapToken = tokenRev2;
+    assert.deepEqual(
+      resolveProxiesPanelViewState({
+        serviceOffline: false,
+        mihomoRunning: true,
+        snap,
+        snapToken,
+        snapContextKey,
+        currentSnapToken: tokenRev2,
+        currentContextKey: contextA,
+        loading,
+        waitingRetry,
+      }),
+      {
+        snapshot: { label: "PresetA-Rev1" },
+        loading: true,
+        stale: true,
+        contextStale: false,
+      },
+    );
+
+    // Transient failure on rev2 preserves rev1 snapshot (same context) instead of blanking list.
+    await lifecycle.refresh(true, tokenRev2);
+    assert.deepEqual(snap, { label: "PresetA-Rev1" });
+    assert.equal(waitingRetry, true);
+
+    // Retry at 500ms recovers rev2 snapshot and clears loading.
+    await scheduler.advanceTo(500);
+    assert.deepEqual(
+      resolveProxiesPanelViewState({
+        serviceOffline: false,
+        mihomoRunning: true,
+        snap,
+        snapToken,
+        snapContextKey,
+        currentSnapToken: tokenRev2,
+        currentContextKey: contextA,
+        loading,
+        waitingRetry,
+      }),
+      {
+        snapshot: { label: "PresetA-Rev2" },
+        loading: false,
+        stale: false,
+        contextStale: false,
+      },
+    );
+    lifecycle.dispose();
+  });
+
+  it("isolates snapshot error clearing from unrelated global errors on retry recovery", async () => {
+    const scheduler = createFakeScheduler();
+    const token = buildMihomoSnapToken({
+      activePresetId: "preset-A",
+      presetsRevision: 1,
+      activeProfileId: "prof-1",
+      mode: "rule",
+    });
+    const contextKey = buildMihomoSnapContextKey({
+      activePresetId: "preset-A",
+      activeProfileId: "prof-1",
+      mode: "rule",
+    });
+    const state = {
+      page: "proxies",
+      serviceOffline: false,
+      mihomoRunning: true,
+      currentSnapToken: token,
+      currentContextKey: contextKey,
+    };
+    const ipcErr = new Error("snapshot ipc failed");
+    let globalError = null;
+    let snapshotError = null;
+    const clearedErrors = [];
+    let attempt = 0;
+
+    const lifecycle = createProxiesSnapshotLifecycle({
+      fetchProxies: async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw ipcErr;
+        }
+        return { label: "Recovered" };
+      },
+      scheduleTimer: scheduler.scheduleTimer,
+      clearTimer: scheduler.clearTimer,
+      getState: () => state,
+      onSnap: () => {},
+      onSnapToken: () => {},
+      onLoading: () => {},
+      onWaitingRetry: () => {},
+      onError: (err) => {
+        snapshotError = String(err);
+      },
+      onClearError: (reportedErr) => {
+        clearedErrors.push(reportedErr);
+        snapshotError = null;
+      },
+    });
+
+    // 1. Manual refresh fails and sets isolated snapshot error.
+    await lifecycle.refresh(false, token);
+    assert.match(snapshotError, /snapshot ipc failed/);
+    assert.equal(globalError, null);
+
+    // 2. Another operation sets a separate global error (e.g. preset conflict).
+    globalError = "preset conflict";
+
+    // 3. Snapshot retry succeeds at 500ms: only snapshot error is cleared, global error stays intact.
+    await scheduler.advanceTo(500);
+    assert.equal(snapshotError, null);
+    assert.equal(globalError, "preset conflict");
+    assert.equal(clearedErrors.length, 1);
+    assert.equal(clearedErrors[0], ipcErr);
     lifecycle.dispose();
   });
 });
