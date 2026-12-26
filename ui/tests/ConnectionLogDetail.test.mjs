@@ -17,6 +17,7 @@ let compactConnectionEvents;
 let resolveConnectionLogMetaDisplay;
 let resolveConnectionProtocolDisplay;
 let resolveSelectedConnectionDetail;
+let translate;
 
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-conn-log-detail-"));
@@ -30,6 +31,7 @@ before(async () => {
           resolveConnectionProtocolDisplay,
           resolveSelectedConnectionDetail,
         } from "./src/connectionLogHelpers.ts";
+        export { translate } from "./src/i18n.ts";
       `,
       resolveDir: uiRoot,
       loader: "ts",
@@ -44,6 +46,7 @@ before(async () => {
   resolveConnectionLogMetaDisplay = mod.resolveConnectionLogMetaDisplay;
   resolveConnectionProtocolDisplay = mod.resolveConnectionProtocolDisplay;
   resolveSelectedConnectionDetail = mod.resolveSelectedConnectionDetail;
+  translate = mod.translate;
 });
 
 after(() => {
@@ -261,5 +264,38 @@ describe("connectionLogHelpers", () => {
       src,
       /<Button\b(?:(?!<\/Button>)[\s\S])*?variant="warn"(?:(?!<\/Button>)[\s\S])*?t\("conn\.clearLogs"\)(?:(?!<\/Button>)[\s\S])*?<\/Button>/,
     );
+  });
+
+  it("unifies the live refresh indicator dot to accent green without legacy is-live-accent override", () => {
+    const css = fs.readFileSync(path.join(uiRoot, "src", "styles.css"), "utf8");
+    const sysLogsSrc = fs.readFileSync(
+      path.join(uiRoot, "src", "pages", "SystemLogsPage.tsx"),
+      "utf8",
+    );
+    const dotMatch = css.match(
+      /\.conn-recording-toggle\.is-recording\s+\.conn-recording-dot\s*\{([^}]*)\}/,
+    );
+    assert.ok(dotMatch, "Expected active .conn-recording-dot rule in styles.css");
+    assert.match(dotMatch[1], /background:\s*var\(--accent\);/);
+    assert.doesNotMatch(dotMatch[1], /var\(--danger\)/);
+    assert.doesNotMatch(css, /is-live-accent/);
+    assert.doesNotMatch(sysLogsSrc, /is-live-accent/);
+  });
+
+  it("aligns Connection Logs live refresh copy with System Logs across all locales", () => {
+    for (const locale of ["zh-CN", "zh-TW", "en", "ru"]) {
+      assert.equal(
+        translate(locale, "conn.recording"),
+        translate(locale, "logs.liveOn"),
+        `Expected conn.recording to match logs.liveOn for ${locale}`,
+      );
+      assert.equal(
+        translate(locale, "conn.paused"),
+        translate(locale, "logs.livePaused"),
+        `Expected conn.paused to match logs.livePaused for ${locale}`,
+      );
+      const aria = translate(locale, "conn.recordingAria");
+      assert.ok(aria && aria.trim().length > 0, `Expected non-empty conn.recordingAria for ${locale}`);
+    }
   });
 });

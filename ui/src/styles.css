@@ -2557,12 +2557,8 @@ select option {
 }
 
 .conn-recording-toggle.is-recording .conn-recording-dot {
-  background: var(--danger);
-  animation: connRecPulse 1.5s ease-in-out infinite;
-}
-
-.conn-recording-toggle.is-recording .conn-recording-dot.is-live-accent {
   background: var(--accent);
+  animation: connRecPulse 1.5s ease-in-out infinite;
 }
 
 @keyframes connRecPulse {
