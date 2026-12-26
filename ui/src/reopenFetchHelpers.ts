@@ -127,6 +127,8 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
   onSnapToken: (token: string | null) => void;
   onLoading: (loading: boolean) => void;
   onWaitingRetry: (waiting: boolean) => void;
+  onError?: (err: unknown) => void;
+  onClearError?: () => void;
 }): ProxiesSnapshotLifecycle<TSnap, TTimer> {
   let reqSeq = 0;
   let retryCount = 0;
@@ -134,6 +136,8 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
   let inFlightKey: string | null = null;
   let lastTargetToken: string | null = null;
   let lastSnap: TSnap | null = null;
+  let lastSnapToken: string | null = null;
+  let hasReportedError = false;
   let loading = false;
   let waitingRetry = false;
   let disposed = false;
@@ -173,6 +177,10 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
     const seq = ++reqSeq;
     inFlightKey = targetSnapToken;
     if (!silent) {
+      if (hasReportedError) {
+        hasReportedError = false;
+        opts.onClearError?.();
+      }
       loading = true;
       opts.onLoading(true);
     }
@@ -184,17 +192,31 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
         retryCount = 0;
         waitingRetry = false;
         lastSnap = snap;
+        lastSnapToken = targetSnapToken;
+        if (hasReportedError) {
+          hasReportedError = false;
+          opts.onClearError?.();
+        }
         opts.onWaitingRetry(false);
         opts.onSnap(snap);
       }
-    } catch {
+    } catch (err) {
       if (disposed) return;
       const latest = opts.getState();
       if (seq === reqSeq && targetSnapToken === latest.currentSnapToken) {
-        lastSnap = null;
-        opts.onSnap(null);
+        const preserveExistingSnap =
+          lastSnap !== null && lastSnapToken === targetSnapToken;
+        if (!preserveExistingSnap) {
+          lastSnap = null;
+          lastSnapToken = null;
+          opts.onSnap(null);
+        }
+        if (!silent) {
+          hasReportedError = true;
+          opts.onError?.(err);
+        }
         const delay =
-          silent && !latest.serviceOffline && latest.mihomoRunning
+          !latest.serviceOffline && latest.mihomoRunning
             ? getSilentFetchRetryDelay(retryCount)
             : null;
         if (delay !== null) {
@@ -237,7 +259,7 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
       state.page !== "proxies" ||
       state.serviceOffline ||
       !state.mihomoRunning ||
-      lastSnap !== null ||
+      (lastSnap !== null && lastSnapToken === state.currentSnapToken) ||
       loading ||
       waitingRetry ||
       inFlightKey === state.currentSnapToken
@@ -256,6 +278,8 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
     lastTargetToken = null;
     retryCount = 0;
     lastSnap = null;
+    lastSnapToken = null;
+    hasReportedError = false;
     loading = false;
     waitingRetry = false;
     if (!disposed) {
@@ -284,6 +308,29 @@ export function createProxiesSnapshotLifecycle<TSnap, TTimer = number>(opts: {
     _debugTimer: () => retryTimer,
     _debugLastSnap: () => lastSnap,
   };
+}
+
+export function resolveProxiesPanelViewState<TSnap>(params: {
+  serviceOffline: boolean;
+  mihomoRunning: boolean;
+  snap: TSnap | null;
+  snapToken: string | null;
+  currentSnapToken: string;
+  loading: boolean;
+  waitingRetry: boolean;
+}): {
+  snapshot: TSnap | null;
+  loading: boolean;
+  stale: boolean;
+} {
+  const active = !params.serviceOffline && params.mihomoRunning;
+  const stale = active && params.snapToken !== params.currentSnapToken;
+  const snapshot = stale ? null : params.snap;
+  const loading =
+    params.loading ||
+    stale ||
+    (active && snapshot === null && params.waitingRetry);
+  return { snapshot, loading, stale };
 }
 
 export function resolveMissingPageRecoveryTargets(params: {

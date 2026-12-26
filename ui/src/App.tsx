@@ -60,6 +60,7 @@ import {
   getSilentFetchRetryDelay,
   isWaitingMihomoSnapForExit,
   resolveMissingPageRecoveryTargets,
+  resolveProxiesPanelViewState,
   resolveSidebarRoutingRulesCount,
   shouldFetchMihomoRules,
   shouldFetchProxyProviders,
@@ -730,6 +731,8 @@ export default function App() {
         onSnapToken: setMihomoProxiesSnapToken,
         onLoading: setMihomoProxiesLoading,
         onWaitingRetry: setMihomoProxiesWaitingRetry,
+        onError: (err) => setErrorMsg(String(err)),
+        onClearError: () => setErrorMsg(null),
       });
   }
 
@@ -3086,6 +3089,16 @@ export default function App() {
     (serviceOffline ||
       (isElevated !== null && (status !== null || minimalStatus !== null)));
 
+  const proxiesPanelView = resolveProxiesPanelViewState({
+    serviceOffline,
+    mihomoRunning: Boolean(status?.mihomo?.running),
+    snap: mihomoProxiesSnap,
+    snapToken: mihomoProxiesSnapToken,
+    currentSnapToken: currentMihomoSnapToken,
+    loading: mihomoProxiesLoading,
+    waitingRetry: mihomoProxiesWaitingRetry,
+  });
+
   const isActivePageDataReady = (() => {
     if (!coreReady) return false;
     switch (page) {
@@ -3100,7 +3113,7 @@ export default function App() {
           return (
             userUnavailable ||
             !status?.mihomo?.running ||
-            (!mihomoProxiesLoading && mihomoProxiesSnap !== null)
+            (!proxiesPanelView.loading && proxiesPanelView.snapshot !== null)
           );
         }
         if (proxySubTab === "providers") {
@@ -3745,8 +3758,8 @@ export default function App() {
               isElevated={isElevated}
               proxySubTab={proxySubTab}
               onSubTabChange={setProxySubTab}
-              mihomoProxiesSnap={mihomoProxiesSnap}
-              mihomoProxiesLoading={mihomoProxiesLoading}
+              mihomoProxiesSnap={proxiesPanelView.snapshot}
+              mihomoProxiesLoading={proxiesPanelView.loading}
               proxyProviders={effectiveProxyProviders}
               proxyProvidersLoading={mihomoProxyProvidersLoading}
               proxyProviderQueueState={{

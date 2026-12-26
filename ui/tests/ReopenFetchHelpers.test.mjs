@@ -24,6 +24,7 @@ let shouldSkipDuplicateSilentFetch;
 let resolveMissingPageRecoveryTargets;
 let buildMihomoSnapToken;
 let createProxiesSnapshotLifecycle;
+let resolveProxiesPanelViewState;
 
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-reopen-fetch-test-"));
@@ -43,6 +44,7 @@ before(async () => {
           resolveMissingPageRecoveryTargets,
           buildMihomoSnapToken,
           createProxiesSnapshotLifecycle,
+          resolveProxiesPanelViewState,
         } from "./src/reopenFetchHelpers.ts";
       `,
       resolveDir: uiRoot,
@@ -66,6 +68,7 @@ before(async () => {
   resolveMissingPageRecoveryTargets = mod.resolveMissingPageRecoveryTargets;
   buildMihomoSnapToken = mod.buildMihomoSnapToken;
   createProxiesSnapshotLifecycle = mod.createProxiesSnapshotLifecycle;
+  resolveProxiesPanelViewState = mod.resolveProxiesPanelViewState;
 });
 
 after(() => {
@@ -513,6 +516,257 @@ describe("proxiesSnapshotLifecycle", () => {
     pending[0]({ label: "PresetA-Stale" });
     await pA;
     assert.deepEqual(snap, { label: "PresetB" });
+    lifecycle.dispose();
+  });
+
+  it("preserves same-token snapshot on manual refresh transient failure, reports error, and recovers via bounded retry", async () => {
+    const scheduler = createFakeScheduler();
+    const token = buildMihomoSnapToken({
+      activePresetId: "preset-A",
+      presetsRevision: 1,
+      activeProfileId: "prof-1",
+      mode: "rule",
+    });
+    const state = {
+      page: "proxies",
+      serviceOffline: false,
+      mihomoRunning: true,
+      currentSnapToken: token,
+    };
+    const snapCalls = [];
+    const errors = [];
+    let clearErrorCount = 0;
+    let attempt = 0;
+    const callTimes = [];
+
+    const lifecycle = createProxiesSnapshotLifecycle({
+      fetchProxies: async () => {
+        callTimes.push(scheduler.getNow());
+        attempt += 1;
+        if (attempt === 2) {
+          throw new Error("transient ipc error");
+        }
+        return { label: attempt === 1 ? "Initial" : "Recovered" };
+      },
+      scheduleTimer: scheduler.scheduleTimer,
+      clearTimer: scheduler.clearTimer,
+      getState: () => state,
+      onSnap: (s) => {
+        snapCalls.push(s);
+      },
+      onSnapToken: () => {},
+      onLoading: () => {},
+      onWaitingRetry: () => {},
+      onError: (err) => {
+        errors.push(String(err));
+      },
+      onClearError: () => {
+        clearErrorCount += 1;
+      },
+    });
+
+    // Load initial valid snapshot.
+    await lifecycle.refresh(true, token);
+    assert.deepEqual(snapCalls, [{ label: "Initial" }]);
+
+    // Manual refresh fails transiently; existing snapshot must NOT be cleared.
+    // External error banner must NOT be cleared before an error was reported by lifecycle.
+    await lifecycle.refresh(false, token);
+    assert.equal(clearErrorCount, 0);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /transient ipc error/);
+    assert.deepEqual(snapCalls, [{ label: "Initial" }]);
+    assert.equal(lifecycle.isWaitingRetry(), true);
+
+    // Retry at 500ms succeeds, updates snapshot, and clears lifecycle-reported error.
+    await scheduler.advanceTo(500);
+    assert.deepEqual(callTimes, [0, 0, 500]);
+    assert.deepEqual(snapCalls, [{ label: "Initial" }, { label: "Recovered" }]);
+    assert.equal(clearErrorCount, 1);
+    assert.equal(lifecycle.isWaitingRetry(), false);
+    lifecycle.dispose();
+  });
+
+  it("preserves same-token snapshot on manual refresh persistent failure and stops after 3 bounded retries", async () => {
+    const scheduler = createFakeScheduler();
+    const token = buildMihomoSnapToken({
+      activePresetId: "preset-A",
+      presetsRevision: 1,
+      activeProfileId: "prof-1",
+      mode: "rule",
+    });
+    const state = {
+      page: "proxies",
+      serviceOffline: false,
+      mihomoRunning: true,
+      currentSnapToken: token,
+    };
+    let snap = null;
+    const snapCalls = [];
+    const errors = [];
+    const callTimes = [];
+    let shouldFail = false;
+
+    const lifecycle = createProxiesSnapshotLifecycle({
+      fetchProxies: async () => {
+        callTimes.push(scheduler.getNow());
+        if (shouldFail) {
+          throw new Error("persistent ipc error");
+        }
+        return { label: "ValidSnap" };
+      },
+      scheduleTimer: scheduler.scheduleTimer,
+      clearTimer: scheduler.clearTimer,
+      getState: () => state,
+      onSnap: (s) => {
+        snap = s;
+        snapCalls.push(s);
+      },
+      onSnapToken: () => {},
+      onLoading: () => {},
+      onWaitingRetry: () => {},
+      onError: (err) => {
+        errors.push(String(err));
+      },
+    });
+
+    await lifecycle.refresh(true, token);
+    assert.deepEqual(snap, { label: "ValidSnap" });
+
+    shouldFail = true;
+    callTimes.length = 0;
+    await lifecycle.refresh(false, token);
+    await scheduler.advanceTo(20_000);
+
+    // Must stop after 1 initial + 3 bounded retries (0, 500, 2000, 5000).
+    assert.deepEqual(callTimes, [0, 500, 2000, 5000]);
+    assert.equal(errors.length, 1);
+    assert.deepEqual(snap, { label: "ValidSnap" });
+    assert.deepEqual(snapCalls, [{ label: "ValidSnap" }]);
+    assert.equal(lifecycle.isWaitingRetry(), false);
+    lifecycle.dispose();
+  });
+
+  it("hides stale preset A snapshot during preset B load and transient failure until B recovers", async () => {
+    const scheduler = createFakeScheduler();
+    const tokenA = buildMihomoSnapToken({
+      activePresetId: "preset-A",
+      presetsRevision: 1,
+      activeProfileId: "prof-1",
+      mode: "rule",
+    });
+    const tokenB = buildMihomoSnapToken({
+      activePresetId: "preset-B",
+      presetsRevision: 2,
+      activeProfileId: "prof-1",
+      mode: "rule",
+    });
+    const state = {
+      page: "proxies",
+      serviceOffline: false,
+      mihomoRunning: true,
+      currentSnapToken: tokenA,
+    };
+    let snap = null;
+    let snapToken = null;
+    let loading = false;
+    let waitingRetry = false;
+    let resolveB;
+    let bAttempts = 0;
+
+    const lifecycle = createProxiesSnapshotLifecycle({
+      fetchProxies: async () => {
+        if (state.currentSnapToken === tokenA) {
+          return { label: "PresetA" };
+        }
+        bAttempts += 1;
+        if (bAttempts === 1) {
+          return new Promise((_, reject) => {
+            resolveB = () => reject(new Error("preset B temp error"));
+          });
+        }
+        return { label: "PresetB" };
+      },
+      scheduleTimer: scheduler.scheduleTimer,
+      clearTimer: scheduler.clearTimer,
+      getState: () => state,
+      onSnap: (s) => {
+        snap = s;
+      },
+      onSnapToken: (t) => {
+        snapToken = t;
+      },
+      onLoading: (l) => {
+        loading = l;
+      },
+      onWaitingRetry: (w) => {
+        waitingRetry = w;
+      },
+    });
+
+    await lifecycle.refresh(true, tokenA);
+    assert.deepEqual(
+      resolveProxiesPanelViewState({
+        serviceOffline: false,
+        mihomoRunning: true,
+        snap,
+        snapToken,
+        currentSnapToken: tokenA,
+        loading,
+        waitingRetry,
+      }),
+      { snapshot: { label: "PresetA" }, loading: false, stale: false },
+    );
+
+    // Switch to preset B while B's /proxies request is pending.
+    state.currentSnapToken = tokenB;
+    const pB = lifecycle.refresh(true, tokenB);
+    assert.deepEqual(
+      resolveProxiesPanelViewState({
+        serviceOffline: false,
+        mihomoRunning: true,
+        snap,
+        snapToken,
+        currentSnapToken: tokenB,
+        loading,
+        waitingRetry,
+      }),
+      { snapshot: null, loading: true, stale: true },
+    );
+
+    // When B's first fetch fails transiently, stale A snapshot must be cleared (not preserved across token change).
+    resolveB();
+    await pB;
+    assert.equal(snap, null);
+    assert.equal(snapToken, tokenB);
+    assert.equal(waitingRetry, true);
+    assert.deepEqual(
+      resolveProxiesPanelViewState({
+        serviceOffline: false,
+        mihomoRunning: true,
+        snap,
+        snapToken,
+        currentSnapToken: tokenB,
+        loading,
+        waitingRetry,
+      }),
+      { snapshot: null, loading: true, stale: false },
+    );
+
+    // Retry at 500ms recovers preset B.
+    await scheduler.advanceTo(500);
+    assert.deepEqual(
+      resolveProxiesPanelViewState({
+        serviceOffline: false,
+        mihomoRunning: true,
+        snap,
+        snapToken,
+        currentSnapToken: tokenB,
+        loading,
+        waitingRetry,
+      }),
+      { snapshot: { label: "PresetB" }, loading: false, stale: false },
+    );
     lifecycle.dispose();
   });
 });

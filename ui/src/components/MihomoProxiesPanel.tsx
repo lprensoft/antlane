@@ -207,7 +207,7 @@ export function MihomoProxiesPanel({
   };
 
   const handleSelectNode = async (groupName: string, nodeName: string) => {
-    if (switchingKey) return;
+    if (switchingKey || loading || !snapshot) return;
     onError(null);
     setSwitchingKey(`${groupName}::${nodeName}`);
     try {
@@ -385,6 +385,7 @@ export function MihomoProxiesPanel({
             size="sm"
             disabled={loading}
             onClick={() => {
+              onError(null);
               clearCachedDelays();
               void onRefreshSnapshot();
             }}
@@ -395,7 +396,14 @@ export function MihomoProxiesPanel({
         </div>
       </div>
 
-      {visibleGroups.length === 0 ? (
+      {loading && !snapshot ? (
+        <EmptyState
+          card
+          icon={<RefreshIcon className="spin" />}
+          title={t("mihomoProxies.loadingTitle")}
+          description={t("mihomoProxies.loadingDesc")}
+        />
+      ) : visibleGroups.length === 0 ? (
         <EmptyState
           card
           title={t("mihomoProxies.emptyTitle")}
@@ -492,14 +500,16 @@ export function MihomoProxiesPanel({
                       const isTimeout = !isVirtual && Boolean(timedOutNodes[memberName]);
                       const tone = delayToneClass(delay, isTimeout);
 
+                      const canSelect = selectable && !loading;
+
                       return (
                         <div
                           key={`${group.name}:${memberName}`}
                           className={`proxy-node-card ${
                             isSelected ? "is-selected" : ""
-                          } ${selectable ? "is-selectable" : ""}`}
+                          } ${canSelect ? "is-selectable" : ""}`}
                           onClick={() => {
-                            if (selectable) {
+                            if (canSelect) {
                               void handleSelectNode(group.name, memberName);
                             }
                           }}
