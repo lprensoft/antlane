@@ -1,0 +1,322 @@
+import type {
+  MatchMode,
+  ProcessFilterCombineMode,
+  ProcessRuntimeFilter,
+  RunningProcessInstance,
+} from "./types";
+
+export const MAX_PROCESS_FILTER_PATTERNS = 16;
+export const MAX_PROCESS_FILTER_PATTERN_CHARS = 256;
+export const MAX_PROCESS_FILTER_CWD_PREFIXES = 16;
+
+export const SHARED_RUNTIME_EXE_NAMES = new Set([
+  "node.exe",
+  "python.exe",
+  "pythonw.exe",
+  "bun.exe",
+  "deno.exe",
+  "uv.exe",
+  "pwsh.exe",
+  "powershell.exe",
+  "cmd.exe",
+  "java.exe",
+]);
+
+/**
+ * Returns true when the given exe name / path targets a shared runtime interpreter or shell.
+ */
+export function isSharedRuntimeExeName(nameOrPath: string): boolean {
+  let norm = nameOrPath.trim();
+  if (
+    norm.length >= 2 &&
+    ((norm.startsWith('"') && norm.endsWith('"')) ||
+      (norm.startsWith("'") && norm.endsWith("'")))
+  ) {
+    norm = norm.slice(1, -1).trim();
+  }
+  const base = norm.replace(/\//g, "\\").split("\\").pop()?.toLowerCase() ?? "";
+  return SHARED_RUNTIME_EXE_NAMES.has(base);
+}
+
+/**
+ * Returns true when a rule target uses a shared runtime and supports runtime filtering.
+ */
+export function isSharedRuntimeTarget(matchMode: MatchMode, pattern: string): boolean {
+  if (matchMode !== "executable_path" && matchMode !== "process_name") {
+    return false;
+  }
+  return isSharedRuntimeExeName(pattern);
+}
+
+/**
+ * Returns true when a ProcessRuntimeFilter has at least one cmdline pattern or CWD prefix.
+ */
+export function hasActiveProcessFilter(
+  filter: ProcessRuntimeFilter | null | undefined,
+): boolean {
+  if (!filter) return false;
+  return (
+    (filter.cmdline_patterns?.some((p) => p.trim().length > 0) ?? false) ||
+    (filter.cwd_prefixes?.some((p) => p.trim().length > 0) ?? false)
+  );
+}
+
+/**
+ * Checks whether a string contains ASCII control characters.
+ */
+function hasControlChars(s: string): boolean {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Normalizes and validates a Windows absolute directory prefix with trailing `\`.
+ */
+export function normalizeCwdPrefixInput(
+  raw: string,
+): { value: string; error?: string } {
+  let s = raw.trim();
+  if (
+    s.length >= 2 &&
+    ((s.startsWith('"') && s.endsWith('"')) ||
+      (s.startsWith("'") && s.endsWith("'")))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  if (!s) {
+    return { value: "", error: "empty" };
+  }
+  if (hasControlChars(s)) {
+    return { value: "", error: "control_chars" };
+  }
+  if (/^\\\\\?\\unc\\/i.test(s)) {
+    s = "\\\\" + s.slice(8);
+  } else if (s.startsWith("\\\\?\\")) {
+    s = s.slice(4);
+  }
+  s = s.replace(/\//g, "\\");
+  const isUnc = s.startsWith("\\\\");
+  let collapsed = "";
+  if (isUnc) {
+    collapsed = "\\\\" + s.replace(/^\\+/, "").replace(/\\+/g, "\\");
+  } else {
+    collapsed = s.replace(/\\+/g, "\\");
+  }
+  if (collapsed.split("\\").some((seg) => seg === "..")) {
+    return { value: "", error: "path_traversal" };
+  }
+  const isAbs = isUnc
+    ? collapsed
+        .slice(2)
+        .split("\\")
+        .filter((p) => p.length > 0).length >= 2
+    : /^[a-zA-Z]:(?:\\|$)/.test(collapsed);
+  if (!isAbs) {
+    return { value: "", error: "not_absolute" };
+  }
+  if (!collapsed.endsWith("\\")) {
+    collapsed += "\\";
+  }
+  return { value: collapsed };
+}
+
+/**
+ * Splits multi-line or comma-separated cmdline patterns into trimmed non-empty tokens.
+ */
+export function parseCmdlinePatternTokens(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+export type ProcessFilterValidationErrorCode =
+  | "control_chars"
+  | "pattern_too_long"
+  | "too_many_patterns"
+  | "cwd_invalid"
+  | "cwd_traversal"
+  | "too_many_cwds";
+
+export interface ProcessFilterBuildResult {
+  filter: ProcessRuntimeFilter | null;
+  errorCode?: ProcessFilterValidationErrorCode;
+  errorDetail?: string;
+}
+
+/**
+ * Validates and normalizes draft cmdline patterns & CWD prefixes into a ProcessRuntimeFilter.
+ */
+export function buildAndValidateProcessFilter(draft: {
+  cmdlinePatterns: readonly string[];
+  cwdPrefixes: readonly string[];
+  combineMode: ProcessFilterCombineMode;
+}): ProcessFilterBuildResult {
+  const cmdline_patterns: string[] = [];
+  const seenCmd = new Set<string>();
+  for (const raw of draft.cmdlinePatterns) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (hasControlChars(trimmed)) {
+      return { filter: null, errorCode: "control_chars", errorDetail: trimmed };
+    }
+    if (trimmed.length > MAX_PROCESS_FILTER_PATTERN_CHARS) {
+      return {
+        filter: null,
+        errorCode: "pattern_too_long",
+        errorDetail: `${MAX_PROCESS_FILTER_PATTERN_CHARS}`,
+      };
+    }
+    const key = trimmed.toLowerCase();
+    if (!seenCmd.has(key)) {
+      seenCmd.add(key);
+      cmdline_patterns.push(trimmed);
+    }
+  }
+  if (cmdline_patterns.length > MAX_PROCESS_FILTER_PATTERNS) {
+    return {
+      filter: null,
+      errorCode: "too_many_patterns",
+      errorDetail: `${MAX_PROCESS_FILTER_PATTERNS}`,
+    };
+  }
+
+  const cwd_prefixes: string[] = [];
+  const seenCwd = new Set<string>();
+  for (const raw of draft.cwdPrefixes) {
+    if (!raw.trim()) continue;
+    const norm = normalizeCwdPrefixInput(raw);
+    if (norm.error) {
+      return {
+        filter: null,
+        errorCode:
+          norm.error === "path_traversal"
+            ? "cwd_traversal"
+            : norm.error === "control_chars"
+              ? "control_chars"
+              : "cwd_invalid",
+        errorDetail: raw.trim(),
+      };
+    }
+    const key = norm.value.toLowerCase();
+    if (!seenCwd.has(key)) {
+      seenCwd.add(key);
+      cwd_prefixes.push(norm.value);
+    }
+  }
+  if (cwd_prefixes.length > MAX_PROCESS_FILTER_CWD_PREFIXES) {
+    return {
+      filter: null,
+      errorCode: "too_many_cwds",
+      errorDetail: `${MAX_PROCESS_FILTER_CWD_PREFIXES}`,
+    };
+  }
+
+  if (cmdline_patterns.length === 0 && cwd_prefixes.length === 0) {
+    return { filter: null };
+  }
+  return {
+    filter: {
+      cmdline_patterns,
+      cwd_prefixes,
+      combine_mode: draft.combineMode,
+    },
+  };
+}
+
+/**
+ * Splits a Windows command-line preview string into tokens honoring single/double quotes.
+ */
+function tokenizeCommandLine(cmdline: string): string[] {
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < cmdline.length) {
+    while (i < cmdline.length && /\s/.test(cmdline[i])) i += 1;
+    if (i >= cmdline.length) break;
+    const start = i;
+    const quote = cmdline[i];
+    if (quote === '"' || quote === "'") {
+      i += 1;
+      while (i < cmdline.length && cmdline[i] !== quote) i += 1;
+      const tok = cmdline.slice(start + 1, i).trim();
+      if (i < cmdline.length) i += 1;
+      if (tok) tokens.push(tok);
+    } else {
+      while (i < cmdline.length && !/\s/.test(cmdline[i])) i += 1;
+      const tok = cmdline.slice(start, i).trim();
+      if (tok) tokens.push(tok);
+    }
+  }
+  return tokens;
+}
+
+const SCRIPT_EXT_RE = /\.(?:js|mjs|cjs|ts|tsx|py|pyw|jar|ps1|psm1|rb|go|lua)$/i;
+
+/**
+ * Extracts a concise, non-secret cmdline pattern and optional CWD prefix from a running instance.
+ */
+export function suggestProcessFilterFromInstance(
+  inst: Pick<RunningProcessInstance, "cmdline_preview" | "cwd">,
+): { cmdlinePattern: string | null; cwdPrefix: string | null } {
+  let cmdlinePattern: string | null = null;
+  const rawCmd = inst.cmdline_preview?.trim() ?? "";
+  if (rawCmd) {
+    const tokens = tokenizeCommandLine(rawCmd);
+    // Drop executable token (index 0)
+    const args = tokens.slice(1);
+    // Prefer a script/archive path or filename (e.g. mcp-server.js, worker.py, app.jar)
+    const scriptTok = args.find(
+      (tok) => !tok.startsWith("-") && !tok.includes("***") && SCRIPT_EXT_RE.test(tok),
+    );
+    if (scriptTok) {
+      const base = scriptTok.replace(/\//g, "\\").split("\\").pop()?.trim() ?? "";
+      cmdlinePattern = base || scriptTok;
+    } else {
+      // Fall back to first meaningful non-flag, non-redacted positional token
+      const positional = args.find(
+        (tok) =>
+          !tok.startsWith("-") &&
+          !tok.startsWith("/") &&
+          !tok.includes("***") &&
+          tok.length >= 2 &&
+          tok.length <= 128,
+      );
+      if (positional) {
+        cmdlinePattern = positional.replace(/\//g, "\\").split("\\").pop()?.trim() || positional;
+      }
+    }
+  }
+
+  let cwdPrefix: string | null = null;
+  if (inst.cwd?.trim()) {
+    const norm = normalizeCwdPrefixInput(inst.cwd);
+    if (!norm.error && norm.value) {
+      cwdPrefix = norm.value;
+    }
+  }
+
+  return { cmdlinePattern, cwdPrefix };
+}
+
+/**
+ * Builds a concise single-line tooltip summary listing active cmdline patterns and CWD prefixes.
+ */
+export function formatProcessFilterSummary(
+  filter: ProcessRuntimeFilter | null | undefined,
+): string {
+  if (!hasActiveProcessFilter(filter) || !filter) return "";
+  const parts: string[] = [];
+  if (filter.cmdline_patterns.length > 0) {
+    parts.push(`CMD: ${filter.cmdline_patterns.join(", ")}`);
+  }
+  if (filter.cwd_prefixes.length > 0) {
+    parts.push(`CWD: ${filter.cwd_prefixes.join(", ")}`);
+  }
+  const joiner = filter.combine_mode === "any" ? " | " : " & ";
+  return parts.join(joiner);
+}

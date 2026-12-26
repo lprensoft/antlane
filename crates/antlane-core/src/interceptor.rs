@@ -3180,6 +3180,7 @@ impl SharedInterceptorState {
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             },
             root_process_name: Some(matched.service_label),
         })
@@ -12526,6 +12527,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let mut cfg = AppConfig::default();
         cfg.rules.push(rule.clone());
@@ -12694,6 +12696,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let mut cfg = AppConfig::default();
         cfg.proxies.push(custom_proxy);
@@ -13016,6 +13019,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         }]);
         assert!(!is_tcp_flow_still_authorized(&state, &self_flow, dst));
         state.process_tree.update_rules(&[]);
@@ -13685,6 +13689,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let mut cfg = AppConfig::default();
         cfg.rules.push(rule.clone());
@@ -14275,6 +14280,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         });
         let dns_with_bootstrap = RuntimeDnsState {
             scope: DnsProxyScope::ControlledApps,
@@ -14853,6 +14859,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let mut cfg = AppConfig::default();
         cfg.rules.push(rule.clone());
@@ -15271,6 +15278,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         });
         let dns_with_bootstrap = RuntimeDnsState {
             scope: DnsProxyScope::ControlledApps,
@@ -15628,6 +15636,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         }]);
         state.process_tree.seed_process_for_test(crate::process_tree::ProcessRecord {
             pid: 4242,
@@ -15637,6 +15646,9 @@ mod tests {
             exe_name: "desktop.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -16042,6 +16054,7 @@ mod tests {
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             },
             AppRule {
                 id: direct_rule_id,
@@ -16058,6 +16071,7 @@ mod tests {
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             },
         ]);
 
@@ -16070,6 +16084,9 @@ mod tests {
             exe_name: "claude.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: Some(direct_rule_id),
             root_process_name: None,
             evaluated_epoch: 0,
@@ -17580,6 +17597,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         });
 
         // Ambiguous and TableQueryFailed must drop ordinary outbound TCP SYN when protective rules exist
@@ -17654,6 +17672,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         });
         assert_eq!(
             classify_unresolved_ipv4_tcp_packet(
@@ -17761,6 +17780,7 @@ mod tests {
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             },
             owner_client_pid: 900_000,
             owner_client_creation_time: 50,
@@ -17841,6 +17861,7 @@ mod tests {
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             },
             owner_client_pid: 900_000,
             owner_client_creation_time: 50,
@@ -17941,6 +17962,7 @@ mod tests {
             bypass_lan_direct: true,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         assert!(should_force_block_ipv6_for_proxy_rule(&cfg, &strict_rule));
         assert_eq!(
@@ -18036,6 +18058,7 @@ mod tests {
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             },
             owner_client_pid: 901_000,
             owner_client_creation_time: 50,
@@ -18106,6 +18129,7 @@ mod tests {
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             },
             owner_client_pid: 901_000,
             owner_client_creation_time: 50,
@@ -18401,6 +18425,9 @@ mod tests {
             exe_name: exe_name.to_string(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             strict_conflict_blocked: false,
             root_process_name: None,
@@ -18866,6 +18893,7 @@ mod tests {
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
                     exit_guard: None,
+                    process_filter: None,
                 },
                 owner_client_pid: 1234,
                 owner_client_creation_time: 100,
@@ -18881,6 +18909,9 @@ mod tests {
             exe_name: "curl.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             strict_conflict_blocked: false,
             root_process_name: None,
@@ -20616,6 +20647,7 @@ mod tests {
                 },
             ],
             exit_guard: None,
+            process_filter: None,
         };
         let cfg = AppConfig {
             rules: vec![rule.clone()],
@@ -20803,6 +20835,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: vec![],
             exit_guard: None,
+            process_filter: None,
         };
         state.process_tree.register_run_session(
             crate::process_tree::EphemeralRunSession {
@@ -21065,6 +21098,7 @@ mod tests {
                 target: SplitLaneTarget::Direct,
             }],
             exit_guard: None,
+            process_filter: None,
         };
         let cfg = AppConfig {
             engine_enabled: true,
@@ -21358,6 +21392,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         {
             let mut w = state.config.write().unwrap();

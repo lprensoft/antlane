@@ -210,12 +210,14 @@ const SHARED_RUNTIME_EXE_NAMES = new Set([
   "node.exe",
   "bun.exe",
   "deno.exe",
+  "uv.exe",
   "python.exe",
   "pythonw.exe",
   "py.exe",
   "cmd.exe",
   "powershell.exe",
   "pwsh.exe",
+  "java.exe",
 ]);
 
 /**

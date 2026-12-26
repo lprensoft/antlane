@@ -2087,7 +2087,8 @@ async fn list_installed_apps() -> Result<Vec<app_picker::InstalledAppInfo>, Stri
 
 #[tauri::command]
 async fn list_running_processes() -> Result<Vec<RunningProcessInfo>, String> {
-    if service_bootstrap::is_current_process_elevated() {
+    let elevated = service_bootstrap::is_current_process_elevated();
+    if elevated {
         if let Ok(Ok(IpcResponse::RunningProcesses { items })) = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             ipc_client::request(IpcRequest::ListRunningProcesses),
@@ -2097,9 +2098,11 @@ async fn list_running_processes() -> Result<Vec<RunningProcessInfo>, String> {
             return Ok(items);
         }
     }
-    tokio::task::spawn_blocking(process_picker::list_running_processes_local)
-        .await
-        .map_err(map_err)
+    tokio::task::spawn_blocking(move || {
+        process_picker::list_running_processes_local_with_instances(elevated)
+    })
+    .await
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -2991,6 +2994,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let persisted_same = req_ks_on.clone();
         let wfp_msg = "规则已保存，但 WFP 内核网络锁应用失败: mock".to_string();
@@ -3033,6 +3037,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let persisted_custom = AppRule {
             name: "tool.exe".into(),
@@ -3066,6 +3071,7 @@ mod tests {
             bypass_lan_direct: true,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let persisted_direct = AppRule {
             mihomo_target: None,
@@ -3119,6 +3125,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let wfp_msg = "规则已删除，但 WFP 内核同步失败: mock".to_string();
 

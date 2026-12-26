@@ -1376,6 +1376,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: eg,
+            process_filter: None,
         }
     }
 

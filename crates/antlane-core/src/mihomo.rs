@@ -50235,6 +50235,7 @@ rules:
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             },
             AppRule {
                 id: ks_id,
@@ -50253,6 +50254,7 @@ rules:
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             },
             AppRule {
                 id: blank_id,
@@ -50271,6 +50273,7 @@ rules:
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             },
         ];
 
@@ -77637,6 +77640,7 @@ rules:
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let warnings = mgr.preview_effective_yaml_warnings(
             Some("rules:\n  - MATCH,DIRECT\n"),

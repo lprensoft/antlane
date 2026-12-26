@@ -23,7 +23,7 @@ use crate::presets::{
 use antlane_common::{
     custom_proxy_mihomo_name, is_cross_profile_mihomo_name,
     normalize_and_validate_direct_bypass_config, normalize_and_validate_exit_guard,
-    normalize_and_validate_split_lanes, parse_cross_profile_node_mihomo_name,
+    normalize_and_validate_process_filter, normalize_and_validate_split_lanes, parse_cross_profile_node_mihomo_name,
     parse_custom_proxy_mihomo_name, AppConfig, AppRule, AutomationConfig, BackupEnvelopeInfo,
     BackupPreview, BackupUiPrefs, BackupWarning, ConfigPreset, CustomListenerConfig,
     DefaultAppPolicy, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, ExitGuardAction,
@@ -1109,6 +1109,7 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                         "bypass_lan_direct",
                         "split_lanes",
                         "exit_guard",
+                        "process_filter",
                     ],
                     &mut out,
                 );
@@ -1721,6 +1722,17 @@ fn validate_and_normalize_rules(
             bail!("进程名规则「{}」不能包含路径分隔符", rule.pattern);
         }
         validate_rule_target(rule.match_mode, &rule.pattern, active_mihomo_exe)?;
+        if let Some(ref pf) = rule.process_filter {
+            let norm_pf = normalize_and_validate_process_filter(pf)
+                .map_err(|e| anyhow!("规则「{}」精细进程过滤配置无效: {e}", rule.name))?;
+            if norm_pf.is_some() && rule.match_mode == antlane_common::MatchMode::PackageFamily {
+                bail!(
+                    "规则「{}」为 MSIX 应用包规则，不支持精细进程过滤",
+                    rule.name
+                );
+            }
+            rule.process_filter = norm_pf;
+        }
         if rule.name.is_empty() {
             rule.name = match rule.match_mode {
                 antlane_common::MatchMode::ExecutablePath
@@ -3388,6 +3400,7 @@ mod tests {
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             }],
             block_ipv6_on_proxy: true,
             scan_app_dir_for_kill_switch: true,
@@ -4389,6 +4402,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         });
 
         let exported =
@@ -4449,6 +4463,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         });
         let exported = build_backup_json(
             &app,
@@ -4753,6 +4768,7 @@ mod tests {
             bypass_lan_direct: true,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         });
 
         let exported =
@@ -5513,6 +5529,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let legacy_cmd_rule = AppRule {
             id: Uuid::new_v4(),
@@ -6126,6 +6143,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let app_cfg = AppConfig {
             rules: vec![rule],
@@ -6184,6 +6202,7 @@ mod tests {
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             }],
             ..AppConfig::default()
         };
@@ -6280,6 +6299,7 @@ mod tests {
                     },
                 ],
                 exit_guard: None,
+                process_filter: None,
             }],
             ..AppConfig::default()
         };
@@ -6350,6 +6370,7 @@ mod tests {
                     },
                 }],
                 exit_guard: None,
+                process_filter: None,
             }],
             ..AppConfig::default()
         };
@@ -6395,6 +6416,7 @@ mod tests {
                     },
                 }],
                 exit_guard: None,
+                process_filter: None,
             }],
             ..AppConfig::default()
         };
@@ -6440,6 +6462,7 @@ mod tests {
                         target: SplitLaneTarget::Direct,
                     }],
                     exit_guard: None,
+                    process_filter: None,
                 },
                 AppRule {
                     id: shared_id,
@@ -6456,6 +6479,7 @@ mod tests {
                     bypass_lan_direct: false,
                     split_lanes: Vec::new(),
                     exit_guard: None,
+                    process_filter: None,
                 },
             ],
             ..AppConfig::default()
@@ -6525,6 +6549,7 @@ mod tests {
                         block_if_fallback_fails: true,
                     },
                 }),
+                process_filter: None,
             }],
             ..AppConfig::default()
         };
@@ -6604,5 +6629,49 @@ mod tests {
         )
         .unwrap();
         assert!(prepare_backup_import(&bad_reserved_json, None, 19080, &[], None).is_err());
+    }
+
+    #[test]
+    fn backup_round_trips_process_filter_and_rejects_on_package_family() {
+        use antlane_common::{MatchMode, ProcessFilterCombineMode, ProcessRuntimeFilter};
+
+        let mut cfg = AppConfig::default();
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "Node Codex".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "node.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: Some(ProcessRuntimeFilter {
+                cmdline_patterns: vec!["  codex  ".into(), "CODEX".into()],
+                cwd_prefixes: vec!["C:/Work/AI".into()],
+                combine_mode: ProcessFilterCombineMode::All,
+            }),
+        });
+        let mihomo_cfg = MihomoConfig::default();
+        let json = build_backup_json(&cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
+        let prepared = prepare_backup_import(&json, None, 19080, &[], None).unwrap();
+        let pf = prepared.app_config.rules[0]
+            .process_filter
+            .as_ref()
+            .expect("process_filter preserved");
+        assert_eq!(pf.cmdline_patterns, vec!["codex"]);
+        assert_eq!(pf.cwd_prefixes, vec![r"C:\Work\AI\"]);
+
+        // Reject process_filter on PackageFamily rule
+        let mut bad = cfg.clone();
+        bad.rules[0].match_mode = MatchMode::PackageFamily;
+        bad.rules[0].pattern = "claude_pzs8sxrjxfjjc".into();
+        let bad_json = build_backup_json(&bad, &mihomo_cfg, None, None, None, false, None).unwrap();
+        assert!(prepare_backup_import(&bad_json, None, 19080, &[], None).is_err());
     }
 }

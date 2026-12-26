@@ -816,6 +816,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         }
     }
 
@@ -1181,6 +1182,7 @@ mod tests {
                     },
                 }],
                 exit_guard: None,
+                process_filter: None,
             }],
             active_profile_id: None,
             active_routing_template_id: None,

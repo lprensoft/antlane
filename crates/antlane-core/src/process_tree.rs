@@ -1,6 +1,7 @@
 use antlane_common::{
-    extract_package_family_from_folder_name, is_run_session_id, is_valid_package_family_name,
-    AppConfig, AppRule, MatchMode, RunningProcessInfo,
+    extract_package_family_from_folder_name, is_run_session_id, is_shared_runtime_exe_name,
+    is_valid_package_family_name, redact_cmdline_secrets, AppConfig, AppRule, MatchMode,
+    ProcessRuntimeFilter, RunningProcessInfo, RunningProcessInstance,
 };
 #[cfg(test)]
 use antlane_common::extract_package_family_from_windowsapps_path;
@@ -46,6 +47,334 @@ use windows_sys::Win32::System::Threading::{
 
 const STILL_ACTIVE: u32 = 259;
 const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700;
+const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+const PROCESS_VM_READ: u32 = 0x0010;
+const PROCESS_WOW64_INFORMATION: u32 = 26;
+const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+const MAX_CMDLINE_QUERY_BYTES: usize = 65_536;
+const MAX_CWD_QUERY_BYTES: usize = 65_536;
+const MAX_PICKER_INSTANCES_PER_EXE: usize = 32;
+const MAX_CMDLINE_PREVIEW_CHARS: usize = 512;
+
+type FnReadProcessMemory = unsafe extern "system" fn(
+    h_process: HANDLE,
+    lp_base_address: *const c_void,
+    lp_buffer: *mut c_void,
+    n_size: usize,
+    lp_number_of_bytes_read: *mut usize,
+) -> i32;
+
+fn get_read_process_memory_fn() -> Option<FnReadProcessMemory> {
+    static FN_PTR: std::sync::OnceLock<Option<FnReadProcessMemory>> = std::sync::OnceLock::new();
+    *FN_PTR.get_or_init(|| get_kernel32_proc("ReadProcessMemory"))
+}
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct UnicodeString {
+    Length: u16,
+    MaximumLength: u16,
+    Buffer: *mut u16,
+}
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct UnicodeString32 {
+    Length: u16,
+    MaximumLength: u16,
+    Buffer: u32,
+}
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct UnicodeString64 {
+    Length: u16,
+    MaximumLength: u16,
+    _pad: u32,
+    Buffer: u64,
+}
+
+/// Queries a process's command line via `NtQueryInformationProcess(ProcessCommandLineInformation = 60)`
+/// using only `PROCESS_QUERY_LIMITED_INFORMATION` (works across x64 and WOW64 without `ReadProcessMemory`).
+pub fn query_process_cmdline(handle: HANDLE) -> Option<String> {
+    let nt_query = get_nt_query_info_process()?;
+    let mut needed: u32 = 0;
+    let status = unsafe {
+        nt_query(
+            handle,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if status != STATUS_INFO_LENGTH_MISMATCH
+        && status != STATUS_BUFFER_TOO_SMALL
+        && status != STATUS_BUFFER_OVERFLOW
+    {
+        return None;
+    }
+    let buf_size = (needed as usize).max(std::mem::size_of::<UnicodeString>() + 64);
+    if buf_size > MAX_CMDLINE_QUERY_BYTES {
+        return None;
+    }
+    // Use 8-byte aligned backing buffer for UNICODE_STRING header + UTF-16 payload
+    let mut aligned = vec![0u64; buf_size.div_ceil(8)];
+    let mut ret_len: u32 = 0;
+    let status2 = unsafe {
+        nt_query(
+            handle,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            aligned.as_mut_ptr() as *mut c_void,
+            (aligned.len() * 8) as u32,
+            &mut ret_len,
+        )
+    };
+    if status2 < 0 {
+        return None;
+    }
+    let base_addr = aligned.as_ptr() as usize;
+    let total_bytes = (aligned.len() * 8).min(ret_len as usize);
+    if total_bytes < std::mem::size_of::<UnicodeString>() {
+        return None;
+    }
+    let us = unsafe { &*(aligned.as_ptr() as *const UnicodeString) };
+    let byte_len = us.Length as usize;
+    if byte_len == 0 || byte_len % 2 != 0 || us.Buffer.is_null() {
+        return None;
+    }
+    let data_addr = us.Buffer as usize;
+    let end_addr = data_addr.checked_add(byte_len)?;
+    let buf_end = base_addr.checked_add(total_bytes)?;
+    if data_addr < base_addr || end_addr > buf_end {
+        return None;
+    }
+    let mut chars_u16 = vec![0u16; byte_len / 2];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            data_addr as *const u8,
+            chars_u16.as_mut_ptr() as *mut u8,
+            byte_len,
+        );
+    }
+    let s = String::from_utf16_lossy(&chars_u16)
+        .trim_end_matches('\0')
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+unsafe fn rpm_read_exact(
+    rpm: FnReadProcessMemory,
+    handle: HANDLE,
+    addr: usize,
+    out: &mut [u8],
+) -> bool {
+    if addr == 0 || out.is_empty() {
+        return false;
+    }
+    let mut read: usize = 0;
+    rpm(
+        handle,
+        addr as *const c_void,
+        out.as_mut_ptr() as *mut c_void,
+        out.len(),
+        &mut read,
+    ) != 0
+        && read == out.len()
+}
+
+unsafe fn read_utf16_from_process(
+    rpm: FnReadProcessMemory,
+    handle: HANDLE,
+    buffer_addr: usize,
+    byte_len: usize,
+) -> Option<String> {
+    if buffer_addr == 0 || byte_len == 0 || byte_len % 2 != 0 || byte_len > MAX_CWD_QUERY_BYTES {
+        return None;
+    }
+    let mut raw = vec![0u8; byte_len];
+    if !rpm_read_exact(rpm, handle, buffer_addr, &mut raw) {
+        return None;
+    }
+    let mut u16s = Vec::with_capacity(byte_len / 2);
+    for chunk in raw.chunks_exact(2) {
+        u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    let s = String::from_utf16_lossy(&u16s)
+        .trim_end_matches('\0')
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// Queries a process's current working directory from its PEB
+/// (`ProcessParameters->CurrentDirectory.DosPath`), supporting both native x64 and WOW64 x86 PEBs.
+/// Returns `None` safely if access is denied or reading fails.
+pub fn query_process_cwd(pid: u32, expected_ct: u64) -> Option<String> {
+    if pid <= 4 {
+        return None;
+    }
+    let nt_query = get_nt_query_info_process()?;
+    let rpm = get_read_process_memory_fn()?;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        if expected_ct != 0 {
+            let ct = query_process_creation_time(handle);
+            if ct != 0 && ct != expected_ct {
+                CloseHandle(handle);
+                return None;
+            }
+        }
+        let result = query_process_cwd_from_handle(handle, nt_query, rpm);
+        CloseHandle(handle);
+        result
+    }
+}
+
+unsafe fn query_process_cwd_from_handle(
+    handle: HANDLE,
+    nt_query: FnNtQueryInformationProcess,
+    rpm: FnReadProcessMemory,
+) -> Option<String> {
+    // Check WOW64 (32-bit process on 64-bit Windows) first
+    let mut wow64_peb: usize = 0;
+    let mut ret_len: u32 = 0;
+    let wow_status = nt_query(
+        handle,
+        PROCESS_WOW64_INFORMATION,
+        &mut wow64_peb as *mut _ as *mut c_void,
+        std::mem::size_of::<usize>() as u32,
+        &mut ret_len,
+    );
+    if wow_status >= 0 && wow64_peb != 0 {
+        let mut params32_bytes = [0u8; 4];
+        if !rpm_read_exact(rpm, handle, wow64_peb.checked_add(0x10)?, &mut params32_bytes) {
+            return None;
+        }
+        let params32 = u32::from_le_bytes(params32_bytes) as usize;
+        if params32 == 0 {
+            return None;
+        }
+        let mut us32: UnicodeString32 = std::mem::zeroed();
+        let us32_slice = std::slice::from_raw_parts_mut(
+            &mut us32 as *mut _ as *mut u8,
+            std::mem::size_of::<UnicodeString32>(),
+        );
+        if !rpm_read_exact(rpm, handle, params32.checked_add(0x24)?, us32_slice) {
+            return None;
+        }
+        return read_utf16_from_process(rpm, handle, us32.Buffer as usize, us32.Length as usize);
+    }
+
+    // Native PEB path
+    let mut pbi: ProcessBasicInformation = std::mem::zeroed();
+    let pbi_status = nt_query(
+        handle,
+        0, // ProcessBasicInformation
+        &mut pbi as *mut _ as *mut c_void,
+        std::mem::size_of::<ProcessBasicInformation>() as u32,
+        &mut ret_len,
+    );
+    if pbi_status < 0 || pbi.PebBaseAddress.is_null() {
+        return None;
+    }
+    let peb_addr = pbi.PebBaseAddress as usize;
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        let mut params_bytes = [0u8; 8];
+        if !rpm_read_exact(rpm, handle, peb_addr.checked_add(0x20)?, &mut params_bytes) {
+            return None;
+        }
+        let params = u64::from_le_bytes(params_bytes) as usize;
+        if params == 0 {
+            return None;
+        }
+        let mut us64: UnicodeString64 = std::mem::zeroed();
+        let us64_slice = std::slice::from_raw_parts_mut(
+            &mut us64 as *mut _ as *mut u8,
+            std::mem::size_of::<UnicodeString64>(),
+        );
+        if !rpm_read_exact(rpm, handle, params.checked_add(0x38)?, us64_slice) {
+            return None;
+        }
+        read_utf16_from_process(rpm, handle, us64.Buffer as usize, us64.Length as usize)
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        let mut params32_bytes = [0u8; 4];
+        if !rpm_read_exact(rpm, handle, peb_addr.checked_add(0x10)?, &mut params32_bytes) {
+            return None;
+        }
+        let params32 = u32::from_le_bytes(params32_bytes) as usize;
+        if params32 == 0 {
+            return None;
+        }
+        let mut us32: UnicodeString32 = std::mem::zeroed();
+        let us32_slice = std::slice::from_raw_parts_mut(
+            &mut us32 as *mut _ as *mut u8,
+            std::mem::size_of::<UnicodeString32>(),
+        );
+        if !rpm_read_exact(rpm, handle, params32.checked_add(0x24)?, us32_slice) {
+            return None;
+        }
+        read_utf16_from_process(rpm, handle, us32.Buffer as usize, us32.Length as usize)
+    }
+}
+
+/// Lazily queries a process's command line and current working directory,
+/// validating creation time when `expected_ct != 0` to guard against PID reuse.
+pub fn query_process_runtime_info(pid: u32, expected_ct: u64) -> (Option<String>, Option<String>) {
+    if pid <= 4 {
+        return (None, None);
+    }
+    let cmdline = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            let ct_ok = if expected_ct != 0 {
+                let ct = query_process_creation_time(handle);
+                ct == 0 || ct == expected_ct
+            } else {
+                true
+            };
+            let res = if ct_ok {
+                query_process_cmdline(handle)
+            } else {
+                None
+            };
+            CloseHandle(handle);
+            res
+        }
+    };
+    let cwd = query_process_cwd(pid, expected_ct);
+    (cmdline, cwd)
+}
+
+fn truncate_preview(s: String, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
 
 #[repr(C)]
 #[allow(non_snake_case)]
@@ -521,6 +850,9 @@ pub struct ProcessRecord {
     pub exe_name: String,
     pub package_family_name: Option<String>,
     pub kernel_package_family: bool,
+    pub cmdline: Option<String>,
+    pub cwd: Option<String>,
+    pub runtime_info_queried: bool,
     pub matched_rule_id: Option<Uuid>,
     pub strict_conflict_blocked: bool,
     pub root_process_name: Option<String>,
@@ -607,6 +939,7 @@ pub struct ProcessTreeTracker {
     strict_session_guard_jobs: DashMap<Uuid, Arc<OwnedJobHandle>>,
     block_ipv6_on_proxy: AtomicBool,
     has_package_family_rules: AtomicBool,
+    has_runtime_filter_rules: AtomicBool,
     pfn_confirmed_unpackaged: DashMap<u32, u64>,
     job_assign_unassignable: DashSet<(u32, u64, Uuid)>,
     job_assign_cap_deferred: DashSet<(u32, u64, Uuid)>,
@@ -663,6 +996,7 @@ impl ProcessTreeTracker {
             strict_session_guard_jobs: DashMap::new(),
             block_ipv6_on_proxy: AtomicBool::new(true),
             has_package_family_rules: AtomicBool::new(false),
+            has_runtime_filter_rules: AtomicBool::new(false),
             pfn_confirmed_unpackaged: DashMap::new(),
             job_assign_unassignable: DashSet::new(),
             job_assign_cap_deferred: DashSet::new(),
@@ -677,22 +1011,24 @@ impl ProcessTreeTracker {
         let enabled_rules: Vec<AppRule> = rules.iter().filter(|r| r.enabled).cloned().collect();
         let keep_job_ids: std::collections::HashSet<Uuid> = {
             let mut rules_guard = self.rules.lock().unwrap();
-            let old_targets: HashMap<Uuid, (MatchMode, String)> = rules_guard
-                .entries
-                .iter()
-                .map(|entry| {
-                    (
-                        entry.rule.id,
+            let old_targets: HashMap<Uuid, (MatchMode, String, Option<ProcessRuntimeFilter>)> =
+                rules_guard
+                    .entries
+                    .iter()
+                    .map(|entry| {
                         (
-                            entry.rule.match_mode,
-                            AppConfig::normalize_pattern(
+                            entry.rule.id,
+                            (
                                 entry.rule.match_mode,
-                                &entry.rule.pattern,
+                                AppConfig::normalize_pattern(
+                                    entry.rule.match_mode,
+                                    &entry.rule.pattern,
+                                ),
+                                entry.rule.process_filter.clone(),
                             ),
-                        ),
-                    )
-                })
-                .collect();
+                        )
+                    })
+                    .collect();
             let keep_job_ids: std::collections::HashSet<Uuid> = enabled_rules
                 .iter()
                 .filter(|r| {
@@ -701,6 +1037,7 @@ impl ProcessTreeTracker {
                             == Some(&(
                                 r.match_mode,
                                 AppConfig::normalize_pattern(r.match_mode, &r.pattern),
+                                r.process_filter.clone(),
                             ))
                 })
                 .map(|r| r.id)
@@ -735,11 +1072,19 @@ impl ProcessTreeTracker {
                 });
             }
 
+            // Ensure more-specific rules WITH process_filter are evaluated BEFORE unfiltered
+            // broad rules targeting the same executable/process name, while preserving relative
+            // order within each tier.
+            next_entries.sort_by_key(|e| !e.rule.has_process_filter());
+
             let has_pfn_rules = next_entries
                 .iter()
                 .any(|e| e.rule.match_mode == MatchMode::PackageFamily);
             self.has_package_family_rules
                 .store(has_pfn_rules, Ordering::Release);
+            let has_rt_rules = next_entries.iter().any(|e| e.rule.has_process_filter());
+            self.has_runtime_filter_rules
+                .store(has_rt_rules, Ordering::Release);
             rules_guard.entries = next_entries;
             rules_guard.epoch = self
                 .policy_epoch
@@ -831,6 +1176,9 @@ impl ProcessTreeTracker {
             exe_name: session.root_exe_name.clone(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -1851,22 +2199,42 @@ impl ProcessTreeTracker {
         if rules.is_empty() {
             return;
         }
-        let pids: Vec<(u32, u64, String, String, Option<String>)> = self
+        let has_rt_rules = self.has_runtime_filter_rules.load(Ordering::Acquire);
+        let records_snapshot: Vec<ProcessRecord> = self
             .records
             .iter()
-            .map(|r| {
-                (
-                    *r.key(),
-                    r.creation_time,
-                    r.exe_path.clone(),
-                    r.exe_name.clone(),
-                    r.package_family_name.clone(),
-                )
-            })
+            .map(|r| r.value().clone())
             .collect();
 
-        for (pid, ct, path, name, pfn) in pids {
-            if let Some(entry) = find_direct_rule_entry(&rules, &path, &name, pfn.as_deref()) {
+        for mut rec in records_snapshot {
+            let pid = rec.pid;
+            let ct = rec.creation_time;
+            let was_queried = rec.runtime_info_queried;
+            let matched = if has_rt_rules {
+                find_direct_rule_index_and_entry_with_runtime(
+                    &rules,
+                    &mut rec,
+                    query_process_runtime_info,
+                )
+                .map(|(_, e)| e)
+            } else {
+                find_direct_rule_entry(
+                    &rules,
+                    &rec.exe_path,
+                    &rec.exe_name,
+                    rec.package_family_name.as_deref(),
+                )
+            };
+            if !was_queried && rec.runtime_info_queried {
+                if let Some(mut existing) = self.records.get_mut(&pid) {
+                    if existing.creation_time == ct {
+                        existing.cmdline = rec.cmdline.clone();
+                        existing.cwd = rec.cwd.clone();
+                        existing.runtime_info_queried = true;
+                    }
+                }
+            }
+            if let Some(entry) = matched {
                 if entry.rule.include_children {
                     self.assign_pid_to_rule_job_inner(
                         pid,
@@ -2083,9 +2451,32 @@ impl ProcessTreeTracker {
     }
 
     pub(crate) fn resolve_record(&self, live: ProcessRecord) -> Option<ResolvedProcess> {
+        self.resolve_record_with_runtime_query(live, query_process_runtime_info)
+    }
+
+    pub(crate) fn resolve_record_with_runtime_query<F>(
+        &self,
+        mut live: ProcessRecord,
+        mut query_runtime: F,
+    ) -> Option<ResolvedProcess>
+    where
+        F: FnMut(u32, u64) -> (Option<String>, Option<String>),
+    {
         let pid = live.pid;
         if pid <= 4 {
             return None;
+        }
+
+        // Preserve previously cached runtime cmdline/cwd for the same (pid, creation_time)
+        // so rule reloads do not re-read target PEBs.
+        if !live.runtime_info_queried && self.has_runtime_filter_rules.load(Ordering::Acquire) {
+            if let Some(cached) = self.records.get(&pid) {
+                if cached.creation_time == live.creation_time && cached.runtime_info_queried {
+                    live.cmdline = cached.cmdline.clone();
+                    live.cwd = cached.cwd.clone();
+                    live.runtime_info_queried = true;
+                }
+            }
         }
 
         // Fast cache check before locking rules/run_sessions or allocating lookup maps
@@ -2212,11 +2603,10 @@ impl ProcessTreeTracker {
         }
 
         if !rules.is_empty() {
-            let direct_match = find_direct_rule_index_and_entry(
+            let direct_match = find_direct_rule_index_and_entry_with_runtime(
                 &rules,
-                &live.exe_path,
-                &live.exe_name,
-                live.package_family_name.as_deref(),
+                &mut live,
+                &mut query_runtime,
             );
 
             // 2. Kernel Job Object check (~1us): only consider jobs belonging to rules strictly higher
@@ -2277,17 +2667,34 @@ impl ProcessTreeTracker {
                 visited.push(cursor_pid);
 
                 let parent = self.lookup_process_for_parent(cursor_pid, child_creation);
-                let Some(parent_rec) = parent else {
+                let Some(mut parent_rec) = parent else {
                     break;
                 };
 
-                let parent_direct = find_direct_rule_index_and_entry(
-                    &rules,
-                    &parent_rec.exe_path,
-                    &parent_rec.exe_name,
-                    parent_rec.package_family_name.as_deref(),
-                )
+                let parent_was_queried = parent_rec.runtime_info_queried;
+                let parent_direct = if parent_rec.exited {
+                    find_direct_rule_index_and_entry_with_runtime(
+                        &rules,
+                        &mut parent_rec,
+                        |_, _| (None, None),
+                    )
+                } else {
+                    find_direct_rule_index_and_entry_with_runtime(
+                        &rules,
+                        &mut parent_rec,
+                        &mut query_runtime,
+                    )
+                }
                 .filter(|(_, e)| e.rule.include_children);
+                if !parent_was_queried && parent_rec.runtime_info_queried && !parent_rec.exited {
+                    if let Some(mut cached_parent) = self.records.get_mut(&parent_rec.pid) {
+                        if cached_parent.creation_time == parent_rec.creation_time {
+                            cached_parent.cmdline = parent_rec.cmdline.clone();
+                            cached_parent.cwd = parent_rec.cwd.clone();
+                            cached_parent.runtime_info_queried = true;
+                        }
+                    }
+                }
                 let parent_job_slice = match &parent_direct {
                     Some((parent_direct_idx, _)) => &ordered_rule_ids[..*parent_direct_idx],
                     None => &ordered_rule_ids[..],
@@ -2611,10 +3018,17 @@ impl ProcessTreeTracker {
     fn lookup_process_for_parent(&self, ppid: u32, child_creation: u64) -> Option<ProcessRecord> {
         // Prefer live process query if PID still exists and started before child (require valid creation_time)
         let live_parent_gone = match query_live_process(ppid) {
-            Some(live) => {
+            Some(mut live) => {
                 if live.creation_time != 0
                     && (child_creation == 0 || live.creation_time <= child_creation)
                 {
+                    if let Some(cached) = self.records.get(&ppid) {
+                        if cached.creation_time == live.creation_time && cached.runtime_info_queried {
+                            live.cmdline = cached.cmdline.clone();
+                            live.cwd = cached.cwd.clone();
+                            live.runtime_info_queried = true;
+                        }
+                    }
                     return Some(live);
                 }
                 live.creation_time != 0
@@ -3589,7 +4003,7 @@ fn create_strict_session_guard_job(include_children: bool) -> Result<OwnedJobHan
     }
 }
 
-fn rule_matches_process(
+fn rule_matches_process_base(
     rule: &AppRule,
     norm_path: &str,
     norm_name: &str,
@@ -3608,6 +4022,57 @@ fn rule_matches_process(
         MatchMode::ProcessName => norm_name == pattern,
         MatchMode::PackageFamily => norm_pfn == Some(pattern.as_str()),
     }
+}
+
+fn rule_matches_process(
+    rule: &AppRule,
+    norm_path: &str,
+    norm_name: &str,
+    norm_pfn: Option<&str>,
+) -> bool {
+    if !rule_matches_process_base(rule, norm_path, norm_name, norm_pfn) {
+        return false;
+    }
+    if rule.has_process_filter() {
+        return false;
+    }
+    true
+}
+
+fn find_direct_rule_index_and_entry_with_runtime<F>(
+    entries: &[ActiveRuleEntry],
+    rec: &mut ProcessRecord,
+    mut query_runtime: F,
+) -> Option<(usize, ActiveRuleEntry)>
+where
+    F: FnMut(u32, u64) -> (Option<String>, Option<String>),
+{
+    let norm_path = rec.exe_path.to_ascii_lowercase();
+    let norm_name = rec.exe_name.to_ascii_lowercase();
+    let norm_pfn = rec
+        .package_family_name
+        .as_deref()
+        .map(|p| p.trim().to_ascii_lowercase());
+    for (idx, entry) in entries.iter().enumerate() {
+        if !rule_matches_process_base(&entry.rule, &norm_path, &norm_name, norm_pfn.as_deref()) {
+            continue;
+        }
+        if let Some(ref filter) = entry.rule.process_filter {
+            if !filter.is_empty() {
+                if !rec.runtime_info_queried {
+                    let (cmdline, cwd) = query_runtime(rec.pid, rec.creation_time);
+                    rec.cmdline = cmdline;
+                    rec.cwd = cwd;
+                    rec.runtime_info_queried = true;
+                }
+                if !filter.matches(rec.cmdline.as_deref(), rec.cwd.as_deref()) {
+                    continue;
+                }
+            }
+        }
+        return Some((idx, entry.clone()));
+    }
+    None
 }
 
 fn find_direct_rule_index_and_entry(
@@ -3853,6 +4318,9 @@ fn query_live_process_with_pfn_status(pid: u32) -> Option<(ProcessRecord, bool)>
                 exe_name,
                 package_family_name,
                 kernel_package_family,
+                cmdline: None,
+                cwd: None,
+                runtime_info_queried: false,
                 matched_rule_id: None,
                 root_process_name: None,
                 evaluated_epoch: 0,
@@ -4125,6 +4593,7 @@ pub fn list_running_processes() -> Vec<RunningProcessInfo> {
                                             exe_path,
                                             instance_count: 1,
                                             package_family_name: pfn,
+                                            instances: Vec::new(),
                                         });
                                 }
                             }
@@ -4147,6 +4616,24 @@ pub fn list_running_processes() -> Vec<RunningProcessInfo> {
             info.pids.dedup();
             info.pid = info.pids[0];
             info.instance_count = info.pids.len();
+            if is_shared_runtime_exe_name(&info.name) || info.pids.len() > 1 {
+                info.instances = info
+                    .pids
+                    .iter()
+                    .take(MAX_PICKER_INSTANCES_PER_EXE)
+                    .map(|&pid| {
+                        let (cmd_opt, cwd_opt) = query_process_runtime_info(pid, 0);
+                        let cmdline_preview = cmd_opt
+                            .map(|c| redact_cmdline_secrets(&c))
+                            .map(|c| truncate_preview(c, MAX_CMDLINE_PREVIEW_CHARS));
+                        RunningProcessInstance {
+                            pid,
+                            cmdline_preview,
+                            cwd: cwd_opt,
+                        }
+                    })
+                    .collect();
+            }
             info
         })
         .collect();
@@ -4296,6 +4783,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -4348,6 +4836,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         tracker.update_rules(&[rule]);
 
@@ -4360,6 +4849,9 @@ mod tests {
             exe_name: "cmd.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -4376,6 +4868,9 @@ mod tests {
             exe_name: "cursor.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -4393,6 +4888,9 @@ mod tests {
             exe_name: "curl.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -4427,6 +4925,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         tracker.update_rules(std::slice::from_ref(&initial_rule));
 
@@ -4438,6 +4937,9 @@ mod tests {
             exe_name: "curl.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -4470,6 +4972,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         tracker.update_rules(&[initial_rule, curl_rule]);
 
@@ -4516,6 +5019,7 @@ mod tests {
             action: RuleAction::Proxy { proxy_id },
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -4566,6 +5070,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         tracker.update_rules(&[rule]);
 
@@ -4578,6 +5083,9 @@ mod tests {
             exe_name: "claude.exe".into(),
             package_family_name: Some("claude_pzs8sxrjxfjjc".into()),
             kernel_package_family: true,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -4602,6 +5110,9 @@ mod tests {
             exe_name: "svchost.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -4640,6 +5151,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         tracker.update_rules(&[rule]);
         let epoch = tracker.policy_epoch.load(Ordering::Acquire);
@@ -4655,6 +5167,9 @@ mod tests {
             exe_name: "fastpath-matched.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: Some(rule_id),
             root_process_name: Some("parent.exe".into()),
             evaluated_epoch: epoch,
@@ -4694,6 +5209,9 @@ mod tests {
             exe_name: "unmatched.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: epoch,
@@ -4726,6 +5244,9 @@ mod tests {
             exe_name: "zero-ct.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: Some(rule_id),
             root_process_name: None,
             evaluated_epoch: epoch,
@@ -4785,6 +5306,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         }]);
         let mut after_epoch_queried = false;
         assert!(tracker
@@ -4813,6 +5335,9 @@ mod tests {
             exe_name: "fastpath-matched.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: Some(rule_id),
             root_process_name: None,
             evaluated_epoch: epoch2,
@@ -4860,6 +5385,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         }]);
 
         let pid = 888_201;
@@ -4871,6 +5397,9 @@ mod tests {
             exe_name: "claude.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -4937,6 +5466,9 @@ mod tests {
             exe_name: "tailscaled.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -4991,6 +5523,7 @@ mod tests {
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             },
             AppRule {
                 id: direct_rule_id,
@@ -5007,6 +5540,7 @@ mod tests {
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             },
         ]);
 
@@ -5019,6 +5553,9 @@ mod tests {
             exe_name: "claude.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -5143,6 +5680,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         tracker.update_rules(&[rule]);
 
@@ -5155,6 +5693,9 @@ mod tests {
             exe_name: "claude.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -5300,6 +5841,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -5349,6 +5891,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -5400,6 +5943,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         tracker.update_rules(&[rule.clone(), unrelated_rule.clone()]);
         assert!(
@@ -5492,6 +6036,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let reset_job_so_pid_is_unassigned = |tracker: &ProcessTreeTracker| {
@@ -5554,6 +6099,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -5607,6 +6153,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         tracker.update_rules(std::slice::from_ref(&initial_rule));
         let gen1 = tracker.jobs.get(&rule_id).expect("initial job group").generation;
@@ -5659,6 +6206,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -5715,6 +6263,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -5762,6 +6311,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         tracker.update_rules(&[rule]);
         let current_epoch = tracker.rules.lock().unwrap().epoch;
@@ -5775,6 +6325,9 @@ mod tests {
             exe_name: "old-app.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: Some(rule_id),
             root_process_name: None,
             evaluated_epoch: current_epoch - 1,
@@ -5792,6 +6345,9 @@ mod tests {
             exe_name: "curl.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -5812,6 +6368,9 @@ mod tests {
             exe_name: "cmd.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: Some(rule_id),
             root_process_name: Some("new-app.exe".into()),
             evaluated_epoch: current_epoch,
@@ -5840,6 +6399,9 @@ mod tests {
             exe_name: "new-app.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: current_epoch - 1,
@@ -5886,6 +6448,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -5902,6 +6465,9 @@ mod tests {
             exe_name: "parent-app.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -5919,6 +6485,9 @@ mod tests {
             exe_name: "curl.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -5974,6 +6543,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -5993,6 +6563,9 @@ mod tests {
                 exe_name: "parent-app.exe".into(),
                 package_family_name: None,
                 kernel_package_family: false,
+                cmdline: None,
+                cwd: None,
+                runtime_info_queried: false,
                 matched_rule_id: None,
                 root_process_name: None,
                 evaluated_epoch: 0,
@@ -6011,6 +6584,9 @@ mod tests {
             exe_name: "curl.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -6072,6 +6648,7 @@ mod tests {
             },
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let rule_dir = AppRule {
             id: Uuid::new_v4(),
@@ -6090,6 +6667,7 @@ mod tests {
             },
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -6144,6 +6722,7 @@ mod tests {
             action: RuleAction::Block,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let direct_dir_rule = AppRule {
             id: Uuid::new_v4(),
@@ -6160,6 +6739,7 @@ mod tests {
             action: RuleAction::Direct,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -6201,6 +6781,7 @@ mod tests {
             },
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let low_direct_rule = AppRule {
             id: Uuid::new_v4(),
@@ -6217,6 +6798,7 @@ mod tests {
             action: RuleAction::Direct,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -6254,6 +6836,7 @@ mod tests {
             },
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         let low_direct_rule = AppRule {
             id: Uuid::new_v4(),
@@ -6270,6 +6853,7 @@ mod tests {
             action: RuleAction::Direct,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -6314,6 +6898,7 @@ mod tests {
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             },
             owner_client_pid,
             owner_client_creation_time,
@@ -6347,6 +6932,9 @@ mod tests {
             exe_name: "curl.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -6392,6 +6980,7 @@ mod tests {
                 bypass_lan_direct: false,
                 split_lanes: Vec::new(),
                 exit_guard: None,
+                process_filter: None,
             }]);
             // update_rules must preserve active run sessions.
             assert_eq!(tracker.active_run_session_rules().len(), 1);
@@ -6435,6 +7024,9 @@ mod tests {
             exe_name: "wrapper.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -6451,6 +7043,9 @@ mod tests {
             exe_name: "cmd.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -6468,6 +7063,9 @@ mod tests {
             exe_name: "curl.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -6505,6 +7103,9 @@ mod tests {
             exe_name: "launcher.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -6521,6 +7122,9 @@ mod tests {
             exe_name: "curl.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -6840,6 +7444,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         tracker.update_rules(&[direct_git_rule.clone()]);
 
@@ -6866,6 +7471,9 @@ mod tests {
             exe_name: "git.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -6888,6 +7496,9 @@ mod tests {
             exe_name: "git.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -6922,6 +7533,9 @@ mod tests {
             exe_name: "git.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -6955,6 +7569,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         tracker.update_rules(&[direct_git_rule, cmd_proxy_ks]);
         let strict_root_rec = ProcessRecord {
@@ -6965,6 +7580,9 @@ mod tests {
             exe_name: "cmd.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -7024,6 +7642,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         };
         tracker.update_rules(&[direct_parent_rule]);
 
@@ -7048,6 +7667,9 @@ mod tests {
             exe_name: "git.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -7117,6 +7739,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: vec![],
             exit_guard: None,
+            process_filter: None,
         };
 
         // Enabled Direct / BuiltinAuto / DIRECT-or-empty Proxy split lanes are incompatible.
@@ -7208,6 +7831,9 @@ mod tests {
             exe_name: "cursor.exe".into(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             root_process_name: None,
             evaluated_epoch: 0,
@@ -7741,6 +8367,9 @@ mod tests {
             exe_name: "cmd.exe".to_string(),
             package_family_name: None,
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             strict_conflict_blocked: false,
             root_process_name: None,
@@ -7760,6 +8389,9 @@ mod tests {
             exe_name: "claude.exe".to_string(),
             package_family_name: Some("claude_pzs8sxrjxfjjc".to_string()),
             kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
             matched_rule_id: None,
             strict_conflict_blocked: false,
             root_process_name: None,
@@ -7793,6 +8425,7 @@ mod tests {
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             exit_guard: None,
+            process_filter: None,
         }]);
         let child_resolved = tracker
             .resolve_record(ProcessRecord {
@@ -7803,6 +8436,9 @@ mod tests {
                 exe_name: "node.exe".to_string(),
                 package_family_name: None,
                 kernel_package_family: false,
+                cmdline: None,
+                cwd: None,
+                runtime_info_queried: false,
                 matched_rule_id: None,
                 strict_conflict_blocked: false,
                 root_process_name: None,
@@ -7814,5 +8450,147 @@ mod tests {
             .expect("child of explicit AppRule with include_children must resolve");
         assert_eq!(child_resolved.rule.id, rule_id);
         assert!(!tracker.is_windows_system_process(888_102));
+    }
+
+    #[test]
+    fn process_filter_precedence_and_lazy_runtime_query() {
+        use antlane_common::ProcessFilterCombineMode;
+        use std::sync::atomic::AtomicUsize;
+
+        let tracker = ProcessTreeTracker::new();
+        let broad_id = Uuid::new_v4();
+        let filtered_id = Uuid::new_v4();
+        let mk_rule = |id: Uuid, name: &str, filter: Option<ProcessRuntimeFilter>| AppRule {
+            id,
+            name: name.to_string(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "node.exe".to_string(),
+            include_children: false,
+            kill_switch: true,
+            action: antlane_common::RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: filter,
+        };
+
+        // 1. When no rule has process_filter, query_runtime is NEVER invoked.
+        tracker.update_rules(&[mk_rule(broad_id, "Node Broad", None)]);
+        assert!(!tracker.has_runtime_filter_rules.load(Ordering::Acquire));
+        let calls = AtomicUsize::new(0);
+        let mk_rec = |pid: u32, ct: u64, exe_path: &str, exe_name: &str| ProcessRecord {
+            pid,
+            creation_time: ct,
+            parent_pid: 4,
+            exe_path: exe_path.to_string(),
+            exe_name: exe_name.to_string(),
+            package_family_name: None,
+            kernel_package_family: false,
+            cmdline: None,
+            cwd: None,
+            runtime_info_queried: false,
+            matched_rule_id: None,
+            strict_conflict_blocked: false,
+            root_process_name: None,
+            evaluated_epoch: 0,
+            evaluated_roots_epoch: 0,
+            last_seen: Instant::now(),
+            exited: false,
+        };
+        let r0 = tracker
+            .resolve_record_with_runtime_query(
+                mk_rec(910_001, 100, r"c:\program files\nodejs\node.exe", "node.exe"),
+                |_, _| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    (Some("node.exe codex.js".into()), Some(r"C:\proj\".into()))
+                },
+            )
+            .expect("broad rule matches");
+        assert_eq!(r0.rule.id, broad_id);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // 2. Register broad rule FIRST and filtered rule SECOND.
+        // Filtered rule must take precedence over broad rule for matching instances.
+        let filter = ProcessRuntimeFilter {
+            cmdline_patterns: vec!["codex".into()],
+            cwd_prefixes: vec![r"C:\Work\AI\".into()],
+            combine_mode: ProcessFilterCombineMode::All,
+        };
+        tracker.update_rules(&[
+            mk_rule(broad_id, "Node Broad", None),
+            mk_rule(filtered_id, "Node Codex", Some(filter)),
+        ]);
+        assert!(tracker.has_runtime_filter_rules.load(Ordering::Acquire));
+
+        // Non-candidate exe (chrome.exe) must trigger zero runtime queries.
+        let chrome_calls = AtomicUsize::new(0);
+        assert!(tracker
+            .resolve_record_with_runtime_query(
+                mk_rec(910_002, 100, r"c:\apps\chrome.exe", "chrome.exe"),
+                |_, _| {
+                    chrome_calls.fetch_add(1, Ordering::Relaxed);
+                    (None, None)
+                },
+            )
+            .is_none());
+        assert_eq!(chrome_calls.load(Ordering::Relaxed), 0);
+
+        // Matching cmdline + CWD hits filtered_id even though broad_id was listed first.
+        // Use the current process PID so `refresh_snapshot()` inside `update_rules()` keeps it live.
+        let live_pid = std::process::id();
+        let match_calls = AtomicUsize::new(0);
+        let r1 = tracker
+            .resolve_record_with_runtime_query(
+                mk_rec(live_pid, 100, r"c:\program files\nodejs\node.exe", "node.exe"),
+                |_, _| {
+                    match_calls.fetch_add(1, Ordering::Relaxed);
+                    (
+                        Some(r#"node.exe C:\tools\codex\cli.js"#.into()),
+                        Some(r"c:\work\ai\sub".into()),
+                    )
+                },
+            )
+            .expect("filtered rule matches");
+        assert_eq!(r1.rule.id, filtered_id);
+        assert_eq!(match_calls.load(Ordering::Relaxed), 1);
+
+        // Non-matching cmdline falls through to broad_id.
+        let r2 = tracker
+            .resolve_record_with_runtime_query(
+                mk_rec(910_004, 100, r"c:\program files\nodejs\node.exe", "node.exe"),
+                |_, _| {
+                    (
+                        Some(r#"node.exe C:\tools\other.js"#.into()),
+                        Some(r"c:\work\ai".into()),
+                    )
+                },
+            )
+            .expect("falls back to broad rule");
+        assert_eq!(r2.rule.id, broad_id);
+
+        // Cached runtime info survives rule reload for the same (pid, creation_time).
+        tracker.update_rules(&[
+            mk_rule(broad_id, "Node Broad", None),
+            mk_rule(
+                filtered_id,
+                "Node Codex v2",
+                Some(ProcessRuntimeFilter {
+                    cmdline_patterns: vec!["codex".into()],
+                    cwd_prefixes: vec![],
+                    combine_mode: ProcessFilterCombineMode::All,
+                }),
+            ),
+        ]);
+        let r1_cached = tracker
+            .resolve_record_with_runtime_query(
+                mk_rec(live_pid, 100, r"c:\program files\nodejs\node.exe", "node.exe"),
+                |_, _| panic!("should reuse cached cmdline/cwd"),
+            )
+            .expect("cached filtered rule matches");
+        assert_eq!(r1_cached.rule.id, filtered_id);
     }
 }
