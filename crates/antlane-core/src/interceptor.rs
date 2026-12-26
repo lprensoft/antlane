@@ -14,6 +14,7 @@ use crate::process_tree::{
 };
 use crate::proxy_client::{
     configure_tcp_keepalive, connect_via_proxy, Socks5UdpRelay, TargetAddr,
+    SOCKS5_UDP_HEADER_MAX_LEN,
 };
 use crate::service_resolver::{ServicePidResolver, TcpEndpointHint};
 use crate::sniffer::{
@@ -1085,6 +1086,69 @@ pub struct SharedInterceptorState {
     pub traffic_stats: Arc<TrafficStatsCollector>,
     pub wsl: WslState,
     pub dns_ech_cache: DnsEchCache,
+}
+
+const LOG_DEDUP_MAX_ENTRIES: usize = 4096;
+const LOG_DEDUP_TTL: Duration = Duration::from_secs(30);
+
+fn try_record_rate_limited_log_key<K>(
+    map: &DashMap<K, Instant>,
+    key: K,
+    now: Instant,
+    dedup_window: Duration,
+    ttl: Duration,
+    max_entries: usize,
+) -> bool
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    if let Some(mut last) = map.get_mut(&key) {
+        if now.duration_since(*last) < dedup_window {
+            return false;
+        }
+        *last = now;
+        return true;
+    }
+
+    if max_entries > 0 && map.len() >= max_entries {
+        let evict_target = (max_entries / 64).clamp(1, 64);
+        let sample_limit = if max_entries <= 128 {
+            max_entries
+        } else {
+            (evict_target * 2).min(max_entries)
+        };
+        let sample: Vec<(K, Instant)> = map
+            .iter()
+            .take(sample_limit)
+            .map(|entry| (entry.key().clone(), *entry.value()))
+            .collect();
+
+        let mut removed = 0usize;
+        let mut fresh = Vec::with_capacity(sample.len());
+        for (k, ts) in sample {
+            if now.duration_since(ts) >= ttl {
+                if map.remove_if(&k, |_, cur_ts| *cur_ts == ts).is_some() {
+                    removed += 1;
+                }
+            } else {
+                fresh.push((k, ts));
+            }
+        }
+        if removed < evict_target {
+            fresh.sort_by_key(|(_, ts)| *ts);
+            for (k, ts) in fresh {
+                if removed >= evict_target {
+                    break;
+                }
+                if map.remove_if(&k, |_, cur_ts| *cur_ts == ts).is_some() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+
+    map.insert(key, now);
+    true
 }
 
 const DNS_ECH_IP_CACHE_MAX_ENTRIES: usize = 2048;
@@ -2790,16 +2854,16 @@ impl SharedInterceptorState {
     ) {
         let key = (pid, format!("__exit_guard__:{protocol}:{dst_ip}:{dst_port}"));
         let now = Instant::now();
-        if let Some(last) = self.direct_bypass_log_last.get(&key) {
-            if now.duration_since(*last) < Duration::from_secs(2) {
-                return;
-            }
+        if !try_record_rate_limited_log_key(
+            &self.direct_bypass_log_last,
+            key,
+            now,
+            Duration::from_secs(2),
+            LOG_DEDUP_TTL,
+            LOG_DEDUP_MAX_ENTRIES,
+        ) {
+            return;
         }
-        if self.direct_bypass_log_last.len() >= 4096 {
-            self.direct_bypass_log_last
-                .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
-        }
-        self.direct_bypass_log_last.insert(key, now);
         self.emit_event(
             pid,
             process_name,
@@ -3342,12 +3406,16 @@ impl SharedInterceptorState {
             .unwrap_or_else(|| format!("{decision}:{dst_port}"));
         let key = (pid, log_key_domain);
         let now = Instant::now();
-        if let Some(last) = self.dns_log_last.get(&key) {
-            if now.duration_since(*last) < Duration::from_secs(2) {
-                return;
-            }
+        if !try_record_rate_limited_log_key(
+            &self.dns_log_last,
+            key,
+            now,
+            Duration::from_secs(2),
+            LOG_DEDUP_TTL,
+            LOG_DEDUP_MAX_ENTRIES,
+        ) {
+            return;
         }
-        self.dns_log_last.insert(key, now);
         self.emit_event(
             pid,
             process_name,
@@ -3378,16 +3446,16 @@ impl SharedInterceptorState {
     ) {
         let key = (pid, format!("{protocol}:{dst_ip}:{dst_port}"));
         let now = Instant::now();
-        if let Some(last) = self.direct_bypass_log_last.get(&key) {
-            if now.duration_since(*last) < Duration::from_secs(2) {
-                return;
-            }
+        if !try_record_rate_limited_log_key(
+            &self.direct_bypass_log_last,
+            key,
+            now,
+            Duration::from_secs(2),
+            LOG_DEDUP_TTL,
+            LOG_DEDUP_MAX_ENTRIES,
+        ) {
+            return;
         }
-        if self.direct_bypass_log_last.len() >= 4096 {
-            self.direct_bypass_log_last
-                .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
-        }
-        self.direct_bypass_log_last.insert(key, now);
         self.emit_event(
             pid,
             process_name,
@@ -3418,16 +3486,16 @@ impl SharedInterceptorState {
     ) {
         let key = (pid, format!("__default_policy__:{decision}"));
         let now = Instant::now();
-        if let Some(last) = self.direct_bypass_log_last.get(&key) {
-            if now.duration_since(*last) < Duration::from_secs(2) {
-                return;
-            }
+        if !try_record_rate_limited_log_key(
+            &self.direct_bypass_log_last,
+            key,
+            now,
+            Duration::from_secs(2),
+            LOG_DEDUP_TTL,
+            LOG_DEDUP_MAX_ENTRIES,
+        ) {
+            return;
         }
-        if self.direct_bypass_log_last.len() >= 4096 {
-            self.direct_bypass_log_last
-                .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
-        }
-        self.direct_bypass_log_last.insert(key, now);
         self.emit_event(
             pid,
             process_name,
@@ -4922,7 +4990,9 @@ fn ensure_wsl_udp_relay(
             }
         };
         tokio::pin!(wait_revoked);
-        let mut recv_buf = vec![0u8; 65535];
+        let mut recv_raw_buf = vec![0u8; 65535 + SOCKS5_UDP_HEADER_MAX_LEN];
+        let mut send_scratch = Vec::with_capacity(1536);
+        let mut inject_pkt_buf = Vec::with_capacity(1536);
         loop {
             tokio::select! {
                 biased;
@@ -4931,7 +5001,15 @@ fn ensure_wsl_udp_relay(
                 maybe = rx.recv() => {
                     match maybe {
                         Some((dst_ip, dst_port, data)) => {
-                            if relay.send_to(&TargetAddr::Ip(IpAddr::V4(dst_ip), dst_port), &data).await.is_ok() {
+                            if relay
+                                .send_to_with_buf(
+                                    &TargetAddr::Ip(IpAddr::V4(dst_ip), dst_port),
+                                    &data,
+                                    &mut send_scratch,
+                                )
+                                .await
+                                .is_ok()
+                            {
                                 traffic_guard.add_up(data.len() as u64);
                             } else {
                                 break;
@@ -4940,20 +5018,25 @@ fn ensure_wsl_udp_relay(
                         None => break,
                     }
                 }
-                res = tokio::time::timeout(Duration::from_secs(60), relay.recv_from(&mut recv_buf)) => {
+                res = tokio::time::timeout(Duration::from_secs(60), relay.recv_from_into_raw(&mut recv_raw_buf)) => {
                     match res {
-                        Ok(Ok((TargetAddr::Ip(IpAddr::V4(ip), port), n))) => {
-                            traffic_guard.add_down(n as u64);
-                            let (raw, inject) = prepare_wsl_udp_reply(
+                        Ok(Ok((TargetAddr::Ip(IpAddr::V4(ip), port), payload_range))) => {
+                            let payload = &recv_raw_buf[payload_range];
+                            if 28 + payload.len() > u16::MAX as usize {
+                                continue;
+                            }
+                            traffic_guard.add_down(payload.len() as u64);
+                            let inject = prepare_wsl_udp_reply_into(
+                                &mut inject_pkt_buf,
                                 &api,
                                 ip,
                                 port,
                                 key.wsl_ip,
                                 key.wsl_port,
                                 if_idx,
-                                &recv_buf[..n],
+                                payload,
                             );
-                            let _ = network_handle.send(&raw, &inject);
+                            let _ = network_handle.send(&inject_pkt_buf, &inject);
                         }
                         Ok(Ok(_)) => {}
                         Ok(Err(_)) | Err(_) => break,
@@ -4965,6 +5048,28 @@ fn ensure_wsl_udp_relay(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn prepare_wsl_udp_reply_into(
+    out: &mut Vec<u8>,
+    api: &WinDivertApi,
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    if_idx: u32,
+    payload: &[u8],
+) -> WinDivertAddress {
+    build_ipv4_udp_packet_into(out, src_ip, src_port, dst_ip, dst_port, payload);
+    let mut inject = WinDivertAddress::default();
+    inject.set_outbound(true);
+    inject.set_impostor(true);
+    inject.network_mut().if_idx = if_idx;
+    inject.network_mut().sub_if_idx = 0;
+    api.calc_checksums(out, Some(&mut inject), 0);
+    inject
+}
+
+#[cfg(test)]
 fn prepare_wsl_udp_reply(
     api: &WinDivertApi,
     src_ip: Ipv4Addr,
@@ -4974,13 +5079,10 @@ fn prepare_wsl_udp_reply(
     if_idx: u32,
     payload: &[u8],
 ) -> (Vec<u8>, WinDivertAddress) {
-    let mut raw = build_ipv4_udp_packet(src_ip, src_port, dst_ip, dst_port, payload);
-    let mut inject = WinDivertAddress::default();
-    inject.set_outbound(true);
-    inject.set_impostor(true);
-    inject.network_mut().if_idx = if_idx;
-    inject.network_mut().sub_if_idx = 0;
-    api.calc_checksums(&mut raw, Some(&mut inject), 0);
+    let mut raw = Vec::with_capacity(28 + payload.len());
+    let inject = prepare_wsl_udp_reply_into(
+        &mut raw, api, src_ip, src_port, dst_ip, dst_port, if_idx, payload,
+    );
     (raw, inject)
 }
 
@@ -6696,12 +6798,14 @@ fn emit_ipv6_block_event_rate_limited(
     reason: Option<String>,
 ) {
     let now = Instant::now();
-    let should_emit = match state.ipv6_log_last.get(&pid) {
-        Some(ts) => now.duration_since(*ts) >= Duration::from_secs(5),
-        None => true,
-    };
-    if should_emit {
-        state.ipv6_log_last.insert(pid, now);
+    if try_record_rate_limited_log_key(
+        &state.ipv6_log_last,
+        pid,
+        now,
+        Duration::from_secs(5),
+        LOG_DEDUP_TTL,
+        LOG_DEDUP_MAX_ENTRIES,
+    ) {
         state.emit_event(
             pid,
             exe_name,
@@ -8679,7 +8783,9 @@ fn handle_outbound_ipv4_udp(
                     udp_kill_switch,
                     None,
                 );
-                let mut recv_buf = vec![0u8; 65535];
+                let mut recv_raw_buf = vec![0u8; 65535 + SOCKS5_UDP_HEADER_MAX_LEN];
+                let mut send_scratch = Vec::with_capacity(1536);
+                let mut inject_pkt_buf = Vec::with_capacity(1536);
                 let mut recent_targets = std::collections::HashMap::<u16, Ipv4Addr>::new();
                 recent_targets.insert(dst_port, dst_ip);
                 let mut last_target_ip = Some(dst_ip);
@@ -8690,7 +8796,7 @@ fn handle_outbound_ipv4_udp(
                         relay.wait_control_closed(),
                         tokio::time::timeout(
                             Duration::from_secs(60),
-                            relay.recv_from(&mut recv_buf),
+                            relay.recv_from_into_raw(&mut recv_raw_buf),
                         ),
                     )
                     .await
@@ -8707,7 +8813,11 @@ fn handle_outbound_ipv4_udp(
                                 recent_targets.insert(d_port, d_ip);
                                 last_target_ip = Some(d_ip);
                                 if relay
-                                    .send_to(&TargetAddr::Ip(IpAddr::V4(d_ip), d_port), &data)
+                                    .send_to_with_buf(
+                                        &TargetAddr::Ip(IpAddr::V4(d_ip), d_port),
+                                        &data,
+                                        &mut send_scratch,
+                                    )
                                     .await
                                     .is_ok()
                                 {
@@ -8717,8 +8827,12 @@ fn handle_outbound_ipv4_udp(
                             None => break,
                         },
                         UdpRelayStep::Inbound(res) => match res {
-                            Ok(Ok((target_addr, n))) => {
-                                traffic_guard.add_down(n as u64);
+                            Ok(Ok((target_addr, payload_range))) => {
+                                let payload = &recv_raw_buf[payload_range];
+                                if 28 + payload.len() > u16::MAX as usize {
+                                    continue;
+                                }
+                                traffic_guard.add_down(payload.len() as u64);
                                 let remote_pair = match target_addr {
                                     TargetAddr::Ip(IpAddr::V4(remote_ip), remote_port) => {
                                         Some((remote_ip, remote_port))
@@ -8731,20 +8845,25 @@ fn handle_outbound_ipv4_udp(
                                     _ => None,
                                 };
                                 if let Some((remote_ip, remote_port)) = remote_pair {
-                                    let mut raw = build_ipv4_udp_packet(
+                                    build_ipv4_udp_packet_into(
+                                        &mut inject_pkt_buf,
                                         remote_ip,
                                         remote_port,
                                         key.socket.client_ip,
                                         key.socket.client_port,
-                                        &recv_buf[..n],
+                                        payload,
                                     );
                                     let mut inject_addr = base_addr;
                                     inject_addr.set_outbound(false);
                                     inject_addr.set_impostor(true);
                                     inject_addr.network_mut().if_idx = if_idx;
                                     inject_addr.network_mut().sub_if_idx = sub_if_idx;
-                                    api_ref.calc_checksums(&mut raw, Some(&mut inject_addr), 0);
-                                    if handle_ref.send(&raw, &inject_addr).is_err() {
+                                    api_ref.calc_checksums(
+                                        &mut inject_pkt_buf,
+                                        Some(&mut inject_addr),
+                                        0,
+                                    );
+                                    if handle_ref.send(&inject_pkt_buf, &inject_addr).is_err() {
                                         state_ref
                                             .counters
                                             .network_send_errors
@@ -9803,6 +9922,32 @@ fn lookup_dual_stack_udp_pid_for_v4(src_ip: Ipv4Addr, src_port: u16) -> DualStac
     }
 }
 
+fn build_ipv4_udp_packet_into(
+    out: &mut Vec<u8>,
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    payload: &[u8],
+) {
+    let udp_len = 8 + payload.len();
+    let total_len = 20 + udp_len;
+    out.clear();
+    out.reserve(total_len);
+    out.resize(28, 0);
+    out[0] = 0x45;
+    out[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    out[8] = 64;
+    out[9] = 17;
+    out[12..16].copy_from_slice(&src_ip.octets());
+    out[16..20].copy_from_slice(&dst_ip.octets());
+    out[20..22].copy_from_slice(&src_port.to_be_bytes());
+    out[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    out[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+    recalc_ipv4_checksums_in_place(out);
+}
+
 fn build_ipv4_udp_packet(
     src_ip: Ipv4Addr,
     src_port: u16,
@@ -9810,20 +9955,8 @@ fn build_ipv4_udp_packet(
     dst_port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
-    let udp_len = 8 + payload.len();
-    let total_len = 20 + udp_len;
-    let mut pkt = vec![0u8; total_len];
-    pkt[0] = 0x45;
-    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
-    pkt[8] = 64;
-    pkt[9] = 17;
-    pkt[12..16].copy_from_slice(&src_ip.octets());
-    pkt[16..20].copy_from_slice(&dst_ip.octets());
-    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
-    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
-    pkt[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
-    pkt[28..].copy_from_slice(payload);
-    recalc_ipv4_checksums_in_place(&mut pkt);
+    let mut pkt = Vec::with_capacity(28 + payload.len());
+    build_ipv4_udp_packet_into(&mut pkt, src_ip, src_port, dst_ip, dst_port, payload);
     pkt
 }
 
@@ -22260,5 +22393,212 @@ mod tests {
         assert_eq!(wsl_addr.network().if_idx, 17);
         assert_eq!(wsl_rst[33], 0x14);
         assert_ne!(&wsl_rst[10..12], &[0, 0]);
+    }
+
+    #[test]
+    fn rate_limited_log_dedup_evicts_expired_then_oldest_and_bounds_all_maps() {
+        let base = Instant::now();
+        let map: DashMap<u32, Instant> = DashMap::new();
+        // Fill 8 entries: 0 is expired (t - 40s), 1 is oldest fresh (t - 10s), 2..=7 are newest (t - 1s)
+        map.insert(0, base - Duration::from_secs(40));
+        map.insert(1, base - Duration::from_secs(10));
+        for k in 2..8u32 {
+            map.insert(k, base - Duration::from_secs(1));
+        }
+
+        // Expired entry 0 should be evicted before fresh entry 1
+        assert!(try_record_rate_limited_log_key(
+            &map,
+            100,
+            base,
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            8,
+        ));
+        assert!(!map.contains_key(&0));
+        assert!(map.contains_key(&1));
+        assert!(map.len() <= 8);
+
+        // When none are expired, oldest entry 1 should be evicted
+        assert!(try_record_rate_limited_log_key(
+            &map,
+            101,
+            base,
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            8,
+        ));
+        assert!(!map.contains_key(&1));
+        assert!(map.contains_key(&100));
+        assert!(map.contains_key(&101));
+        assert!(map.len() <= 8);
+
+        // Existing key inside dedup window is suppressed without changing len
+        assert!(!try_record_rate_limited_log_key(
+            &map,
+            101,
+            base + Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            8,
+        ));
+        // Existing key past dedup window updates timestamp in-place
+        assert!(try_record_rate_limited_log_key(
+            &map,
+            101,
+            base + Duration::from_secs(3),
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            8,
+        ));
+        assert!(map.len() <= 8);
+
+        // Verify all 5 emitter paths keep SharedInterceptorState maps bounded at LOG_DEDUP_MAX_ENTRIES
+        struct NoopSink;
+        impl EventSink for NoopSink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(AppConfig::default()),
+            health: RwLock::new(std::collections::HashMap::new()),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(true),
+            tcp_bypass: DashMap::new(),
+            ipv6_udp_bypass: DashMap::new(),
+            udp_policies: DashMap::new(),
+            udp_relays: DashMap::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(NoopSink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: 1,
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(None),
+            mihomo_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(std::collections::HashMap::new()),
+            mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(None),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: DashMap::new(),
+            ipv6_log_last: DashMap::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: DashMap::new(),
+            dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
+            dns_ech_cache: DnsEchCache::default(),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        };
+
+        for i in 0..5100u32 {
+            state.emit_direct_bypass_event_rate_limited(
+                i,
+                "app.exe".into(),
+                String::new(),
+                None,
+                "TCP",
+                "192.168.1.1".into(),
+                443,
+                None,
+                None,
+            );
+            assert!(state.direct_bypass_log_last.len() <= LOG_DEDUP_MAX_ENTRIES);
+
+            state.emit_default_policy_event_rate_limited(
+                i,
+                "app.exe".into(),
+                String::new(),
+                "TCP",
+                "1.1.1.1".into(),
+                443,
+                "DEFAULT_BLOCK",
+                None,
+                None,
+            );
+            assert!(state.direct_bypass_log_last.len() <= LOG_DEDUP_MAX_ENTRIES);
+
+            state.emit_exit_guard_block_event_rate_limited(
+                i,
+                "app.exe".into(),
+                String::new(),
+                None,
+                "TCP",
+                "8.8.8.8".into(),
+                443,
+                None,
+                None,
+                "guard".into(),
+            );
+            assert!(state.direct_bypass_log_last.len() <= LOG_DEDUP_MAX_ENTRIES);
+
+            state.emit_dns_event_rate_limited(
+                i,
+                "app.exe".into(),
+                String::new(),
+                None,
+                "UDP",
+                "8.8.8.8".into(),
+                53,
+                Some(format!("host-{i}.example")),
+                "PROXY",
+                None,
+                None,
+            );
+            assert!(state.dns_log_last.len() <= LOG_DEDUP_MAX_ENTRIES);
+
+            emit_ipv6_block_event_rate_limited(
+                &state,
+                i,
+                "app.exe".into(),
+                String::new(),
+                None,
+                "TCP",
+                Ipv6Addr::LOCALHOST,
+                443,
+                "BLOCK",
+                "rule".into(),
+                None,
+            );
+            assert!(state.ipv6_log_last.len() <= LOG_DEDUP_MAX_ENTRIES);
+        }
+
+        state.clear_caches();
+        assert!(state.direct_bypass_log_last.is_empty());
+        assert!(state.dns_log_last.is_empty());
+        assert!(state.ipv6_log_last.is_empty());
+    }
+
+    #[test]
+    fn build_ipv4_udp_packet_into_matches_and_reuses_capacity() {
+        let src_ip = Ipv4Addr::new(10, 0, 0, 1);
+        let dst_ip = Ipv4Addr::new(192, 168, 1, 5);
+        let mut reusable = Vec::with_capacity(1536);
+        let cap_before = reusable.capacity();
+
+        for size in [0usize, 1, 64, 512, 1200] {
+            let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let expected = build_ipv4_udp_packet(src_ip, 5353, dst_ip, 45000, &payload);
+            build_ipv4_udp_packet_into(&mut reusable, src_ip, 5353, dst_ip, 45000, &payload);
+            assert_eq!(reusable, expected);
+            assert_eq!(reusable.capacity(), cap_before);
+        }
     }
 }

@@ -464,6 +464,8 @@ impl Drop for Socks5UdpRelay {
     }
 }
 
+pub const SOCKS5_UDP_HEADER_MAX_LEN: usize = 264;
+
 const MAX_UNEXPECTED_SOCKS5_CONTROL_BYTES: usize = 1024;
 
 impl Socks5UdpRelay {
@@ -549,21 +551,43 @@ impl Socks5UdpRelay {
 
     pub async fn send_to(&self, target: &TargetAddr, payload: &[u8]) -> Result<usize> {
         let mut packet = Vec::with_capacity(32 + payload.len());
-        packet.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV=0, FRAG=0
-        encode_socks5_addr(&mut packet, target)?;
-        packet.extend_from_slice(payload);
-        Ok(self.udp_socket.send(&packet).await?)
+        self.send_to_with_buf(target, payload, &mut packet).await
     }
 
-    pub async fn recv_from(&self, out_buf: &mut [u8]) -> Result<(TargetAddr, usize)> {
-        let mut raw = vec![0u8; out_buf.len() + 264];
-        let n = self.udp_socket.recv(&mut raw).await?;
+    pub async fn send_to_with_buf(
+        &self,
+        target: &TargetAddr,
+        payload: &[u8],
+        scratch: &mut Vec<u8>,
+    ) -> Result<usize> {
+        scratch.clear();
+        scratch.reserve(32 + payload.len());
+        scratch.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV=0, FRAG=0
+        encode_socks5_addr(scratch, target)?;
+        scratch.extend_from_slice(payload);
+        Ok(self.udp_socket.send(scratch).await?)
+    }
+
+    pub async fn recv_from_into_raw(
+        &self,
+        raw_buf: &mut [u8],
+    ) -> Result<(TargetAddr, std::ops::Range<usize>)> {
+        let n = self.udp_socket.recv(raw_buf).await?;
         if n < 10 {
             return Err(anyhow!("SOCKS5 UDP datagram too short"));
         }
-        let (target, header_len) = decode_socks5_udp_header(&raw[..n])?;
-        let payload_len = n - header_len;
-        out_buf[..payload_len].copy_from_slice(&raw[header_len..n]);
+        let (target, header_len) = decode_socks5_udp_header(&raw_buf[..n])?;
+        Ok((target, header_len..n))
+    }
+
+    pub async fn recv_from(&self, out_buf: &mut [u8]) -> Result<(TargetAddr, usize)> {
+        let mut raw = vec![0u8; out_buf.len().saturating_add(SOCKS5_UDP_HEADER_MAX_LEN)];
+        let (target, payload_range) = self.recv_from_into_raw(&mut raw).await?;
+        let payload_len = payload_range.len();
+        if payload_len > out_buf.len() {
+            return Err(anyhow!("SOCKS5 UDP payload exceeds output buffer"));
+        }
+        out_buf[..payload_len].copy_from_slice(&raw[payload_range]);
         Ok((target, payload_len))
     }
 }
@@ -4648,5 +4672,93 @@ mod tests {
             .expect("set_tcp_keepalive should succeed on loopback client socket");
         configure_tcp_keepalive(&client);
         configure_tcp_keepalive(&server);
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_relay_buffer_reuse_and_bounds_check() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+        client_sock.connect(peer_addr).await.unwrap();
+
+        let (control_tx, control_rx) = watch::channel(false);
+        let control_watcher = tokio::spawn(std::future::pending::<()>());
+        let relay = Socks5UdpRelay {
+            control_closed_rx: control_rx,
+            control_watcher,
+            udp_socket: client_sock,
+            relay_addr: peer_addr,
+        };
+
+        // send_to_with_buf reuses scratch buffer capacity across multiple packets
+        let mut scratch = Vec::with_capacity(256);
+        let initial_cap = scratch.capacity();
+        let target_v4 = TargetAddr::Ip(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 5353);
+        let sent1 = relay
+            .send_to_with_buf(&target_v4, b"hello", &mut scratch)
+            .await
+            .unwrap();
+        assert_eq!(sent1, 15);
+        assert_eq!(scratch.capacity(), initial_cap);
+        let mut recv_tmp = [0u8; 256];
+        let (n1, _) = peer.recv_from(&mut recv_tmp).await.unwrap();
+        assert_eq!(
+            &recv_tmp[..n1],
+            &[0, 0, 0, 0x01, 1, 2, 3, 4, 0x14, 0xe9, b'h', b'e', b'l', b'l', b'o']
+        );
+
+        let target_v6 = TargetAddr::Ip(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+            443,
+        );
+        let sent2 = relay
+            .send_to_with_buf(&target_v6, b"world!", &mut scratch)
+            .await
+            .unwrap();
+        assert_eq!(sent2, 28);
+        assert_eq!(scratch.capacity(), initial_cap);
+        let (n2, _) = peer.recv_from(&mut recv_tmp).await.unwrap();
+        assert_eq!(n2, 28);
+        assert_eq!(&recv_tmp[22..n2], b"world!");
+
+        // recv_from_into_raw decodes IPv4, IPv6, and Domain headers without copying payload
+        let mut raw_buf = vec![0u8; 512 + SOCKS5_UDP_HEADER_MAX_LEN];
+
+        let mut pkt_v4 = vec![0, 0, 0, 0x01, 8, 8, 8, 8, 0x00, 0x35];
+        pkt_v4.extend_from_slice(b"dns-reply");
+        peer.send_to(&pkt_v4, client_addr).await.unwrap();
+        let (addr, range) = relay.recv_from_into_raw(&mut raw_buf).await.unwrap();
+        assert_eq!(addr, TargetAddr::Ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53));
+        assert_eq!(&raw_buf[range], b"dns-reply");
+
+        let mut pkt_v6 = vec![0, 0, 0, 0x04];
+        pkt_v6.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        pkt_v6.extend_from_slice(&8443u16.to_be_bytes());
+        pkt_v6.extend_from_slice(b"v6-data");
+        peer.send_to(&pkt_v6, client_addr).await.unwrap();
+        let (addr, range) = relay.recv_from_into_raw(&mut raw_buf).await.unwrap();
+        assert_eq!(addr, TargetAddr::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST), 8443));
+        assert_eq!(&raw_buf[range], b"v6-data");
+
+        let domain = b"example.com";
+        let mut pkt_dom = vec![0, 0, 0, 0x03, domain.len() as u8];
+        pkt_dom.extend_from_slice(domain);
+        pkt_dom.extend_from_slice(&443u16.to_be_bytes());
+        pkt_dom.extend_from_slice(b"quic");
+        peer.send_to(&pkt_dom, client_addr).await.unwrap();
+        let (addr, range) = relay.recv_from_into_raw(&mut raw_buf).await.unwrap();
+        assert_eq!(addr, TargetAddr::Domain("example.com".to_string(), 443));
+        assert_eq!(&raw_buf[range], b"quic");
+
+        // recv_from returns Err instead of panicking when payload exceeds out_buf
+        let mut oversized = vec![0, 0, 0, 0x01, 1, 1, 1, 1, 0x00, 0x50];
+        oversized.extend_from_slice(&[0xAB; 32]);
+        peer.send_to(&oversized, client_addr).await.unwrap();
+        let mut tiny = [0u8; 8];
+        let err = relay.recv_from(&mut tiny).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds output buffer"));
+
+        drop(control_tx);
     }
 }
