@@ -7,24 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
-## [Unreleased]
+## [1.6.2] - 2026-12-26
 
 ### 中文说明
 
 #### 变更
 
-- **WinDivert 批处理与热路径性能优化**：数据面切换至 `WinDivertRecvEx` / `WinDivertSendEx` 同步批处理收发（含 `NETWORK`、`FORWARD`、`SOCKET`、`FLOW` 层事件批收与缓冲扩容），配合零拷贝 `SendBatch` 发送快路径、零克隆 NAT 改写查表、单次校验和计算及栈上 RST 构造，以减少高流量场景下的逐包系统调用、内存分配与重复校验和开销。
+- **WinDivert 批处理与热路径性能优化**：数据面切换至 `WinDivertRecvEx` / `WinDivertSendEx` 同步批处理收发（含 `NETWORK`、`FORWARD`、`SOCKET`、`FLOW` 层事件批收与缓冲扩容），配合零拷贝 `SendBatch` 发送快路径、零克隆 NAT 改写查表、单次校验和计算及栈上 RST 构造，降低高流量场景下的逐包系统调用、内存分配与重复校验和开销。
 - **内置代理内核升级至 v1.19.36**：将随安装包内置的 mihomo 代理内核与默认订阅 User-Agent 升级至 `v1.19.36`（`clash.meta/v1.19.36`）。
-- **设置页操作按钮样式统一**：将「发送测试通知」与「管理多入口」按钮统一为标准描边按钮样式，并移除「管理多入口」文案中多余的箭头符号。
-- **静默危险按钮字重统一与连接日志协议轻着色**：统一取消静默危险按钮（系统日志「清空视图」、仪表盘「停止」、配置删除等）常态下的加粗与深边框，并为连接日志「清空日志」补充悬停红色警示反馈；连接日志协议列保持 TCP 为中性灰，仅为 UDP 与 DNS 增加低饱和度的纯文字轻着色以提升排查辨识度。
-- **日志页实时刷新状态指示统一**：将连接日志与系统日志右上角的实时状态指示点统一为主题绿色，并将连接日志开关文案与系统日志对齐为「实时刷新 / 已暂停」。
-- **分流规则开关布局统一**：移除分流规则页「隐藏应用绑定」开关的外层描边容器，并将「隐藏应用绑定」与自定义规则 `no-resolve` 开关统一调整为「文案在左、开关在右」的布局，与全站其他开关控件保持一致。
+- **按钮与行内开关控件视觉统一**：将设置页「发送测试通知」与「管理多入口」统一为标准描边按钮并移除多余箭头；取消静默危险按钮（系统日志「清空视图」、仪表盘「停止」、配置删除等）常态下的加粗与深边框，并为连接日志「清空日志」补齐悬停红色警示反馈；移除分流规则页「隐藏应用绑定」开关的外层描边容器，并将「隐藏应用绑定」与自定义规则 `no-resolve` 开关统一为「文案在左、开关在右」的布局。
+- **日志页状态指示与协议列可读性优化**：将连接日志与系统日志右上角的实时状态指示点统一为主题绿色，并将连接日志开关文案与系统日志对齐为「实时刷新 / 已暂停」；连接日志协议列保持 TCP 为中性灰，仅为 UDP 与 DNS 增加低饱和度的纯文字轻着色，方便排查且不干扰车道语义色。
 
 #### 修复
 
+- **软件更新与 Mihomo 内核更新 GitHub API 限流（HTTP 403）**：为应用更新（含内置内核与 CLI 修复）引入静态发布清单，并为应用更新与 Mihomo 内核更新增加免 API 配额的 GitHub 网页回退通道与 `ETag` 条件请求缓存，避免在共享代理节点或运营商 NAT 出口 IP 下因 `api.github.com` 匿名配额耗尽而无法检查或下载更新；同时将限流错误提示改为本地化文案，并按当前代理开关状态给出切换节点、直连重试及预计重置等待时间的指引。
 - **界面按钮样式与主题配色变量修复**：修复 Mihomo 内核更新弹窗外链按钮缺失样式导致显示为系统默认按钮的问题，统一分流规则表复制与重置筛选、副通道预设预览与子进程快捷标签及仪表盘出口 IP 按钮的悬停、圆角与键盘焦点样式，对齐下拉清除按钮圆角与悬停过渡，并补全多处未定义的主题 CSS 变量。
 - **系统日志级别徽标跳转定位**：修复在系统日志页点击内核日志级别徽标跳转至设置页时未滚动并高亮定位到「内核日志记录级别」配置项的问题。
-- **软件更新与 Mihomo 内核更新 GitHub API 限流（HTTP 403）**：为应用更新（含内置内核与 CLI 修复）引入静态发布清单，并为应用更新与 Mihomo 内核更新增加免 API 配额的 GitHub 网页回退通道与 `ETag` 条件请求缓存，避免在共享代理节点或运营商 NAT 出口 IP 下因 `api.github.com` 匿名配额耗尽而无法检查或下载更新；同时将限流错误提示改为本地化文案，并按当前代理开关状态给出切换节点、直连重试及预计重置等待时间的指引。
 
 ---
 
@@ -34,16 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **WinDivert Batched I/O & Hot-Path Performance**: Switched packet and metadata capture/reinjection across `NETWORK`, `FORWARD`, `SOCKET`, and `FLOW` layers to batched `WinDivertRecvEx` / `WinDivertSendEx` with enlarged kernel queue buffers, a zero-copy in-place `SendBatch` fast path, zero-clone NAT rewrite lookups, single-pass checksum calculation, and stack-allocated RST builders to reduce per-packet syscall, allocation, and duplicate checksum overhead under high throughput.
 - **Bundled Proxy Core Upgraded to v1.19.36**: Updated the bundled mihomo core binary and default subscription User-Agent to `v1.19.36` (`clash.meta/v1.19.36`).
-- **Unified Settings Action Buttons**: Changed the "Send Test Notification" and "Manage Inbounds" buttons in Settings to standard bordered buttons matching other inline actions, and removed the redundant arrow from the "Manage Inbounds" label.
-- **Unified Quiet-Destructive Buttons & Subtle Connection Protocol Tints**: Removed bold font weight and heavier resting borders from quiet-destructive buttons (such as System Logs "Clear View", Dashboard "Stop", and Profile "Delete"), added hover danger styling to the Connection Logs "Clear Logs" button, and added understated text-only color accents for UDP and DNS in the Connection Logs protocol column while keeping TCP neutral.
-- **Unified Live Refresh Indicator Across Log Pages**: Unified the live status indicator dot on both Connection Logs and System Logs to the accent green color, and aligned the Connection Logs toggle wording with System Logs ("Live" / "Paused").
-- **Unified Routing Rules Toggle Layout**: Removed the outer bordered box around the "Hide App Bindings" toggle on the Routing Rules page and aligned both "Hide App Bindings" and the custom-rule `no-resolve` toggle to the app-wide label-left, switch-right layout.
+- **Unified Button & Inline Toggle Styling**: Standardized the Settings "Send Test Notification" and "Manage Inbounds" actions as bordered buttons (removing the redundant arrow from "Manage Inbounds"); removed bold font weight and heavier resting borders from quiet-destructive buttons (such as System Logs "Clear View", Dashboard "Stop", and Profile "Delete") while adding hover danger styling to Connection Logs "Clear Logs"; removed the outer bordered box around Routing Rules "Hide App Bindings" and aligned both "Hide App Bindings" and the custom-rule `no-resolve` toggle to the app-wide label-left, switch-right layout.
+- **Log Page Live Indicator & Protocol Readability**: Unified the live status indicator dot across Connection Logs and System Logs to accent green and aligned the Connection Logs toggle wording with System Logs ("Live" / "Paused"); kept TCP neutral in the Connection Logs protocol column while adding understated text-only color accents for UDP and DNS.
 
 #### Fixed
 
+- **GitHub API Rate Limit (HTTP 403) During App & Mihomo Core Updates**: Added a static release manifest for Antlane updates (including bundled core and CLI repair), zero-API-quota GitHub web fallbacks, and `ETag` conditional request caching across both the Antlane updater and the Mihomo core updater to prevent anonymous `api.github.com` quota exhaustion on shared proxy exit nodes or carrier NAT IPs. Rate-limit error messages are now localized with proxy-aware guidance and estimated reset wait times.
 - **UI Button Styling & Undefined Theme Variables**: Fixed the unstyled external release-page button in the Mihomo Core Update modal, unified hover, rounded-rectangle, and keyboard focus-visible states across routing-rule copy/reset actions, split-lane preset preview and child-process quick chips, and the Dashboard exit-IP copy button, aligned the select clear button's corner radius and hover transition, and restored undefined CSS theme variables across DNS, Automation, and inbound connection icon styles.
 - **System Logs Log-Level Badge Jump & Highlight**: Fixed clicking the core log-level badge on the System Logs page so it smoothly scrolls to and highlights the "Core Log Level" row in Settings, matching the Dashboard settings shortcuts.
-- **GitHub API Rate Limit (HTTP 403) During App & Mihomo Core Updates**: Added a static release manifest for Antlane updates (including bundled core and CLI repair), zero-API-quota GitHub web fallbacks, and `ETag` conditional request caching across both the Antlane updater and the Mihomo core updater to prevent anonymous `api.github.com` quota exhaustion on shared proxy exit nodes or carrier NAT IPs. Rate-limit error messages are now localized with proxy-aware guidance and estimated reset wait times.
 
 ## [1.6.1] - 2026-12-25
 
