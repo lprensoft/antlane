@@ -2441,6 +2441,94 @@ impl ProcessTreeTracker {
         true
     }
 
+    fn evaluate_live_job_owner<F>(
+        &self,
+        owner_pid: u32,
+        owner_ct: u64,
+        cand_entry: &ActiveRuleEntry,
+        rules: &[ActiveRuleEntry],
+        query_runtime: &mut F,
+    ) -> Option<NearestBroadOwner>
+    where
+        F: FnMut(u32, u64) -> (Option<String>, Option<String>),
+    {
+        if owner_pid <= 4
+            || owner_ct == 0
+            || probe_process_exit_status(owner_pid, owner_ct) == ProcessExitStatus::ConfirmedExited
+        {
+            return None;
+        }
+        let mut owner_rec = if let Some(cached) = self.records.get(&owner_pid) {
+            if !cached.exited && cached.creation_time == owner_ct {
+                cached.clone()
+            } else if let Some(live) = query_live_process(owner_pid) {
+                if live.creation_time == owner_ct {
+                    live
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        } else if let Some(live) = query_live_process(owner_pid) {
+            if live.creation_time == owner_ct {
+                live
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+
+        let owner_was_queried = owner_rec.runtime_info_queried;
+        let matches_cand =
+            Self::rule_matches_record_with_runtime(&cand_entry.rule, &mut owner_rec, query_runtime);
+        if !matches_cand {
+            if !owner_was_queried && owner_rec.runtime_info_queried {
+                if let Some(mut cached_owner) = self.records.get_mut(&owner_pid) {
+                    if cached_owner.creation_time == owner_ct {
+                        cached_owner.cmdline = owner_rec.cmdline.clone();
+                        cached_owner.cwd = owner_rec.cwd.clone();
+                        cached_owner.runtime_info_queried = true;
+                    }
+                }
+            }
+            return None;
+        }
+        let owner_direct = find_direct_rule_index_and_entry_with_runtime(
+            rules,
+            &mut owner_rec,
+            &mut *query_runtime,
+        );
+        if !owner_was_queried && owner_rec.runtime_info_queried {
+            if let Some(mut cached_owner) = self.records.get_mut(&owner_pid) {
+                if cached_owner.creation_time == owner_ct {
+                    cached_owner.cmdline = owner_rec.cmdline.clone();
+                    cached_owner.cwd = owner_rec.cwd.clone();
+                    cached_owner.runtime_info_queried = true;
+                }
+            }
+        }
+        if let Some((p_idx, p_entry)) = owner_direct {
+            if p_entry.rule.id == cand_entry.rule.id {
+                return Some(NearestBroadOwner::OwnedByBroad {
+                    owner_pid,
+                    owner_ct,
+                });
+            }
+            return Some(NearestBroadOwner::Superseded {
+                p_idx,
+                p_entry,
+                ancestor_pid: owner_pid,
+                ancestor_ct: owner_ct,
+            });
+        }
+        Some(NearestBroadOwner::OwnedByBroad {
+            owner_pid,
+            owner_ct,
+        })
+    }
+
     fn resolve_nearest_job_owner<F>(
         &self,
         pid: u32,
@@ -2487,12 +2575,22 @@ impl ProcessTreeTracker {
                         owner_ct,
                     } = sup_val.kind
                     {
-                        if parent_rec.exited || !Self::is_job_owner_still_alive(owner_pid, owner_ct)
-                        {
+                        if !Self::is_job_owner_still_alive(owner_pid, owner_ct) {
                             return NearestBroadOwner::OwnedByBroad {
                                 owner_pid,
                                 owner_ct,
                             };
+                        }
+                        if owner_pid != parent_rec.pid {
+                            if let Some(outcome) = self.evaluate_live_job_owner(
+                                owner_pid,
+                                owner_ct,
+                                cand_entry,
+                                rules,
+                                query_runtime,
+                            ) {
+                                return outcome;
+                            }
                         }
                     } else {
                         return NearestBroadOwner::InheritedSuppression(sup_val);
@@ -2695,6 +2793,7 @@ impl ProcessTreeTracker {
                 // owner has exited (even if held open as a zombie HANDLE), keep it intact across
                 // consecutive reloads so `resolve_nearest_job_owner` never walks past the zombie
                 // to a live filtered grandparent. When the owner IS still alive, re-evaluate fresh.
+                let mut prior_live_owner: Option<(u32, u64)> = None;
                 if let Some(sup_ref) = self
                     .suppressed_broad_jobs
                     .get(&(mpid, mct, cand_id, cand_gen))
@@ -2708,17 +2807,35 @@ impl ProcessTreeTracker {
                         if !Self::is_job_owner_still_alive(owner_pid, owner_ct) {
                             continue;
                         }
+                        if owner_pid != mpid {
+                            prior_live_owner = Some((owner_pid, owner_ct));
+                        }
                     }
                 }
 
-                match self.resolve_nearest_job_owner(
+                let mut owner_outcome = self.resolve_nearest_job_owner(
                     mpid,
                     member_rec.parent_pid,
                     mct,
                     cand_entry,
                     active_entries,
                     &mut query_rt,
-                ) {
+                );
+                if matches!(owner_outcome, NearestBroadOwner::None) {
+                    if let Some((owner_pid, owner_ct)) = prior_live_owner {
+                        if let Some(eval) = self.evaluate_live_job_owner(
+                            owner_pid,
+                            owner_ct,
+                            cand_entry,
+                            active_entries,
+                            &mut query_rt,
+                        ) {
+                            owner_outcome = eval;
+                        }
+                    }
+                }
+
+                match owner_outcome {
                     NearestBroadOwner::OwnedByBroad {
                         owner_pid,
                         owner_ct,
@@ -12432,6 +12549,253 @@ mod tests {
         let _ = gp.wait();
         drop(_g0);
         drop(_g1);
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn exited_middle_inheritor_still_reevaluates_live_root_owner_on_rule_update() {
+        use antlane_common::{ProcessFilterCombineMode, RuleAction};
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let make_rule = |id: Uuid,
+                         name: &str,
+                         pattern: String,
+                         include_children: bool,
+                         action: RuleAction,
+                         process_filter: Option<ProcessRuntimeFilter>| AppRule {
+            id,
+            name: name.to_string(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern,
+            include_children,
+            kill_switch: matches!(action, RuleAction::Block),
+            action,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_midinh_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let comspec = std::env::var_os("COMSPEC")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let root_name = format!("antlane_mi_r_{}_{}.exe", std::process::id(), Uuid::new_v4().simple());
+        let mid_name = format!("antlane_mi_m_{}_{}.exe", std::process::id(), Uuid::new_v4().simple());
+        let leaf_name = format!("antlane_mi_l_{}_{}.exe", std::process::id(), Uuid::new_v4().simple());
+        let root_path = dir.join(&root_name);
+        std::fs::copy(&comspec, &root_path).unwrap();
+        std::fs::copy(&comspec, dir.join(&mid_name)).unwrap();
+        std::fs::copy(&comspec, dir.join(&leaf_name)).unwrap();
+
+        let r1_id = Uuid::new_v4();
+        let r2_id = Uuid::new_v4();
+        let r3_id = Uuid::new_v4();
+
+        let r1 = make_rule(
+            r1_id,
+            "Root ReviewExample Block SelfOnly",
+            root_name.clone(),
+            false,
+            RuleAction::Block,
+            Some(ProcessRuntimeFilter {
+                cmdline_patterns: vec!["review_example".into()],
+                cwd_prefixes: Vec::new(),
+                combine_mode: ProcessFilterCombineMode::All,
+            }),
+        );
+        let r2 = make_rule(
+            r2_id,
+            "Root Example Direct WithChildren",
+            root_name.clone(),
+            true,
+            RuleAction::Direct,
+            Some(ProcessRuntimeFilter {
+                cmdline_patterns: vec!["example".into()],
+                cwd_prefixes: Vec::new(),
+                combine_mode: ProcessFilterCombineMode::All,
+            }),
+        );
+        let r3 = make_rule(r3_id, "Leaf Block SelfOnly", leaf_name.clone(), false, RuleAction::Block, None);
+
+        let mid_script = dir.join("mid.cmd");
+        std::fs::write(
+            &mid_script,
+            format!(
+                "@echo off\r\n\
+                 start \"\" /b .\\{leaf_name} /d /c \"powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 20\"\r\n\
+                 start \"\" /b .\\{leaf_name} /d /c \"powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 20\"\r\n\
+                 powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 20\r\n"
+            ),
+        )
+        .unwrap();
+
+        // Start with a non-matching sibling R1 so `rule_has_potential_superseding_rule` is true
+        // for R2 and `middle.exe` + `leaf1` genuinely persist `Owned { owner_pid: root_pid, owner_ct: root_ct }`
+        // BEFORE `middle.exe` exits. Then update R1 to match `review_example`.
+        let r1_placeholder = make_rule(
+            r1_id,
+            "Root ReviewExample Block SelfOnly",
+            root_name.clone(),
+            false,
+            RuleAction::Block,
+            Some(ProcessRuntimeFilter {
+                cmdline_patterns: vec!["not_matching_yet".into()],
+                cwd_prefixes: Vec::new(),
+                combine_mode: ProcessFilterCombineMode::All,
+            }),
+        );
+        let tracker = ProcessTreeTracker::new();
+        tracker.update_rules(&[r1_placeholder, r2.clone(), r3.clone()]);
+        let r2_gen = tracker.jobs.get(&r2_id).unwrap().generation;
+
+        // root.exe --review_example -> middle.exe (no own rule) -> (leaf1.exe, leaf2.exe)
+        let mut root = Command::new(&root_path)
+            .current_dir(&dir)
+            .args(["/d", "/k", "rem --review_example"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn isolated root");
+        let root_pid = root.id();
+        let root_ct = query_live_process(root_pid).unwrap().creation_time;
+        assert_eq!(
+            tracker.resolve_record(query_live_process(root_pid).unwrap()).unwrap().rule.id,
+            r2_id
+        );
+
+        let mut root_stdin = root.stdin.take().unwrap();
+        let launch_mid = format!("start \"\" /b .\\{mid_name} /d /c .\\mid.cmd\r\n");
+        root_stdin.write_all(launch_mid.as_bytes()).unwrap();
+        root_stdin.flush().unwrap();
+        let mid_pid = wait_for_child_pid_of_parent(root_pid, &mid_name);
+        let mid_ct = query_live_process(mid_pid).unwrap().creation_time;
+        tracker.assign_pid_to_rule_job_inner(mid_pid, Some(mid_ct), r2_id, Some(r2_gen));
+
+        let mut leaf_pids = Vec::new();
+        for _ in 0..100 {
+            let snap = ProcessTreeTracker::new();
+            snap.refresh_snapshot();
+            leaf_pids = snap
+                .records
+                .iter()
+                .filter(|r| {
+                    r.parent_pid == mid_pid && r.exe_name.eq_ignore_ascii_case(&leaf_name)
+                })
+                .map(|r| r.pid)
+                .collect();
+            if leaf_pids.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(leaf_pids.len() >= 2, "expected 2 leaf processes under middle.exe");
+        leaf_pids.sort();
+        let leaf1_pid = leaf_pids[0];
+        let leaf2_pid = leaf_pids[1];
+        let _l1_guard = KillPidOnDrop(leaf1_pid);
+        let _l2_guard = KillPidOnDrop(leaf2_pid);
+        tracker.assign_pid_to_rule_job_inner(leaf1_pid, None, r2_id, Some(r2_gen));
+        tracker.assign_pid_to_rule_job_inner(leaf2_pid, None, r2_id, Some(r2_gen));
+
+        // Resolve middle and leaf1 (leave leaf2 unresolved). All inherit R2 (Direct) owned by root.
+        assert_eq!(
+            tracker.resolve_record(query_live_process(mid_pid).unwrap()).unwrap().rule.id,
+            r2_id
+        );
+        assert_eq!(
+            tracker.resolve_record(query_live_process(leaf1_pid).unwrap()).unwrap().rule.id,
+            r2_id
+        );
+        assert!(matches!(
+            tracker
+                .suppressed_broad_jobs
+                .get(&(mid_pid, mid_ct, r2_id, r2_gen))
+                .map(|v| v.kind.clone()),
+            Some(BroadJobSuppressionKind::Owned { owner_pid, owner_ct })
+                if owner_pid == root_pid && owner_ct == root_ct
+        ));
+
+        // middle.exe exits while root, leaf1, leaf2 stay ALIVE.
+        drop(KillPidOnDrop(mid_pid));
+        for _ in 0..50 {
+            if probe_process_exit_status(mid_pid, mid_ct) == ProcessExitStatus::ConfirmedExited {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        tracker.refresh_snapshot();
+        assert!(query_live_process(root_pid).is_some(), "root must stay alive");
+
+        // Hot-add R1 above R2 -> FIRST update MUST re-evaluate live root_owner!
+        // root = R1 (Block), leaf1 = R3 (Block), leaf2 = R3 (Block)!
+        tracker.update_rules(&[r1.clone(), r2.clone(), r3.clone()]);
+        assert_eq!(
+            tracker.resolve_record(query_live_process(root_pid).unwrap()).unwrap().rule.id,
+            r1_id
+        );
+        assert_eq!(
+            tracker.resolve_record(query_live_process(leaf1_pid).unwrap()).unwrap().rule.id,
+            r3_id
+        );
+        assert_eq!(
+            tracker.resolve_record(query_live_process(leaf2_pid).unwrap()).unwrap().rule.id,
+            r3_id
+        );
+
+        // Reload parity
+        tracker.update_rules(&[r1.clone(), r2.clone(), r3.clone()]);
+        assert_eq!(
+            tracker.resolve_record(query_live_process(root_pid).unwrap()).unwrap().rule.id,
+            r1_id
+        );
+        assert_eq!(
+            tracker.resolve_record(query_live_process(leaf1_pid).unwrap()).unwrap().rule.id,
+            r3_id
+        );
+        assert_eq!(
+            tracker.resolve_record(query_live_process(leaf2_pid).unwrap()).unwrap().rule.id,
+            r3_id
+        );
+
+        // Cold-start parity on a fresh tracker
+        let cold = ProcessTreeTracker::new();
+        cold.update_rules(&[r1, r2, r3]);
+        assert_eq!(
+            cold.resolve_record(query_live_process(root_pid).unwrap()).unwrap().rule.id,
+            r1_id
+        );
+        assert_eq!(
+            cold.resolve_record(query_live_process(leaf1_pid).unwrap()).unwrap().rule.id,
+            r3_id
+        );
+        assert_eq!(
+            cold.resolve_record(query_live_process(leaf2_pid).unwrap()).unwrap().rule.id,
+            r3_id
+        );
+
+        drop(root_stdin);
+        let _ = root.kill();
+        let _ = root.wait();
+        drop(_l1_guard);
+        drop(_l2_guard);
         for _ in 0..20 {
             if std::fs::remove_dir_all(&dir).is_ok() {
                 break;
