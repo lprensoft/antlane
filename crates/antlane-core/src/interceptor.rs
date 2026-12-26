@@ -352,6 +352,12 @@ where
                 *prefer_inbound = false;
                 if *cancel_rx.borrow() {
                     UdpRelayStep::Cancelled
+                } else if rx.is_closed() {
+                    match rx.try_recv() {
+                        Ok(pkt) => UdpRelayStep::Outbound(Some(pkt)),
+                        Err(mpsc::error::TryRecvError::Disconnected) => UdpRelayStep::Outbound(None),
+                        Err(mpsc::error::TryRecvError::Empty) => UdpRelayStep::Inbound(inbound),
+                    }
                 } else {
                     UdpRelayStep::Inbound(inbound)
                 }
@@ -382,6 +388,12 @@ where
                 *prefer_inbound = false;
                 if *cancel_rx.borrow() {
                     UdpRelayStep::Cancelled
+                } else if rx.is_closed() {
+                    match rx.try_recv() {
+                        Ok(pkt) => UdpRelayStep::Outbound(Some(pkt)),
+                        Err(mpsc::error::TryRecvError::Disconnected) => UdpRelayStep::Outbound(None),
+                        Err(mpsc::error::TryRecvError::Empty) => UdpRelayStep::Inbound(inbound),
+                    }
                 } else {
                     UdpRelayStep::Inbound(inbound)
                 }
@@ -416,7 +428,15 @@ where
             _ = revoked => WslUdpRelayStep::Revoked,
             inbound = inbound_fut => {
                 *prefer_inbound = false;
-                WslUdpRelayStep::Inbound(inbound)
+                if rx.is_closed() {
+                    match rx.try_recv() {
+                        Ok(pkt) => WslUdpRelayStep::Outbound(Some(pkt)),
+                        Err(mpsc::error::TryRecvError::Disconnected) => WslUdpRelayStep::Outbound(None),
+                        Err(mpsc::error::TryRecvError::Empty) => WslUdpRelayStep::Inbound(inbound),
+                    }
+                } else {
+                    WslUdpRelayStep::Inbound(inbound)
+                }
             }
             maybe_pkt = rx.recv() => {
                 *prefer_inbound = true;
@@ -434,7 +454,15 @@ where
             }
             inbound = inbound_fut => {
                 *prefer_inbound = false;
-                WslUdpRelayStep::Inbound(inbound)
+                if rx.is_closed() {
+                    match rx.try_recv() {
+                        Ok(pkt) => WslUdpRelayStep::Outbound(Some(pkt)),
+                        Err(mpsc::error::TryRecvError::Disconnected) => WslUdpRelayStep::Outbound(None),
+                        Err(mpsc::error::TryRecvError::Empty) => WslUdpRelayStep::Inbound(inbound),
+                    }
+                } else {
+                    WslUdpRelayStep::Inbound(inbound)
+                }
             }
         }
     }
@@ -23074,6 +23102,135 @@ mod tests {
                 WslUdpRelayStep::Inbound(Ok(())) => inbound_seen += 1,
             }
         }
+        assert_eq!(forwarded, vec![0, 1, 2, 3, 4]);
+        assert_eq!(inbound_seen, 0);
+    }
+
+    #[tokio::test]
+    async fn udp_relay_graceful_close_while_waiting_drains_all_packets_despite_inbound_error() {
+        let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(16);
+        let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let (inbound_tx, inbound_rx) = tokio::sync::oneshot::channel::<Result<(), ()>>();
+
+        let worker = tokio::spawn(async move {
+            let mut prefer_inbound = true;
+            let mut inbound_rx = Some(inbound_rx);
+            let mut forwarded = Vec::new();
+            let mut inbound_seen = 0usize;
+            loop {
+                let first_wait = inbound_rx.take();
+                let step = if let Some(rx_once) = first_wait {
+                    next_udp_relay_step_fair(
+                        &mut cancel_rx,
+                        &mut rx,
+                        std::future::pending::<()>(),
+                        async move { rx_once.await.unwrap_or(Err(())) },
+                        &mut prefer_inbound,
+                    )
+                    .await
+                } else {
+                    next_udp_relay_step_fair(
+                        &mut cancel_rx,
+                        &mut rx,
+                        std::future::pending::<()>(),
+                        std::future::ready(Err::<(), ()>(())),
+                        &mut prefer_inbound,
+                    )
+                    .await
+                };
+                match step {
+                    UdpRelayStep::Cancelled | UdpRelayStep::ControlClosed => break,
+                    UdpRelayStep::Outbound(Some((_, _, data))) => forwarded.push(data[0]),
+                    UdpRelayStep::Outbound(None) => break,
+                    UdpRelayStep::Inbound(Err(())) => {
+                        inbound_seen += 1;
+                        break;
+                    }
+                    UdpRelayStep::Inbound(Ok(())) => inbound_seen += 1,
+                }
+            }
+            (forwarded, inbound_seen)
+        });
+
+        // Ensure worker enters Pending on the prefer_inbound==true select arm
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // While worker is awaiting, enqueue 5 packets, close tx, and trigger inbound error
+        for i in 0..5u8 {
+            tx.try_send((Ipv4Addr::new(1, 1, 1, 1), 443, vec![i]))
+                .unwrap();
+        }
+        drop(tx);
+        let _ = inbound_tx.send(Err(()));
+
+        let (forwarded, inbound_seen) = tokio::time::timeout(Duration::from_millis(500), worker)
+            .await
+            .expect("worker should drain and exit")
+            .unwrap();
+        assert_eq!(forwarded, vec![0, 1, 2, 3, 4]);
+        assert_eq!(inbound_seen, 0);
+    }
+
+    #[tokio::test]
+    async fn wsl_udp_relay_graceful_close_while_waiting_drains_all_packets_despite_inbound_error() {
+        let (tx, mut rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(16);
+        let (inbound_tx, inbound_rx) = tokio::sync::oneshot::channel::<Result<(), ()>>();
+
+        let worker = tokio::spawn(async move {
+            let mut prefer_inbound = true;
+            let mut inbound_rx = Some(inbound_rx);
+            let mut forwarded = Vec::new();
+            let mut inbound_seen = 0usize;
+            loop {
+                let first_wait = inbound_rx.take();
+                let step = if let Some(rx_once) = first_wait {
+                    next_wsl_udp_relay_step_fair(
+                        std::future::pending::<()>(),
+                        std::future::pending::<()>(),
+                        &mut rx,
+                        async move { rx_once.await.unwrap_or(Err(())) },
+                        &mut prefer_inbound,
+                    )
+                    .await
+                } else {
+                    next_wsl_udp_relay_step_fair(
+                        std::future::pending::<()>(),
+                        std::future::pending::<()>(),
+                        &mut rx,
+                        std::future::ready(Err::<(), ()>(())),
+                        &mut prefer_inbound,
+                    )
+                    .await
+                };
+                match step {
+                    WslUdpRelayStep::ControlClosed | WslUdpRelayStep::Revoked => break,
+                    WslUdpRelayStep::Outbound(Some((_, _, data))) => forwarded.push(data[0]),
+                    WslUdpRelayStep::Outbound(None) => break,
+                    WslUdpRelayStep::Inbound(Err(())) => {
+                        inbound_seen += 1;
+                        break;
+                    }
+                    WslUdpRelayStep::Inbound(Ok(())) => inbound_seen += 1,
+                }
+            }
+            (forwarded, inbound_seen)
+        });
+
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        for i in 0..5u8 {
+            tx.try_send((Ipv4Addr::new(8, 8, 8, 8), 53, vec![i]))
+                .unwrap();
+        }
+        drop(tx);
+        let _ = inbound_tx.send(Err(()));
+
+        let (forwarded, inbound_seen) = tokio::time::timeout(Duration::from_millis(500), worker)
+            .await
+            .expect("WSL worker should drain and exit")
+            .unwrap();
         assert_eq!(forwarded, vec![0, 1, 2, 3, 4]);
         assert_eq!(inbound_seen, 0);
     }
