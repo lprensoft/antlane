@@ -1076,12 +1076,12 @@ pub struct SharedInterceptorState {
     pub mihomo_system_updater_route: RwLock<Option<SystemUpdaterRuntimeRoute>>,
     pub default_gateways: RwLock<Option<Vec<Ipv4Addr>>>,
     pub compiled_lan_targets: RwLock<Vec<ParsedLanTarget>>,
-    pub direct_bypass_log_last: DashMap<(u32, String), Instant>,
-    pub ipv6_log_last: DashMap<u32, Instant>,
+    pub direct_bypass_log_last: BoundedLogDedupCache<(u32, String)>,
+    pub ipv6_log_last: BoundedLogDedupCache<u32>,
     pub dns_state: RwLock<RuntimeDnsState>,
     pub dns_inflight: DashMap<u16, DnsInflightEntry>,
     pub next_dns_tx_id: AtomicU16,
-    pub dns_log_last: DashMap<(u32, String), Instant>,
+    pub dns_log_last: BoundedLogDedupCache<(u32, String)>,
     pub dns_forward_tx: RwLock<Option<mpsc::Sender<PendingDnsUdpQuery>>>,
     pub traffic_stats: Arc<TrafficStatsCollector>,
     pub wsl: WslState,
@@ -1091,64 +1091,129 @@ pub struct SharedInterceptorState {
 const LOG_DEDUP_MAX_ENTRIES: usize = 4096;
 const LOG_DEDUP_TTL: Duration = Duration::from_secs(30);
 
-fn try_record_rate_limited_log_key<K>(
-    map: &DashMap<K, Instant>,
-    key: K,
-    now: Instant,
-    dedup_window: Duration,
-    ttl: Duration,
-    max_entries: usize,
-) -> bool
-where
-    K: Eq + std::hash::Hash + Clone,
-{
-    if let Some(mut last) = map.get_mut(&key) {
-        if now.duration_since(*last) < dedup_window {
-            return false;
-        }
-        *last = now;
-        return true;
-    }
+struct BoundedLogDedupInner<K> {
+    entries: std::collections::HashMap<K, Instant>,
+    order: std::collections::VecDeque<(K, Instant)>,
+}
 
-    if max_entries > 0 && map.len() >= max_entries {
-        let evict_target = (max_entries / 64).clamp(1, 64);
-        let sample_limit = if max_entries <= 128 {
-            max_entries
-        } else {
-            (evict_target * 2).min(max_entries)
-        };
-        let sample: Vec<(K, Instant)> = map
-            .iter()
-            .take(sample_limit)
-            .map(|entry| (entry.key().clone(), *entry.value()))
-            .collect();
-
-        let mut removed = 0usize;
-        let mut fresh = Vec::with_capacity(sample.len());
-        for (k, ts) in sample {
-            if now.duration_since(ts) >= ttl {
-                if map.remove_if(&k, |_, cur_ts| *cur_ts == ts).is_some() {
-                    removed += 1;
-                }
-            } else {
-                fresh.push((k, ts));
-            }
-        }
-        if removed < evict_target {
-            fresh.sort_by_key(|(_, ts)| *ts);
-            for (k, ts) in fresh {
-                if removed >= evict_target {
-                    break;
-                }
-                if map.remove_if(&k, |_, cur_ts| *cur_ts == ts).is_some() {
-                    removed += 1;
-                }
-            }
+impl<K: Eq + std::hash::Hash> BoundedLogDedupInner<K> {
+    fn compact_queue_if_needed(&mut self, max_entries: usize) {
+        let limit = max_entries.saturating_mul(2).max(256);
+        if self.order.len() > limit {
+            let entries = &self.entries;
+            self.order.retain(|(k, ts)| entries.get(k) == Some(ts));
         }
     }
 
-    map.insert(key, now);
-    true
+    fn pop_expired(&mut self, now: Instant, max_age: Duration) {
+        if max_age.is_zero() {
+            self.entries.clear();
+            self.order.clear();
+            return;
+        }
+        while let Some((_, ts)) = self.order.front() {
+            if now.duration_since(*ts) < max_age {
+                break;
+            }
+            let (old_k, old_ts) = self.order.pop_front().unwrap();
+            if self.entries.get(&old_k) == Some(&old_ts) {
+                self.entries.remove(&old_k);
+            }
+        }
+    }
+}
+
+pub struct BoundedLogDedupCache<K> {
+    inner: std::sync::Mutex<BoundedLogDedupInner<K>>,
+}
+
+impl<K> Default for BoundedLogDedupCache<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K> BoundedLogDedupCache<K> {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(BoundedLogDedupInner {
+                entries: std::collections::HashMap::new(),
+                order: std::collections::VecDeque::new(),
+            }),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap().entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().unwrap().entries.is_empty()
+    }
+
+    pub fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.clear();
+        inner.order.clear();
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone> BoundedLogDedupCache<K> {
+    pub fn check_and_record_at(
+        &self,
+        key: K,
+        now: Instant,
+        dedup_window: Duration,
+        ttl: Duration,
+        max_entries: usize,
+    ) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(last) = inner.entries.get_mut(&key) {
+            if now.duration_since(*last) < dedup_window {
+                return false;
+            }
+            *last = now;
+            inner.order.push_back((key, now));
+            inner.compact_queue_if_needed(max_entries);
+            return true;
+        }
+
+        inner.pop_expired(now, ttl);
+
+        while max_entries > 0 && inner.entries.len() >= max_entries {
+            let Some((old_k, old_ts)) = inner.order.pop_front() else {
+                inner.entries.clear();
+                break;
+            };
+            if inner.entries.get(&old_k) == Some(&old_ts) {
+                inner.entries.remove(&old_k);
+            }
+        }
+
+        inner.entries.insert(key.clone(), now);
+        inner.order.push_back((key, now));
+        inner.compact_queue_if_needed(max_entries);
+        true
+    }
+
+    pub fn prune_expired(&self, max_age: Duration) {
+        self.prune_expired_at(Instant::now(), max_age);
+    }
+
+    pub fn prune_expired_at(&self, now: Instant, max_age: Duration) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.pop_expired(now, max_age);
+    }
+
+    #[cfg(test)]
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.inner.lock().unwrap().entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn queue_len(&self) -> usize {
+        self.inner.lock().unwrap().order.len()
+    }
 }
 
 const DNS_ECH_IP_CACHE_MAX_ENTRIES: usize = 2048;
@@ -2854,8 +2919,7 @@ impl SharedInterceptorState {
     ) {
         let key = (pid, format!("__exit_guard__:{protocol}:{dst_ip}:{dst_port}"));
         let now = Instant::now();
-        if !try_record_rate_limited_log_key(
-            &self.direct_bypass_log_last,
+        if !self.direct_bypass_log_last.check_and_record_at(
             key,
             now,
             Duration::from_secs(2),
@@ -2929,9 +2993,7 @@ impl SharedInterceptorState {
     }
 
     pub fn prune_direct_bypass_log_last(&self, max_age: Duration) {
-        let now = Instant::now();
-        self.direct_bypass_log_last
-            .retain(|_, ts| now.duration_since(*ts) < max_age);
+        self.direct_bypass_log_last.prune_expired(max_age);
     }
 
     pub(crate) fn check_direct_bypass(
@@ -3406,8 +3468,7 @@ impl SharedInterceptorState {
             .unwrap_or_else(|| format!("{decision}:{dst_port}"));
         let key = (pid, log_key_domain);
         let now = Instant::now();
-        if !try_record_rate_limited_log_key(
-            &self.dns_log_last,
+        if !self.dns_log_last.check_and_record_at(
             key,
             now,
             Duration::from_secs(2),
@@ -3446,8 +3507,7 @@ impl SharedInterceptorState {
     ) {
         let key = (pid, format!("{protocol}:{dst_ip}:{dst_port}"));
         let now = Instant::now();
-        if !try_record_rate_limited_log_key(
-            &self.direct_bypass_log_last,
+        if !self.direct_bypass_log_last.check_and_record_at(
             key,
             now,
             Duration::from_secs(2),
@@ -3486,8 +3546,7 @@ impl SharedInterceptorState {
     ) {
         let key = (pid, format!("__default_policy__:{decision}"));
         let now = Instant::now();
-        if !try_record_rate_limited_log_key(
-            &self.direct_bypass_log_last,
+        if !self.direct_bypass_log_last.check_and_record_at(
             key,
             now,
             Duration::from_secs(2),
@@ -6798,8 +6857,7 @@ fn emit_ipv6_block_event_rate_limited(
     reason: Option<String>,
 ) {
     let now = Instant::now();
-    if try_record_rate_limited_log_key(
-        &state.ipv6_log_last,
+    if state.ipv6_log_last.check_and_record_at(
         pid,
         now,
         Duration::from_secs(5),
@@ -7722,17 +7780,15 @@ fn emit_udp_policy_event_dedup(
             format!("__udp_policy_event__:{decision}:{dst_ip}:{dst_port}"),
         );
         let now = Instant::now();
-        if let Some(last) = state.direct_bypass_log_last.get(&key) {
-            if now.duration_since(*last) < Duration::from_secs(2) {
-                return;
-            }
-        }
-        if !state.direct_bypass_log_last.contains_key(&key)
-            && state.direct_bypass_log_last.len() >= 4096
-        {
+        if !state.direct_bypass_log_last.check_and_record_at(
+            key,
+            now,
+            Duration::from_secs(2),
+            LOG_DEDUP_TTL,
+            LOG_DEDUP_MAX_ENTRIES,
+        ) {
             return;
         }
-        state.direct_bypass_log_last.insert(key, now);
     }
     state.emit_event(
         policy.pid,
@@ -11778,12 +11834,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -12559,12 +12615,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -12716,12 +12772,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -12891,12 +12947,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -13063,12 +13119,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(initial_route),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -13328,12 +13384,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -13434,12 +13490,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -13565,12 +13621,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -13695,12 +13751,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -13890,12 +13946,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -13987,12 +14043,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -14836,12 +14892,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -15046,12 +15102,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -15343,12 +15399,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(None),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -15496,12 +15552,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -15614,12 +15670,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -15688,12 +15744,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -15861,12 +15917,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -16004,12 +16060,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -16157,12 +16213,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -16342,12 +16398,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -16502,12 +16558,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -16721,12 +16777,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -17693,8 +17749,8 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(Some(Vec::new())),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState {
                 scope: DnsProxyScope::SystemTransparent,
                 fail_closed: true,
@@ -17703,7 +17759,7 @@ mod tests {
             }),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -18618,12 +18674,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(None),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
             wsl: WslState::default(),
@@ -21303,12 +21359,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(None),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
             wsl: WslState::default(),
@@ -21918,12 +21974,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(None),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             traffic_stats: TrafficStatsCollector::new_in_memory(),
             wsl: WslState::default(),
@@ -22398,44 +22454,60 @@ mod tests {
     #[test]
     fn rate_limited_log_dedup_evicts_expired_then_oldest_and_bounds_all_maps() {
         let base = Instant::now();
-        let map: DashMap<u32, Instant> = DashMap::new();
-        // Fill 8 entries: 0 is expired (t - 40s), 1 is oldest fresh (t - 10s), 2..=7 are newest (t - 1s)
-        map.insert(0, base - Duration::from_secs(40));
-        map.insert(1, base - Duration::from_secs(10));
+        let cache: BoundedLogDedupCache<u32> = BoundedLogDedupCache::new();
+        // Insert 8 entries in chronological order:
+        // 0 is expired (t - 40s), 1 is oldest fresh (t - 10s), 2..=7 are newest (t - 1s)
+        assert!(cache.check_and_record_at(
+            0,
+            base - Duration::from_secs(40),
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            8,
+        ));
+        assert!(cache.check_and_record_at(
+            1,
+            base - Duration::from_secs(10),
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            8,
+        ));
         for k in 2..8u32 {
-            map.insert(k, base - Duration::from_secs(1));
+            assert!(cache.check_and_record_at(
+                k,
+                base - Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                8,
+            ));
         }
 
         // Expired entry 0 should be evicted before fresh entry 1
-        assert!(try_record_rate_limited_log_key(
-            &map,
+        assert!(cache.check_and_record_at(
             100,
             base,
             Duration::from_secs(2),
             Duration::from_secs(30),
             8,
         ));
-        assert!(!map.contains_key(&0));
-        assert!(map.contains_key(&1));
-        assert!(map.len() <= 8);
+        assert!(!cache.contains_key(&0));
+        assert!(cache.contains_key(&1));
+        assert!(cache.len() <= 8);
 
         // When none are expired, oldest entry 1 should be evicted
-        assert!(try_record_rate_limited_log_key(
-            &map,
+        assert!(cache.check_and_record_at(
             101,
             base,
             Duration::from_secs(2),
             Duration::from_secs(30),
             8,
         ));
-        assert!(!map.contains_key(&1));
-        assert!(map.contains_key(&100));
-        assert!(map.contains_key(&101));
-        assert!(map.len() <= 8);
+        assert!(!cache.contains_key(&1));
+        assert!(cache.contains_key(&100));
+        assert!(cache.contains_key(&101));
+        assert!(cache.len() <= 8);
 
         // Existing key inside dedup window is suppressed without changing len
-        assert!(!try_record_rate_limited_log_key(
-            &map,
+        assert!(!cache.check_and_record_at(
             101,
             base + Duration::from_secs(1),
             Duration::from_secs(2),
@@ -22443,15 +22515,26 @@ mod tests {
             8,
         ));
         // Existing key past dedup window updates timestamp in-place
-        assert!(try_record_rate_limited_log_key(
-            &map,
+        assert!(cache.check_and_record_at(
             101,
             base + Duration::from_secs(3),
             Duration::from_secs(2),
             Duration::from_secs(30),
             8,
         ));
-        assert!(map.len() <= 8);
+        assert!(cache.len() <= 8);
+
+        // Repeated refreshes of a single key keep internal FIFO queue bounded
+        for step in 1..400u64 {
+            assert!(cache.check_and_record_at(
+                101,
+                base + Duration::from_secs(3 + step * 3),
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                8,
+            ));
+        }
+        assert!(cache.queue_len() <= 256);
 
         // Verify all 5 emitter paths keep SharedInterceptorState maps bounded at LOG_DEDUP_MAX_ENTRIES
         struct NoopSink;
@@ -22496,12 +22579,12 @@ mod tests {
             mihomo_system_updater_route: RwLock::new(None),
             default_gateways: RwLock::new(None),
             compiled_lan_targets: RwLock::new(Vec::new()),
-            direct_bypass_log_last: DashMap::new(),
-            ipv6_log_last: DashMap::new(),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
             dns_state: RwLock::new(RuntimeDnsState::default()),
             dns_inflight: DashMap::new(),
             next_dns_tx_id: AtomicU16::new(1),
-            dns_log_last: DashMap::new(),
+            dns_log_last: BoundedLogDedupCache::new(),
             dns_forward_tx: RwLock::new(None),
             wsl: WslState::default(),
             dns_ech_cache: DnsEchCache::default(),
@@ -22600,5 +22683,74 @@ mod tests {
             assert_eq!(reusable, expected);
             assert_eq!(reusable.capacity(), cap_before);
         }
+    }
+
+    #[test]
+    fn rate_limited_log_dedup_fifo_eviction_preserves_all_recent_keys() {
+        let base = Instant::now();
+        let cache: BoundedLogDedupCache<u32> = BoundedLogDedupCache::new();
+        let dedup_window = Duration::from_secs(2);
+        let ttl = Duration::from_secs(30);
+
+        // Fill 4,096 initial entries at 1 ms spacing (1,000 keys/s)
+        let mut tick = 0u64;
+        for k in 0..LOG_DEDUP_MAX_ENTRIES as u32 {
+            let now = base + Duration::from_millis(tick);
+            tick += 1;
+            assert!(cache.check_and_record_at(
+                k,
+                now,
+                dedup_window,
+                ttl,
+                LOG_DEDUP_MAX_ENTRIES,
+            ));
+        }
+        assert_eq!(cache.len(), LOG_DEDUP_MAX_ENTRIES);
+
+        // Stream 16,384 additional unique keys at 1 ms spacing (4x capacity turnover)
+        let extra = 16_384u32;
+        let total = LOG_DEDUP_MAX_ENTRIES as u32 + extra;
+        for k in LOG_DEDUP_MAX_ENTRIES as u32..total {
+            let now = base + Duration::from_millis(tick);
+            tick += 1;
+            assert!(cache.check_and_record_at(
+                k,
+                now,
+                dedup_window,
+                ttl,
+                LOG_DEDUP_MAX_ENTRIES,
+            ));
+            assert!(cache.len() <= LOG_DEDUP_MAX_ENTRIES);
+        }
+
+        // Exact FIFO leaves zero initial keys and preserves exact capacity
+        assert_eq!(cache.len(), LOG_DEDUP_MAX_ENTRIES);
+        let remaining_initial = (0..LOG_DEDUP_MAX_ENTRIES as u32)
+            .filter(|k| cache.contains_key(k))
+            .count();
+        assert_eq!(remaining_initial, 0);
+
+        // Re-probe the most recent 1,000 keys (all within the 2s dedup window)
+        let probe_now = base + Duration::from_millis(tick);
+        let mut duplicates = 0usize;
+        for k in (total - 1000)..total {
+            if cache.check_and_record_at(
+                k,
+                probe_now,
+                dedup_window,
+                ttl,
+                LOG_DEDUP_MAX_ENTRIES,
+            ) {
+                duplicates += 1;
+            }
+        }
+        assert_eq!(
+            duplicates, 0,
+            "expected 0% duplicate emissions on recent 1,000 keys, got {duplicates}"
+        );
+
+        // Periodic expiry sweeps the whole cache once TTL elapses
+        cache.prune_expired_at(probe_now + Duration::from_secs(31), ttl);
+        assert!(cache.is_empty());
     }
 }
