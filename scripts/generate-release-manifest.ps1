@@ -32,7 +32,36 @@ if (-not [string]::IsNullOrWhiteSpace($NotesPath) -and (Test-Path -LiteralPath $
     $notesBody = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $NotesPath).Path, [System.Text.Encoding]::UTF8).Trim()
 }
 
-$nowIso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+$nowIso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", [System.Globalization.CultureInfo]::InvariantCulture)
+
+function Format-Iso8601Utc {
+    param([object]$Value)
+
+    if ($null -eq $Value) {
+        return $null
+    }
+    if ($Value -is [System.DateTimeOffset]) {
+        return $Value.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    if ($Value -is [System.DateTime]) {
+        $dt = if ($Value.Kind -eq [System.DateTimeKind]::Unspecified) {
+            [System.DateTime]::SpecifyKind($Value, [System.DateTimeKind]::Utc)
+        } else {
+            $Value.ToUniversalTime()
+        }
+        return $dt.ToString("yyyy-MM-ddTHH:mm:ssZ", [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    $str = [string]$Value
+    if ([string]::IsNullOrWhiteSpace($str)) {
+        return $null
+    }
+    $parsedDto = [System.DateTimeOffset]::MinValue
+    $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+    if ([System.DateTimeOffset]::TryParse($str, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsedDto)) {
+        return $parsedDto.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    return $str.Trim()
+}
 
 function New-ManifestAssetObject {
     param(
@@ -91,9 +120,11 @@ if (-not [string]::IsNullOrWhiteSpace($PreviousReleasesJsonPath)) {
             $rawPreviousJson = ($ghOut | Out-String)
         } else {
             Write-Warning "Failed fetching previous releases via gh api (exit $ghExit); generating manifest with current release only."
+            $global:LASTEXITCODE = 0
         }
     } catch {
         Write-Warning "Unable to run gh api to merge previous releases: $($_.Exception.Message). Generating manifest with current release only."
+        $global:LASTEXITCODE = 0
     }
 }
 
@@ -155,7 +186,7 @@ if (-not [string]::IsNullOrWhiteSpace($rawPreviousJson)) {
         } else {
             [string]$rel.html_url
         }
-        $relPub = if ([string]::IsNullOrWhiteSpace([string]$rel.published_at)) { $null } else { [string]$rel.published_at }
+        $relPub = Format-Iso8601Utc $rel.published_at
 
         $null = $allReleases.Add([ordered]@{
             tag_name     = $relTag

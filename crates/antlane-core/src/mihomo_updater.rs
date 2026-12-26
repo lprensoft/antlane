@@ -19,7 +19,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -40,6 +40,24 @@ const MAX_MIHOMO_EXE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CHECKSUM_FILE_BYTES: usize = 1024 * 1024;
 const MAX_MIHOMO_METADATA_BYTES: usize = 4 * 1024 * 1024;
 const MAX_VERSION_TXT_BYTES: usize = 256;
+const MIHOMO_CHECK_TOTAL_BUDGET: Duration = Duration::from_secs(24);
+const MIHOMO_WEB_PHASE_BUDGET: Duration = Duration::from_secs(14);
+const MIHOMO_META_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const MIHOMO_HEAD_STEP_CAP: Duration = Duration::from_secs(5);
+const MIHOMO_VERSION_TXT_STEP_CAP: Duration = Duration::from_secs(4);
+const MIHOMO_EXPANDED_ASSETS_STEP_CAP: Duration = Duration::from_secs(7);
+const MIHOMO_CHECKSUM_STEP_CAP: Duration = Duration::from_secs(4);
+const MIHOMO_ATOM_NOTES_STEP_CAP: Duration = Duration::from_secs(3);
+const MIHOMO_ATOM_NOTES_MIN_REMAINING: Duration = Duration::from_secs(2);
+const MIHOMO_API_STEP_CAP: Duration = Duration::from_secs(10);
+
+fn remaining_step_timeout(deadline: Instant, cap: Duration) -> Option<Duration> {
+    let now = Instant::now();
+    if now >= deadline {
+        return None;
+    }
+    Some(deadline.saturating_duration_since(now).min(cap))
+}
 
 #[derive(Debug, Clone)]
 struct CachedMihomoApiRelease {
@@ -50,6 +68,40 @@ struct CachedMihomoApiRelease {
 fn mihomo_api_etag_cache() -> &'static Mutex<HashMap<String, CachedMihomoApiRelease>> {
     static CACHE: OnceLock<Mutex<HashMap<String, CachedMihomoApiRelease>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn should_cache_mihomo_api_release(release: &FetchedMihomoRelease) -> bool {
+    release
+        .asset_sha256
+        .as_deref()
+        .is_some_and(is_valid_sha256_hex)
+}
+
+fn load_cached_mihomo_api_release(api_url: &str) -> Option<CachedMihomoApiRelease> {
+    let guard = mihomo_api_etag_cache().lock().ok()?;
+    let entry = guard.get(api_url)?;
+    if should_cache_mihomo_api_release(&entry.release) {
+        Some(entry.clone())
+    } else {
+        None
+    }
+}
+
+fn store_cached_mihomo_api_release(
+    api_url: &str,
+    etag: String,
+    release: FetchedMihomoRelease,
+) {
+    if let Ok(mut guard) = mihomo_api_etag_cache().lock() {
+        if !should_cache_mihomo_api_release(&release) {
+            guard.remove(api_url);
+            return;
+        }
+        if guard.len() >= 4 && !guard.contains_key(api_url) {
+            guard.clear();
+        }
+        guard.insert(api_url.to_string(), CachedMihomoApiRelease { etag, release });
+    }
 }
 
 pub const MANAGED_CORE_DIR_NAME: &str = "core";
@@ -622,6 +674,14 @@ pub fn is_allowed_mihomo_github_url(raw: &str) -> bool {
 }
 
 fn build_github_http_client(proxy_url: Option<&str>, timeout: Duration) -> Result<reqwest::Client> {
+    build_github_http_client_with_connect_timeout(proxy_url, Duration::from_secs(12), timeout)
+}
+
+fn build_github_http_client_with_connect_timeout(
+    proxy_url: Option<&str>,
+    connect_timeout: Duration,
+    timeout: Duration,
+) -> Result<reqwest::Client> {
     let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 6 {
             return attempt.error(std::io::Error::other("too many redirects"));
@@ -636,7 +696,7 @@ fn build_github_http_client(proxy_url: Option<&str>, timeout: Duration) -> Resul
     });
 
     let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(12))
+        .connect_timeout(connect_timeout)
         .timeout(timeout)
         .redirect(redirect_policy);
     if let Some(p_url) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
@@ -964,20 +1024,26 @@ async fn fetch_checksum_sha256_from_assets(
     client: &reqwest::Client,
     assets: &[GitHubAsset],
     target_asset_name: &str,
+    deadline: Instant,
 ) -> Option<String> {
+    let step_timeout = remaining_step_timeout(deadline, MIHOMO_CHECKSUM_STEP_CAP)?;
     let (sum_asset, is_specific) = find_checksum_asset_for(assets, target_asset_name)?;
-    let sum_resp = client
-        .get(&sum_asset.browser_download_url)
+    let sum_url = sum_asset.browser_download_url.clone();
+    let req = client
+        .get(&sum_url)
         .header(reqwest::header::USER_AGENT, "Antlane-Mihomo-Updater/1.0")
-        .send()
-        .await
-        .ok()?;
-    if !sum_resp.status().is_success() {
-        return None;
-    }
-    let bytes = read_response_bytes_bounded(sum_resp, MAX_CHECKSUM_FILE_BYTES)
-        .await
-        .ok()?;
+        .timeout(step_timeout);
+    let bytes = tokio::time::timeout(step_timeout, async move {
+        let sum_resp = req.send().await.ok()?;
+        if !sum_resp.status().is_success() {
+            return None;
+        }
+        read_response_bytes_bounded(sum_resp, MAX_CHECKSUM_FILE_BYTES)
+            .await
+            .ok()
+    })
+    .await
+    .ok()??;
     let text = String::from_utf8_lossy(&bytes);
     parse_sha256_from_checksum_text(&text, target_asset_name, is_specific)
 }
@@ -1048,53 +1114,71 @@ fn build_mihomo_release_from_expanded_assets(
     })
 }
 
-async fn resolve_stable_tag_via_web(client: &reqwest::Client) -> Result<String> {
+async fn resolve_stable_tag_via_web(
+    client: &reqwest::Client,
+    web_deadline: Instant,
+) -> Result<String> {
     if is_allowed_mihomo_github_url(MIHOMO_RELEASES_LATEST_URL) {
-        match client
-            .head(MIHOMO_RELEASES_LATEST_URL)
-            .header(reqwest::header::USER_AGENT, "Antlane-Mihomo-Updater/1.0")
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                if let Some(tag) = extract_release_tag_from_url(
-                    resp.url().as_str(),
-                    MIHOMO_GITHUB_OWNER,
-                    MIHOMO_GITHUB_REPO,
-                ) {
-                    if is_safe_release_tag_token(&tag) {
-                        return Ok(tag);
+        if let Some(step_timeout) = remaining_step_timeout(web_deadline, MIHOMO_HEAD_STEP_CAP) {
+            let head_req = client
+                .head(MIHOMO_RELEASES_LATEST_URL)
+                .header(reqwest::header::USER_AGENT, "Antlane-Mihomo-Updater/1.0")
+                .timeout(step_timeout);
+            match tokio::time::timeout(step_timeout, head_req.send()).await {
+                Ok(Ok(resp)) if resp.status().is_success() => {
+                    if let Some(tag) = extract_release_tag_from_url(
+                        resp.url().as_str(),
+                        MIHOMO_GITHUB_OWNER,
+                        MIHOMO_GITHUB_REPO,
+                    ) {
+                        if is_safe_release_tag_token(&tag) {
+                            return Ok(tag);
+                        }
                     }
                 }
-            }
-            Ok(resp) => {
-                warn!(
-                    "Mihomo releases/latest HEAD returned HTTP {}; trying version.txt",
-                    resp.status().as_u16()
-                );
-            }
-            Err(e) => {
-                warn!("Mihomo releases/latest HEAD failed ({}); trying version.txt", e.without_url());
+                Ok(Ok(resp)) => {
+                    warn!(
+                        "Mihomo releases/latest HEAD returned HTTP {}; trying version.txt",
+                        resp.status().as_u16()
+                    );
+                }
+                Ok(Err(e)) => {
+                    warn!(
+                        "Mihomo releases/latest HEAD failed ({}); trying version.txt",
+                        e.without_url()
+                    );
+                }
+                Err(_) => {
+                    warn!("Mihomo releases/latest HEAD timed out; trying version.txt");
+                }
             }
         }
     }
 
-    let ver_resp = client
+    let step_timeout = remaining_step_timeout(web_deadline, MIHOMO_VERSION_TXT_STEP_CAP)
+        .ok_or_else(|| anyhow!("查询 Mihomo 网页通道时间预算已耗尽"))?;
+    let ver_req = client
         .get(MIHOMO_LATEST_VERSION_TXT_URL)
         .header(reqwest::header::USER_AGENT, "Antlane-Mihomo-Updater/1.0")
-        .send()
-        .await
-        .map_err(|e| {
+        .timeout(step_timeout);
+    let bytes = tokio::time::timeout(step_timeout, async move {
+        let ver_resp = ver_req.send().await.map_err(|e| {
             format_reqwest_error_sanitized(
                 "查询 Mihomo version.txt 失败",
                 MIHOMO_LATEST_VERSION_TXT_URL,
                 e,
             )
         })?;
-    if !ver_resp.status().is_success() {
-        bail!("查询 Mihomo version.txt 返回 HTTP {}", ver_resp.status().as_u16());
-    }
-    let bytes = read_response_bytes_bounded(ver_resp, MAX_VERSION_TXT_BYTES).await?;
+        if !ver_resp.status().is_success() {
+            bail!(
+                "查询 Mihomo version.txt 返回 HTTP {}",
+                ver_resp.status().as_u16()
+            );
+        }
+        read_response_bytes_bounded(ver_resp, MAX_VERSION_TXT_BYTES).await
+    })
+    .await
+    .map_err(|_| anyhow!("查询 Mihomo version.txt 超时"))??;
     let raw = String::from_utf8_lossy(&bytes).trim().to_string();
     let tag = parse_mihomo_version_token(&raw).unwrap_or(raw);
     if !is_safe_release_tag_token(&tag) {
@@ -1106,23 +1190,34 @@ async fn resolve_stable_tag_via_web(client: &reqwest::Client) -> Result<String> 
 async fn fetch_atom_notes_for_tag(
     client: &reqwest::Client,
     tag: &str,
+    web_deadline: Instant,
 ) -> Option<(Option<String>, String)> {
     if !is_allowed_mihomo_github_url(MIHOMO_RELEASES_ATOM_URL) {
         return None;
     }
-    let resp = client
-        .get(MIHOMO_RELEASES_ATOM_URL)
-        .header(reqwest::header::USER_AGENT, "Antlane-Mihomo-Updater/1.0")
-        .header(reqwest::header::ACCEPT, "application/atom+xml, application/xml, text/xml")
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
+    let step_timeout = remaining_step_timeout(web_deadline, MIHOMO_ATOM_NOTES_STEP_CAP)?;
+    if step_timeout < MIHOMO_ATOM_NOTES_MIN_REMAINING {
         return None;
     }
-    let bytes = read_response_bytes_bounded(resp, MAX_MIHOMO_METADATA_BYTES)
-        .await
-        .ok()?;
+    let req = client
+        .get(MIHOMO_RELEASES_ATOM_URL)
+        .header(reqwest::header::USER_AGENT, "Antlane-Mihomo-Updater/1.0")
+        .header(
+            reqwest::header::ACCEPT,
+            "application/atom+xml, application/xml, text/xml",
+        )
+        .timeout(step_timeout);
+    let bytes = tokio::time::timeout(step_timeout, async move {
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        read_response_bytes_bounded(resp, MAX_MIHOMO_METADATA_BYTES)
+            .await
+            .ok()
+    })
+    .await
+    .ok()??;
     let xml = String::from_utf8_lossy(&bytes);
     let entry = parse_github_releases_atom(&xml, MIHOMO_GITHUB_OWNER, MIHOMO_GITHUB_REPO)
         .into_iter()
@@ -1133,10 +1228,17 @@ async fn fetch_atom_notes_for_tag(
 async fn check_mihomo_release_via_web(
     channel: MihomoCoreChannel,
     proxy_url: Option<&str>,
+    web_deadline: Instant,
 ) -> Result<FetchedMihomoRelease> {
-    let client = build_github_http_client(proxy_url, Duration::from_secs(20))?;
+    let client_timeout = remaining_step_timeout(web_deadline, MIHOMO_WEB_PHASE_BUDGET)
+        .ok_or_else(|| anyhow!("查询 Mihomo 网页通道时间预算已耗尽"))?;
+    let client = build_github_http_client_with_connect_timeout(
+        proxy_url,
+        MIHOMO_META_CONNECT_TIMEOUT,
+        client_timeout,
+    )?;
     let tag = match channel {
-        MihomoCoreChannel::Stable => resolve_stable_tag_via_web(&client).await?,
+        MihomoCoreChannel::Stable => resolve_stable_tag_via_web(&client, web_deadline).await?,
         MihomoCoreChannel::Alpha => "Prerelease-Alpha".to_string(),
     };
 
@@ -1147,17 +1249,24 @@ async fn check_mihomo_release_via_web(
         bail!("非法的 GitHub expanded_assets 地址");
     }
 
-    let resp = client
+    let step_timeout = remaining_step_timeout(web_deadline, MIHOMO_EXPANDED_ASSETS_STEP_CAP)
+        .ok_or_else(|| anyhow!("查询 Mihomo 资产页面时间预算已耗尽"))?;
+    let expanded_req = client
         .get(&expanded_url)
         .header(reqwest::header::USER_AGENT, "Antlane-Mihomo-Updater/1.0")
         .header(reqwest::header::ACCEPT, "text/html")
-        .send()
-        .await
-        .map_err(|e| format_reqwest_error_sanitized("查询 Mihomo 资产页面失败", &expanded_url, e))?;
-    if !resp.status().is_success() {
-        bail!("查询 Mihomo 资产页面返回 HTTP {}", resp.status().as_u16());
-    }
-    let html_bytes = read_response_bytes_bounded(resp, MAX_MIHOMO_METADATA_BYTES).await?;
+        .timeout(step_timeout);
+    let html_bytes = tokio::time::timeout(step_timeout, async move {
+        let resp = expanded_req.send().await.map_err(|e| {
+            format_reqwest_error_sanitized("查询 Mihomo 资产页面失败", &expanded_url, e)
+        })?;
+        if !resp.status().is_success() {
+            bail!("查询 Mihomo 资产页面返回 HTTP {}", resp.status().as_u16());
+        }
+        read_response_bytes_bounded(resp, MAX_MIHOMO_METADATA_BYTES).await
+    })
+    .await
+    .map_err(|_| anyhow!("查询 Mihomo 资产页面超时"))??;
     let html = String::from_utf8_lossy(&html_bytes);
     let parsed = parse_github_expanded_assets_html(&html, MIHOMO_GITHUB_OWNER, MIHOMO_GITHUB_REPO);
     if parsed.is_empty() {
@@ -1187,7 +1296,7 @@ async fn check_mihomo_release_via_web(
         .flatten();
 
     let checksum_fallback = if parse_asset_sha256(picked).is_none() {
-        fetch_checksum_sha256_from_assets(&client, &assets, &picked.name).await
+        fetch_checksum_sha256_from_assets(&client, &assets, &picked.name, web_deadline).await
     } else {
         None
     };
@@ -1195,23 +1304,34 @@ async fn check_mihomo_release_via_web(
     let alpha_version_fallback = if channel == MihomoCoreChannel::Alpha
         && extract_alpha_version_from_asset(&picked.name).is_none()
     {
-        match client
-            .get(MIHOMO_ALPHA_VERSION_TXT_URL)
-            .header(reqwest::header::USER_AGENT, "Antlane-Mihomo-Updater/1.0")
-            .send()
-            .await
+        if let Some(ver_timeout) =
+            remaining_step_timeout(web_deadline, MIHOMO_VERSION_TXT_STEP_CAP)
         {
-            Ok(r) if r.status().is_success() => read_response_bytes_bounded(r, MAX_VERSION_TXT_BYTES)
-                .await
-                .ok()
-                .map(|b| String::from_utf8_lossy(&b).trim().to_string()),
-            _ => None,
+            let ver_req = client
+                .get(MIHOMO_ALPHA_VERSION_TXT_URL)
+                .header(reqwest::header::USER_AGENT, "Antlane-Mihomo-Updater/1.0")
+                .timeout(ver_timeout);
+            tokio::time::timeout(ver_timeout, async move {
+                let r = ver_req.send().await.ok()?;
+                if !r.status().is_success() {
+                    return None;
+                }
+                read_response_bytes_bounded(r, MAX_VERSION_TXT_BYTES)
+                    .await
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
         }
     } else {
         None
     };
 
-    let atom_notes = fetch_atom_notes_for_tag(&client, &tag).await;
+    let atom_notes = fetch_atom_notes_for_tag(&client, &tag, web_deadline).await;
 
     build_mihomo_release_from_expanded_assets(
         channel,
@@ -1227,8 +1347,15 @@ async fn check_mihomo_release_via_web(
 async fn check_mihomo_release_via_api(
     channel: MihomoCoreChannel,
     proxy_url: Option<&str>,
+    total_deadline: Instant,
 ) -> Result<FetchedMihomoRelease> {
-    let client = build_github_http_client(proxy_url, Duration::from_secs(20))?;
+    let api_timeout = remaining_step_timeout(total_deadline, MIHOMO_API_STEP_CAP)
+        .ok_or_else(|| anyhow!("查询 Mihomo 版本时间预算已耗尽"))?;
+    let client = build_github_http_client_with_connect_timeout(
+        proxy_url,
+        MIHOMO_META_CONNECT_TIMEOUT,
+        api_timeout,
+    )?;
     let using_proxy = proxy_url.is_some_and(|s| !s.trim().is_empty());
     let api_url = match channel {
         MihomoCoreChannel::Stable => MIHOMO_RELEASES_API_URL,
@@ -1238,68 +1365,106 @@ async fn check_mihomo_release_via_api(
         bail!("非法的 GitHub API 地址");
     }
 
-    let cached = mihomo_api_etag_cache()
-        .lock()
-        .ok()
-        .and_then(|g| g.get(api_url).cloned());
+    let cached = load_cached_mihomo_api_release(api_url);
 
     let mut req = client
         .get(api_url)
         .header(reqwest::header::USER_AGENT, "Antlane-Mihomo-Updater/1.0")
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json");
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .timeout(api_timeout);
     if let Some(ref entry) = cached {
         req = req.header(reqwest::header::IF_NONE_MATCH, entry.etag.as_str());
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format_reqwest_error_sanitized("查询 Mihomo 版本失败", api_url, e))?;
-
-    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
-        if let Some(entry) = cached {
-            return Ok(entry.release);
-        }
-        bail!("GitHub API 返回 HTTP 304，但本地无缓存记录");
+    enum ApiFetchOutcome {
+        NotModified,
+        Success {
+            etag: Option<String>,
+            bytes: Vec<u8>,
+        },
+        RateLimited {
+            code: u16,
+            reset_minutes: Option<u64>,
+        },
+        HttpStatus(u16),
     }
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let code = status.as_u16();
-        let remaining = resp
-            .headers()
-            .get("x-ratelimit-remaining")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let reset_header = resp
-            .headers()
-            .get("x-ratelimit-reset")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let body_snippet = if code == 403 || code == 429 {
-            read_response_bytes_bounded(resp, 4096)
-                .await
-                .ok()
-                .map(|b| String::from_utf8_lossy(&b).to_string())
-        } else {
-            None
-        };
-        if is_github_rate_limit_status(code, remaining.as_deref(), body_snippet.as_deref()) {
-            let reset_minutes =
-                parse_ratelimit_reset_minutes(reset_header.as_deref(), now_unix_secs());
-            bail!("{}", format_mihomo_rate_limit_error(code, reset_minutes, using_proxy));
+    let outcome = tokio::time::timeout(api_timeout, async move {
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format_reqwest_error_sanitized("查询 Mihomo 版本失败", api_url, e))?;
+
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok::<_, anyhow::Error>(ApiFetchOutcome::NotModified);
         }
-        bail!("查询 Mihomo 版本返回异常状态 HTTP {code}");
-    }
 
-    let new_etag = resp
-        .headers()
-        .get(reqwest::header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let code = status.as_u16();
+            let remaining = resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let reset_header = resp
+                .headers()
+                .get("x-ratelimit-reset")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let body_snippet = if code == 403 || code == 429 {
+                read_response_bytes_bounded(resp, 4096)
+                    .await
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).to_string())
+            } else {
+                None
+            };
+            if is_github_rate_limit_status(code, remaining.as_deref(), body_snippet.as_deref()) {
+                let reset_minutes =
+                    parse_ratelimit_reset_minutes(reset_header.as_deref(), now_unix_secs());
+                return Ok(ApiFetchOutcome::RateLimited {
+                    code,
+                    reset_minutes,
+                });
+            }
+            return Ok(ApiFetchOutcome::HttpStatus(code));
+        }
 
-    let raw_bytes = read_response_bytes_bounded(resp, MAX_MIHOMO_METADATA_BYTES).await?;
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let bytes = read_response_bytes_bounded(resp, MAX_MIHOMO_METADATA_BYTES).await?;
+        Ok(ApiFetchOutcome::Success { etag, bytes })
+    })
+    .await
+    .map_err(|_| anyhow!("查询 Mihomo GitHub API 超时"))??;
+
+    let (new_etag, raw_bytes) = match outcome {
+        ApiFetchOutcome::NotModified => {
+            if let Some(entry) = cached {
+                return Ok(entry.release);
+            }
+            bail!("GitHub API 返回 HTTP 304，但本地无完整缓存记录");
+        }
+        ApiFetchOutcome::RateLimited {
+            code,
+            reset_minutes,
+        } => {
+            bail!(
+                "{}",
+                format_mihomo_rate_limit_error(code, reset_minutes, using_proxy)
+            );
+        }
+        ApiFetchOutcome::HttpStatus(code) => {
+            bail!("查询 Mihomo 版本返回异常状态 HTTP {code}");
+        }
+        ApiFetchOutcome::Success { etag, bytes } => (etag, bytes),
+    };
+
     let selected: (GitHubRelease, GitHubAsset) = match channel {
         MihomoCoreChannel::Stable => {
             let releases: Vec<GitHubRelease> = serde_json::from_slice(&raw_bytes)
@@ -1337,7 +1502,9 @@ async fn check_mihomo_release_via_api(
     let latest_version = resolve_release_version(channel, &rel, &asset.name);
     let mut asset_sha256 = parse_asset_sha256(&asset);
     if asset_sha256.is_none() {
-        asset_sha256 = fetch_checksum_sha256_from_assets(&client, &rel.assets, &asset.name).await;
+        asset_sha256 =
+            fetch_checksum_sha256_from_assets(&client, &rel.assets, &asset.name, total_deadline)
+                .await;
     }
     let html_url = if is_allowed_mihomo_github_url(&rel.html_url) {
         rel.html_url
@@ -1359,18 +1526,7 @@ async fn check_mihomo_release_via_api(
     };
 
     if let Some(etag) = new_etag {
-        if let Ok(mut guard) = mihomo_api_etag_cache().lock() {
-            if guard.len() >= 4 && !guard.contains_key(api_url) {
-                guard.clear();
-            }
-            guard.insert(
-                api_url.to_string(),
-                CachedMihomoApiRelease {
-                    etag,
-                    release: fetched.clone(),
-                },
-            );
-        }
+        store_cached_mihomo_api_release(api_url, etag, fetched.clone());
     }
 
     Ok(fetched)
@@ -1380,13 +1536,16 @@ pub async fn check_mihomo_release(
     channel: MihomoCoreChannel,
     proxy_url: Option<&str>,
 ) -> Result<FetchedMihomoRelease> {
-    match check_mihomo_release_via_web(channel, proxy_url).await {
+    let start = Instant::now();
+    let total_deadline = start + MIHOMO_CHECK_TOTAL_BUDGET;
+    let web_deadline = start + MIHOMO_WEB_PHASE_BUDGET;
+    match check_mihomo_release_via_web(channel, proxy_url, web_deadline).await {
         Ok(release) => Ok(release),
         Err(web_err) => {
             warn!(
                 "Mihomo release web check failed ({channel:?}): {web_err}; falling back to GitHub API"
             );
-            check_mihomo_release_via_api(channel, proxy_url).await
+            check_mihomo_release_via_api(channel, proxy_url, total_deadline).await
         }
     }
 }
@@ -2360,5 +2519,58 @@ mod tests {
         drop(exclusive_lock);
         assert!(load_valid_managed_core(&home_dir).is_some());
         assert!(load_verified_managed_core_strict(&home_dir).is_some());
+    }
+
+    #[test]
+    fn remaining_step_timeout_enforces_cap_and_expiration() {
+        let now = Instant::now();
+        assert!(remaining_step_timeout(now - Duration::from_secs(1), Duration::from_secs(5)).is_none());
+
+        let capped = remaining_step_timeout(now + Duration::from_secs(20), Duration::from_secs(5)).unwrap();
+        assert_eq!(capped, Duration::from_secs(5));
+
+        let tight = remaining_step_timeout(now + Duration::from_millis(800), Duration::from_secs(5)).unwrap();
+        assert!(tight <= Duration::from_millis(800) && tight > Duration::from_millis(400));
+    }
+
+    #[test]
+    fn mihomo_api_etag_cache_rejects_incomplete_release_without_sha256() {
+        let key = format!("https://api.github.com/repos/MetaCubeX/mihomo/releases?test={}", Uuid::new_v4());
+        let valid_sha = "a".repeat(64);
+        let complete = FetchedMihomoRelease {
+            channel: MihomoCoreChannel::Stable,
+            latest_version: "v1.19.36".to_string(),
+            latest_tag: "v1.19.36".to_string(),
+            published_at: None,
+            release_notes: String::new(),
+            html_url: "https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36".to_string(),
+            asset_name: "mihomo-windows-amd64-compatible-v1.19.36.zip".to_string(),
+            asset_url: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-windows-amd64-compatible-v1.19.36.zip".to_string(),
+            asset_size: 1024,
+            asset_sha256: Some(valid_sha.clone()),
+        };
+
+        // Complete release caches and loads cleanly.
+        store_cached_mihomo_api_release(&key, "\"etag-1\"".to_string(), complete.clone());
+        let loaded = load_cached_mihomo_api_release(&key).unwrap();
+        assert_eq!(loaded.etag, "\"etag-1\"");
+        assert_eq!(loaded.release.asset_sha256.as_deref(), Some(valid_sha.as_str()));
+
+        // Storing an incomplete release (missing SHA-256) clears stale entry and is not cached.
+        let mut incomplete = complete.clone();
+        incomplete.asset_sha256 = None;
+        store_cached_mihomo_api_release(&key, "\"etag-2\"".to_string(), incomplete);
+        assert!(load_cached_mihomo_api_release(&key).is_none());
+
+        // Invalid hex digest is also rejected.
+        let mut bad_hex = complete;
+        bad_hex.asset_sha256 = Some("not-a-sha256".to_string());
+        store_cached_mihomo_api_release(&key, "\"etag-3\"".to_string(), bad_hex);
+        assert!(load_cached_mihomo_api_release(&key).is_none());
+
+        // Clean up key from process-global cache.
+        if let Ok(mut guard) = mihomo_api_etag_cache().lock() {
+            guard.remove(&key);
+        }
     }
 }

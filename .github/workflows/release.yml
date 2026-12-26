@@ -289,22 +289,20 @@ jobs:
 
           if (Test-Path "scripts\generate-release-manifest.ps1") {
             $manifestPath = "dist\releases-manifest.json"
-            $manifestArgs = @(
-              "-Tag", $tag,
-              "-ZipPath", $zipPath,
-              "-SumsPath", $sumsPath,
-              "-OutputPath", $manifestPath
-            )
+            $manifestArgs = @{
+              Tag        = $tag
+              ZipPath    = $zipPath
+              SumsPath   = $sumsPath
+              OutputPath = $manifestPath
+            }
             if ($hasNotes) {
-              $manifestArgs += @("-NotesPath", $notesPath)
+              $manifestArgs.NotesPath = $notesPath
             }
             & "scripts\generate-release-manifest.ps1" @manifestArgs
-            if ($LASTEXITCODE -ne 0) {
-              throw "generate-release-manifest.ps1 failed with exit code $LASTEXITCODE"
+            if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+              throw "generate-release-manifest.ps1 did not produce $manifestPath"
             }
-            if (Test-Path $manifestPath) {
-              $uploadAssets.Add($manifestPath)
-            }
+            $uploadAssets.Add($manifestPath)
           }
 
           $isDraft = gh release view $tag --json isDraft --jq .isDraft 2>$null

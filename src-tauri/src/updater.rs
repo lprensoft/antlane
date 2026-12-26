@@ -713,7 +713,7 @@ async fn fetch_manifest_releases(
         url,
         "application/json",
         proxy,
-        Some(Duration::from_secs(15)),
+        Some(Duration::from_secs(10)),
         if_none_match,
     )
     .await?;
@@ -783,7 +783,7 @@ async fn fetch_expanded_assets(
         &url,
         "text/html",
         proxy,
-        Some(Duration::from_secs(15)),
+        Some(Duration::from_secs(10)),
         None,
     )
     .await?;
@@ -811,7 +811,7 @@ async fn fetch_atom_releases(
         RELEASES_ATOM_URL,
         "application/atom+xml, application/xml, text/xml",
         proxy,
-        Some(Duration::from_secs(15)),
+        Some(Duration::from_secs(10)),
         None,
     )
     .await?;
@@ -841,12 +841,30 @@ async fn fetch_atom_releases(
         .collect())
 }
 
-async fn populate_web_assets_for_candidates(
+fn has_installable_assets(release: &GitHubRelease) -> bool {
+    pick_windows_zip_asset(&release.tag_name, &release.assets)
+        .is_some_and(|a| is_allowed_github_url(&a.browser_download_url))
+        && pick_checksums_asset(&release.assets)
+            .is_some_and(|a| is_allowed_github_url(&a.browser_download_url))
+}
+
+#[derive(Debug)]
+enum WebAssetResolution {
+    NoNewerCandidates,
+    InstallableFound,
+    Failed(GithubHttpError),
+}
+
+async fn populate_web_assets_for_candidates_with<F, Fut>(
     current_ver: &semver::Version,
     releases: &mut [GitHubRelease],
     include_prerelease: bool,
-    proxy: Option<&UpdateProxySpec>,
-) {
+    mut fetch_assets: F,
+) -> WebAssetResolution
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<GitHubAsset>, GithubHttpError>>,
+{
     let mut indices: Vec<(semver::Version, usize)> = releases
         .iter()
         .enumerate()
@@ -860,20 +878,62 @@ async fn populate_web_assets_for_candidates(
             Some((ver, idx))
         })
         .collect();
+    if indices.is_empty() {
+        return WebAssetResolution::NoNewerCandidates;
+    }
     indices.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut first_err: Option<GithubHttpError> = None;
+    let mut rate_limit_err: Option<GithubHttpError> = None;
+    let mut record = |err: GithubHttpError| {
+        if err.is_rate_limit && rate_limit_err.is_none() {
+            rate_limit_err = Some(err.clone());
+        }
+        if first_err.is_none() {
+            first_err = Some(err);
+        }
+    };
 
     for (_, idx) in indices.into_iter().take(MAX_WEB_ASSET_PROBES) {
         let tag = releases[idx].tag_name.clone();
-        match fetch_expanded_assets(&tag, proxy).await {
-            Ok(assets) => releases[idx].assets = assets,
+        match fetch_assets(tag.clone()).await {
+            Ok(assets) => {
+                releases[idx].assets = assets;
+                if has_installable_assets(&releases[idx]) {
+                    return WebAssetResolution::InstallableFound;
+                }
+                record(GithubHttpError::other(format!(
+                    "GitHub expanded assets for {tag} did not contain installable Windows x64 zip and SHA256SUMS.txt"
+                )));
+            }
             Err(err) => {
                 crate::app_log::warn(&format!(
                     "Failed fetching expanded assets for {tag}: {}",
                     err.message
                 ));
+                record(err);
             }
         }
     }
+
+    WebAssetResolution::Failed(rate_limit_err.or(first_err).unwrap_or_else(|| {
+        GithubHttpError::other("Failed resolving installable release assets from GitHub web page")
+    }))
+}
+
+async fn populate_web_assets_for_candidates(
+    current_ver: &semver::Version,
+    releases: &mut [GitHubRelease],
+    include_prerelease: bool,
+    proxy: Option<&UpdateProxySpec>,
+) -> WebAssetResolution {
+    populate_web_assets_for_candidates_with(
+        current_ver,
+        releases,
+        include_prerelease,
+        |tag| async move { fetch_expanded_assets(&tag, proxy).await },
+    )
+    .await
 }
 
 async fn fetch_latest_tag_via_redirect(
@@ -885,7 +945,7 @@ async fn fetch_latest_tag_via_redirect(
     let client = build_http_client(proxy).map_err(GithubHttpError::other)?;
     let resp = client
         .head(RELEASES_LATEST_PAGE_URL)
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(10))
         .send()
         .await
         .map_err(|e| GithubHttpError::other(format!("Network request failed: {e}")))?;
@@ -1750,8 +1810,21 @@ async fn resolve_releases_for_check(
         // Tier 2: GitHub releases.atom + expanded_assets (0 API quota).
         match fetch_atom_releases(proxy).await {
             Ok(mut releases) if !releases.is_empty() => {
-                populate_web_assets_for_candidates(current_ver, &mut releases, false, proxy).await;
-                return Ok((releases, "atom+web"));
+                match populate_web_assets_for_candidates(current_ver, &mut releases, false, proxy)
+                    .await
+                {
+                    WebAssetResolution::NoNewerCandidates
+                    | WebAssetResolution::InstallableFound => {
+                        return Ok((releases, "atom+web"));
+                    }
+                    WebAssetResolution::Failed(err) => {
+                        crate::app_log::warn(&format!(
+                            "Atom candidates found but web asset resolution failed ({}); falling back",
+                            err.message
+                        ));
+                        record_err(err);
+                    }
+                }
             }
             Ok(_) => {
                 crate::app_log::warn("GitHub releases.atom was empty; falling back");
@@ -1767,27 +1840,54 @@ async fn resolve_releases_for_check(
 
         // Tier 2b: HEAD releases/latest redirect + expanded_assets (0 API quota).
         match fetch_latest_tag_via_redirect(proxy).await {
-            Ok(tag) => match fetch_expanded_assets(&tag, proxy).await {
-                Ok(assets) => {
-                    let html_url = format!(
-                        "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tag/{tag}"
-                    );
-                    return Ok((
-                        vec![GitHubRelease {
-                            tag_name: tag.clone(),
-                            name: Some(format!("Antlane {tag}")),
-                            body: Some(String::new()),
-                            draft: false,
-                            prerelease: false,
-                            published_at: None,
-                            html_url,
-                            assets,
-                        }],
-                        "redirect+web",
-                    ));
+            Ok(tag) => {
+                let html_url = format!(
+                    "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tag/{tag}"
+                );
+                match parse_release_semver(&tag) {
+                    Some(ver) if ver <= *current_ver => {
+                        return Ok((
+                            vec![GitHubRelease {
+                                tag_name: tag.clone(),
+                                name: Some(format!("Antlane {tag}")),
+                                body: Some(String::new()),
+                                draft: false,
+                                prerelease: false,
+                                published_at: None,
+                                html_url,
+                                assets: Vec::new(),
+                            }],
+                            "redirect+web",
+                        ));
+                    }
+                    Some(_) => match fetch_expanded_assets(&tag, proxy).await {
+                        Ok(assets) => {
+                            let rel = GitHubRelease {
+                                tag_name: tag.clone(),
+                                name: Some(format!("Antlane {tag}")),
+                                body: Some(String::new()),
+                                draft: false,
+                                prerelease: false,
+                                published_at: None,
+                                html_url,
+                                assets,
+                            };
+                            if has_installable_assets(&rel) {
+                                return Ok((vec![rel], "redirect+web"));
+                            }
+                            record_err(GithubHttpError::other(format!(
+                                "Release {tag} expanded assets missing installable Windows x64 zip or SHA256SUMS.txt"
+                            )));
+                        }
+                        Err(err) => record_err(err),
+                    },
+                    None => {
+                        record_err(GithubHttpError::other(format!(
+                            "Latest release redirect tag '{tag}' is not valid SemVer"
+                        )));
+                    }
                 }
-                Err(err) => record_err(err),
-            },
+            }
             Err(err) => record_err(err),
         }
 
@@ -1798,6 +1898,7 @@ async fn resolve_releases_for_check(
         }
     } else {
         // Prerelease flow: read Atom first (0 API quota), then try per-tag static manifest.
+        let mut atom_saw_newer_candidate = false;
         match fetch_atom_releases(proxy).await {
             Ok(mut atom_releases) if !atom_releases.is_empty() => {
                 let newest_tag = atom_releases
@@ -1824,9 +1925,27 @@ async fn resolve_releases_for_check(
                     }
                 }
 
-                populate_web_assets_for_candidates(current_ver, &mut atom_releases, true, proxy)
-                    .await;
-                return Ok((atom_releases, "atom+web"));
+                match populate_web_assets_for_candidates(
+                    current_ver,
+                    &mut atom_releases,
+                    true,
+                    proxy,
+                )
+                .await
+                {
+                    WebAssetResolution::NoNewerCandidates
+                    | WebAssetResolution::InstallableFound => {
+                        return Ok((atom_releases, "atom+web"));
+                    }
+                    WebAssetResolution::Failed(err) => {
+                        atom_saw_newer_candidate = true;
+                        crate::app_log::warn(&format!(
+                            "Prerelease Atom candidates found but web asset resolution failed ({}); falling back to API",
+                            err.message
+                        ));
+                        record_err(err);
+                    }
+                }
             }
             Ok(_) => {
                 crate::app_log::warn("GitHub releases.atom was empty; falling back");
@@ -1846,9 +1965,21 @@ async fn resolve_releases_for_check(
             Err(err) => record_err(err),
         }
 
-        // Last resort: latest stable manifest.
+        // Last resort: latest stable manifest. Never return an older stable manifest as
+        // "up to date" when Atom already observed a newer prerelease candidate.
         match fetch_manifest_releases(state, LATEST_MANIFEST_URL, proxy).await {
-            Ok(releases) if !releases.is_empty() => return Ok((releases, "manifest")),
+            Ok(releases) if !releases.is_empty() => {
+                if !atom_saw_newer_candidate
+                    || select_updates(current_ver, releases.clone(), true)
+                        .latest_tag
+                        .is_some()
+                {
+                    return Ok((releases, "manifest"));
+                }
+                crate::app_log::warn(
+                    "Latest stable manifest does not cover newer prerelease seen in Atom; surfacing error",
+                );
+            }
             Ok(_) => {}
             Err(err) => record_err(err),
         }
@@ -2964,5 +3095,84 @@ mod tests {
             result: sample,
         });
         assert!(try_get_cached_check(&state, false, false, Duration::from_secs(60)).is_none());
+    }
+
+    #[test]
+    fn has_installable_assets_requires_both_allowed_zip_and_checksums() {
+        let ok_rel = make_release("v1.6.2", false, true, true);
+        assert!(has_installable_assets(&ok_rel));
+
+        let no_zip = make_release("v1.6.2", false, false, true);
+        assert!(!has_installable_assets(&no_zip));
+
+        let no_sums = make_release("v1.6.2", false, true, false);
+        assert!(!has_installable_assets(&no_sums));
+
+        let mut evil_rel = make_release("v1.6.2", false, true, true);
+        evil_rel.assets[0].browser_download_url = "https://evil.example.com/Antlane-v1.6.2-windows-x64.zip".to_string();
+        assert!(!has_installable_assets(&evil_rel));
+    }
+
+    #[tokio::test]
+    async fn populate_web_assets_for_candidates_distinguishes_no_update_from_asset_failure() {
+        let current = semver::Version::parse("1.6.1").unwrap();
+
+        // Only <= current_ver -> NoNewerCandidates
+        let mut up_to_date = vec![make_release("v1.6.1", false, false, false)];
+        let res_none = populate_web_assets_for_candidates_with(
+            &current,
+            &mut up_to_date,
+            false,
+            |_tag| async { Err(GithubHttpError::other("should not be called")) },
+        )
+        .await;
+        assert!(matches!(res_none, WebAssetResolution::NoNewerCandidates));
+
+        // Newer candidate + HTTP failure -> Failed (must trigger fallback, never report up to date)
+        let mut newer_err = vec![make_release("v1.6.2", false, false, false)];
+        let res_err = populate_web_assets_for_candidates_with(
+            &current,
+            &mut newer_err,
+            false,
+            |_tag| async { Err(GithubHttpError::other("timeout")) },
+        )
+        .await;
+        assert!(matches!(res_err, WebAssetResolution::Failed(e) if e.message.contains("timeout")));
+
+        // Newer candidate + empty/missing assets -> Failed
+        let mut newer_empty = vec![make_release("v1.6.2", false, false, false)];
+        let res_empty = populate_web_assets_for_candidates_with(
+            &current,
+            &mut newer_empty,
+            false,
+            |_tag| async { Ok(Vec::new()) },
+        )
+        .await;
+        assert!(matches!(res_empty, WebAssetResolution::Failed(_)));
+
+        // Two newer candidates: newest lacks zip, 2nd has installable zip + SHA256SUMS -> InstallableFound
+        let mut two_newer = vec![
+            make_release("v1.6.3", false, false, false),
+            make_release("v1.6.2", false, false, false),
+        ];
+        let installable_162 = make_release("v1.6.2", false, true, true).assets;
+        let res_fallback = populate_web_assets_for_candidates_with(
+            &current,
+            &mut two_newer,
+            false,
+            move |tag| {
+                let assets_162 = installable_162.clone();
+                async move {
+                    if tag == "v1.6.3" {
+                        Ok(Vec::new())
+                    } else {
+                        Ok(assets_162)
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(matches!(res_fallback, WebAssetResolution::InstallableFound));
+        assert!(has_installable_assets(&two_newer[1]));
     }
 }
