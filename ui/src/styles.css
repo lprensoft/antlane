@@ -9264,3 +9264,435 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
     grid-template-columns: 1fr;
   }
 }
+
+/* ==========================================================================
+   Process Lineage Inspector & Connection Diagnostics (Wave 2 - Module C)
+   Rounded-rectangle geometry only (4px / 6px / 8px / 10px / 12px)
+   ========================================================================== */
+
+.conn-micro-tag,
+.lineage-micro-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--surface-2, var(--surface));
+  color: var(--muted);
+}
+
+.conn-micro-tag.is-lane {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+}
+
+.conn-micro-tag.is-shim {
+  border-color: color-mix(in srgb, var(--info, #3b82f6) 40%, var(--border));
+  background: color-mix(in srgb, var(--info, #3b82f6) 10%, transparent);
+  color: var(--info, #3b82f6);
+}
+
+.lineage-micro-tag.is-proxy {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+}
+
+.lineage-micro-tag.is-direct {
+  border-color: color-mix(in srgb, var(--ok, #16a34a) 35%, var(--border));
+  background: color-mix(in srgb, var(--ok, #16a34a) 10%, transparent);
+  color: var(--ok, #16a34a);
+}
+
+.lineage-micro-tag.is-block,
+.lineage-micro-tag.is-ks {
+  border-color: color-mix(in srgb, var(--danger, #dc2626) 40%, var(--border));
+  background: color-mix(in srgb, var(--danger, #dc2626) 10%, transparent);
+  color: var(--danger, #dc2626);
+}
+
+.lineage-micro-tag.is-tombstone,
+.lineage-micro-tag.is-src-tombstone_bridge {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--warn, #d97706) 45%, var(--border));
+  background: color-mix(in srgb, var(--warn, #d97706) 10%, transparent);
+  color: var(--warn, #d97706);
+}
+
+.lineage-micro-tag.is-src-shim_session,
+.lineage-micro-tag.is-src-cli_run_session {
+  border-color: color-mix(in srgb, var(--info, #3b82f6) 40%, var(--border));
+  background: color-mix(in srgb, var(--info, #3b82f6) 10%, transparent);
+  color: var(--info, #3b82f6);
+}
+
+.lineage-micro-tag.is-src-nested_job_object {
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+  color: var(--accent);
+}
+
+.conn-detail-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.conn-diag-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.conn-detail-quickbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.lineage-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  flex: 1;
+}
+
+.lineage-empty-guard {
+  margin-top: 4px;
+}
+
+.lineage-toolbar {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lineage-active-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.lineage-toggle-label {
+  white-space: nowrap;
+}
+
+.lineage-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 58%) minmax(0, 42%);
+  gap: 12px;
+  min-height: 360px;
+  flex: 1;
+}
+
+.lineage-tree-pane,
+.lineage-detail-pane {
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: auto;
+}
+
+.lineage-tree-pane {
+  display: flex;
+  flex-direction: column;
+  padding: 8px;
+  gap: 8px;
+}
+
+.lineage-tree-group {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.lineage-tree-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.lineage-tree-header:hover {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+
+.lineage-tree-chevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.lineage-tree-label {
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lineage-tree-stats {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.lineage-tree-body {
+  border-top: 1px solid var(--border);
+  padding: 4px 0;
+}
+
+.lineage-node-row {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px 5px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.lineage-node-row:hover {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+
+.lineage-node-row.is-selected {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.lineage-node-row.is-tombstone {
+  opacity: 0.72;
+  border-left: 2px dashed color-mix(in srgb, var(--warn, #d97706) 55%, transparent);
+}
+
+.lineage-connector {
+  width: 8px;
+  height: 1px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+
+.lineage-node-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.lineage-node-pid {
+  font-size: 11px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.lineage-node-metrics {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.lineage-metric-conn {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.lineage-metric-blocked {
+  color: var(--danger, #dc2626);
+  font-weight: 600;
+}
+
+.lineage-detail-pane {
+  padding: 12px;
+}
+
+.lineage-detail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lineage-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lineage-detail-head-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.lineage-detail-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.lineage-detail-sub {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 2px;
+}
+
+.lineage-detail-section {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lineage-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.lineage-cmdline {
+  font-size: 11px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  max-height: 52px;
+  overflow: hidden;
+  word-break: break-all;
+}
+
+.lineage-cmdline.is-expanded {
+  max-height: none;
+}
+
+.lineage-cmdline-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 10.5px;
+}
+
+.lineage-link-btn {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.lineage-domain-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lineage-domain-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.lineage-domain-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+}
+
+.lineage-domain-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.lineage-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.lineage-icon-btn:hover {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.lineage-detail-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+@media (max-width: 920px) {
+  .lineage-grid {
+    grid-template-columns: 1fr;
+  }
+}

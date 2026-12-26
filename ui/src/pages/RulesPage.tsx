@@ -63,6 +63,11 @@ import {
   type SplitLaneCombineMode,
   type WslProxyConfig,
 } from "../types";
+import type {
+  PendingRuleCreateJump,
+  PendingRuleEditJump,
+  PendingSplitLaneJump,
+} from "../lineageHelpers";
 import {
   MAX_PROCESS_FILTER_CWD_PREFIXES,
   MAX_PROCESS_FILTER_PATTERNS,
@@ -255,8 +260,12 @@ interface RulesPageProps {
   profileBindableNodes?: ProfileBindableNodesEntry[];
   openNewRuleSignal: number;
   onConsumeOpenNewRule: () => void;
-  pendingSplitLaneJump?: { ruleId: string; domain: string; seq: number } | null;
+  pendingSplitLaneJump?: PendingSplitLaneJump | null;
   onConsumePendingSplitLaneJump?: () => void;
+  pendingRuleCreateJump?: PendingRuleCreateJump | null;
+  onConsumePendingRuleCreateJump?: () => void;
+  pendingRuleEditJump?: PendingRuleEditJump | null;
+  onConsumePendingRuleEditJump?: () => void;
   onProbeRuleExit?: (ruleId: string) => Promise<void>;
   onAcceptRuleExitBaseline?: (ruleId: string) => Promise<void>;
   onPauseRuleExitGuard?: (ruleId: string, durationMinutes: number) => Promise<void>;
@@ -312,6 +321,10 @@ export function RulesPage({
   onConsumeOpenNewRule,
   pendingSplitLaneJump = null,
   onConsumePendingSplitLaneJump,
+  pendingRuleCreateJump = null,
+  onConsumePendingRuleCreateJump,
+  pendingRuleEditJump = null,
+  onConsumePendingRuleEditJump,
   onProbeRuleExit,
   onAcceptRuleExitBaseline,
   onPauseRuleExitGuard,
@@ -2387,7 +2400,7 @@ export function RulesPage({
     onScrollTop();
   };
 
-  // P0 Closed-Loop Synergy: jump from TrafficStats expanded rule domain -> pre-filled Split-Lane draft
+  // Closed-Loop Synergy: jump from TrafficStats / Lineage / Connection Detail -> pre-filled Split-Lane draft
   useEffect(() => {
     if (!pendingSplitLaneJump || adminUnavailable) return;
     const targetRule = (status?.config?.rules ?? []).find(
@@ -2397,14 +2410,22 @@ export function RulesPage({
       onConsumePendingSplitLaneJump?.();
       return;
     }
+    const domain = pendingSplitLaneJump.domain?.trim() ?? "";
+    const childProcess = pendingSplitLaneJump.childProcess?.trim() ?? "";
     handleEditRule(targetRule);
     setShowSplitLanes(true);
     setEditingSplitLaneId(crypto.randomUUID());
     setSplitLaneIsNew(true);
-    setSplitLaneName(buildSplitLaneDraftNameForDomain(pendingSplitLaneJump.domain));
+    setSplitLaneName(
+      domain
+        ? buildSplitLaneDraftNameForDomain(domain)
+        : childProcess
+          ? childProcess.replace(/\.exe$/i, "")
+          : "",
+    );
     setSplitLaneEnabled(true);
-    setSplitLaneChildProcsText("");
-    setSplitLaneDomainsText(pendingSplitLaneJump.domain.trim());
+    setSplitLaneChildProcsText(childProcess);
+    setSplitLaneDomainsText(domain);
     setSplitLanePresets([]);
     setSplitLanePreviewPresetId(null);
     setSplitLaneCombineMode("any");
@@ -2414,6 +2435,65 @@ export function RulesPage({
     setSplitLaneFormError(null);
     onConsumePendingSplitLaneJump?.();
   }, [pendingSplitLaneJump?.seq]);
+
+  // Closed-Loop Synergy: jump from Lineage / Connection Detail -> pre-filled Create Rule draft
+  useEffect(() => {
+    if (!pendingRuleCreateJump || adminUnavailable) return;
+    onSubTabChange("apps");
+    resetRuleForm();
+    setShowRuleForm(true);
+    const exePath = pendingRuleCreateJump.exePath?.trim() ?? "";
+    const procName = pendingRuleCreateJump.processName?.trim() ?? "";
+    if (exePath) {
+      setMatchMode("executable_path");
+      setPattern(exePath);
+    } else if (procName) {
+      setMatchMode("process_name");
+      setPattern(procName);
+    }
+    setRuleName(
+      procName.replace(/\.exe$/i, "") ||
+        exePath.replace(/\//g, "\\").split("\\").pop()?.replace(/\.exe$/i, "") ||
+        "",
+    );
+    if (pendingRuleCreateJump.isSharedRuntime) {
+      setPfOpen(true);
+      setPfCmdPatterns(
+        pendingRuleCreateJump.suggestedPattern
+          ? [pendingRuleCreateJump.suggestedPattern]
+          : [],
+      );
+      setPfCwdPrefixes(
+        pendingRuleCreateJump.suggestedCwd
+          ? [pendingRuleCreateJump.suggestedCwd]
+          : [],
+      );
+    }
+    onScrollTop();
+    onConsumePendingRuleCreateJump?.();
+  }, [pendingRuleCreateJump?.seq]);
+
+  // Closed-Loop Synergy: jump from Connection Detail Diagnosis -> edit existing rule
+  useEffect(() => {
+    if (!pendingRuleEditJump || adminUnavailable) return;
+    const targetRule = (status?.config?.rules ?? []).find(
+      (r) => r.id === pendingRuleEditJump.ruleId,
+    );
+    if (!targetRule) {
+      onConsumePendingRuleEditJump?.();
+      return;
+    }
+    onSubTabChange("apps");
+    handleEditRule(targetRule);
+    if (pendingRuleEditJump.section === "split_lanes") {
+      setShowSplitLanes(true);
+    } else if (pendingRuleEditJump.section === "exit_guard") {
+      setShowExitGuard(true);
+    } else if (pendingRuleEditJump.section === "process_filter") {
+      setPfOpen(true);
+    }
+    onConsumePendingRuleEditJump?.();
+  }, [pendingRuleEditJump?.seq]);
 
   const exitGuardByRuleId = useMemo(() => {
     const map = new Map<string, NonNullable<EngineStatus["exit_guard_statuses"]>[number]>();

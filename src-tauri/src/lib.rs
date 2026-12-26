@@ -23,7 +23,7 @@ use antlane_common::{
     MihomoCoreUpdateCheckResult, MihomoCoreUpdateProgress, MihomoCoreUpdateTarget, MihomoLogLevel,
     MihomoMode, MihomoProfile, MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem,
     MihomoRuleProviderInfo, MinimalEngineStatus, PresetRegistrySnapshot, PresetSaveResult,
-    PresetSwitchResult, ProfileBindableNodesEntry, ProxyHealthStatus, ProxyServerConfig,
+    PresetSwitchResult, ProfileBindableNodesEntry, ProcessLineageSnapshot, ProxyHealthStatus, ProxyServerConfig,
     RoutingTemplate,
     RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleExitGuardStatus, RuleSaveResult,
     RunningProcessInfo,
@@ -221,6 +221,18 @@ async fn get_recent_events(since_id: u64, limit: usize) -> Result<Vec<Connection
         .map_err(map_err)?
     {
         IpcResponse::Events { items } => Ok(items),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn get_process_lineage_snapshot() -> Result<ProcessLineageSnapshot, String> {
+    match ipc_client::request(IpcRequest::GetProcessLineageSnapshot)
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::ProcessLineageSnapshot { snapshot } => Ok(snapshot),
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
     }
@@ -2742,6 +2754,7 @@ pub fn run() {
             get_status,
             get_startup_state,
             get_recent_events,
+            get_process_lineage_snapshot,
             clear_events,
             get_traffic_stats,
             clear_traffic_stats,

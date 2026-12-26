@@ -403,6 +403,17 @@ impl NatTable {
         self.flows.len()
     }
 
+    pub fn active_connection_counts_by_pid(&self) -> std::collections::HashMap<u32, usize> {
+        let mut counts = std::collections::HashMap::new();
+        for entry in self.flows.iter() {
+            let flow = entry.value();
+            if flow.pid > 4 && !flow.is_closing() {
+                *counts.entry(flow.pid).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
     pub fn is_empty(&self) -> bool {
         self.flows.is_empty()
     }

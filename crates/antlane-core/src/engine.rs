@@ -62,7 +62,7 @@ use antlane_common::{
     MihomoProxiesSnapshot, MihomoProxyProviderInfo, MihomoRuleItem, MihomoRuleProviderInfo,
     MinimalCustomListenerItem, MinimalEngineStatus, MinimalPresetItem, NetworkTriggerCondition,
     PresetRegistry, PresetRegistrySnapshot, PresetSaveResult, PresetSummary, PresetSwitchResult,
-    ProfileBindableNodesEntry, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
+    ProcessLineageSnapshot, ProfileBindableNodesEntry, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
     RedactedCustomListenerInfo, RoutingTemplate, RoutingTemplateDetail, RuleAction,
     RuleDeleteResult, RuleDirectBlockInfo, RuleExitGuardPhase, RuleExitGuardStatus, RuleSaveResult,
     RunSessionPolicy, RunningProcessInfo, SplitLaneTarget, SubscriptionRoutingSummary,
@@ -365,6 +365,10 @@ impl RingEventSink {
             items.drain(..start);
         }
         items
+    }
+
+    fn snapshot_all(&self) -> Vec<ConnectionEvent> {
+        self.events.lock().unwrap().iter().cloned().collect()
     }
 
     fn clear(&self) {
@@ -3850,6 +3854,13 @@ impl AntlaneEngine {
                 mihomo_outbound: mihomo_outbound.clone(),
                 mihomo_rule: mihomo_rule.clone(),
                 mihomo_chains: mihomo_chains.clone(),
+                rule_id: None,
+                root_pid: None,
+                root_process_path: None,
+                split_lane_name: None,
+                shim_name: None,
+                inheritance_source: None,
+                diagnostic_code: None,
             });
 
             let mixed_id = self.next_mixed_event_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3870,6 +3881,13 @@ impl AntlaneEngine {
                 mihomo_outbound,
                 mihomo_rule,
                 mihomo_chains,
+                rule_id: None,
+                root_pid: None,
+                root_process_path: None,
+                split_lane_name: None,
+                shim_name: None,
+                inheritance_source: None,
+                diagnostic_code: None,
             });
         }
     }
@@ -3895,6 +3913,65 @@ impl AntlaneEngine {
     pub fn clear_events(&self) {
         self.events.clear();
         self.mixed_events.clear();
+    }
+
+    pub fn get_process_lineage_snapshot(&self) -> ProcessLineageSnapshot {
+        let mut active_conns_by_pid = self.state.nat_table.active_connection_counts_by_pid();
+        for (pid, count) in self.state.active_udp_connection_counts_by_pid() {
+            *active_conns_by_pid.entry(pid).or_insert(0) += count;
+        }
+
+        let mut recent_blocked_by_pid: HashMap<u32, usize> = HashMap::new();
+        let mut recent_domains_by_pid: HashMap<u32, Vec<String>> = HashMap::new();
+        let events = self.events.snapshot_all();
+        for ev in events.iter().rev() {
+            if ev.pid <= 4 {
+                continue;
+            }
+            let d = ev.decision.as_str();
+            if d == "BLOCK"
+                || d == "DEFAULT_BLOCK"
+                || d == "KILL_SWITCH_DROP"
+                || d == "EXIT_GUARD_BLOCK"
+                || d == "QUIC_FALLBACK_DROP"
+                || d == "IPV6_BLOCK"
+                || d == "PROXY_ERROR"
+            {
+                *recent_blocked_by_pid.entry(ev.pid).or_insert(0) += 1;
+            }
+            if let Some(ref domain) = ev.domain_sni {
+                let trimmed = domain.trim();
+                if !trimmed.is_empty() {
+                    let list = recent_domains_by_pid.entry(ev.pid).or_default();
+                    if list.len() < 5 && !list.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+                        list.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+
+        let (default_policy, default_target) = {
+            let cfg = self.state.config.read().unwrap();
+            let target = cfg
+                .default_proxy_id
+                .and_then(|id| cfg.proxies.iter().find(|p| p.id == id))
+                .map(|p| p.name.clone());
+            (cfg.default_app_policy.clone(), target)
+        };
+
+        let generated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        self.state.process_tree.build_lineage_snapshot(
+            &active_conns_by_pid,
+            &recent_blocked_by_pid,
+            &recent_domains_by_pid,
+            default_policy,
+            default_target,
+            generated_at_ms,
+        )
     }
 
     pub fn get_traffic_stats(
@@ -6741,6 +6818,7 @@ impl AntlaneEngine {
             owner_client_creation_time: client_rec.creation_time,
             owner_sid: client_sid,
             detached,
+            shim_name: policy.shim_name.clone(),
             created_at: std::time::Instant::now(),
         });
         self.state.clear_caches();
@@ -19027,6 +19105,13 @@ rules:
             mihomo_outbound: None,
             mihomo_rule: None,
             mihomo_chains: None,
+            rule_id: None,
+            root_pid: None,
+            root_process_path: None,
+            split_lane_name: None,
+            shim_name: None,
+            inheritance_source: None,
+            diagnostic_code: None,
         });
         engine
             .state
@@ -22750,6 +22835,7 @@ rules:
                 owner_client_creation_time: 1,
                 owner_sid: vec![1, 2],
                 detached: false,
+                shim_name: None,
                 created_at: std::time::Instant::now(),
             });
 
@@ -22825,6 +22911,7 @@ rules:
                 owner_client_creation_time: self_rec.creation_time,
                 owner_sid: vec![1, 2],
                 detached: false,
+                shim_name: None,
                 created_at: std::time::Instant::now(),
             });
 
@@ -23133,6 +23220,7 @@ rules:
                 owner_client_creation_time: 1,
                 owner_sid: vec![1, 2],
                 detached: false,
+                shim_name: None,
                 created_at: std::time::Instant::now(),
             });
         assert!(engine.state.process_tree.active_run_protection().has_strict);
@@ -23376,6 +23464,7 @@ rules:
                 owner_client_creation_time: 1,
                 owner_sid: vec![1, 2],
                 detached: false,
+                shim_name: None,
                 created_at: std::time::Instant::now(),
             },
         );
@@ -32255,6 +32344,13 @@ rules:
             mihomo_outbound: None,
             mihomo_rule: None,
             mihomo_chains: None,
+            rule_id: None,
+            root_pid: None,
+            root_process_path: None,
+            split_lane_name: None,
+            shim_name: None,
+            inheritance_source: None,
+            diagnostic_code: None,
         };
 
         sink.emit(mk_ev(1, Some("cloudflare-ech.com")));
@@ -32367,6 +32463,13 @@ rules:
             mihomo_outbound: None,
             mihomo_rule: None,
             mihomo_chains: None,
+            rule_id: None,
+            root_pid: None,
+            root_process_path: None,
+            split_lane_name: None,
+            shim_name: None,
+            inheritance_source: None,
+            diagnostic_code: None,
         };
         sink.emit(ev);
         sink.register_mihomo_flow_event("tcp", 51001, 19080, 1);
@@ -32487,6 +32590,13 @@ rules:
             mihomo_outbound: None,
             mihomo_rule: None,
             mihomo_chains: None,
+            rule_id: None,
+            root_pid: None,
+            root_process_path: None,
+            split_lane_name: None,
+            shim_name: None,
+            inheritance_source: None,
+            diagnostic_code: None,
         });
         sink.emit(ConnectionEvent {
             id: 3,
@@ -32505,6 +32615,13 @@ rules:
             mihomo_outbound: None,
             mihomo_rule: None,
             mihomo_chains: None,
+            rule_id: None,
+            root_pid: None,
+            root_process_path: None,
+            split_lane_name: None,
+            shim_name: None,
+            inheritance_source: None,
+            diagnostic_code: None,
         });
         sink.register_mihomo_flow_event("tcp", 52000, 19080, 2);
         sink.register_mihomo_flow_event("tcp", 52000, 31001, 3);

@@ -35,7 +35,8 @@ use crate::windivert_ffi::{
 use antlane_common::{
     custom_proxy_mihomo_name, exit_guard_failover_binding_id, is_run_session_id, is_tailscale_ipv4,
     is_tailscale_ipv6, parse_cross_profile_node_mihomo_name, parse_custom_proxy_mihomo_name,
-    AppConfig, AppRule, ConnectionEvent, DefaultAppPolicy, DnsEnhancedMode, DnsProxyScope,
+    AppConfig, AppRule, ConnectionDiagnosticCode, ConnectionEvent, DefaultAppPolicy,
+    DnsEnhancedMode, DnsProxyScope, LineageInheritanceSource,
     MatchMode, ParsedLanTarget, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig, RuleAction,
     SplitLaneTarget, WslRuntimeStatus, BUILTIN_MIHOMO_PROXY_ID, DEFAULT_POLICY_RULE_ID,
     SYSTEM_UPDATER_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID, TRAFFIC_DEFAULT_POLICY_KEY,
@@ -1034,6 +1035,103 @@ pub(crate) fn classify_socket_v4_eligibility(
         local_ip: local_v6,
         remote_ip: remote_v6,
         remote_port,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionEventMeta {
+    pub rule_id: Option<Uuid>,
+    pub root_pid: Option<u32>,
+    pub root_process_path: Option<String>,
+    pub split_lane_name: Option<String>,
+    pub shim_name: Option<String>,
+    pub inheritance_source: Option<LineageInheritanceSource>,
+    pub diagnostic_code: Option<ConnectionDiagnosticCode>,
+}
+
+impl ConnectionEventMeta {
+    pub fn from_resolved(resolved: &ResolvedProcess) -> Self {
+        Self {
+            rule_id: Some(resolved.rule.id),
+            root_pid: resolved.root_pid,
+            root_process_path: resolved.root_process_path.clone(),
+            split_lane_name: None,
+            shim_name: resolved.shim_name.clone(),
+            inheritance_source: Some(resolved.inheritance_source),
+            diagnostic_code: None,
+        }
+    }
+}
+
+pub fn classify_connection_diagnostic_code(
+    decision: &str,
+    error: Option<&str>,
+) -> Option<ConnectionDiagnosticCode> {
+    let err_lc = error.map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    let err_raw = error.unwrap_or("");
+    match decision {
+        "QUIC_FALLBACK_DROP" => Some(ConnectionDiagnosticCode::QuicFallbackDrop),
+        "IPV6_BLOCK" => Some(ConnectionDiagnosticCode::Ipv6AntiLeakDrop),
+        "EXIT_GUARD_BLOCK" => Some(ConnectionDiagnosticCode::ExitGuardTripped),
+        "KILL_SWITCH_DROP" => {
+            if err_lc.contains("exit guard") || err_raw.contains("出口守卫") {
+                Some(ConnectionDiagnosticCode::ExitGuardTripped)
+            } else if err_lc.contains("stale")
+                || err_lc.contains("cross-profile")
+                || err_raw.contains("跨订阅")
+                || err_raw.contains("目标已失效")
+                || err_raw.contains("未找到绑定的节点")
+                || err_raw.contains("绑定失效")
+            {
+                Some(ConnectionDiagnosticCode::StaleCrossProfileTarget)
+            } else if err_lc.contains("direct")
+                || err_raw.contains("直连")
+                || err_lc.contains("direct_mode")
+            {
+                Some(ConnectionDiagnosticCode::KillSwitchDirectBlocked)
+            } else {
+                Some(ConnectionDiagnosticCode::KillSwitchCoreOffline)
+            }
+        }
+        "PROXY_ERROR" => {
+            if err_lc.contains("stale")
+                || err_lc.contains("cross-profile")
+                || err_raw.contains("跨订阅")
+                || err_raw.contains("目标已失效")
+            {
+                Some(ConnectionDiagnosticCode::StaleCrossProfileTarget)
+            } else {
+                Some(ConnectionDiagnosticCode::UpstreamProxyError)
+            }
+        }
+        "BLOCK" => {
+            if err_lc.contains("dns")
+                && (err_lc.contains("fail-closed")
+                    || err_lc.contains("unavailable")
+                    || err_raw.contains("失败封闭")
+                    || err_raw.contains("不可用"))
+            {
+                Some(ConnectionDiagnosticCode::DnsFailClosedDrop)
+            } else {
+                None
+            }
+        }
+        "DEFAULT_DIRECT" | "UNMATCHED_DIRECT" => {
+            Some(ConnectionDiagnosticCode::UnmatchedDirect)
+        }
+        _ => {
+            if decision.starts_with("DNS_")
+                && (err_lc.contains("fail-closed")
+                    || err_lc.contains("unavailable")
+                    || err_lc.contains("offline")
+                    || err_raw.contains("不可用")
+                    || err_raw.contains("未运行"))
+            {
+                Some(ConnectionDiagnosticCode::DnsFailClosedDrop)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -3183,6 +3281,10 @@ impl SharedInterceptorState {
                 process_filter: None,
             },
             root_process_name: Some(matched.service_label),
+            root_pid: None,
+            root_process_path: None,
+            shim_name: None,
+            inheritance_source: LineageInheritanceSource::DirectMatch,
         })
     }
 
@@ -3472,11 +3574,65 @@ impl SharedInterceptorState {
         rule_name: Option<String>,
         error: Option<String>,
     ) -> u64 {
+        self.emit_event_with_meta(
+            pid,
+            process_name,
+            process_path,
+            root_process_name,
+            protocol,
+            dst_ip,
+            dst_port,
+            domain_sni,
+            decision,
+            rule_name,
+            error,
+            ConnectionEventMeta::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_event_with_meta(
+        &self,
+        pid: u32,
+        process_name: String,
+        process_path: String,
+        root_process_name: Option<String>,
+        protocol: &str,
+        dst_ip: String,
+        dst_port: u16,
+        domain_sni: Option<String>,
+        decision: &str,
+        rule_name: Option<String>,
+        error: Option<String>,
+        meta: ConnectionEventMeta,
+    ) -> u64 {
         let id = self.next_event_id.fetch_add(1, Ordering::Relaxed) + 1;
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        let (cached_rule_id, cached_root_pid, cached_root_path, cached_shim, cached_source) =
+            if pid > 4
+                && (meta.rule_id.is_none()
+                    || meta.root_pid.is_none()
+                    || meta.root_process_path.is_none()
+                    || meta.shim_name.is_none()
+                    || meta.inheritance_source.is_none())
+            {
+                self.process_tree.lookup_cached_lineage_for_event(pid)
+            } else {
+                (None, None, None, None, None)
+            };
+        let diagnostic_code = meta
+            .diagnostic_code
+            .or_else(|| classify_connection_diagnostic_code(decision, error.as_deref()));
+        let inheritance_source = meta.inheritance_source.or(cached_source).or_else(|| {
+            if decision.starts_with("DEFAULT_") {
+                Some(LineageInheritanceSource::DefaultPolicy)
+            } else {
+                None
+            }
+        });
         self.event_sink.emit(ConnectionEvent {
             id,
             timestamp_ms,
@@ -3494,8 +3650,26 @@ impl SharedInterceptorState {
             mihomo_outbound: None,
             mihomo_rule: None,
             mihomo_chains: None,
+            rule_id: meta.rule_id.or(cached_rule_id),
+            root_pid: meta.root_pid.or(cached_root_pid),
+            root_process_path: meta.root_process_path.or(cached_root_path),
+            split_lane_name: meta.split_lane_name,
+            shim_name: meta.shim_name.or(cached_shim),
+            inheritance_source,
+            diagnostic_code,
         });
         id
+    }
+
+    pub fn active_udp_connection_counts_by_pid(&self) -> std::collections::HashMap<u32, usize> {
+        let mut counts = std::collections::HashMap::new();
+        for entry in self.udp_relays.iter() {
+            let pid = entry.key().pid;
+            if pid > 4 {
+                *counts.entry(pid).or_insert(0) += entry.value().len().max(1);
+            }
+        }
+        counts
     }
 }
 
@@ -10894,6 +11068,7 @@ async fn handle_relayed_tcp(
             flow.mihomo_target.clone()
         };
     let mut active_split_lane: Option<ActiveSplitLaneState> = None;
+    let mut active_split_lane_name: Option<String> = None;
 
     if flow.rule_id != DEFAULT_POLICY_RULE_ID
         && flow.rule_id != SYSTEM_UPDATER_RULE_ID
@@ -10934,6 +11109,7 @@ async fn handle_relayed_tcp(
                 proxy = split_proxy;
                 event_rule_name = format!("{} · {}", flow.rule_name, lane_name);
                 effective_traffic_target = traffic_target;
+                active_split_lane_name = Some(lane_name);
                 active_split_lane = Some(ActiveSplitLaneState {
                     lane_id,
                     target: lane_target,
@@ -10953,7 +11129,7 @@ async fn handle_relayed_tcp(
                 } else {
                     "PROXY_ERROR"
                 };
-                state.emit_event(
+                state.emit_event_with_meta(
                     flow.pid,
                     flow.process_name.clone(),
                     flow.process_path.clone(),
@@ -10965,6 +11141,11 @@ async fn handle_relayed_tcp(
                     decision,
                     Some(format!("{} · {}", flow.rule_name, lane_name)),
                     Some(reason.clone()),
+                    ConnectionEventMeta {
+                        rule_id: Some(flow.rule_id),
+                        split_lane_name: Some(lane_name),
+                        ..Default::default()
+                    },
                 );
                 return Err(anyhow!(reason));
             }
@@ -10984,7 +11165,7 @@ async fn handle_relayed_tcp(
             ) {
                 return Ok(());
             }
-            let event_id = state.emit_event(
+            let event_id = state.emit_event_with_meta(
                 flow.pid,
                 flow.process_name.clone(),
                 flow.process_path.clone(),
@@ -10996,6 +11177,11 @@ async fn handle_relayed_tcp(
                 "PROXY",
                 Some(event_rule_name),
                 None,
+                ConnectionEventMeta {
+                    rule_id: Some(flow.rule_id),
+                    split_lane_name: active_split_lane_name.clone(),
+                    ..Default::default()
+                },
             );
             let local_port = upstream.local_addr().ok().map(|a| a.port());
             if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
@@ -11051,7 +11237,7 @@ async fn handle_relayed_tcp(
                     .mihomo_proxy_connect_errors
                     .fetch_add(1, Ordering::Relaxed);
             }
-            state.emit_event(
+            state.emit_event_with_meta(
                 flow.pid,
                 flow.process_name.clone(),
                 flow.process_path.clone(),
@@ -11063,6 +11249,11 @@ async fn handle_relayed_tcp(
                 "PROXY_ERROR",
                 Some(event_rule_name),
                 Some(e.to_string()),
+                ConnectionEventMeta {
+                    rule_id: Some(flow.rule_id),
+                    split_lane_name: active_split_lane_name.clone(),
+                    ..Default::default()
+                },
             );
             return Err(e);
         }
@@ -17786,6 +17977,7 @@ mod tests {
             owner_client_creation_time: 50,
             owner_sid: vec![1, 2],
             detached: false,
+            shim_name: None,
             created_at: Instant::now(),
         });
         let prot = tracker.active_run_protection();
@@ -17867,6 +18059,7 @@ mod tests {
             owner_client_creation_time: 50,
             owner_sid: vec![1, 2],
             detached: false,
+            shim_name: None,
             created_at: Instant::now(),
         });
         let strict_prot = tracker.active_run_protection();
@@ -18064,6 +18257,7 @@ mod tests {
             owner_client_creation_time: 50,
             owner_sid: vec![1, 2],
             detached: false,
+            shim_name: None,
             created_at: Instant::now(),
         });
         let prot = tracker.active_run_protection();
@@ -18135,6 +18329,7 @@ mod tests {
             owner_client_creation_time: 50,
             owner_sid: vec![1, 2],
             detached: false,
+            shim_name: None,
             created_at: Instant::now(),
         });
         let strict_prot = tracker.active_run_protection();
@@ -18899,6 +19094,7 @@ mod tests {
                 owner_client_creation_time: 100,
                 owner_sid: vec![1, 2, 3],
                 detached: false,
+                shim_name: None,
                 created_at: Instant::now(),
             });
         let curl_live = crate::process_tree::ProcessRecord {
@@ -20849,6 +21045,7 @@ mod tests {
                 owner_client_creation_time: live.creation_time,
                 owner_sid: vec![1, 2, 3, 4],
                 detached: false,
+                shim_name: None,
                 created_at: Instant::now(),
             },
         );
@@ -21291,6 +21488,10 @@ mod tests {
             exe_name: "cursor.exe".into(),
             rule: rule.clone(),
             root_process_name: None,
+            root_pid: None,
+            root_process_path: None,
+            shim_name: None,
+            inheritance_source: LineageInheritanceSource::DirectMatch,
         };
         let dns_pol = evaluate_effective_dns_policy(&state, &cfg, pid_a, Some(&resolved_proc));
         assert!(dns_pol.rule_direct_blocked);
@@ -21305,6 +21506,10 @@ mod tests {
             exe_name: "cursor.exe".into(),
             rule: non_ks_rule,
             root_process_name: None,
+            root_pid: None,
+            root_process_path: None,
+            shim_name: None,
+            inheritance_source: LineageInheritanceSource::DirectMatch,
         };
         let non_ks_dns_pol =
             evaluate_effective_dns_policy(&state, &cfg, pid_non_ks, Some(&non_ks_proc));
@@ -22260,5 +22465,46 @@ mod tests {
         assert_eq!(wsl_addr.network().if_idx, 17);
         assert_eq!(wsl_rst[33], 0x14);
         assert_ne!(&wsl_rst[10..12], &[0, 0]);
+    }
+
+    #[test]
+    fn classify_connection_diagnostic_code_and_emit_event_with_meta() {
+        assert_eq!(
+            classify_connection_diagnostic_code("QUIC_FALLBACK_DROP", None),
+            Some(ConnectionDiagnosticCode::QuicFallbackDrop)
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code("IPV6_BLOCK", None),
+            Some(ConnectionDiagnosticCode::Ipv6AntiLeakDrop)
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code("EXIT_GUARD_BLOCK", Some("IP mismatch")),
+            Some(ConnectionDiagnosticCode::ExitGuardTripped)
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code("KILL_SWITCH_DROP", Some("Strict Kill Switch proxy listener unavailable")),
+            Some(ConnectionDiagnosticCode::KillSwitchCoreOffline)
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code("KILL_SWITCH_DROP", Some("节点选择为直连，已阻断")),
+            Some(ConnectionDiagnosticCode::KillSwitchDirectBlocked)
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code("KILL_SWITCH_DROP", Some("跨订阅目标已失效")),
+            Some(ConnectionDiagnosticCode::StaleCrossProfileTarget)
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code("PROXY_ERROR", Some("dial timeout")),
+            Some(ConnectionDiagnosticCode::UpstreamProxyError)
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code("BLOCK", Some("DNS fail-closed active")),
+            Some(ConnectionDiagnosticCode::DnsFailClosedDrop)
+        );
+        assert_eq!(
+            classify_connection_diagnostic_code("DEFAULT_DIRECT", None),
+            Some(ConnectionDiagnosticCode::UnmatchedDirect)
+        );
+        assert_eq!(classify_connection_diagnostic_code("PROXY", None), None);
     }
 }

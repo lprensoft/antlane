@@ -44,6 +44,7 @@ import type {
   PresetSaveResult,
   PresetSwitchResult,
   ProfileBindableNodesEntry,
+  ProcessLineageSnapshot,
   ProxyHealthStatus,
   ProxyServerConfig,
   ResolvedAppIcon,
@@ -95,6 +96,8 @@ export const api = {
   getStartupState: () => invoke<BackendStartupStatus>("get_startup_state"),
   getRecentEvents: (sinceId: number, limit = 200) =>
     invoke<ConnectionEvent[]>("get_recent_events", { sinceId, limit }),
+  getProcessLineageSnapshot: () =>
+    invoke<ProcessLineageSnapshot>("get_process_lineage_snapshot"),
   clearEvents: () => invoke<void>("clear_events"),
   getTrafficStats: (buckets: TrafficBucketWindow[]) =>
     invoke<TrafficStatsSnapshot>("get_traffic_stats", { buckets }),

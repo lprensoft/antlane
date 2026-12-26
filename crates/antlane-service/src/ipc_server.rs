@@ -659,6 +659,9 @@ impl RequestHandler for AntlaneEngine {
                 IpcRequest::ListRunningProcesses => IpcResponse::RunningProcesses {
                     items: self.list_running_processes().await,
                 },
+                IpcRequest::GetProcessLineageSnapshot => IpcResponse::ProcessLineageSnapshot {
+                    snapshot: self.get_process_lineage_snapshot(),
+                },
                 IpcRequest::OpenGitHubProxyBridge { proxy_id } => {
                     match self.open_github_proxy_bridge(proxy_id).await {
                         Ok((port, token)) => IpcResponse::GitHubProxyBridge { port, token },
@@ -3227,6 +3230,12 @@ mod tests {
             .await
             .unwrap(),
             IpcResponse::Events { .. }
+        ));
+        assert!(matches!(
+            send_single_ipc_request(&pipe, &IpcRequest::GetProcessLineageSnapshot)
+                .await
+                .unwrap(),
+            IpcResponse::Error { .. }
         ));
         assert!(matches!(
             send_single_ipc_request(&pipe, &IpcRequest::GetTrafficStats { buckets: vec![] })

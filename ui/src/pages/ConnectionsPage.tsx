@@ -19,7 +19,21 @@ import {
   resolveSelectedConnectionDetail,
   type CompactConnectionRow,
 } from "../connectionLogHelpers";
+import {
+  diagnoseConnectionEvent,
+  type ConnectionQuickAction,
+} from "../connectionDiagnostics";
+import {
+  buildRuleCreatePrefillFromNode,
+  getInheritanceLabelKey,
+  type PendingConnLogFilter,
+  type PendingLineageFocus,
+  type PendingRuleCreateJump,
+  type PendingRuleEditJump,
+} from "../lineageHelpers";
+import type { ConnectionsSubTab } from "../relaunchViewState";
 import { GlobeIcon, InfoIcon, ServerIcon, ShieldIcon, TrashIcon } from "../components/Icons";
+import { ProcessLineagePanel } from "../components/ProcessLineagePanel";
 import { CompactProcessIcon, RuleAppIcon } from "../components/RuleAppIcon";
 import {
   Banner,
@@ -30,6 +44,7 @@ import {
   PageHeader,
   SearchInput,
   SegmentedControl,
+  SubTabBar,
   ToggleSwitch,
 } from "../components/ui";
 
@@ -294,6 +309,22 @@ interface ConnectionsPageProps {
   onRelaunchAsAdmin: () => void;
   locale: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
+  subTab: ConnectionsSubTab;
+  onSubTabChange: (tab: ConnectionsSubTab) => void;
+  pendingLogFilter?: PendingConnLogFilter | null;
+  onConsumePendingLogFilter?: () => void;
+  pendingLineageFocus?: PendingLineageFocus | null;
+  onConsumePendingLineageFocus?: () => void;
+  onCreateRuleFromJump?: (prefill: PendingRuleCreateJump) => void;
+  onEditRuleFromJump?: (jump: PendingRuleEditJump) => void;
+  onAddChildToSplitLane?: (ruleId: string, childProcess: string) => void;
+  onAddDomainToSplitLane?: (ruleId: string, domain: string) => void;
+  onQuickAllowQuic?: (ruleId: string) => Promise<void>;
+  onQuickDisableBlockIpv6?: () => Promise<void>;
+  onQuickStartMihomo?: () => Promise<void>;
+  onQuickAcceptExitBaseline?: (ruleId: string) => Promise<void>;
+  onQuickPauseExitGuard?: (ruleId: string, durationMinutes: number) => Promise<void>;
+  onOpenSettings?: () => void;
   onToggleRecordingLogs: (next: boolean) => void;
   onClearEvents: () => void;
   onError: (msg: string | null) => void;
@@ -310,6 +341,22 @@ export function ConnectionsPage({
   onRelaunchAsAdmin,
   locale,
   t,
+  subTab,
+  onSubTabChange,
+  pendingLogFilter = null,
+  onConsumePendingLogFilter,
+  pendingLineageFocus = null,
+  onConsumePendingLineageFocus,
+  onCreateRuleFromJump,
+  onEditRuleFromJump,
+  onAddChildToSplitLane,
+  onAddDomainToSplitLane,
+  onQuickAllowQuic,
+  onQuickDisableBlockIpv6,
+  onQuickStartMihomo,
+  onQuickAcceptExitBaseline,
+  onQuickPauseExitGuard,
+  onOpenSettings,
   onToggleRecordingLogs,
   onClearEvents,
   onError,
@@ -321,8 +368,27 @@ export function ConnectionsPage({
   const [eventMatchMode, setEventMatchMode] = useState<SearchMatchMode>("include");
   const [decisionFilter, setDecisionFilter] = useState<DecisionFilter>("all");
   const [selectedLogRow, setSelectedLogRow] = useState<CompactConnectionRow | null>(null);
+  const [quickActionBusy, setQuickActionBusy] = useState(false);
+  const [localLineageFocus, setLocalLineageFocus] = useState<PendingLineageFocus | null>(null);
   const seenIdsRef = useRef<Set<number> | null>(null);
   const [freshUntil, setFreshUntil] = useState<Map<number, number>>(() => new Map());
+
+  useEffect(() => {
+    if (!pendingLogFilter) return;
+    setEventMatchMode("include");
+    setEventSearch(pendingLogFilter.query);
+    if (pendingLogFilter.decision) {
+      setDecisionFilter(pendingLogFilter.decision);
+    }
+    onSubTabChange("logs");
+    onConsumePendingLogFilter?.();
+  }, [pendingLogFilter?.seq]);
+
+  const effectiveLineageFocus = localLineageFocus ?? pendingLineageFocus;
+  const handleConsumeLineageFocus = useCallback(() => {
+    setLocalLineageFocus(null);
+    onConsumePendingLineageFocus?.();
+  }, [onConsumePendingLineageFocus]);
 
   useEffect(() => {
     if (events.length === 0) return;
@@ -479,6 +545,8 @@ export function ConnectionsPage({
         targetEndpoint.toLowerCase().includes(q) ||
         ev.protocol.toLowerCase().includes(q) ||
         (ev.rule_name?.toLowerCase().includes(q) ?? false) ||
+        (ev.split_lane_name?.toLowerCase().includes(q) ?? false) ||
+        (ev.shim_name?.toLowerCase().includes(q) ?? false) ||
         (ev.mihomo_outbound?.toLowerCase().includes(q) ?? false) ||
         (ev.mihomo_rule?.toLowerCase().includes(q) ?? false) ||
         (ev.mihomo_chains?.some((c) => c.toLowerCase().includes(q)) ?? false) ||
@@ -512,16 +580,78 @@ export function ConnectionsPage({
         const rawError = ev.error?.trim() ?? "";
         const note = rawError ? formatEventNote(rawError, t) : null;
         const isDnsProxy = ev.decision.trim().toLowerCase() === "dns_proxy";
+        const diagnosis = diagnoseConnectionEvent(ev, status);
+        const matchedRule = ev.rule_id
+          ? (status?.config?.rules?.find((r) => r.id === ev.rule_id) ?? null)
+          : ev.rule_name
+            ? (status?.config?.rules?.find((r) => r.name === ev.rule_name) ?? null)
+            : null;
+        const isVirtualDetail =
+          ev.process_name === TRAFFIC_MIXED_PORT_KEY ||
+          ev.process_name === "WSL 2" ||
+          parseTrafficCustomListenerKey(ev.process_name) !== null;
         return {
           ev,
           decision,
           rawError,
           note,
           isDnsProxy,
+          diagnosis,
+          matchedRule,
+          isVirtualDetail,
           count: activeSelected.count,
         };
       })()
     : null;
+
+  const runQuickAction = async (action: ConnectionQuickAction) => {
+    if (quickActionBusy) return;
+    onError(null);
+    if (action.kind === "edit_rule") {
+      setSelectedLogRow(null);
+      onEditRuleFromJump?.({
+        ruleId: action.ruleId,
+        section: action.section,
+        seq: Date.now(),
+      });
+      return;
+    }
+    if (action.kind === "create_rule") {
+      setSelectedLogRow(null);
+      onCreateRuleFromJump?.(
+        buildRuleCreatePrefillFromNode({
+          exe_path: action.exePath,
+          name: action.processName,
+        }),
+      );
+      return;
+    }
+    if (action.kind === "open_settings") {
+      setSelectedLogRow(null);
+      onOpenSettings?.();
+      return;
+    }
+    if (adminLocked || serviceOffline) return;
+    setQuickActionBusy(true);
+    try {
+      if (action.kind === "allow_quic") {
+        await onQuickAllowQuic?.(action.ruleId);
+      } else if (action.kind === "disable_block_ipv6") {
+        await onQuickDisableBlockIpv6?.();
+      } else if (action.kind === "start_mihomo") {
+        await onQuickStartMihomo?.();
+      } else if (action.kind === "accept_exit_baseline") {
+        await onQuickAcceptExitBaseline?.(action.ruleId);
+      } else if (action.kind === "pause_exit_guard") {
+        await onQuickPauseExitGuard?.(action.ruleId, action.durationMinutes);
+      }
+      setSelectedLogRow(null);
+    } catch (err) {
+      onError(String(err));
+    } finally {
+      setQuickActionBusy(false);
+    }
+  };
 
   const headerSubtitle = status?.diagnostics
     ? t("conn.diagSummary", {
@@ -549,29 +679,67 @@ export function ConnectionsPage({
           ) : undefined
         }
         actions={
-          <Button
-            size="sm"
-            variant="warn"
-            disabled={serviceOffline || isElevated !== true}
-            title={adminTip}
-            onClick={async () => {
-              onError(null);
-              try {
-                await api.clearEvents();
-                seenIdsRef.current = new Set();
-                setFreshUntil(new Map());
-                onClearEvents();
-                setSelectedLogRow(null);
-              } catch (err) {
-                onError(String(err));
-              }
-            }}
-          >
-            <TrashIcon />
-            <span>{t("conn.clearLogs")}</span>
-          </Button>
+          subTab === "logs" ? (
+            <Button
+              size="sm"
+              variant="warn"
+              disabled={serviceOffline || isElevated !== true}
+              title={adminTip}
+              onClick={async () => {
+                onError(null);
+                try {
+                  await api.clearEvents();
+                  seenIdsRef.current = new Set();
+                  setFreshUntil(new Map());
+                  onClearEvents();
+                  setSelectedLogRow(null);
+                } catch (err) {
+                  onError(String(err));
+                }
+              }}
+            >
+              <TrashIcon />
+              <span>{t("conn.clearLogs")}</span>
+            </Button>
+          ) : undefined
         }
       />
+
+      <SubTabBar<ConnectionsSubTab>
+        value={subTab}
+        onChange={onSubTabChange}
+        ariaLabel={t("conn.subTabsAria")}
+        tabs={[
+          { value: "logs", label: t("conn.tab.logs") },
+          { value: "lineage", label: t("conn.tab.lineage") },
+        ]}
+      />
+
+      {subTab === "lineage" ? (
+        <ProcessLineagePanel
+          status={status}
+          serviceOffline={serviceOffline}
+          adminLocked={adminLocked}
+          relaunchingAdmin={relaunchingAdmin}
+          onRelaunchAsAdmin={onRelaunchAsAdmin}
+          focusRequest={effectiveLineageFocus}
+          onConsumeFocus={handleConsumeLineageFocus}
+          onFilterLogs={(filter) => {
+            setEventMatchMode("include");
+            setEventSearch(filter.query);
+            if (filter.decision) setDecisionFilter(filter.decision);
+            onSubTabChange("logs");
+          }}
+          onCreateRuleFromNode={(prefill) => onCreateRuleFromJump?.(prefill)}
+          onAddChildToSplitLane={(ruleId, childProcess) =>
+            onAddChildToSplitLane?.(ruleId, childProcess)
+          }
+          onAddDomainToSplitLane={onAddDomainToSplitLane}
+          onError={onError}
+          t={t}
+        />
+      ) : (
+        <>
 
       {!serviceOffline && isElevated === false && (
         <Banner
@@ -815,6 +983,22 @@ export function ConnectionsPage({
                     )}
                   </span>
                   <span className="conn-log-meta">
+                    {ev.shim_name && (
+                      <span
+                        className="conn-micro-tag is-shim"
+                        title={`${t("conn.detailShim")}: ${ev.shim_name}`}
+                      >
+                        {ev.shim_name}
+                      </span>
+                    )}
+                    {ev.split_lane_name && (
+                      <span
+                        className="conn-micro-tag is-lane"
+                        title={`${t("conn.detailSplitLane")}: ${ev.split_lane_name}`}
+                      >
+                        {ev.split_lane_name}
+                      </span>
+                    )}
                     {metaDisplay.showRuleText && ev.rule_name && (
                       <span className="conn-rule-text" title={ev.rule_name}>
                         {ev.rule_name}
@@ -863,6 +1047,8 @@ export function ConnectionsPage({
           </div>
         )}
       </div>
+        </>
+      )}
 
       <Modal
         open={Boolean(detail)}
@@ -927,7 +1113,45 @@ export function ConnectionsPage({
         bodyClassName="modal-body conn-detail-body"
       >
         {detail && (
-          <div className="conn-detail-grid">
+          <div className="conn-detail-wrap">
+            {detail.diagnosis && (
+              <Banner
+                tone={detail.diagnosis.tone}
+                compact
+                title={t(detail.diagnosis.titleKey)}
+                description={t(detail.diagnosis.descKey, detail.diagnosis.descParams)}
+                actions={
+                  detail.diagnosis.actions.length > 0 ? (
+                    <div className="conn-diag-actions">
+                      {detail.diagnosis.actions.map((action, idx) => {
+                        const needsAdmin =
+                          action.kind === "allow_quic" ||
+                          action.kind === "disable_block_ipv6" ||
+                          action.kind === "start_mihomo" ||
+                          action.kind === "accept_exit_baseline" ||
+                          action.kind === "pause_exit_guard";
+                        const disabled =
+                          quickActionBusy ||
+                          (needsAdmin && (adminLocked || serviceOffline));
+                        return (
+                          <Button
+                            key={`${action.kind}-${idx}`}
+                            size="sm"
+                            variant={idx === 0 ? "primary" : "default"}
+                            disabled={disabled}
+                            title={needsAdmin ? adminTip : undefined}
+                            onClick={() => void runQuickAction(action)}
+                          >
+                            {t(action.labelKey)}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                  ) : undefined
+                }
+              />
+            )}
+            <div className="conn-detail-grid">
             <div className="conn-detail-row">
               <span className="conn-detail-label">{t("conn.detailTime")}</span>
               <span className="conn-detail-value mono">
@@ -960,7 +1184,40 @@ export function ConnectionsPage({
                 <span className="conn-detail-label">{t("conn.detailInherited")}</span>
                 <span className="conn-detail-value mono">
                   {detail.ev.root_process_name}
+                  {detail.ev.root_pid ? ` (PID ${detail.ev.root_pid})` : ""}
                 </span>
+              </div>
+            )}
+            {detail.ev.root_process_path && (
+              <div className="conn-detail-row">
+                <span className="conn-detail-label">{t("conn.detailRootPath")}</span>
+                <span className="conn-detail-value mono">
+                  {detail.ev.root_process_path}
+                </span>
+              </div>
+            )}
+            {detail.ev.inheritance_source && (
+              <div className="conn-detail-row">
+                <span className="conn-detail-label">{t("conn.detailInheritanceSource")}</span>
+                <span className="conn-detail-value">
+                  <span
+                    className={`lineage-micro-tag is-src-${detail.ev.inheritance_source}`}
+                  >
+                    {t(getInheritanceLabelKey(detail.ev.inheritance_source))}
+                  </span>
+                </span>
+              </div>
+            )}
+            {detail.ev.shim_name && (
+              <div className="conn-detail-row">
+                <span className="conn-detail-label">{t("conn.detailShim")}</span>
+                <span className="conn-detail-value mono">{detail.ev.shim_name}</span>
+              </div>
+            )}
+            {detail.ev.split_lane_name && (
+              <div className="conn-detail-row">
+                <span className="conn-detail-label">{t("conn.detailSplitLane")}</span>
+                <span className="conn-detail-value mono">{detail.ev.split_lane_name}</span>
               </div>
             )}
             {detail.ev.process_path && (
@@ -1076,6 +1333,100 @@ export function ConnectionsPage({
                     </div>
                   )}
                 </div>
+              </div>
+            )}
+          </div>
+            {!detail.isVirtualDetail && (
+              <div className="conn-detail-quickbar">
+                {detail.ev.process_path && onCreateRuleFromJump && (
+                  <Button
+                    size="sm"
+                    disabled={adminLocked}
+                    title={adminTip}
+                    onClick={() => {
+                      const prefill = buildRuleCreatePrefillFromNode({
+                        exe_path: detail.ev.process_path,
+                        name: detail.ev.process_name,
+                      });
+                      setSelectedLogRow(null);
+                      onCreateRuleFromJump(prefill);
+                    }}
+                  >
+                    {t("conn.quick.createRule")}
+                  </Button>
+                )}
+                {detail.ev.root_process_path &&
+                  detail.ev.root_process_name &&
+                  onCreateRuleFromJump && (
+                    <Button
+                      size="sm"
+                      disabled={adminLocked}
+                      title={adminTip}
+                      onClick={() => {
+                        const prefill = buildRuleCreatePrefillFromNode({
+                          exe_path: detail.ev.root_process_path!,
+                          name: detail.ev.root_process_name!,
+                        });
+                        setSelectedLogRow(null);
+                        onCreateRuleFromJump(prefill);
+                      }}
+                    >
+                      {t("conn.quick.createParentRule")}
+                    </Button>
+                  )}
+                {detail.matchedRule && onEditRuleFromJump && (
+                  <Button
+                    size="sm"
+                    disabled={adminLocked}
+                    title={adminTip}
+                    onClick={() => {
+                      const rid = detail.matchedRule!.id;
+                      setSelectedLogRow(null);
+                      onEditRuleFromJump({ ruleId: rid, seq: Date.now() });
+                    }}
+                  >
+                    {t("conn.quick.editRule")}
+                  </Button>
+                )}
+                {detail.matchedRule &&
+                  detail.matchedRule.action.type === "proxy" &&
+                  detail.ev.root_process_name &&
+                  detail.ev.root_process_name.toLowerCase() !==
+                    detail.ev.process_name.toLowerCase() &&
+                  onAddChildToSplitLane && (
+                    <Button
+                      size="sm"
+                      disabled={adminLocked}
+                      title={adminTip}
+                      onClick={() => {
+                        const rid = detail.matchedRule!.id;
+                        const child = detail.ev.process_name;
+                        setSelectedLogRow(null);
+                        onAddChildToSplitLane(rid, child);
+                      }}
+                    >
+                      {t("conn.quick.addToSplitLane")}
+                    </Button>
+                  )}
+                {detail.ev.pid > 0 && (
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      const pid = detail.ev.pid;
+                      const ruleId = detail.matchedRule?.id;
+                      setSelectedLogRow(null);
+                      setLocalLineageFocus({
+                        pid,
+                        ruleId,
+                        query: detail.ev.process_name,
+                        seq: Date.now(),
+                      });
+                      onSubTabChange("lineage");
+                    }}
+                  >
+                    {t("conn.quick.locateInLineage")}
+                  </Button>
+                )}
               </div>
             )}
           </div>
