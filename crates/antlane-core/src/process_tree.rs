@@ -2568,6 +2568,11 @@ impl ProcessTreeTracker {
             let cand_id = cand_entry.rule.id;
             let cand_gen = cand_entry.job_generation;
             for (mpid, mct) in members {
+                // Skip Windows zombie (exited, handle-held) processes so we never evaluate
+                // them as live or overwrite their `Owned` record with empty `exe_name`.
+                if probe_process_exit_status(mpid, mct) == ProcessExitStatus::ConfirmedExited {
+                    continue;
+                }
                 let mut member_rec = if let Some(cached) = self.records.get(&mpid) {
                     if cached.creation_time == mct {
                         cached.clone()
@@ -3951,6 +3956,24 @@ impl ProcessTreeTracker {
                 if live.creation_time != 0
                     && (child_creation == 0 || live.creation_time <= child_creation)
                 {
+                    if probe_process_exit_status(ppid, live.creation_time)
+                        == ProcessExitStatus::ConfirmedExited
+                    {
+                        if let Some(tomb) = self.tombstones.get(&(ppid, live.creation_time)) {
+                            let mut rec = tomb.clone();
+                            rec.exited = true;
+                            return Some(rec);
+                        }
+                        if let Some(cached) = self.records.get(&ppid) {
+                            if cached.creation_time == live.creation_time {
+                                let mut rec = cached.clone();
+                                rec.exited = true;
+                                return Some(rec);
+                            }
+                        }
+                        live.exited = true;
+                        return Some(live);
+                    }
                     if let Some(cached) = self.records.get(&ppid) {
                         if cached.creation_time == live.creation_time && cached.runtime_info_queried {
                             live.cmdline = cached.cmdline.clone();
@@ -12081,6 +12104,235 @@ mod tests {
         drop(_g0);
         drop(_g1);
         drop(_g2);
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn exited_middle_parent_with_open_handle_preserves_broad_ownership() {
+        use antlane_common::{ProcessFilterCombineMode, RuleAction};
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        struct CloseHandleOnDrop(HANDLE);
+        impl Drop for CloseHandleOnDrop {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        let make_rule = |id: Uuid,
+                         name: &str,
+                         pattern: String,
+                         include_children: bool,
+                         action: RuleAction,
+                         process_filter: Option<ProcessRuntimeFilter>| AppRule {
+            id,
+            name: name.to_string(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern,
+            include_children,
+            kill_switch: matches!(action, RuleAction::Block),
+            action,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_zombie_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let comspec = std::env::var_os("COMSPEC")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let node_name = format!("antlane_z_n_{}_{}.exe", std::process::id(), Uuid::new_v4().simple());
+        let child_name = format!("antlane_z_c_{}_{}.exe", std::process::id(), Uuid::new_v4().simple());
+        let node_path = dir.join(&node_name);
+        std::fs::copy(&comspec, &node_path).unwrap();
+        std::fs::copy(&comspec, dir.join(&child_name)).unwrap();
+
+        let r1_id = Uuid::new_v4();
+        let r2_id = Uuid::new_v4();
+        let r3_id = Uuid::new_v4();
+        let r1 = make_rule(r1_id, "Node Broad Block", node_name.clone(), true, RuleAction::Block, None);
+        let r2 = make_rule(
+            r2_id,
+            "Node Filtered Block SelfOnly",
+            node_name.clone(),
+            false,
+            RuleAction::Block,
+            Some(ProcessRuntimeFilter {
+                cmdline_patterns: vec!["zombie_gp_marker".into()],
+                cwd_prefixes: Vec::new(),
+                combine_mode: ProcessFilterCombineMode::All,
+            }),
+        );
+        let r3 = make_rule(r3_id, "Child Low Direct", child_name.clone(), false, RuleAction::Direct, None);
+
+        let tracker = ProcessTreeTracker::new();
+        tracker.update_rules(&[r1.clone(), r2.clone(), r3.clone()]);
+        let r1_gen = tracker.jobs.get(&r1_id).unwrap().generation;
+
+        let mid_script = dir.join("mid.cmd");
+        std::fs::write(
+            &mid_script,
+            format!(
+                "@echo off\r\n\
+                 start \"\" /b .\\{child_name} /d /c \"powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 20\"\r\n\
+                 start \"\" /b .\\{child_name} /d /c \"powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 20\"\r\n\
+                 powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 20\r\n"
+            ),
+        )
+        .unwrap();
+
+        let mut gp = Command::new(&node_path)
+            .current_dir(&dir)
+            .args(["/d", "/k", "rem --zombie_gp_marker"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn isolated zombie gp");
+        let gp_pid = gp.id();
+        assert_eq!(
+            tracker.resolve_record(query_live_process(gp_pid).unwrap()).unwrap().rule.id,
+            r2_id
+        );
+
+        let mut gp_stdin = gp.stdin.take().unwrap();
+        let launch_mid = format!("start \"\" /b .\\{node_name} /d /c .\\mid.cmd\r\n");
+        gp_stdin.write_all(launch_mid.as_bytes()).unwrap();
+        gp_stdin.flush().unwrap();
+
+        let mid_pid = wait_for_child_pid_of_parent(gp_pid, &node_name);
+        let mid_ct = query_live_process(mid_pid).unwrap().creation_time;
+        // Explicitly HOLD an open Windows HANDLE to middle parent so Windows keeps its zombie
+        // EPROCESS alive after termination.
+        let held_handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                0,
+                mid_pid,
+            )
+        };
+        assert!(!held_handle.is_null() && held_handle != INVALID_HANDLE_VALUE);
+        let _mid_handle_guard = CloseHandleOnDrop(held_handle);
+
+        assert_eq!(
+            tracker.resolve_record(query_live_process(mid_pid).unwrap()).unwrap().rule.id,
+            r1_id
+        );
+        assert!(matches!(
+            tracker
+                .suppressed_broad_jobs
+                .get(&(mid_pid, mid_ct, r1_id, r1_gen))
+                .map(|v| v.kind.clone()),
+            Some(BroadJobSuppressionKind::Owned)
+        ));
+
+        let mut gc_pids = Vec::new();
+        for _ in 0..100 {
+            let snap = ProcessTreeTracker::new();
+            snap.refresh_snapshot();
+            gc_pids = snap
+                .records
+                .iter()
+                .filter(|r| {
+                    r.parent_pid == mid_pid && r.exe_name.eq_ignore_ascii_case(&child_name)
+                })
+                .map(|r| r.pid)
+                .collect();
+            if gc_pids.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(gc_pids.len() >= 2, "expected 2 grandchildren under middle parent");
+        gc_pids.sort();
+        let gc_live = gc_pids[0];
+        let gc_zombie = gc_pids[1];
+        let _g0 = KillPidOnDrop(gc_live);
+        let _g1 = KillPidOnDrop(gc_zombie);
+        let gc_zombie_ct = query_live_process(gc_zombie).unwrap().creation_time;
+        tracker.assign_pid_to_rule_job_inner(gc_live, None, r1_id, Some(r1_gen));
+        tracker.assign_pid_to_rule_job_inner(gc_zombie, Some(gc_zombie_ct), r1_id, Some(r1_gen));
+
+        // 1) While middle parent is alive -> grandchild hits R1 (Block).
+        assert_eq!(
+            tracker.resolve_record(query_live_process(gc_live).unwrap()).unwrap().rule.id,
+            r1_id
+        );
+
+        // Terminate middle parent while keeping `_mid_handle_guard` OPEN and grandparent ALIVE.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(held_handle, 0);
+        }
+        for _ in 0..50 {
+            if probe_process_exit_status(mid_pid, mid_ct) == ProcessExitStatus::ConfirmedExited {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // 2) Confirm zombie state: probe says ConfirmedExited AND lookup_process_for_parent returns exited == true.
+        assert_eq!(
+            probe_process_exit_status(mid_pid, mid_ct),
+            ProcessExitStatus::ConfirmedExited
+        );
+        assert!(query_live_process(gp_pid).is_some(), "grandparent must stay alive");
+        let mid_lookup = tracker
+            .lookup_process_for_parent(mid_pid, gc_zombie_ct)
+            .expect("lookup_process_for_parent must find zombie middle parent");
+        assert!(mid_lookup.exited, "zombie middle parent must be marked exited");
+        assert!(
+            !mid_lookup.exe_name.is_empty(),
+            "zombie middle parent must preserve cached exe_name"
+        );
+
+        // 3) First-time resolve of gc_zombie (never resolved while middle parent alive) -> R1 (Block)!
+        assert_eq!(
+            tracker.resolve_record(query_live_process(gc_zombie).unwrap()).unwrap().rule.id,
+            r1_id
+        );
+
+        // 4) Reload (R1, R2, R3) with handle still held open & grandparent alive -> gc_zombie STILL R1 (Block)
+        //    AND its ownership entry stays Owned (NOT Disqualified)!
+        tracker.update_rules(&[r1.clone(), r2.clone(), r3.clone()]);
+        assert_eq!(
+            tracker.resolve_record(query_live_process(gc_zombie).unwrap()).unwrap().rule.id,
+            r1_id
+        );
+        assert!(matches!(
+            tracker
+                .suppressed_broad_jobs
+                .get(&(gc_zombie, gc_zombie_ct, r1_id, r1_gen))
+                .map(|v| v.kind.clone()),
+            Some(BroadJobSuppressionKind::Owned)
+        ));
+
+        // 5) Close handle on drop + clean up spawned processes.
+        drop(_mid_handle_guard);
+        drop(gp_stdin);
+        let _ = gp.kill();
+        let _ = gp.wait();
+        drop(_g0);
+        drop(_g1);
         for _ in 0..20 {
             if std::fs::remove_dir_all(&dir).is_ok() {
                 break;
