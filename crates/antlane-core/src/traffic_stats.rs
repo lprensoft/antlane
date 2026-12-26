@@ -167,8 +167,32 @@ impl HourCacheFingerprint {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HourDomainCompactionCaps {
+    can_trim: bool,
+    can_fold: bool,
+}
+
+impl HourDomainCompactionCaps {
+    fn of(hour: &HourBucket) -> Self {
+        let can_trim =
+            hour.domains.len() > 16 || hour.rules.values().any(|r| r.domains.len() > 4);
+        let can_fold =
+            hour.domains.len() > 1 || hour.rules.values().any(|r| !r.domains.is_empty());
+        Self { can_trim, can_fold }
+    }
+
+    fn can_compact(self, pass: DomainCompactionPass) -> bool {
+        match pass {
+            DomainCompactionPass::Trimmed => self.can_trim,
+            DomainCompactionPass::Folded => self.can_fold,
+        }
+    }
+}
+
 struct CachedHourJson {
     fingerprint: HourCacheFingerprint,
+    compaction_caps: HourDomainCompactionCaps,
     json: String,
 }
 
@@ -1352,6 +1376,18 @@ impl TrafficStatsCollector {
     }
 
     fn flush_internal(&self, max_bytes: usize, force_full_checkpoint: bool) -> Result<()> {
+        self.flush_internal_impl(max_bytes, force_full_checkpoint, || {})
+    }
+
+    fn flush_internal_impl<F>(
+        &self,
+        max_bytes: usize,
+        force_full_checkpoint: bool,
+        before_compaction_sync: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(),
+    {
         let Some(path) = self.storage_path.as_ref() else {
             self.dirty.store(false, Ordering::Release);
             return Ok(());
@@ -1384,155 +1420,210 @@ impl TrafficStatsCollector {
             (dirty_list, live)
         };
 
-        let prev_cached_len = persist.cached_hours.len();
-        persist
-            .cached_hours
-            .retain(|epoch, _| live_epochs.contains(epoch));
-        let any_removed = persist.cached_hours.len() < prev_cached_len;
+        let mut is_delta_attempt = false;
+        let result: Result<()> = (|| {
+            let prev_cached_len = persist.cached_hours.len();
+            persist
+                .cached_hours
+                .retain(|epoch, _| live_epochs.contains(epoch));
+            let any_removed = persist.cached_hours.len() < prev_cached_len;
 
-        let mut dirty_epochs = Vec::with_capacity(dirty_buckets.len());
-        for (fp, mut bucket) in dirty_buckets {
-            let epoch = bucket.hour_epoch;
-            enforce_hour_domain_caps(&mut bucket);
-            let json = serde_json::to_string(&bucket)?;
-            persist.cached_hours.insert(
-                epoch,
-                CachedHourJson {
-                    fingerprint: fp,
-                    json,
-                },
+            let mut dirty_epochs = Vec::with_capacity(dirty_buckets.len());
+            for (fp, mut bucket) in dirty_buckets {
+                let epoch = bucket.hour_epoch;
+                enforce_hour_domain_caps(&mut bucket);
+                let compaction_caps = HourDomainCompactionCaps::of(&bucket);
+                let json = serde_json::to_string(&bucket)?;
+                persist.cached_hours.insert(
+                    epoch,
+                    CachedHourJson {
+                        fingerprint: fp,
+                        compaction_caps,
+                        json,
+                    },
+                );
+                dirty_epochs.push(epoch);
+            }
+
+            let next_gen = persist.persisted_generation.saturating_add(1);
+            let full_prefix = persisted_json_prefix(next_gen);
+            let total_bytes = persisted_json_byte_len(
+                &full_prefix,
+                persist.cached_hours.values().map(|c| c.json.len()),
             );
-            dirty_epochs.push(epoch);
-        }
 
-        let next_gen = persist.persisted_generation.saturating_add(1);
-        let full_prefix = persisted_json_prefix(next_gen);
-        let total_bytes = persisted_json_byte_len(
-            &full_prefix,
-            persist.cached_hours.values().map(|c| c.json.len()),
-        );
+            let can_write_delta = !force_full_checkpoint
+                && persist.base_checkpoint_hour == Some(current_hour)
+                && !any_removed
+                && total_bytes <= max_bytes
+                && dirty_epochs.iter().all(|&e| e == current_hour);
 
-        let can_write_delta = !force_full_checkpoint
-            && persist.base_checkpoint_hour == Some(current_hour)
-            && !any_removed
-            && total_bytes <= max_bytes
-            && dirty_epochs.iter().all(|&e| e == current_hour);
-
-        if can_write_delta {
-            let delta_path = traffic_stats_delta_path(path);
-            let delta_json = if let Some(cur) = persist.cached_hours.get(&current_hour) {
-                assemble_persisted_json(next_gen, std::iter::once(cur.json.as_str()))
-            } else {
-                assemble_persisted_json(next_gen, std::iter::empty())
-            };
-            let res = write_raw_json_atomic(&delta_path, &delta_json);
-            if res.is_ok() {
+            if can_write_delta {
+                is_delta_attempt = true;
+                let delta_path = traffic_stats_delta_path(path);
+                let delta_json = if let Some(cur) = persist.cached_hours.get(&current_hour) {
+                    let cap = persisted_json_byte_len(&full_prefix, std::iter::once(cur.json.len()));
+                    assemble_persisted_json_with_capacity(
+                        next_gen,
+                        cap,
+                        std::iter::once(cur.json.as_str()),
+                    )
+                } else {
+                    assemble_persisted_json_with_capacity(
+                        next_gen,
+                        full_prefix.len() + 2,
+                        std::iter::empty(),
+                    )
+                };
+                write_raw_json_atomic(&delta_path, &delta_json)?;
                 persist.persisted_generation = next_gen;
                 persist.delta_epochs.insert(current_hour);
-            } else {
-                self.dirty.store(true, Ordering::Release);
+                return Ok(());
             }
-            return res;
-        }
 
-        let mut final_bytes = total_bytes;
-        let mut removed_epochs: Vec<i64> = Vec::new();
-        let mut domain_compactions: Vec<(i64, DomainCompactionPass)> = Vec::new();
-        let mut compacted_hour: Option<i64> = None;
+            let mut final_bytes = total_bytes;
+            let mut removed_epochs: Vec<(i64, HourCacheFingerprint)> = Vec::new();
+            let mut domain_compactions: Vec<(i64, DomainCompactionPass)> = Vec::new();
+            let mut compacted_hour: Option<i64> = None;
 
-        if final_bytes > max_bytes && !persist.cached_hours.is_empty() {
-            let epochs_asc: Vec<i64> = persist.cached_hours.keys().copied().collect();
-            for pass in [DomainCompactionPass::Trimmed, DomainCompactionPass::Folded] {
-                if final_bytes <= max_bytes {
-                    break;
-                }
-                for &epoch in &epochs_asc {
+            if final_bytes > max_bytes && !persist.cached_hours.is_empty() {
+                let epochs_asc: Vec<i64> = persist.cached_hours.keys().copied().collect();
+                for pass in [DomainCompactionPass::Trimmed, DomainCompactionPass::Folded] {
                     if final_bytes <= max_bytes {
                         break;
                     }
-                    let Some(entry) = persist.cached_hours.get_mut(&epoch) else {
-                        continue;
-                    };
-                    let mut parsed: HourBucket = serde_json::from_str(&entry.json)?;
-                    if compact_hour_domains(&mut parsed, pass) {
-                        let new_json = serde_json::to_string(&parsed)?;
-                        let old_len = entry.json.len();
-                        let new_len = new_json.len();
-                        entry.json = new_json;
-                        final_bytes = final_bytes.saturating_sub(old_len).saturating_add(new_len);
-                        domain_compactions.push((epoch, pass));
+                    for &epoch in &epochs_asc {
+                        if final_bytes <= max_bytes {
+                            break;
+                        }
+                        let Some(entry) = persist.cached_hours.get_mut(&epoch) else {
+                            continue;
+                        };
+                        if !entry.compaction_caps.can_compact(pass) {
+                            continue;
+                        }
+                        let mut parsed: HourBucket = serde_json::from_str(&entry.json)?;
+                        if compact_hour_domains(&mut parsed, pass) {
+                            let new_json = serde_json::to_string(&parsed)?;
+                            let old_len = entry.json.len();
+                            let new_len = new_json.len();
+                            entry.json = new_json;
+                            entry.compaction_caps = HourDomainCompactionCaps::of(&parsed);
+                            final_bytes = final_bytes.saturating_sub(old_len).saturating_add(new_len);
+                            domain_compactions.push((epoch, pass));
+                        }
+                    }
+                }
+
+                let mut remaining = persist.cached_hours.len();
+                for &epoch in &epochs_asc {
+                    if remaining <= 1 || final_bytes <= max_bytes {
+                        break;
+                    }
+                    if let Some(removed) = persist.cached_hours.remove(&epoch) {
+                        final_bytes = final_bytes.saturating_sub(removed.json.len() + 1);
+                        removed_epochs.push((epoch, removed.fingerprint));
+                        remaining -= 1;
+                    }
+                }
+
+                if persist.cached_hours.len() == 1 && final_bytes > max_bytes {
+                    if let Some((&epoch, entry)) = persist.cached_hours.iter_mut().next() {
+                        let mut parsed: HourBucket = serde_json::from_str(&entry.json)?;
+                        parsed.rules.clear();
+                        parsed.proxies.clear();
+                        parsed.domains.clear();
+                        entry.json = serde_json::to_string(&parsed)?;
+                        entry.compaction_caps = HourDomainCompactionCaps::of(&parsed);
+                        final_bytes = persisted_json_byte_len(
+                            &full_prefix,
+                            std::iter::once(entry.json.len()),
+                        );
+                        compacted_hour = Some(epoch);
                     }
                 }
             }
 
-            let mut remaining = persist.cached_hours.len();
-            for &epoch in &epochs_asc {
-                if remaining <= 1 || final_bytes <= max_bytes {
-                    break;
+            let mut stale_cache_epochs: Vec<i64> = Vec::new();
+            if !removed_epochs.is_empty()
+                || !domain_compactions.is_empty()
+                || compacted_hour.is_some()
+            {
+                before_compaction_sync();
+                let mut buckets = self.buckets.lock().unwrap();
+                for &(epoch, expected_fp) in &removed_epochs {
+                    if buckets
+                        .get(&epoch)
+                        .is_some_and(|b| HourCacheFingerprint::of(b) == expected_fp)
+                    {
+                        buckets.remove(&epoch);
+                    } else if buckets.contains_key(&epoch) {
+                        self.dirty.store(true, Ordering::Release);
+                    }
                 }
-                if let Some(removed) = persist.cached_hours.remove(&epoch) {
-                    final_bytes = final_bytes.saturating_sub(removed.json.len() + 1);
-                    removed_epochs.push(epoch);
-                    remaining -= 1;
+                let mut passes_by_epoch: BTreeMap<i64, Vec<DomainCompactionPass>> = BTreeMap::new();
+                for &(epoch, pass) in &domain_compactions {
+                    passes_by_epoch.entry(epoch).or_default().push(pass);
                 }
-            }
-
-            if persist.cached_hours.len() == 1 && final_bytes > max_bytes {
-                if let Some((&epoch, entry)) = persist.cached_hours.iter_mut().next() {
-                    let mut parsed: HourBucket = serde_json::from_str(&entry.json)?;
-                    parsed.rules.clear();
-                    parsed.proxies.clear();
-                    parsed.domains.clear();
-                    entry.json = serde_json::to_string(&parsed)?;
-                    compacted_hour = Some(epoch);
+                let mut affected_epochs: BTreeSet<i64> = passes_by_epoch.keys().copied().collect();
+                if let Some(ep) = compacted_hour {
+                    affected_epochs.insert(ep);
                 }
-            }
-        }
-
-        if !removed_epochs.is_empty()
-            || !domain_compactions.is_empty()
-            || compacted_hour.is_some()
-        {
-            let mut buckets = self.buckets.lock().unwrap();
-            for &epoch in &removed_epochs {
-                buckets.remove(&epoch);
-            }
-            for &(epoch, pass) in &domain_compactions {
-                if let Some(bucket) = buckets.get_mut(&epoch) {
-                    compact_hour_domains(bucket, pass);
-                    if let Some(entry) = persist.cached_hours.get_mut(&epoch) {
-                        entry.fingerprint = HourCacheFingerprint::of(bucket);
+                for epoch in affected_epochs {
+                    if let Some(bucket) = buckets.get_mut(&epoch) {
+                        let unchanged = persist
+                            .cached_hours
+                            .get(&epoch)
+                            .map(|e| e.fingerprint)
+                            .is_some_and(|fp| HourCacheFingerprint::of(bucket) == fp);
+                        if let Some(passes) = passes_by_epoch.get(&epoch) {
+                            for &pass in passes {
+                                compact_hour_domains(bucket, pass);
+                            }
+                        }
+                        if compacted_hour == Some(epoch) {
+                            bucket.rules.clear();
+                            bucket.proxies.clear();
+                            bucket.domains.clear();
+                            bucket.revision = bucket.revision.wrapping_add(1);
+                        }
+                        if unchanged {
+                            if let Some(entry) = persist.cached_hours.get_mut(&epoch) {
+                                entry.fingerprint = HourCacheFingerprint::of(bucket);
+                                entry.compaction_caps = HourDomainCompactionCaps::of(bucket);
+                            }
+                        } else {
+                            stale_cache_epochs.push(epoch);
+                            self.dirty.store(true, Ordering::Release);
+                        }
                     }
                 }
             }
-            if let Some(compacted_epoch) = compacted_hour {
-                if let Some(bucket) = buckets.get_mut(&compacted_epoch) {
-                    bucket.rules.clear();
-                    bucket.proxies.clear();
-                    bucket.domains.clear();
-                    bucket.revision = bucket.revision.wrapping_add(1);
-                    if let Some(entry) = persist.cached_hours.get_mut(&compacted_epoch) {
-                        entry.fingerprint = HourCacheFingerprint::of(bucket);
-                    }
-                }
-            }
-        }
 
-        let full_json = assemble_persisted_json(
-            next_gen,
-            persist.cached_hours.values().map(|c| c.json.as_str()),
-        );
-        let res = write_raw_json_atomic(path, &full_json);
-        if res.is_ok() {
+            let full_json = assemble_persisted_json_with_capacity(
+                next_gen,
+                final_bytes,
+                persist.cached_hours.values().map(|c| c.json.as_str()),
+            );
+            for epoch in stale_cache_epochs {
+                persist.cached_hours.remove(&epoch);
+            }
+            write_raw_json_atomic(path, &full_json)?;
             let delta_path = traffic_stats_delta_path(path);
             let _ = fs::remove_file(&delta_path);
             persist.persisted_generation = next_gen;
             persist.base_checkpoint_hour = Some(current_hour);
             persist.delta_epochs.clear();
-        } else {
+            Ok(())
+        })();
+
+        if result.is_err() {
+            if !is_delta_attempt {
+                persist.base_checkpoint_hour = None;
+            }
             self.dirty.store(true, Ordering::Release);
         }
-        res
+        result
     }
 
     pub fn clear(&self) -> Result<()> {
@@ -1577,14 +1668,17 @@ impl TrafficStatsCollector {
         persist.persisted_generation = next_gen;
 
         if let Some(path) = self.storage_path.as_ref() {
-            write_persisted_stats_atomic(
+            if let Err(err) = write_persisted_stats_atomic(
                 path,
                 &PersistedTrafficStats {
                     schema_version: TRAFFIC_STATS_SCHEMA_VERSION,
                     generation: next_gen,
                     hours: Vec::new(),
                 },
-            )?;
+            ) {
+                self.dirty.store(true, Ordering::Release);
+                return Err(err);
+            }
             let _ = fs::remove_file(traffic_stats_delta_path(path));
         }
         Ok(())
@@ -2214,12 +2308,14 @@ fn persisted_json_byte_len<I: Iterator<Item = usize>>(prefix: &str, fragment_len
     prefix.len() + 2 + count.saturating_sub(1) + sum
 }
 
-fn assemble_persisted_json<'a, I: Iterator<Item = &'a str>>(
+fn assemble_persisted_json_with_capacity<'a, I: Iterator<Item = &'a str>>(
     generation: u64,
+    capacity: usize,
     fragments: I,
 ) -> String {
     let prefix = persisted_json_prefix(generation);
-    let mut out = String::from(&prefix);
+    let mut out = String::with_capacity(capacity.max(prefix.len() + 2));
+    out.push_str(&prefix);
     let mut first = true;
     for frag in fragments {
         if !first {
@@ -2230,6 +2326,14 @@ fn assemble_persisted_json<'a, I: Iterator<Item = &'a str>>(
     }
     out.push_str("]}");
     out
+}
+
+#[cfg(test)]
+fn assemble_persisted_json<'a, I: Iterator<Item = &'a str>>(
+    generation: u64,
+    fragments: I,
+) -> String {
+    assemble_persisted_json_with_capacity(generation, 0, fragments)
 }
 
 fn read_persisted_stats_file(path: &Path) -> Option<PersistedTrafficStats> {
@@ -6374,6 +6478,276 @@ mod tests {
             )
             .unwrap();
         assert_eq!(snap.total_download_bytes, expected_per_hour_down * 4 + 200);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_concurrent_write_is_not_lost_on_subsequent_flush() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-traffic-compact-race-{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("traffic_stats.json");
+        let collector = TrafficStatsCollector::load_or_new(path.clone());
+        let cur_h = current_utc_hour_epoch();
+
+        // Seed 30 bytes across >16 domains so budget compaction triggers Trimmed/Folded passes.
+        {
+            let mut buckets = collector.buckets.lock().unwrap();
+            for d in 0..30u64 {
+                record_delta_locked(
+                    &mut buckets,
+                    cur_h,
+                    "rule-1",
+                    "Rule 1",
+                    "app.exe",
+                    "app.exe",
+                    "C:\\app.exe",
+                    "HK-01",
+                    &format!("race-domain-{d:03}.example.com"),
+                    0,
+                    1,
+                    1,
+                );
+            }
+        }
+        collector.flush_now().unwrap();
+        let warm_len = fs::metadata(&path).unwrap().len() as usize;
+        let tight_budget = warm_len / 2;
+
+        // Simulate a concurrent 7-byte write arriving right before compaction sync-back.
+        let collector_for_hook = Arc::clone(&collector);
+        collector
+            .flush_internal_impl(tight_budget, true, || {
+                let mut buckets = collector_for_hook.buckets.lock().unwrap();
+                record_delta_locked(
+                    &mut buckets,
+                    cur_h,
+                    "rule-1",
+                    "Rule 1",
+                    "app.exe",
+                    "app.exe",
+                    "C:\\app.exe",
+                    "HK-01",
+                    "concurrent-late.example.com",
+                    0,
+                    7,
+                    1,
+                );
+            })
+            .unwrap();
+
+        {
+            let buckets = collector.buckets.lock().unwrap();
+            assert_eq!(buckets.get(&cur_h).unwrap().total.download_bytes, 37);
+        }
+        assert!(collector.dirty.load(Ordering::Acquire));
+
+        let initial_reloaded = TrafficStatsCollector::load_or_new(path.clone());
+        let initial_snap = initial_reloaded
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: cur_h,
+                    end_hour_epoch: cur_h + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(initial_snap.total_download_bytes, 30);
+
+        // Subsequent incremental flush must re-serialize and persist the 7-byte write.
+        collector.flush_if_dirty().unwrap();
+        let after_delta = TrafficStatsCollector::load_or_new(path.clone())
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: cur_h,
+                    end_hour_epoch: cur_h + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(after_delta.total_download_bytes, 37);
+
+        // Repeat with flush_now() to ensure the full checkpoint path preserves the write too.
+        collector.flush_now().unwrap();
+        let after_full = TrafficStatsCollector::load_or_new(path.clone())
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: cur_h,
+                    end_hour_epoch: cur_h + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(after_full.total_download_bytes, 37);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_full_checkpoint_retry_does_not_downgrade_to_delta() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-traffic-ckpt-fail-{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("traffic_stats.json");
+        let delta_path = traffic_stats_delta_path(&path);
+        let blocker_tmp = path.with_extension(format!("{}.json.tmp", std::process::id()));
+        let collector = TrafficStatsCollector::load_or_new(path.clone());
+        let cur_h = current_utc_hour_epoch();
+        let prev_h = cur_h - 1;
+
+        {
+            let mut buckets = collector.buckets.lock().unwrap();
+            record_delta_locked(
+                &mut buckets,
+                prev_h,
+                "r",
+                "R",
+                "a.exe",
+                "a.exe",
+                "C:\\a.exe",
+                "HK",
+                "old.example",
+                10,
+                20,
+                1,
+            );
+            record_delta_locked(
+                &mut buckets,
+                cur_h,
+                "r",
+                "R",
+                "a.exe",
+                "a.exe",
+                "C:\\a.exe",
+                "HK",
+                "cur.example",
+                30,
+                40,
+                1,
+            );
+        }
+        collector.flush_now().unwrap();
+        assert_eq!(
+            collector.persist_state.lock().unwrap().base_checkpoint_hour,
+            Some(cur_h)
+        );
+
+        // Remove the older hour from memory and inject a full checkpoint write failure.
+        {
+            let mut buckets = collector.buckets.lock().unwrap();
+            buckets.remove(&prev_h);
+        }
+        collector.dirty.store(true, Ordering::Release);
+        fs::create_dir_all(&blocker_tmp).unwrap();
+
+        let err = collector.flush_if_dirty();
+        assert!(err.is_err());
+        assert!(collector.dirty.load(Ordering::Acquire));
+        assert_eq!(
+            collector.persist_state.lock().unwrap().base_checkpoint_hour,
+            None
+        );
+
+        // Remove blocker and retry: must perform a full checkpoint, not a delta write.
+        fs::remove_dir_all(&blocker_tmp).unwrap();
+        collector.flush_if_dirty().unwrap();
+        assert!(!delta_path.exists());
+
+        let reloaded = TrafficStatsCollector::load_or_new(path.clone());
+        let snap = reloaded
+            .query(
+                &[TrafficBucketWindow {
+                    start_hour_epoch: prev_h,
+                    end_hour_epoch: cur_h + 1,
+                }],
+                &AppConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(snap.total_upload_bytes, 30);
+        assert_eq!(snap.total_download_bytes, 40);
+        assert_eq!(reloaded.buckets.lock().unwrap().len(), 1);
+        assert!(reloaded.buckets.lock().unwrap().contains_key(&cur_h));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn over_budget_compaction_skips_incompressible_app_only_hours() {
+        let dir =
+            std::env::temp_dir().join(format!("antlane-traffic-app-only-budget-{}", Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("traffic_stats.json");
+        let collector = TrafficStatsCollector::load_or_new(path.clone());
+        let base_h = current_utc_hour_epoch() - 4;
+
+        {
+            let mut buckets = collector.buckets.lock().unwrap();
+            for h_off in 0..4i64 {
+                for a in 0..24u64 {
+                    record_delta_locked(
+                        &mut buckets,
+                        base_h + h_off,
+                        "rule-app",
+                        "App Rule",
+                        &format!("app-{a:02}.exe"),
+                        &format!("App {a:02}"),
+                        &format!("C:\\Apps\\app-{a:02}.exe"),
+                        "HK-01",
+                        "",
+                        10,
+                        100 + a,
+                        1,
+                    );
+                }
+                if let Some(bucket) = buckets.get_mut(&(base_h + h_off)) {
+                    for rule in bucket.rules.values_mut() {
+                        rule.domains.clear();
+                    }
+                }
+            }
+        }
+        collector.flush_now().unwrap();
+        let warm_len = fs::metadata(&path).unwrap().len() as usize;
+        {
+            let persist = collector.persist_state.lock().unwrap();
+            assert_eq!(persist.cached_hours.len(), 4);
+            for entry in persist.cached_hours.values() {
+                assert_eq!(
+                    entry.compaction_caps,
+                    HourDomainCompactionCaps {
+                        can_trim: false,
+                        can_fold: false,
+                    }
+                );
+            }
+        }
+
+        let tight_budget = warm_len / 2;
+        collector.flush_now_with_budget(tight_budget).unwrap();
+        let disk_len = fs::metadata(&path).unwrap().len() as usize;
+        assert!(disk_len <= tight_budget);
+
+        let surviving_epochs: Vec<i64>;
+        {
+            let persist = collector.persist_state.lock().unwrap();
+            surviving_epochs = persist.cached_hours.keys().copied().collect();
+            assert!(!surviving_epochs.is_empty());
+            assert!(surviving_epochs.len() < 4);
+            for entry in persist.cached_hours.values() {
+                assert_eq!(
+                    entry.compaction_caps,
+                    HourDomainCompactionCaps {
+                        can_trim: false,
+                        can_fold: false,
+                    }
+                );
+            }
+        }
+
+        let reloaded = TrafficStatsCollector::load_or_new(path.clone());
+        let reloaded_epochs: Vec<i64> = reloaded.buckets.lock().unwrap().keys().copied().collect();
+        assert_eq!(reloaded_epochs, surviving_epochs);
 
         let _ = fs::remove_dir_all(&dir);
     }
