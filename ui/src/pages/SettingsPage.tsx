@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
+import { buildCustomProxyGroupOptions } from "../customProxyGroupHelpers";
 import type { TranslationKey } from "../i18n";
 import {
   getAdminRequiredTooltip,
@@ -1445,16 +1446,27 @@ export function SettingsPage({
           };
 
           const proxies = status?.config.proxies ?? [];
+          const customProxyGroups = status?.config.custom_proxy_groups ?? [];
+          const customGroupOpts = buildCustomProxyGroupOptions(
+            customProxyGroups,
+            t("rules.customGroupOptGroup"),
+            mihomoProxiesSnap?.groups,
+          );
           const hasProfile = Boolean(status?.mihomo?.has_profile);
-          const hasNoUpstream = !hasProfile && proxies.length === 0;
+          const hasNoUpstream =
+            !hasProfile && proxies.length === 0 && customProxyGroups.length === 0;
           const groups = (mihomoProxiesSnap?.groups ?? []).filter(
-            (g) => !g.hidden && g.name !== "GLOBAL",
+            (g) =>
+              !g.hidden &&
+              g.name !== "GLOBAL" &&
+              !customGroupOpts.nameSet.has(g.name),
           );
           const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
             (n) => !parseCustomProxyMihomoName(n),
           );
           const customTargetNames = proxies.map((p) => customProxyMihomoName(p.id));
           const knownNames = new Set<string>([
+            ...customGroupOpts.nameSet,
             ...customTargetNames,
             ...groups.map((g) => g.name),
             ...bindableNodes,
@@ -1474,6 +1486,7 @@ export function SettingsPage({
           );
           const updaterTargetOptions: SelectOption[] = [
             { value: "", label: t("settings.sysUpdaterTargetAuto") },
+            ...customGroupOpts.options,
             ...proxies.map((p) => ({
               value: customProxyMihomoName(p.id),
               group: t("rules.customProxyOptGroup"),

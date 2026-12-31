@@ -26733,6 +26733,7 @@ mod tests {
             name: "RelayGroup".into(),
             group_type: CustomProxyGroupType::Fallback,
             members: vec![custom_proxy_mihomo_name(relay_id)],
+            sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
         });
@@ -26807,6 +26808,7 @@ mod tests {
             name: group_name.into(),
             group_type: CustomProxyGroupType::Fallback,
             members: vec![member_target],
+            sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
         };

@@ -1,5 +1,6 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { api } from "../api";
+import { buildCustomProxyGroupOptions } from "../customProxyGroupHelpers";
 import type { TranslationKey } from "../i18n";
 import {
   getAdminRequiredTooltip,
@@ -159,15 +160,25 @@ export function PresetsPage({
     }
   };
 
+  const customProxyGroups = status?.config.custom_proxy_groups ?? [];
   const proxyTargetOptions = useMemo<SelectOption[]>(() => {
+    const customGroupOpts = buildCustomProxyGroupOptions(
+      customProxyGroups,
+      t("rules.customGroupOptGroup"),
+      mihomoProxiesSnap?.groups,
+    );
     const groups = (mihomoProxiesSnap?.groups ?? []).filter(
-      (g) => !g.hidden && g.name !== "GLOBAL",
+      (g) =>
+        !g.hidden &&
+        g.name !== "GLOBAL" &&
+        !customGroupOpts.nameSet.has(g.name),
     );
     const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
       (n) => !parseCustomProxyMihomoName(n) && !isCrossProfileMihomoName(n),
     );
     const opts: SelectOption[] = [
       { value: "", label: t("presets.proxyTargetAuto") },
+      ...customGroupOpts.options,
       ...groups.map((g) => ({
         value: g.name,
         group: t("rules.mihomoGroupOptGroup"),
@@ -193,7 +204,7 @@ export function PresetsPage({
       });
     }
     return opts;
-  }, [mihomoProxiesSnap, policyTarget, profiles, t]);
+  }, [customProxyGroups, mihomoProxiesSnap, policyTarget, profiles, t]);
 
   const profileOptions = useMemo<SelectOption[]>(() => {
     const opts: SelectOption[] = [

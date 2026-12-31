@@ -21,6 +21,13 @@ import {
 } from "../providerHelpers";
 import { getStatusPresetToken } from "../presetConflict";
 import {
+  DEFAULT_EXCLUDE_INFO_FILTER,
+  MAX_CUSTOM_GROUP_SOURCES,
+  REGION_FILTER_PRESETS,
+  mergeIncludeFilterPreset,
+  previewDynamicSources,
+} from "../customProxyGroupHelpers";
+import {
   BUILTIN_MIHOMO_PROXY_ID,
   PASSWORD_MASK,
   crossProfileNodeMihomoName,
@@ -32,6 +39,7 @@ import {
   parseCustomProxyMihomoName,
   type CustomProxyGroupConfig,
   type CustomProxyGroupRuntimeStatus,
+  type CustomProxyGroupSource,
   type CustomProxyGroupType,
   type EngineStatus,
   type Locale,
@@ -200,6 +208,13 @@ export function ProxiesPage({
   const [groupName, setGroupName] = useState("");
   const [groupType, setGroupType] = useState<CustomProxyGroupType>("select");
   const [groupMembers, setGroupMembers] = useState<string[]>([]);
+  const [groupSources, setGroupSources] = useState<CustomProxyGroupSource[]>([]);
+  const [showSourcePicker, setShowSourcePicker] = useState(false);
+  const [pendingSourceIds, setPendingSourceIds] = useState<string[]>([]);
+  const [showSourcePreviewNodes, setShowSourcePreviewNodes] = useState(false);
+  const [showBatchMembers, setShowBatchMembers] = useState(false);
+  const [batchMemberSearch, setBatchMemberSearch] = useState("");
+  const [batchSelectedMembers, setBatchSelectedMembers] = useState<string[]>([]);
   const [pendingMember, setPendingMember] = useState("");
   const [groupInterval, setGroupInterval] = useState("300");
   const [groupTolerance, setGroupTolerance] = useState("50");
@@ -516,12 +531,76 @@ export function ProxiesPage({
     t,
   ]);
 
+  const sourcesPreview = useMemo(
+    () =>
+      previewDynamicSources({
+        sources: groupSources,
+        staticMembers: groupMembers,
+        activeProfileId: status?.mihomo?.active_profile_id ?? null,
+        activeProfileLabel: t("customGroups.sourceActiveProfile"),
+        profileBindableNodes,
+        mihomoProxiesSnap,
+        profiles: mihomoProfiles,
+      }),
+    [
+      groupSources,
+      groupMembers,
+      status?.mihomo?.active_profile_id,
+      profileBindableNodes,
+      mihomoProxiesSnap,
+      mihomoProfiles,
+      t,
+    ],
+  );
+
+  const availableSourceChoices = useMemo(() => {
+    const existingKeys = new Set(
+      groupSources.map((s) => (s.profile_id ? s.profile_id.toLowerCase() : "__active__")),
+    );
+    const choices: Array<{ key: string; profileId: string | null; label: string }> = [];
+    if (!existingKeys.has("__active__")) {
+      choices.push({
+        key: "__active__",
+        profileId: null,
+        label: t("customGroups.sourceActiveProfile"),
+      });
+    }
+    for (const p of mihomoProfiles) {
+      const k = p.id.toLowerCase();
+      if (existingKeys.has(k)) continue;
+      choices.push({
+        key: p.id,
+        profileId: p.id,
+        label: p.name,
+      });
+    }
+    return choices;
+  }, [groupSources, mihomoProfiles, t]);
+
+  const batchFilteredMemberOptions = useMemo(() => {
+    const base = groupMemberOptions.filter((o) => o.value !== "");
+    const q = batchMemberSearch.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter(
+      (o) =>
+        o.label.toLowerCase().includes(q) ||
+        (o.group && o.group.toLowerCase().includes(q)),
+    );
+  }, [groupMemberOptions, batchMemberSearch]);
+
   const resetGroupForm = () => {
     setGroupId(crypto.randomUUID());
     setEditingGroup(false);
     setGroupName("");
     setGroupType("select");
     setGroupMembers([]);
+    setGroupSources([]);
+    setShowSourcePicker(false);
+    setPendingSourceIds([]);
+    setShowSourcePreviewNodes(false);
+    setShowBatchMembers(false);
+    setBatchMemberSearch("");
+    setBatchSelectedMembers([]);
     setPendingMember("");
     setGroupInterval("300");
     setGroupTolerance("50");
@@ -534,10 +613,42 @@ export function ProxiesPage({
     setGroupName(g.name);
     setGroupType(g.group_type);
     setGroupMembers([...g.members]);
+    setGroupSources(
+      (g.sources ?? []).map((s) => ({
+        profile_id: s.profile_id ?? null,
+        include_filter: s.include_filter ?? null,
+        exclude_filter: s.exclude_filter ?? null,
+      })),
+    );
+    setShowSourcePicker(false);
+    setPendingSourceIds([]);
+    setShowSourcePreviewNodes(false);
+    setShowBatchMembers(false);
+    setBatchMemberSearch("");
+    setBatchSelectedMembers([]);
     setPendingMember("");
     setGroupInterval(String(g.interval_secs ?? 300));
     setGroupTolerance(String(g.tolerance_ms ?? 50));
     onError(null);
+  };
+
+  const handleApplyRegionPresetGlobal = (pattern: string) => {
+    if (groupSources.length === 0) {
+      setGroupSources([
+        {
+          profile_id: null,
+          include_filter: pattern,
+          exclude_filter: DEFAULT_EXCLUDE_INFO_FILTER,
+        },
+      ]);
+      return;
+    }
+    setGroupSources((prev) =>
+      prev.map((src) => ({
+        ...src,
+        include_filter: mergeIncludeFilterPreset(src.include_filter ?? "", pattern),
+      })),
+    );
   };
 
   const handleSaveGroup = async (e: FormEvent) => {
@@ -548,8 +659,16 @@ export function ProxiesPage({
       onError(t("customGroups.nameRequiredErr"));
       return;
     }
-    if (groupMembers.length === 0) {
-      onError(t("customGroups.membersRequiredErr"));
+    if (groupMembers.length === 0 && groupSources.length === 0) {
+      onError(t("customGroups.sourcesRequiredErr"));
+      return;
+    }
+    if (groupSources.length > MAX_CUSTOM_GROUP_SOURCES) {
+      onError(t("customGroups.sourcesLimitErr"));
+      return;
+    }
+    if (sourcesPreview.hasErrors) {
+      onError(t("customGroups.sourceRegexInvalidErr"));
       return;
     }
     let intervalSecs: number | null = null;
@@ -570,6 +689,11 @@ export function ProxiesPage({
       }
       toleranceMs = tol;
     }
+    const normalizedSources: CustomProxyGroupSource[] = groupSources.map((s) => ({
+      profile_id: s.profile_id || null,
+      include_filter: s.include_filter?.trim() || null,
+      exclude_filter: s.exclude_filter?.trim() || null,
+    }));
     setSavingGroup(true);
     try {
       await api.saveCustomProxyGroup({
@@ -577,6 +701,7 @@ export function ProxiesPage({
         name: trimmedName,
         group_type: groupType,
         members: groupMembers,
+        sources: normalizedSources,
         interval_secs: intervalSecs,
         tolerance_ms: toleranceMs,
       });
@@ -939,6 +1064,7 @@ export function ProxiesPage({
           snapshot={mihomoProxiesSnap}
           customProxies={proxies}
           customProxyGroups={customProxyGroups}
+          profiles={mihomoProfiles}
           loading={mihomoProxiesLoading}
           serviceOffline={serviceOffline}
           adminUnavailable={adminUnavailable}
@@ -1769,11 +1895,343 @@ export function ProxiesPage({
                     />
                   </div>
                 </div>
+                <div className="custom-group-sources-section">
+                  <div className="custom-group-section-head">
+                    <div>
+                      <label>{t("customGroups.sourcesLabel")}</label>
+                      <span className="inline-hint" style={{ display: "block" }}>
+                        {t("customGroups.sourcesHint")}
+                      </span>
+                    </div>
+                    <div className="custom-group-section-actions">
+                      <Button
+                        size="sm"
+                        disabled={
+                          groupSources.length >= MAX_CUSTOM_GROUP_SOURCES ||
+                          availableSourceChoices.length === 0
+                        }
+                        onClick={() => setShowSourcePicker((v) => !v)}
+                      >
+                        <PlusIcon width={13} height={13} />
+                        <span>{t("customGroups.addSourceBtn")}</span>
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="custom-group-preset-bar">
+                    <span className="custom-group-preset-label">
+                      {t("customGroups.presetQuickLabel")}
+                    </span>
+                    {REGION_FILTER_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className="custom-group-preset-chip"
+                        onClick={() => handleApplyRegionPresetGlobal(preset.pattern)}
+                      >
+                        {t(preset.labelKey)}
+                      </button>
+                    ))}
+                  </div>
+
+                  {showSourcePicker && (
+                    <div className="custom-group-source-picker">
+                      {availableSourceChoices.length === 0 ? (
+                        <span className="inline-hint">
+                          {t("customGroups.sourceAllPicked")}
+                        </span>
+                      ) : (
+                        <>
+                          <div className="custom-group-check-grid">
+                            {availableSourceChoices.map((choice) => {
+                              const checked = pendingSourceIds.includes(choice.key);
+                              return (
+                                <label
+                                  key={choice.key}
+                                  className="custom-group-check-item"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) => {
+                                      setPendingSourceIds((prev) =>
+                                        e.target.checked
+                                          ? [...prev, choice.key]
+                                          : prev.filter((id) => id !== choice.key),
+                                      );
+                                    }}
+                                  />
+                                  <span title={choice.label}>{choice.label}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                          <div className="custom-group-form-actions">
+                            <Button
+                              size="sm"
+                              onClick={() => {
+                                setPendingSourceIds([]);
+                                setShowSourcePicker(false);
+                              }}
+                            >
+                              {t("customGroups.cancelBtn")}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              disabled={pendingSourceIds.length === 0}
+                              onClick={() => {
+                                const toAdd: CustomProxyGroupSource[] = pendingSourceIds
+                                  .slice(0, MAX_CUSTOM_GROUP_SOURCES - groupSources.length)
+                                  .map((key) => ({
+                                    profile_id: key === "__active__" ? null : key,
+                                    include_filter: null,
+                                    exclude_filter: DEFAULT_EXCLUDE_INFO_FILTER,
+                                  }));
+                                setGroupSources((prev) => [...prev, ...toAdd]);
+                                setPendingSourceIds([]);
+                                setShowSourcePicker(false);
+                              }}
+                            >
+                              {t("customGroups.addSelectedSourcesBtn", {
+                                count: pendingSourceIds.length,
+                              })}
+                            </Button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {groupSources.length > 0 && (
+                    <div className="custom-group-source-list">
+                      {groupSources.map((src, idx) => {
+                        const prev = sourcesPreview.perSource[idx];
+                        const badgeTone =
+                          prev?.includeError || prev?.excludeError
+                            ? "danger"
+                            : prev?.missingProfile || (prev?.matchedCount ?? 0) === 0
+                              ? "warn"
+                              : "accent";
+                        return (
+                          <div
+                            key={`${src.profile_id ?? "__active__"}-${idx}`}
+                            className="custom-group-source-card"
+                          >
+                            <div className="custom-group-source-head">
+                              <div className="custom-group-source-head-left">
+                                <Badge tone="info">
+                                  {prev?.sourceLabel ?? t("customGroups.sourceActiveProfile")}
+                                </Badge>
+                                <Badge tone={badgeTone}>
+                                  {prev?.missingProfile
+                                    ? t("customGroups.sourceMissingProfile")
+                                    : t("customGroups.sourceMatchedCount", {
+                                        count: prev?.matchedCount ?? 0,
+                                      })}
+                                </Badge>
+                              </div>
+                              <button
+                                type="button"
+                                className="rule-icon-btn is-danger"
+                                title={t("customGroups.sourceRemoveBtn")}
+                                aria-label={t("customGroups.sourceRemoveBtn")}
+                                onClick={() =>
+                                  setGroupSources((p) => p.filter((_, i) => i !== idx))
+                                }
+                              >
+                                <XIcon width={14} height={14} />
+                              </button>
+                            </div>
+                            <div className="custom-group-form-grid">
+                              <div className="field">
+                                <label>{t("customGroups.sourceIncludeLabel")}</label>
+                                <input
+                                  className="input mono"
+                                  type="text"
+                                  value={src.include_filter ?? ""}
+                                  maxLength={512}
+                                  placeholder={t("customGroups.sourceIncludePlaceholder")}
+                                  onChange={(e) =>
+                                    setGroupSources((p) =>
+                                      p.map((item, i) =>
+                                        i === idx
+                                          ? { ...item, include_filter: e.target.value }
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                />
+                                {prev?.includeError && (
+                                  <span className="custom-group-source-error">
+                                    {t("customGroups.sourceRegexErr", {
+                                      error: prev.includeError,
+                                    })}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="field">
+                                <div className="custom-group-filter-label-row">
+                                  <label>{t("customGroups.sourceExcludeLabel")}</label>
+                                  <button
+                                    type="button"
+                                    className="custom-group-inline-link-btn"
+                                    onClick={() =>
+                                      setGroupSources((p) =>
+                                        p.map((item, i) =>
+                                          i === idx
+                                            ? {
+                                                ...item,
+                                                exclude_filter: DEFAULT_EXCLUDE_INFO_FILTER,
+                                              }
+                                            : item,
+                                        ),
+                                      )
+                                    }
+                                  >
+                                    {t("customGroups.sourceApplyExcludeDefault")}
+                                  </button>
+                                </div>
+                                <input
+                                  className="input mono"
+                                  type="text"
+                                  value={src.exclude_filter ?? ""}
+                                  maxLength={512}
+                                  placeholder={t("customGroups.sourceExcludePlaceholder")}
+                                  onChange={(e) =>
+                                    setGroupSources((p) =>
+                                      p.map((item, i) =>
+                                        i === idx
+                                          ? { ...item, exclude_filter: e.target.value }
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                />
+                                {prev?.excludeError && (
+                                  <span className="custom-group-source-error">
+                                    {t("customGroups.sourceRegexErr", {
+                                      error: prev.excludeError,
+                                    })}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="custom-group-preset-bar">
+                              {REGION_FILTER_PRESETS.map((preset) => (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  className="custom-group-preset-chip"
+                                  onClick={() =>
+                                    setGroupSources((p) =>
+                                      p.map((item, i) =>
+                                        i === idx
+                                          ? {
+                                              ...item,
+                                              include_filter: mergeIncludeFilterPreset(
+                                                item.include_filter ?? "",
+                                                preset.pattern,
+                                              ),
+                                            }
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                >
+                                  {t(preset.labelKey)}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      <div
+                        className={`custom-group-preview-bar ${
+                          sourcesPreview.hasErrors ||
+                          sourcesPreview.totalUniqueDynamic === 0 ||
+                          sourcesPreview.truncated
+                            ? "is-warn"
+                            : ""
+                        }`}
+                      >
+                        <div className="custom-group-preview-head">
+                          <span>
+                            {sourcesPreview.totalUniqueDynamic > 0
+                              ? t("customGroups.sourcePreviewSummary", {
+                                  total: sourcesPreview.totalUniqueDynamic,
+                                  detail: sourcesPreview.perSource
+                                    .map(
+                                      (s) =>
+                                        `${s.sourceLabel}: ${t("customGroups.sourceMatchedCount", {
+                                          count: s.matchedCount,
+                                        })}`,
+                                    )
+                                    .join("、"),
+                                })
+                              : t("customGroups.sourcePreviewSummaryEmpty")}
+                            {groupMembers.length > 0 && sourcesPreview.totalUniqueDynamic > 0
+                              ? ` · ${t("customGroups.sourcePreviewCombined", {
+                                  count: sourcesPreview.totalUniqueCombined,
+                                })}`
+                              : ""}
+                          </span>
+                          {sourcesPreview.combinedDisplayNodes.length > 0 && (
+                            <button
+                              type="button"
+                              className="custom-group-inline-link-btn"
+                              onClick={() => setShowSourcePreviewNodes((v) => !v)}
+                            >
+                              {showSourcePreviewNodes
+                                ? t("customGroups.sourcePreviewCollapse")
+                                : t("customGroups.sourcePreviewToggle")}
+                            </button>
+                          )}
+                        </div>
+                        {sourcesPreview.truncated && (
+                          <span className="custom-group-source-error">
+                            {t("customGroups.sourcePreviewTruncated")}
+                          </span>
+                        )}
+                        {showSourcePreviewNodes &&
+                          sourcesPreview.combinedDisplayNodes.length > 0 && (
+                            <div className="custom-group-preview-nodes">
+                              {sourcesPreview.combinedDisplayNodes.map((dn) => (
+                                <span
+                                  key={dn}
+                                  className="custom-group-preview-node-tag"
+                                  title={dn}
+                                >
+                                  {dn}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <div className="field">
-                  <label>{t("customGroups.membersLabel")}</label>
+                  <div className="custom-group-section-head">
+                    <label>{t("customGroups.manualMembersLabel")}</label>
+                    <button
+                      type="button"
+                      className="custom-group-inline-link-btn"
+                      onClick={() => setShowBatchMembers((v) => !v)}
+                    >
+                      {showBatchMembers
+                        ? t("customGroups.batchAddClose")
+                        : t("customGroups.batchAddBtn")}
+                    </button>
+                  </div>
                   <div className="custom-group-member-picker">
                     <CustomSelect<string>
                       fullWidth
+                      searchable
+                      searchPlaceholder={t("customGroups.memberSearchPlaceholder")}
+                      emptySearchText={t("customGroups.memberSearchEmpty")}
                       value={pendingMember}
                       options={groupMemberOptions}
                       onChange={setPendingMember}
@@ -1790,10 +2248,72 @@ export function ProxiesPage({
                       <span>{t("customGroups.addMemberBtn")}</span>
                     </Button>
                   </div>
-                  {groupMembers.length === 0 ? (
-                    <div className="custom-group-empty-members">
-                      {t("customGroups.emptyMembers")}
+                  {showBatchMembers && (
+                    <div className="custom-group-batch-picker">
+                      <input
+                        className="input"
+                        type="text"
+                        value={batchMemberSearch}
+                        onChange={(e) => setBatchMemberSearch(e.target.value)}
+                        placeholder={t("customGroups.memberSearchPlaceholder")}
+                      />
+                      <div className="custom-group-check-grid">
+                        {batchFilteredMemberOptions.map((opt) => {
+                          const checked = batchSelectedMembers.includes(opt.value);
+                          return (
+                            <label
+                              key={opt.value}
+                              className="custom-group-check-item"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  setBatchSelectedMembers((prev) =>
+                                    e.target.checked
+                                      ? [...prev, opt.value]
+                                      : prev.filter((v) => v !== opt.value),
+                                  );
+                                }}
+                              />
+                              <span title={opt.label}>{opt.label}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                      <div className="custom-group-form-actions">
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          disabled={batchSelectedMembers.length === 0}
+                          onClick={() => {
+                            setGroupMembers((prev) => {
+                              const next = [...prev];
+                              for (const val of batchSelectedMembers) {
+                                if (!next.includes(val) && next.length < 64) {
+                                  next.push(val);
+                                }
+                              }
+                              return next;
+                            });
+                            setBatchSelectedMembers([]);
+                            setBatchMemberSearch("");
+                            setShowBatchMembers(false);
+                          }}
+                        >
+                          {t("customGroups.batchAddApply", {
+                            count: batchSelectedMembers.length,
+                          })}
+                        </Button>
+                      </div>
                     </div>
+                  )}
+                  {groupMembers.length === 0 ? (
+                    groupSources.length === 0 ? (
+                      <div className="custom-group-empty-members">
+                        {t("customGroups.emptyMembers")}
+                      </div>
+                    ) : null
                   ) : (
                     <div className="custom-group-member-list">
                       {groupMembers.map((member, idx) => (
@@ -1923,14 +2443,27 @@ export function ProxiesPage({
                     : g.group_type === "url_test"
                       ? t("customGroups.typeUrlTest")
                       : t("customGroups.typeSelect");
+                const degradedTips: string[] = [];
+                if (rt?.state === "degraded" && rt.missing_members.length > 0) {
+                  degradedTips.push(
+                    t("customGroups.degradedTip", {
+                      members: rt.missing_members
+                        .map((m) => resolveDialerProxyLabel(m))
+                        .join(", "),
+                    }),
+                  );
+                }
+                if (rt?.source_warnings && rt.source_warnings.length > 0) {
+                  degradedTips.push(
+                    t("customGroups.sourceWarningsTip", {
+                      warnings: rt.source_warnings.join("；"),
+                    }),
+                  );
+                }
                 const degradedTip =
-                  rt?.state === "degraded" && rt.missing_members.length > 0
-                    ? t("customGroups.degradedTip", {
-                        members: rt.missing_members
-                          .map((m) => resolveDialerProxyLabel(m))
-                          .join(", "),
-                      })
-                    : undefined;
+                  degradedTips.length > 0 ? degradedTips.join(" | ") : undefined;
+                const sourceCount = g.sources?.length ?? 0;
+                const expandedCount = rt?.expanded_member_count;
                 const iconTone =
                   rt?.state === "broken"
                     ? "danger"
@@ -1967,7 +2500,17 @@ export function ProxiesPage({
                     }
                     description={
                       <span>
-                        {t("customGroups.memberCount", { count: g.members.length })}
+                        {sourceCount > 0
+                          ? `${t("customGroups.sourceCount", { count: sourceCount })} · ${t(
+                              "customGroups.expandedCount",
+                              {
+                                count:
+                                  typeof expandedCount === "number" && expandedCount > 0
+                                    ? expandedCount
+                                    : g.members.length,
+                              },
+                            )}`
+                          : t("customGroups.memberCount", { count: g.members.length })}
                         {live?.now
                           ? ` · ${t("customGroups.activeNow", {
                               name: resolveDialerProxyLabel(live.now),
@@ -1979,6 +2522,11 @@ export function ProxiesPage({
                         {g.group_type === "url_test"
                           ? ` / ${g.tolerance_ms ?? 50}ms`
                           : ""}
+                        {rt?.source_warnings && rt.source_warnings.length > 0 && (
+                          <span className="custom-group-card-warnings">
+                            {rt.source_warnings.join("；")}
+                          </span>
+                        )}
                       </span>
                     }
                     control={

@@ -1,0 +1,238 @@
+import { after, before, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const uiRoot = path.resolve(__dirname, "..");
+const require = createRequire(path.join(uiRoot, "package.json"));
+const esbuild = require("esbuild");
+
+let tmpDir;
+let helpers;
+let types;
+
+before(async () => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-cpg-src-test-"));
+  const helpersOut = path.join(tmpDir, "helpers.cjs");
+  const typesOut = path.join(tmpDir, "types.cjs");
+  await esbuild.build({
+    entryPoints: [path.join(uiRoot, "src/customProxyGroupHelpers.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile: helpersOut,
+  });
+  await esbuild.build({
+    entryPoints: [path.join(uiRoot, "src/types.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile: typesOut,
+  });
+  helpers = require(helpersOut);
+  types = require(typesOut);
+});
+
+after(() => {
+  if (tmpDir) {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+describe("custom proxy group dynamic sources helpers", () => {
+  it("compiles RE2 inline (?i) patterns for JS preview and catches invalid regex", () => {
+    const ok = helpers.compilePreviewRegex("(?i)香港|hong ?kong|(^|[^a-z])hkg?([^a-z]|$)");
+    assert.equal(ok.error, null);
+    assert.ok(ok.regex instanceof RegExp);
+    assert.equal(ok.regex.test("🇭🇰 HK-01"), true);
+    assert.equal(ok.regex.test("HongKong BGP"), true);
+    assert.equal(ok.regex.test("JP Tokyo 01"), false);
+
+    const bad = helpers.compilePreviewRegex("(unclosed[");
+    assert.equal(bad.regex, null);
+    assert.ok(typeof bad.error === "string" && bad.error.length > 0);
+  });
+
+  it("provides all 9 region/attribute presets with valid RE2 patterns", () => {
+    assert.equal(helpers.REGION_FILTER_PRESETS.length, 9);
+    const ids = helpers.REGION_FILTER_PRESETS.map((p) => p.id);
+    assert.deepEqual(ids, ["hk", "tw", "jp", "sg", "us", "uk", "de", "kr", "residential"]);
+
+    const sampleChecks = {
+      hk: ["🇭🇰 香港 01", "HKG-IEPL"],
+      tw: ["🇹🇼 台湾 BGP", "TW-Taipei"],
+      jp: ["🇯🇵 日本 东京", "Osaka-01"],
+      sg: ["🇸🇬 狮城 01", "SGP-Direct"],
+      us: ["🇺🇸 美国 美西", "USA-LAX"],
+      uk: ["🇬🇧 英国 伦敦", "GBR-01"],
+      de: ["🇩🇪 德国 法兰克福", "DEU-02"],
+      kr: ["🇰🇷 韩国 首尔", "KOR-01"],
+      residential: ["US 双ISP 住宅", "Home IP Residential"],
+    };
+    for (const preset of helpers.REGION_FILTER_PRESETS) {
+      const compiled = helpers.compilePreviewRegex(preset.pattern);
+      assert.equal(compiled.error, null, `preset ${preset.id} failed to compile`);
+      for (const sample of sampleChecks[preset.id]) {
+        assert.equal(
+          compiled.regex.test(sample),
+          true,
+          `preset ${preset.id} should match ${sample}`,
+        );
+      }
+    }
+  });
+
+  it("merges multiple region presets without duplicating (?i) or bodies", () => {
+    const hk = helpers.REGION_FILTER_PRESETS.find((p) => p.id === "hk").pattern;
+    const jp = helpers.REGION_FILTER_PRESETS.find((p) => p.id === "jp").pattern;
+    const merged = helpers.mergeIncludeFilterPreset(hk, jp);
+    assert.equal(merged.match(/\(\?i\)/g)?.length ?? 0, 1);
+    assert.equal(helpers.mergeIncludeFilterPreset(merged, jp), merged);
+    const compiled = helpers.compilePreviewRegex(merged);
+    assert.equal(compiled.error, null);
+    assert.equal(compiled.regex.test("HK-01"), true);
+    assert.equal(compiled.regex.test("Tokyo-01"), true);
+    assert.equal(compiled.regex.test("US-01"), false);
+  });
+
+  it("previews active + multi-subscription nodes without collision and deduplicates static members", () => {
+    const subA = "11111111-1111-4111-8111-111111111111";
+    const subB = "22222222-2222-4222-8222-222222222222";
+    const preview = helpers.previewDynamicSources({
+      sources: [
+        {
+          profile_id: null,
+          include_filter: "(?i)香港|hk",
+          exclude_filter: helpers.DEFAULT_EXCLUDE_INFO_FILTER,
+        },
+        {
+          profile_id: subA,
+          include_filter: "(?i)香港|hk",
+          exclude_filter: helpers.DEFAULT_EXCLUDE_INFO_FILTER,
+        },
+        {
+          profile_id: subB,
+          include_filter: "(?i)香港|hk",
+          exclude_filter: helpers.DEFAULT_EXCLUDE_INFO_FILTER,
+        },
+      ],
+      staticMembers: ["HK-Active-01"],
+      activeProfileId: subA,
+      activeProfileLabel: "当前激活订阅",
+      profiles: [
+        { id: subA, name: "订阅A" },
+        { id: subB, name: "订阅B" },
+      ],
+      mihomoProxiesSnap: {
+        bindable_nodes: ["HK-Active-01", "香港 流量剩余 50G", "JP-01"],
+        groups: [],
+        nodes: {},
+      },
+      profileBindableNodes: [
+        {
+          profile_id: subA,
+          profile_name: "订阅A",
+          nodes: [
+            { name: "🇭🇰 香港 01", proxy_type: "ss" },
+            { name: "官网-香港说明", proxy_type: "ss" },
+          ],
+        },
+        {
+          profile_id: subB,
+          profile_name: "订阅B",
+          nodes: [
+            { name: "🇭🇰 香港 01", proxy_type: "vmess" },
+            { name: "US-01", proxy_type: "vmess" },
+          ],
+        },
+      ],
+    });
+
+    assert.equal(preview.hasErrors, false);
+    assert.equal(preview.truncated, false);
+    assert.equal(preview.totalUniqueDynamic, 3);
+    // static "HK-Active-01" overlaps with active dynamic "HK-Active-01", so total combined is 3
+    assert.equal(preview.totalUniqueCombined, 3);
+    assert.deepEqual(preview.combinedDisplayNodes, [
+      "订阅A / 🇭🇰 香港 01",
+      "订阅B / 🇭🇰 香港 01",
+    ]);
+  });
+
+  it("enforces 256-member truncation cap and flags missing profiles or regex errors", () => {
+    const manyNodes = Array.from({ length: 270 }, (_, i) => ({
+      name: `HK-${i}`,
+      proxy_type: "ss",
+    }));
+    const subId = "33333333-3333-4333-8333-333333333333";
+    const missingId = "44444444-4444-4444-8444-444444444444";
+    const preview = helpers.previewDynamicSources({
+      sources: [
+        { profile_id: subId, include_filter: "^HK-", exclude_filter: null },
+        { profile_id: missingId, include_filter: null, exclude_filter: null },
+        { profile_id: subId, include_filter: "[bad", exclude_filter: null },
+      ],
+      staticMembers: [],
+      activeProfileId: null,
+      activeProfileLabel: "当前激活订阅",
+      profileBindableNodes: [
+        { profile_id: subId, profile_name: "大订阅", nodes: manyNodes },
+      ],
+      mihomoProxiesSnap: null,
+      profiles: [{ id: subId, name: "大订阅" }],
+    });
+    assert.equal(preview.truncated, true);
+    assert.equal(preview.totalUniqueCombined, 256);
+    assert.equal(preview.perSource[1].missingProfile, true);
+    assert.equal(preview.hasErrors, true);
+    assert.ok(preview.perSource[2].includeError);
+  });
+
+  it("builds dedicated custom proxy group optgroup options with dedup nameSet", () => {
+    const { options, nameSet } = helpers.buildCustomProxyGroupOptions(
+      [
+        { id: "1", name: "香港汇总", group_type: "url_test", members: [] },
+        { id: "2", name: "香港汇总", group_type: "select", members: [] },
+        { id: "3", name: "美国手选", group_type: "select", members: [] },
+      ],
+      "自定义代理组",
+      [{ name: "香港汇总", now: "HK-01", group_type: "url-test" }],
+    );
+    assert.equal(options.length, 2);
+    assert.deepEqual(options[0], {
+      value: "香港汇总",
+      group: "自定义代理组",
+      label: "香港汇总 (HK-01)",
+    });
+    assert.deepEqual(options[1], {
+      value: "美国手选",
+      group: "自定义代理组",
+      label: "美国手选 (select)",
+    });
+    assert.equal(nameSet.has("香港汇总"), true);
+    assert.equal(nameSet.has("美国手选"), true);
+  });
+
+  it("keeps cross-profile nodes visible and formatted inside MihomoProxiesPanel custom groups", () => {
+    const panelSrc = fs.readFileSync(
+      path.join(uiRoot, "src/components/MihomoProxiesPanel.tsx"),
+      "utf8",
+    );
+    assert.match(panelSrc, /formatCrossProfileTargetDisplay\(memberName, profiles\)/);
+    assert.match(panelSrc, /customGroupNameSet\.has\(group\.name\)/);
+    assert.match(panelSrc, /isCustomGroup\s*\?\s*\[\.\.\.group\.all\]\s*:\s*group\.all\.filter\(\(m\) => !isCrossProfileMihomoName\(m\)\)/);
+    assert.match(panelSrc, /resolveDisplayNodeName\(group\.now\)/);
+
+    const subB = "22222222-2222-4222-8222-222222222222";
+    const xp = types.crossProfileNodeMihomoName(subB, "🇭🇰 香港 01");
+    assert.equal(
+      types.formatCrossProfileTargetDisplay(xp, [{ id: subB, name: "订阅B" }]),
+      "订阅B / 🇭🇰 香港 01",
+    );
+  });
+});

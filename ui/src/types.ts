@@ -523,11 +523,18 @@ export interface BrokenCustomProxyInfo {
 
 export type CustomProxyGroupType = "select" | "fallback" | "url_test";
 
+export interface CustomProxyGroupSource {
+  profile_id?: string | null;
+  include_filter?: string | null;
+  exclude_filter?: string | null;
+}
+
 export interface CustomProxyGroupConfig {
   id: string;
   name: string;
   group_type: CustomProxyGroupType;
   members: string[];
+  sources?: CustomProxyGroupSource[];
   interval_secs?: number | null;
   tolerance_ms?: number | null;
 }
@@ -539,6 +546,8 @@ export interface CustomProxyGroupRuntimeStatus {
   name: string;
   state: CustomProxyGroupRuntimeState;
   missing_members: string[];
+  expanded_member_count?: number;
+  source_warnings?: string[];
   reason?: string | null;
 }
 
@@ -547,6 +556,7 @@ export interface UserCustomProxyGroupInfo {
   name: string;
   group_type: CustomProxyGroupType;
   members: string[];
+  sources?: CustomProxyGroupSource[];
   interval_secs?: number | null;
   tolerance_ms?: number | null;
   privileged_bound: boolean;

@@ -1,7 +1,7 @@
 use crate::config::{
     AppConfig, AppRule, AutomationConfig, AutomationRuntimeStatus, AutomationRuntimeSummary,
     CustomListenerConfig, CustomListenerRuntimeStatus, CustomProxyGroupConfig,
-    CustomProxyGroupType, DefaultAppPolicy, DirectBypassConfig,
+    CustomProxyGroupSource, CustomProxyGroupType, DefaultAppPolicy, DirectBypassConfig,
     DnsEnhancedMode, DnsNameserverPolicyEntry, DnsProxyScope, GroupSelectionsState,
     InboundListenScope, InboundListenerProtocol, LanGuardReason, MihomoConfig, MihomoDnsConfig,
     MihomoLogLevel, MihomoMode,
@@ -676,6 +676,10 @@ pub struct CustomProxyGroupRuntimeStatus {
     pub state: CustomProxyGroupRuntimeState,
     #[serde(default)]
     pub missing_members: Vec<String>,
+    #[serde(default)]
+    pub expanded_member_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -998,6 +1002,8 @@ pub struct UserCustomProxyGroupInfo {
     pub group_type: CustomProxyGroupType,
     #[serde(default)]
     pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<CustomProxyGroupSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1261,6 +1267,7 @@ impl EngineStatus {
                     name: g.name,
                     group_type: g.group_type,
                     members: g.members,
+                    sources: g.sources,
                     interval_secs: g.interval_secs,
                     tolerance_ms: g.tolerance_ms,
                 }
