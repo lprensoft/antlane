@@ -1094,9 +1094,11 @@ describe("dropdown and Atelier dark hover highlight contrast", () => {
       return m ? m[1].toLowerCase() : null;
     };
     const cardBg = getVar("--card-bg");
+    const cardHover = getVar("--card-hover");
     const navHover = getVar("--nav-hover-bg");
     const navActive = getVar("--nav-active-bg");
-    assert.ok(cardBg && navHover && navActive, "Atelier dark tokens must be defined");
+    assert.ok(cardBg && cardHover && navHover && navActive, "Atelier dark tokens must be defined");
+    assert.notEqual(cardHover, cardBg, "--card-hover must differ from --card-bg");
     assert.notEqual(navHover, cardBg, "--nav-hover-bg must differ from --card-bg");
     assert.notEqual(navActive, navHover, "--nav-active-bg must differ from --nav-hover-bg");
   });

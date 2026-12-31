@@ -6246,7 +6246,11 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 .rule-split-menu-item:focus-visible:not(:disabled) {
   background: var(--card-hover);
   color: var(--text);
+}
+
+.rule-split-menu-item:focus-visible:not(:disabled) {
   outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--accent-border);
 }
 
 .rule-split-menu-item:disabled {
