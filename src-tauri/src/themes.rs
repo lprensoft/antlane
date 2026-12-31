@@ -861,56 +861,16 @@ fn check_variant_contrast(
     is_light: bool,
     warnings: &mut Vec<ThemeWarning>,
 ) {
-    let (_d_shell, d_pane, d_card, d_text, d_accent, d_accent_fg, root_backdrop) = if is_light {
-        (
-            DEFAULT_LIGHT_SHELL,
-            DEFAULT_LIGHT_PANE,
-            DEFAULT_LIGHT_CARD,
-            DEFAULT_LIGHT_TEXT,
-            DEFAULT_LIGHT_ACCENT,
-            DEFAULT_LIGHT_ACCENT_FG,
-            Rgba {
-                r: 255,
-                g: 255,
-                b: 255,
-                a: 255,
-            },
-        )
+    let (d_text, d_accent, d_accent_fg) = if is_light {
+        (DEFAULT_LIGHT_TEXT, DEFAULT_LIGHT_ACCENT, DEFAULT_LIGHT_ACCENT_FG)
     } else {
-        (
-            DEFAULT_DARK_SHELL,
-            DEFAULT_DARK_PANE,
-            DEFAULT_DARK_CARD,
-            DEFAULT_DARK_TEXT,
-            DEFAULT_DARK_ACCENT,
-            DEFAULT_DARK_ACCENT_FG,
-            Rgba {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 255,
-            },
-        )
+        (DEFAULT_DARK_TEXT, DEFAULT_DARK_ACCENT, DEFAULT_DARK_ACCENT_FG)
     };
 
-    let shell_bg = resolve_effective_shell_rgba(Some(variant), is_light);
-    let shell_eff = if shell_bg.a == 255 {
-        shell_bg
-    } else {
-        shell_bg.blend_over(root_backdrop)
-    };
-    let pane_bg = resolve_token_rgba(Some(variant), "pane_bg", d_pane);
-    let pane_eff = if pane_bg.a == 255 {
-        pane_bg
-    } else {
-        pane_bg.blend_over(shell_eff)
-    };
-    let card_bg = resolve_token_rgba(Some(variant), "card_bg", d_card);
-    let card_eff = if card_bg.a == 255 {
-        card_bg
-    } else {
-        card_bg.blend_over(pane_eff)
-    };
+    let stack = resolve_surface_stack(variant, is_light);
+    let shell_eff = stack.shell;
+    let pane_eff = stack.pane;
+    let card_eff = stack.card;
     let text = resolve_token_rgba(Some(variant), "text", d_text);
     let accent = resolve_token_rgba(Some(variant), "accent", d_accent);
     let accent_fg = resolve_token_rgba(Some(variant), "accent_fg", d_accent_fg);
@@ -944,6 +904,18 @@ fn check_variant_contrast(
                 "{variant_name} 模式 accent_fg 与 accent 对比度偏低（{accent_ratio:.2}:1，建议 >= 3.0:1）"
             ),
         });
+    }
+    if variant.colors.contains_key("danger") {
+        let (ink, danger_ratio) = danger_button_fg_with_ratio(variant, is_light);
+        if danger_ratio < MIN_TEXT_CONTRAST {
+            warnings.push(ThemeWarning {
+                code: "low_contrast_danger_fg".to_string(),
+                variant: Some(variant_name.to_string()),
+                message: format!(
+                    "{variant_name} 模式 danger 按钮悬停文字在页面、卡片或弹窗中的最低对比度偏低（{ink} 为 {danger_ratio:.2}:1，建议 >= 4.5:1），请避免半透明或中等亮度的 danger 色"
+                ),
+            });
+        }
     }
 }
 
@@ -1049,30 +1021,78 @@ fn append_mica_nav_overrides(
 pub const DANGER_FG_LIGHT_INK: &str = "#ffffff";
 /// Dark label used when the danger tone is too light for white text.
 pub const DANGER_FG_DARK_INK: &str = "#1a1a1a";
+/// Last-resort label for mid-luminance danger tones where neither of the above
+/// reaches 4.5:1 (e.g. `#ff0000`).
+pub const DANGER_FG_BLACK_INK: &str = "#000000";
+const MIN_TEXT_CONTRAST: f64 = 4.5;
 
-/// Picks the hover label color for solid danger buttons (`background: var(--danger)`).
-/// Light danger tones (typical in dark variants) need dark ink, mirroring how the
-/// built-in palettes pair `--danger-fg` with their dark accent foreground.
-fn danger_button_fg(variant: &ThemeVariantManifest, is_light: bool) -> &'static str {
-    let (d_danger, d_card) = if is_light {
-        (DEFAULT_LIGHT_DANGER, DEFAULT_LIGHT_CARD)
+/// `.modal-backdrop` scrim: `rgba(15, 23, 42, 0.52)`.
+const MODAL_SCRIM: Rgba = Rgba { r: 15, g: 23, b: 42, a: 133 };
+
+/// Opaque, effective surfaces a control can sit on, composited the same way the
+/// stylesheet layers them (root -> shell -> pane -> card, plus modal cards over
+/// the backdrop scrim).
+struct SurfaceStack {
+    shell: Rgba,
+    pane: Rgba,
+    card: Rgba,
+    modal_card: Rgba,
+}
+
+fn resolve_surface_stack(variant: &ThemeVariantManifest, is_light: bool) -> SurfaceStack {
+    let (d_pane, d_card, root_backdrop) = if is_light {
+        (DEFAULT_LIGHT_PANE, DEFAULT_LIGHT_CARD, Rgba { r: 255, g: 255, b: 255, a: 255 })
     } else {
-        (DEFAULT_DARK_DANGER, DEFAULT_DARK_CARD)
+        (DEFAULT_DARK_PANE, DEFAULT_DARK_CARD, Rgba { r: 0, g: 0, b: 0, a: 255 })
     };
-    let danger = resolve_token_rgba(Some(variant), "danger", d_danger);
-    let card = resolve_token_rgba(Some(variant), "card_bg", d_card).blend_over(Rgba {
-        r: if is_light { 255 } else { 0 },
-        g: if is_light { 255 } else { 0 },
-        b: if is_light { 255 } else { 0 },
-        a: 255,
-    });
-    let light_ink = parse_color_strict(DANGER_FG_LIGHT_INK).expect("light ink hex");
-    let dark_ink = parse_color_strict(DANGER_FG_DARK_INK).expect("dark ink hex");
-    if contrast_ratio_over(light_ink, danger, card) >= contrast_ratio_over(dark_ink, danger, card) {
-        DANGER_FG_LIGHT_INK
-    } else {
-        DANGER_FG_DARK_INK
+    let flatten = |c: Rgba, under: Rgba| if c.a == 255 { c } else { c.blend_over(under) };
+    let shell = flatten(resolve_effective_shell_rgba(Some(variant), is_light), root_backdrop);
+    let pane = flatten(resolve_token_rgba(Some(variant), "pane_bg", d_pane), shell);
+    let card_bg = resolve_token_rgba(Some(variant), "card_bg", d_card);
+    let card = flatten(card_bg, pane);
+    let modal_card = flatten(card_bg, MODAL_SCRIM.blend_over(pane));
+    SurfaceStack {
+        shell,
+        pane,
+        card,
+        modal_card,
     }
+}
+
+/// Picks the hover label color for solid danger buttons (`background: var(--danger)`)
+/// and returns it with its worst-case contrast. Danger buttons appear on the
+/// workspace, inside cards and inside modals, so a translucent danger tone is
+/// judged against every one of those surfaces and the candidate with the best
+/// worst-case ratio wins. Pure black is only tried when neither regular ink
+/// reaches 4.5:1.
+fn danger_button_fg_with_ratio(variant: &ThemeVariantManifest, is_light: bool) -> (&'static str, f64) {
+    let d_danger = if is_light { DEFAULT_LIGHT_DANGER } else { DEFAULT_DARK_DANGER };
+    let danger = resolve_token_rgba(Some(variant), "danger", d_danger);
+    let stack = resolve_surface_stack(variant, is_light);
+    let surfaces = [stack.pane, stack.card, stack.modal_card];
+    let worst = |ink: &str| -> f64 {
+        let fg = parse_color_strict(ink).expect("danger ink hex");
+        surfaces
+            .iter()
+            .map(|surface| contrast_ratio_over(fg, danger, *surface))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let light = (DANGER_FG_LIGHT_INK, worst(DANGER_FG_LIGHT_INK));
+    let dark = (DANGER_FG_DARK_INK, worst(DANGER_FG_DARK_INK));
+    let best = if light.1 >= dark.1 { light } else { dark };
+    if best.1 >= MIN_TEXT_CONTRAST {
+        return best;
+    }
+    let black = (DANGER_FG_BLACK_INK, worst(DANGER_FG_BLACK_INK));
+    if black.1 > best.1 {
+        black
+    } else {
+        best
+    }
+}
+
+fn danger_button_fg(variant: &ThemeVariantManifest, is_light: bool) -> &'static str {
+    danger_button_fg_with_ratio(variant, is_light).0
 }
 
 fn append_variant_css(css: &mut String, variant: &ThemeVariantManifest, is_light: bool) {
@@ -2455,6 +2475,102 @@ mod tests {
         )
         .unwrap();
         assert!(!validated.css.contains("--danger-fg"));
+    }
+
+    fn danger_variant(colors: &[(&str, &str)]) -> ThemeVariantManifest {
+        ThemeVariantManifest {
+            colors: colors
+                .iter()
+                .map(|(k, v)| (k.to_string(), parse_color_strict(v).unwrap().to_canonical_hex()))
+                .collect(),
+            card_shadow: None,
+            mica_tint: None,
+        }
+    }
+
+    fn worst_danger_contrast(variant: &ThemeVariantManifest, is_light: bool, ink: &str) -> f64 {
+        let d = if is_light { DEFAULT_LIGHT_DANGER } else { DEFAULT_DARK_DANGER };
+        let danger = resolve_token_rgba(Some(variant), "danger", d);
+        let stack = resolve_surface_stack(variant, is_light);
+        let fg = parse_color_strict(ink).unwrap();
+        [stack.pane, stack.card, stack.modal_card]
+            .iter()
+            .map(|s| contrast_ratio_over(fg, danger, *s))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    fn danger_warning_codes(mode: &str, colors: serde_json::Value) -> Vec<String> {
+        let raw = serde_json::json!({
+            "schema_version": 1,
+            "id": "danger-probe",
+            "name": "Danger Probe",
+            mode: { "colors": colors }
+        })
+        .to_string();
+        validate_theme_json(&raw)
+            .unwrap()
+            .warnings
+            .into_iter()
+            .map(|w| w.code)
+            .filter(|c| c == "low_contrast_danger_fg")
+            .collect()
+    }
+
+    /// Mid-luminance reds reach 4.5:1 with neither white nor #1a1a1a, but do with black.
+    #[test]
+    fn mid_luminance_danger_falls_back_to_pure_black() {
+        for danger in ["#ff0000", "#e53935", "#ee3333"] {
+            for is_light in [false, true] {
+                let variant = danger_variant(&[("danger", danger)]);
+                assert!(worst_danger_contrast(&variant, is_light, DANGER_FG_LIGHT_INK) < 4.5);
+                assert!(worst_danger_contrast(&variant, is_light, DANGER_FG_DARK_INK) < 4.5);
+                let (ink, ratio) = danger_button_fg_with_ratio(&variant, is_light);
+                assert_eq!(ink, DANGER_FG_BLACK_INK, "{danger} light={is_light}");
+                assert!(ratio >= 4.5, "{danger} light={is_light} black is {ratio:.2}:1");
+            }
+            let mode = "dark";
+            assert!(danger_warning_codes(mode, serde_json::json!({ "danger": danger })).is_empty());
+        }
+        // Ordinary tones keep their usual ink instead of jumping to pure black.
+        let deep = danger_variant(&[("danger", "#b4232f")]);
+        assert_eq!(danger_button_fg(&deep, true), DANGER_FG_LIGHT_INK);
+        let light = danger_variant(&[("danger", "#ff7a8a")]);
+        assert_eq!(danger_button_fg(&light, false), DANGER_FG_DARK_INK);
+    }
+
+    /// Translucent cards/danger tones are composited through the real surface
+    /// stack, including modal cards over the backdrop scrim.
+    #[test]
+    fn translucent_danger_uses_every_surface_and_warns_when_none_pass() {
+        let colors = [("card_bg", "#ffffff33"), ("danger", "#b91c1ca6")];
+        let variant = danger_variant(&colors);
+        let stack = resolve_surface_stack(&variant, true);
+        let danger = parse_color_strict("#b91c1ca6").unwrap();
+        let dark = parse_color_strict(DANGER_FG_DARK_INK).unwrap();
+        let white = parse_color_strict(DANGER_FG_LIGHT_INK).unwrap();
+        // Inside a modal the scrim darkens the stack: white wins, dark ink fails.
+        assert!(contrast_ratio_over(dark, danger, stack.modal_card) < 3.5);
+        assert!(contrast_ratio_over(white, danger, stack.modal_card) > 5.0);
+        // On the plain workspace the opposite holds.
+        assert!(contrast_ratio_over(white, danger, stack.pane) < 4.0);
+
+        let (ink, ratio) = danger_button_fg_with_ratio(&variant, true);
+        assert_ne!(ink, DANGER_FG_DARK_INK, "dark ink fails inside modals");
+        for candidate in [DANGER_FG_LIGHT_INK, DANGER_FG_DARK_INK, DANGER_FG_BLACK_INK] {
+            assert!(
+                ratio >= worst_danger_contrast(&variant, true, candidate) - 1e-9,
+                "{ink} ({ratio:.2}) must have the best worst-case vs {candidate}"
+            );
+        }
+        // No single label passes on every surface, so the author is told at import.
+        assert!(ratio < 4.5);
+        assert_eq!(
+            danger_warning_codes(
+                "light",
+                serde_json::json!({ "card_bg": "#ffffff33", "danger": "#b91c1ca6" })
+            ),
+            vec!["low_contrast_danger_fg".to_string()]
+        );
     }
 
     #[test]
