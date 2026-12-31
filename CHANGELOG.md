@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [Unreleased]
+
+### 中文说明
+
+#### 新增
+
+- **新年内置主题「新春 · 朱金」与「守岁 · 跨年夜」**：在「设置 → 外观主题」与「管理主题」中新增两套节日内置主题，均提供深色与浅色两种模式。「新春 · 朱金」深色为黑红漆器底配鎏金，浅色为暖白宣纸底配赤金，搭配洒金纹理、窗花角饰、标题栏朱红细线与「春」字印章；「守岁 · 跨年夜」深色为午夜深蓝配香槟金，浅色为初雪晨曦配午夜蓝，搭配星点纹理、烟花角饰与「岁」字印章。两套主题均以金色或午夜蓝作为主色，朱红等装饰色不用于任何状态提示，拦截、危险与警告的配色保持清晰可辨；所有装饰均为静态背景，不遮挡文字或图标，并适配 Windows 11 Mica 窗口着色、启动防闪屏与加密备份还原。
+
+---
+
+### English
+
+#### Added
+
+- **New Year Built-in Themes: "Spring Festival" & "New Year's Eve"**: Adds two festive built-in themes under **Settings → Theme Style** and **Manage Themes**, each with dark and light variants. **Spring Festival** pairs black-red lacquer with gilded gold (dark) and warm rice paper with red-gold ink (light), finished with a gold-leaf texture, a paper-cut corner ornament, a vermilion titlebar rule, and a "春" seal. **New Year's Eve** pairs midnight blue with champagne gold (dark) and first-snow dawn with midnight-blue ink (light), finished with a starlight texture, a firework corner ornament, and a "岁" seal. Both themes use gold or midnight blue as the accent and never use the decorative vermilion for status, so blocked, danger, and warning states stay unambiguous. All ornaments are static backgrounds that never cover text or icons, and the themes support Windows 11 Mica tinting, flash-free startup, and encrypted backup restore.
+
 ## [1.9.0] - 2026-12-31
 
 ### 中文说明

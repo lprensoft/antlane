@@ -293,6 +293,14 @@ pub struct ValidatedCustomTheme {
     pub css: String,
 }
 
+/// Palette ids rendered by stylesheets bundled with the app. They live outside
+/// the `custom:` namespace, so they never collide with installed theme packs.
+pub const BUILTIN_PALETTE_IDS: &[&str] = &["default", "atelier", "spring", "eve"];
+
+pub fn is_builtin_palette(palette: &str) -> bool {
+    BUILTIN_PALETTE_IDS.contains(&palette)
+}
+
 pub fn is_valid_theme_slug(slug: &str) -> bool {
     if slug.is_empty() || slug.len() > MAX_SLUG_LEN {
         return false;
@@ -312,10 +320,7 @@ pub fn is_valid_theme_slug(slug: &str) -> bool {
 #[cfg(test)]
 pub fn is_valid_palette_id(palette: &str) -> bool {
     let trimmed = palette.trim();
-    match trimmed {
-        "default" | "atelier" => true,
-        _ => custom_theme_slug(trimmed).is_some(),
-    }
+    is_builtin_palette(trimmed) || custom_theme_slug(trimmed).is_some()
 }
 
 pub fn custom_theme_slug(palette: &str) -> Option<&str> {
@@ -1862,7 +1867,16 @@ mod tests {
 
         assert!(is_valid_palette_id("default"));
         assert!(is_valid_palette_id("atelier"));
+        assert!(is_valid_palette_id("spring"));
+        assert!(is_valid_palette_id("eve"));
         assert!(is_valid_palette_id("custom:nord-frost"));
+        // Built-in festive ids are not reserved slugs: pre-existing custom
+        // packs named "spring" / "eve" keep loading under `custom:`.
+        assert!(is_valid_theme_slug("spring"));
+        assert!(is_valid_theme_slug("eve"));
+        assert!(is_valid_palette_id("custom:spring"));
+        assert!(is_valid_palette_id("custom:eve"));
+        assert!(!is_valid_palette_id("Spring"));
         assert!(!is_valid_palette_id("custom:default"));
         assert!(!is_valid_palette_id("custom:atelier"));
         assert!(!is_valid_palette_id("custom:"));

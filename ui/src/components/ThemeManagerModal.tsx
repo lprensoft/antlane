@@ -63,6 +63,50 @@ const ATELIER_LIGHT_SWATCHES: ThemeSwatches = {
   danger: "#ac2943",
 };
 
+const SPRING_DARK_SWATCHES: ThemeSwatches = {
+  shell_bg: "#140c0b",
+  pane_bg: "#1b1110",
+  card_bg: "#221615",
+  text: "#f5ece6",
+  accent: "#f0c36a",
+  ok: "#8fcfa4",
+  warn: "#ff9a52",
+  danger: "#ff7a8a",
+};
+
+const SPRING_LIGHT_SWATCHES: ThemeSwatches = {
+  shell_bg: "#f6e6da",
+  pane_bg: "#fdf8f2",
+  card_bg: "#fffcf7",
+  text: "#2a1612",
+  accent: "#8a5300",
+  ok: "#1f7a4d",
+  warn: "#c2410c",
+  danger: "#b4232f",
+};
+
+const EVE_DARK_SWATCHES: ThemeSwatches = {
+  shell_bg: "#080c1c",
+  pane_bg: "#0c1226",
+  card_bg: "#111833",
+  text: "#eef1fa",
+  accent: "#f2d28b",
+  ok: "#7fd6b0",
+  warn: "#ff9f5a",
+  danger: "#ff7b8c",
+};
+
+const EVE_LIGHT_SWATCHES: ThemeSwatches = {
+  shell_bg: "#e9edf7",
+  pane_bg: "#f7f8fc",
+  card_bg: "#ffffff",
+  text: "#141a33",
+  accent: "#263d8f",
+  ok: "#167a55",
+  warn: "#a1520b",
+  danger: "#c42a3c",
+};
+
 function swatchColors(swatches: ThemeSwatches): string[] {
   return [
     swatches.shell_bg,
@@ -254,6 +298,20 @@ export function ThemeManagerModal({
       subtitle: t("themeManager.builtinAtelierDesc"),
       dark: ATELIER_DARK_SWATCHES,
       light: ATELIER_LIGHT_SWATCHES,
+    },
+    {
+      paletteId: "spring" as ThemePalette,
+      name: t("theme.paletteSpring"),
+      subtitle: t("themeManager.builtinSpringDesc"),
+      dark: SPRING_DARK_SWATCHES,
+      light: SPRING_LIGHT_SWATCHES,
+    },
+    {
+      paletteId: "eve" as ThemePalette,
+      name: t("theme.paletteEve"),
+      subtitle: t("themeManager.builtinEveDesc"),
+      dark: EVE_DARK_SWATCHES,
+      light: EVE_LIGHT_SWATCHES,
     },
   ];
 

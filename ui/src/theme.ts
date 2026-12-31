@@ -20,7 +20,19 @@ const CUSTOM_PALETTE_RE = /^custom:[a-z0-9][a-z0-9-]{0,39}$/;
 export const BUILTIN_THEME_PALETTES = [
   { id: "default", labelKey: "theme.paletteDefault" },
   { id: "atelier", labelKey: "theme.paletteAtelier" },
+  { id: "spring", labelKey: "theme.paletteSpring" },
+  { id: "eve", labelKey: "theme.paletteEve" },
 ] as const;
+
+export type BuiltinThemePalette = (typeof BUILTIN_THEME_PALETTES)[number]["id"];
+
+const BUILTIN_PALETTE_IDS: ReadonlySet<string> = new Set(
+  BUILTIN_THEME_PALETTES.map((palette) => palette.id),
+);
+
+export function isBuiltinThemePalette(value: unknown): value is BuiltinThemePalette {
+  return typeof value === "string" && BUILTIN_PALETTE_IDS.has(value);
+}
 
 export function isCustomThemePalette(value: unknown): value is `custom:${string}` {
   return (
@@ -32,7 +44,7 @@ export function isCustomThemePalette(value: unknown): value is `custom:${string}
 }
 
 export function isThemePalette(value: unknown): value is ThemePalette {
-  return value === "default" || value === "atelier" || isCustomThemePalette(value);
+  return isBuiltinThemePalette(value) || isCustomThemePalette(value);
 }
 
 export function normalizeThemePalette(value: unknown): ThemePalette {

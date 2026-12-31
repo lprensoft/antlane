@@ -1,0 +1,186 @@
+/* Opt in on <html> with data-palette="spring". Antlane resolves data-theme. */
+/* Spring Festival, dark: black-red lacquer with gilded gold. */
+html[data-palette="spring"][data-theme="dark"] {
+  --spring-shell: #140c0b;
+  --pane-bg: #1b1110;
+  --card-bg: #221615;
+  --card-hover: #2c1d1b;
+  --input-bg: #170f0e;
+  --icon-badge-bg: #2e1e1c;
+  --nav-active-bg: #33201d;
+  --nav-hover-bg: #2a1a18;
+  --seg-track-bg: #150d0c;
+  --seg-active-bg: #3a2622;
+  --border: #3d2a26;
+  --border-strong: #573d37;
+  --divider: #301f1c;
+  --text: #f5ece6;
+  --text-secondary: #dccfc7;
+  --muted: #b3a199;
+  --accent: #f0c36a;
+  --accent-hover: #f7d38a;
+  --accent-fg: #2a1a08;
+  --ok: #8fcfa4;
+  --info: #9db8d6;
+  --warn: #ff9a52;
+  --danger: #ff7a8a;
+  --proto-udp: #d2b2f2;
+  --target-host: #efc08a;
+  --toggle-off-bg: #1d1311;
+  --toggle-off-border: #7a625a;
+  --toggle-off-knob: #c4b0a7;
+  --tooltip-bg: #2e1e1c;
+  --tooltip-border: #5a403a;
+  --tooltip-text: #fbf3ee;
+  --shadow-card: inset 0 1px rgb(255 220 180 / 5%), 0 3px 7px rgb(0 0 0 / 18%),
+    0 12px 26px -16px rgb(0 0 0 / 70%);
+  /* Decorative vermilion: never used for state, only for ornaments. */
+  --spring-decor: #d8402f;
+  --spring-decor-fg: #fff5ea;
+  --spring-fleck: url("./theme-assets/spring-fleck-dark.svg");
+  --spring-ornament: url("./theme-assets/spring-ornament-dark.svg");
+  --spring-tint: 89%;
+}
+
+/* Spring Festival, light: warm rice paper with red-gold ink. */
+html[data-palette="spring"][data-theme="light"] {
+  --spring-shell: #f6e6da;
+  --pane-bg: #fdf8f2;
+  --card-bg: #fffcf7;
+  --card-hover: #f6ebe0;
+  --input-bg: #fffcf7;
+  --icon-badge-bg: #f5e7da;
+  --nav-active-bg: #f0d8c6;
+  --nav-hover-bg: #f1e0d2;
+  --seg-track-bg: #f3e5d8;
+  --seg-active-bg: #ffffff;
+  --border: #ead7c6;
+  --border-strong: #d9bfa9;
+  --divider: #f0e2d5;
+  --text: #2a1612;
+  --text-secondary: #4a2f27;
+  --muted: #6e534a;
+  --accent: #8a5300;
+  --accent-hover: #6f4200;
+  --accent-fg: #ffffff;
+  --ok: #1f7a4d;
+  --info: #3d5a80;
+  --warn: #c2410c;
+  --danger: #b4232f;
+  --proto-udp: #7c3aed;
+  --target-host: #8a4b14;
+  --toggle-off-bg: #f3e5d8;
+  --toggle-off-border: #a3877a;
+  --toggle-off-knob: #6e534a;
+  --tooltip-bg: #fff;
+  --tooltip-border: #ead7c6;
+  --tooltip-text: #2a1612;
+  --shadow-card: inset 0 1px #fff, 0 2px 4px rgb(90 40 20 / 4%),
+    0 14px 24px -17px rgb(120 50 30 / 26%);
+  --spring-decor: #c8102e;
+  --spring-decor-fg: #fff8ee;
+  --spring-fleck: url("./theme-assets/spring-fleck-light.svg");
+  --spring-ornament: url("./theme-assets/spring-ornament-light.svg");
+  --spring-tint: 92%;
+}
+
+html[data-palette="spring"] {
+  --shell-bg: var(--spring-shell);
+  --spring-pitch: 160px 160px;
+  /* Paper-cut rosette hangs off the workspace corner and scrolls with content. */
+  --workspace-surface: var(--spring-ornament) right -40px top -40px / 176px 176px no-repeat local,
+    var(--spring-fleck) 0 0 / var(--spring-pitch) repeat, var(--pane-bg);
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 38%, transparent);
+  --info-soft: color-mix(in srgb, var(--info) 10%, transparent);
+  --info-border: color-mix(in srgb, var(--info) 34%, transparent);
+  --danger-soft: color-mix(in srgb, var(--danger) 10%, transparent);
+  --danger-border: color-mix(in srgb, var(--danger) 36%, transparent);
+  --warn-soft: color-mix(in srgb, var(--warn) 10%, transparent);
+  --warn-border: color-mix(in srgb, var(--warn) 34%, transparent);
+  --nav-count-bg: var(--icon-badge-bg);
+  --subtab-count-active-fg: var(--accent);
+  --seg-active-shadow: 0 1px 3px rgb(40 10 5 / 14%), inset 0 0 0 1px var(--border);
+  --toggle-knob: var(--accent-fg);
+  --traffic-up: var(--accent);
+  --traffic-down: var(--info);
+  --lane-proxy: var(--accent);
+  --lane-direct: var(--info);
+  --lane-block: var(--danger);
+  --proto-dns: var(--ok);
+  --state-color: var(--ok);
+  --table-stripe-bg: color-mix(in srgb, var(--accent) 3%, transparent);
+  --table-header-sep: var(--border);
+  --scrollbar-thumb: color-mix(in srgb, var(--muted) 32%, transparent);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--muted) 58%, transparent);
+  accent-color: var(--accent);
+}
+
+html[data-palette="spring"] ::selection {
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 28%, var(--card-bg));
+}
+
+/* Keep the native backdrop visible through the shell, with a single tint. */
+html[data-palette="spring"][data-mica="on"] {
+  --shell-bg: transparent;
+}
+
+html[data-palette="spring"][data-mica="on"] body {
+  background: color-mix(in srgb, var(--spring-shell) var(--spring-tint), transparent);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  html[data-palette="spring"][data-mica="on"] body {
+    background: var(--spring-shell);
+  }
+}
+
+/* Use static backgrounds below content, never an overlay over text or icons. */
+html[data-palette="spring"] :where(
+  .titlebar, .sidebar, .dash-card, .setting-card, .form-card, .routing-card,
+  .routing-template-card, .conn-log-card, .modal-card, .profile-card, .empty-card,
+  .syslog-card, .traffic-chart-card, .traffic-table-card, .proxy-group-card,
+  .proxy-node-card:not(.is-selected), .backup-summary-card, .lane-card
+) {
+  background-image: var(--spring-fleck);
+  background-size: var(--spring-pitch);
+}
+
+/* Vermilion ornaments: a thin festive rule on the titlebar and a seal stamp. */
+html[data-palette="spring"] .titlebar {
+  box-shadow: inset 0 2px 0 var(--spring-decor);
+}
+
+html[data-palette="spring"] .titlebar-name::after {
+  content: "春" / "";
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 3px;
+  border-radius: 4px;
+  background: var(--spring-decor);
+  color: var(--spring-decor-fg);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0;
+  vertical-align: 1px;
+}
+
+/* The gold accent is distinct from a healthy state. */
+html[data-palette="spring"] :is(.status-dot.ok, .nav-status-dot.is-active, .rule-exit-ai-dot.is-ok) {
+  background-color: var(--ok);
+}
+
+html[data-palette="spring"] :is(.badge.ok, .dash-ai-pill.is-ok .dash-ai-status, .lane-card-row dd.is-ok) {
+  color: var(--ok);
+}
+
+html[data-palette="spring"] .dash-chip.is-on {
+  background-color: color-mix(in srgb, var(--ok) 10%, transparent);
+  color: var(--ok);
+}
+
+html[data-palette="spring"] .btn.is-danger:hover:not(:disabled) {
+  color: var(--accent-fg);
+}

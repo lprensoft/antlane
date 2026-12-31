@@ -1332,7 +1332,12 @@ export interface BackendStartupStatus {
 
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
-export type ThemePalette = "default" | "atelier" | `custom:${string}`;
+export type ThemePalette =
+  | "default"
+  | "atelier"
+  | "spring"
+  | "eve"
+  | `custom:${string}`;
 export type IconBackplate = "none" | "light" | "dark";
 
 export interface ThemeSwatches {
