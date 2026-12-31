@@ -24,7 +24,9 @@ import {
 } from "../presetConflict";
 import {
   customProxyMihomoName,
+  formatCrossProfileTargetDisplay,
   isCrossProfileMihomoName,
+  parseCrossProfileNodeMihomoName,
   type CustomProxyGroupConfig,
   type MihomoConfig,
   type MihomoMode,
@@ -57,6 +59,7 @@ interface MihomoProxiesPanelProps {
   snapshot: MihomoProxiesSnapshot | null;
   customProxies?: ProxyServerConfig[];
   customProxyGroups?: CustomProxyGroupConfig[];
+  profiles?: Array<{ id: string; name: string }>;
   loading: boolean;
   serviceOffline: boolean;
   adminUnavailable: boolean;
@@ -116,6 +119,7 @@ export function MihomoProxiesPanel({
   snapshot,
   customProxies,
   customProxyGroups,
+  profiles,
   loading,
   serviceOffline,
   adminUnavailable,
@@ -158,8 +162,14 @@ export function MihomoProxiesPanel({
     return set;
   }, [customProxyGroups]);
 
-  const resolveDisplayNodeName = (memberName: string): string =>
-    customProxyByMihomoName.get(memberName)?.name ?? memberName;
+  const resolveDisplayNodeName = (memberName: string): string => {
+    const custom = customProxyByMihomoName.get(memberName);
+    if (custom) return custom.name;
+    if (parseCrossProfileNodeMihomoName(memberName)) {
+      return formatCrossProfileTargetDisplay(memberName, profiles) ?? memberName;
+    }
+    return memberName;
+  };
 
   const clearCachedDelays = () => {
     setLocalDelays({});
@@ -183,13 +193,15 @@ export function MihomoProxiesPanel({
       .filter((g) => {
         if (!q) return true;
         if (g.name.toLowerCase().includes(q)) return true;
+        const allowCrossProfile = customGroupNameSet.has(g.name);
         return g.all.some((n) => {
+          if (!allowCrossProfile && isCrossProfileMihomoName(n)) return false;
           if (n.toLowerCase().includes(q)) return true;
-          const custom = customProxyByMihomoName.get(n);
-          return Boolean(custom && custom.name.toLowerCase().includes(q));
+          return resolveDisplayNodeName(n).toLowerCase().includes(q);
         });
       });
-  }, [snapshot, search, customProxyByMihomoName]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [snapshot, search, customProxyByMihomoName, customGroupNameSet, profiles]);
 
   const visibleGroupNames = useMemo(
     () => visibleGroups.map((g) => g.name),
@@ -205,12 +217,14 @@ export function MihomoProxiesPanel({
 
   const sortMembers = (group: MihomoProxyGroup): string[] => {
     const q = search.trim().toLowerCase();
-    const baseMembers = group.all.filter((m) => !isCrossProfileMihomoName(m));
+    const isCustomGroup = customGroupNameSet.has(group.name);
+    const baseMembers = isCustomGroup
+      ? [...group.all]
+      : group.all.filter((m) => !isCrossProfileMihomoName(m));
     const members = q && !group.name.toLowerCase().includes(q)
       ? baseMembers.filter((m) => {
           if (m.toLowerCase().includes(q)) return true;
-          const custom = customProxyByMihomoName.get(m);
-          return Boolean(custom && custom.name.toLowerCase().includes(q));
+          return resolveDisplayNodeName(m).toLowerCase().includes(q);
         })
       : baseMembers;
 

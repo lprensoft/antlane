@@ -233,6 +233,24 @@ impl RequestHandler for ServiceIpcHandler {
                         },
                     }
                 }
+                IpcRequest::PreviewCustomProxyGroupSources { members, sources } => {
+                    let engine = Arc::clone(&self.engine);
+                    match tokio::task::spawn_blocking(move || {
+                        engine.preview_custom_proxy_group_sources(&members, &sources)
+                    })
+                    .await
+                    {
+                        Ok(Ok(preview)) => {
+                            IpcResponse::CustomProxyGroupSourcesPreviewed { preview }
+                        }
+                        Ok(Err(e)) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: format!("预览自定义代理组动态来源失败: {e}"),
+                        },
+                    }
+                }
                 IpcRequest::ListRoutingTemplates => {
                     let engine = Arc::clone(&self.engine);
                     match tokio::task::spawn_blocking(move || {
@@ -370,6 +388,24 @@ impl RequestHandler for ServiceUserIpcHandler {
                         Ok(items) => IpcResponse::ProfileBindableNodes { items },
                         Err(e) => IpcResponse::Error {
                             message: format!("读取可绑定节点列表失败: {e}"),
+                        },
+                    }
+                }
+                IpcRequest::PreviewCustomProxyGroupSources { members, sources } => {
+                    let engine = Arc::clone(&self.engine);
+                    match tokio::task::spawn_blocking(move || {
+                        engine.preview_custom_proxy_group_sources(&members, &sources)
+                    })
+                    .await
+                    {
+                        Ok(Ok(preview)) => {
+                            IpcResponse::CustomProxyGroupSourcesPreviewed { preview }
+                        }
+                        Ok(Err(e)) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            message: format!("预览自定义代理组动态来源失败: {e}"),
                         },
                     }
                 }
@@ -872,6 +908,14 @@ impl RequestHandler for AntlaneEngine {
                 IpcRequest::ListProfileBindableNodes => IpcResponse::ProfileBindableNodes {
                     items: self.list_profile_bindable_nodes(),
                 },
+                IpcRequest::PreviewCustomProxyGroupSources { members, sources } => {
+                    match self.preview_custom_proxy_group_sources(&members, &sources) {
+                        Ok(preview) => IpcResponse::CustomProxyGroupSourcesPreviewed { preview },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::AddRemoteMihomoProfile {
                     name,
                     url,
@@ -3205,6 +3249,19 @@ mod tests {
                     },
                     IpcRequest::ListProfileBindableNodes => {
                         IpcResponse::ProfileBindableNodes { items: vec![] }
+                    }
+                    IpcRequest::PreviewCustomProxyGroupSources { .. } => {
+                        IpcResponse::CustomProxyGroupSourcesPreviewed {
+                            preview: antlane_common::CustomProxyGroupSourcesPreview {
+                                per_source: vec![],
+                                total_dynamic_count: 0,
+                                raw_dynamic_match_count: 0,
+                                total_combined_count: 0,
+                                truncated: false,
+                                has_errors: false,
+                                all_dynamic_nodes: vec![],
+                            },
+                        }
                     }
                     IpcRequest::ListRoutingTemplates => IpcResponse::RoutingTemplates {
                         items: vec![],

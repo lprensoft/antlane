@@ -7,6 +7,7 @@ import {
   type FormEvent,
 } from "react";
 import { api } from "../api";
+import { buildCustomProxyGroupOptions } from "../customProxyGroupHelpers";
 import type { TranslationKey } from "../i18n";
 import {
   getAdminReadOnlyTooltip,
@@ -641,15 +642,30 @@ export function RulesPage({
     return t("rules.wslDescWaiting");
   })();
 
+  const customProxyGroups = status?.config.custom_proxy_groups ?? [];
+  const customGroupTargetOpts = useMemo(
+    () =>
+      buildCustomProxyGroupOptions(
+        customProxyGroups,
+        t("rules.customGroupOptGroup"),
+        mihomoProxiesSnap?.groups,
+      ),
+    [customProxyGroups, mihomoProxiesSnap?.groups, t],
+  );
+
   const wslTargetOptions = useMemo<SelectOption[]>(() => {
     const groups = (mihomoProxiesSnap?.groups ?? []).filter(
-      (g) => !g.hidden && g.name !== "GLOBAL",
+      (g) =>
+        !g.hidden &&
+        g.name !== "GLOBAL" &&
+        !customGroupTargetOpts.nameSet.has(g.name),
     );
     const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
       (n) => !parseCustomProxyMihomoName(n),
     );
     const options: SelectOption[] = [
       { value: "", label: t("rules.wslFollowRules") },
+      ...customGroupTargetOpts.options,
       ...proxies.map((p) => ({
         value: customProxyMihomoName(p.id),
         group: t("rules.customProxyOptGroup"),
@@ -675,7 +691,7 @@ export function RulesPage({
       options.push({ value: savedTarget, label: savedTarget });
     }
     return options;
-  }, [mihomoProxiesSnap, proxies, savedWslConfig.target_override, t]);
+  }, [customGroupTargetOpts, mihomoProxiesSnap, proxies, savedWslConfig.target_override, t]);
 
   const wslPatternHint = useMemo(() => {
     const base = pattern
@@ -1008,13 +1024,17 @@ export function RulesPage({
 
   const inboundTargetOptions = useMemo<SelectOption[]>(() => {
     const groups = (mihomoProxiesSnap?.groups ?? []).filter(
-      (g) => !g.hidden && g.name !== "GLOBAL",
+      (g) =>
+        !g.hidden &&
+        g.name !== "GLOBAL" &&
+        !customGroupTargetOpts.nameSet.has(g.name),
     );
     const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
       (n) => !parseCustomProxyMihomoName(n),
     );
     const options: SelectOption[] = [
       { value: "", label: t("rules.inboundFollowMode") },
+      ...customGroupTargetOpts.options,
       ...proxies.map((p) => ({
         value: customProxyMihomoName(p.id),
         group: t("rules.customProxyOptGroup"),
@@ -1042,7 +1062,7 @@ export function RulesPage({
       options.push({ value: trimmed, label: trimmed });
     }
     return options;
-  }, [inboundTarget, mihomoProxiesSnap, proxies, t]);
+  }, [customGroupTargetOpts, inboundTarget, mihomoProxiesSnap, proxies, t]);
 
   const formatInboundTargetLabel = (targetOverride?: string | null): string => {
     const trimmed = targetOverride?.trim();
@@ -2799,7 +2819,10 @@ export function RulesPage({
           actionType === "proxy" ? "info" : actionType === "block" ? "danger" : "accent";
 
         const groups = (mihomoProxiesSnap?.groups ?? []).filter(
-          (g) => !g.hidden && g.name !== "GLOBAL",
+          (g) =>
+            !g.hidden &&
+            g.name !== "GLOBAL" &&
+            !customGroupTargetOpts.nameSet.has(g.name),
         );
         const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
           (n) => !parseCustomProxyMihomoName(n) && !isCrossProfileMihomoName(n),
@@ -2892,6 +2915,7 @@ export function RulesPage({
           ];
         } else {
           const knownNames = new Set<string>([
+            ...customGroupTargetOpts.nameSet,
             ...customTargetNames,
             ...groups.map((g) => g.name),
             ...bindableNodes,
@@ -2905,6 +2929,7 @@ export function RulesPage({
 
           targetOptions = [
             { value: "", label: t("rules.mihomoTargetAuto") },
+            ...customGroupTargetOpts.options,
             ...proxies.map((p) => ({
               value: customProxyMihomoName(p.id),
               group: t("rules.customProxyOptGroup"),
@@ -3927,6 +3952,7 @@ export function RulesPage({
                       splitProxyOptions = opts;
                     } else {
                       const opts: SelectOption[] = [
+                        ...customGroupTargetOpts.options,
                         ...proxies.map((p) => ({
                           value: customProxyMihomoName(p.id),
                           group: t("rules.customProxyOptGroup"),
@@ -4575,6 +4601,7 @@ export function RulesPage({
                       fbProxyOptions = opts;
                     } else {
                       const opts: SelectOption[] = [
+                        ...customGroupTargetOpts.options,
                         ...proxies.map((p) => ({
                           value: customProxyMihomoName(p.id),
                           group: t("rules.customProxyOptGroup"),

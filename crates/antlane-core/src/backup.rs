@@ -59,11 +59,12 @@ use windows_sys::Win32::Security::Cryptography::{
 use zeroize::Zeroizing;
 
 pub const BACKUP_FORMAT_ID: &str = "antlane-backup";
-pub const CURRENT_BACKUP_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_BACKUP_SCHEMA_VERSION: u32 = 6;
 pub const MIN_READER_SCHEMA_VERSION: u32 = 1;
 pub const TLS_PROXY_MIN_READER_SCHEMA_VERSION: u32 = 2;
 pub const MULTI_PROTOCOL_PROXY_MIN_READER_SCHEMA_VERSION: u32 = 4;
 pub const CUSTOM_PROXY_GROUP_MIN_READER_SCHEMA_VERSION: u32 = 5;
+pub const CUSTOM_PROXY_GROUP_SOURCES_MIN_READER_SCHEMA_VERSION: u32 = 6;
 pub const BACKUP_PBKDF2_ITERATIONS: u32 = 310_000;
 pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
 pub const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
@@ -722,7 +723,14 @@ pub fn build_backup_json_v3(
         ui_prefs,
     };
 
-    let min_reader_schema = if !payload.app_config.custom_proxy_groups.is_empty() {
+    let min_reader_schema = if payload
+        .app_config
+        .custom_proxy_groups
+        .iter()
+        .any(|g| !g.sources.is_empty())
+    {
+        CUSTOM_PROXY_GROUP_SOURCES_MIN_READER_SCHEMA_VERSION
+    } else if !payload.app_config.custom_proxy_groups.is_empty() {
         CUSTOM_PROXY_GROUP_MIN_READER_SCHEMA_VERSION
     } else if payload
         .app_config
@@ -1028,11 +1036,22 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                         "name",
                         "group_type",
                         "members",
+                        "sources",
                         "interval_secs",
                         "tolerance_ms",
                     ],
                     &mut out,
                 );
+                if let Some(sources) = item.get("sources").and_then(Value::as_array) {
+                    for (sidx, sitem) in sources.iter().enumerate() {
+                        collect_unknown_object_keys(
+                            sitem,
+                            &format!("app_config.custom_proxy_groups[{idx}].sources[{sidx}]"),
+                            &["profile_id", "include_filter", "exclude_filter"],
+                            &mut out,
+                        );
+                    }
+                }
             }
         }
         if let Some(listeners) = app_cfg.get("custom_listeners").and_then(Value::as_array) {
@@ -6952,10 +6971,11 @@ mod tests {
         assert_eq!(restored.mihomo_type.as_deref(), Some("vless"));
         assert!(restored.mihomo_node_yaml.as_deref().unwrap().contains("11111111-1111-1111-1111-111111111111"));
         assert_eq!(restored.dialer_proxy.as_deref(), Some(" Relay Group "));
-        assert_eq!(enc_info.schema_version, 5);
-        assert_eq!(CURRENT_BACKUP_SCHEMA_VERSION, 5);
+        assert_eq!(enc_info.schema_version, 6);
+        assert_eq!(CURRENT_BACKUP_SCHEMA_VERSION, 6);
         assert_eq!(MULTI_PROTOCOL_PROXY_MIN_READER_SCHEMA_VERSION, 4);
         assert_eq!(CUSTOM_PROXY_GROUP_MIN_READER_SCHEMA_VERSION, 5);
+        assert_eq!(CUSTOM_PROXY_GROUP_SOURCES_MIN_READER_SCHEMA_VERSION, 6);
 
         // Plain Socks5 without dialer_proxy keeps min_reader_schema == 1 (readable by older releases)
         let mut simple_cfg = AppConfig::default();
@@ -6978,14 +6998,14 @@ mod tests {
         });
         let simple_json = build_backup_json(&simple_cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
         let simple_info = inspect_backup_json(&simple_json).unwrap();
-        assert_eq!(simple_info.schema_version, 5);
+        assert_eq!(simple_info.schema_version, 6);
         assert!(simple_info.min_reader_schema < 4);
 
         // Socks5 WITH dialer_proxy bumps min_reader_schema to 4 so v1.8.0 schema-3 readers reject it
         simple_cfg.proxies[0].dialer_proxy = Some("Relay".into());
         let dp_json = build_backup_json(&simple_cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
         let dp_info = inspect_backup_json(&dp_json).unwrap();
-        assert_eq!(dp_info.schema_version, 5);
+        assert_eq!(dp_info.schema_version, 6);
         assert_eq!(dp_info.min_reader_schema, 4);
 
         // Hysteria 1 plaintext backup export must NOT leak obfs secret via mihomo_node_summary
@@ -7023,16 +7043,17 @@ mod tests {
         let empty_json =
             build_backup_json(&empty_cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
         let empty_info = inspect_backup_json(&empty_json).unwrap();
-        assert_eq!(empty_info.schema_version, 5);
+        assert_eq!(empty_info.schema_version, 6);
         assert!(empty_info.min_reader_schema < 5);
 
-        // Non-empty custom_proxy_groups bumps min_reader_schema to 5
+        // Non-empty custom_proxy_groups without sources keeps min_reader_schema at 5
         let mut cfg = AppConfig::default();
         let group = CustomProxyGroupConfig {
             id: Uuid::new_v4(),
             name: "中转入口".into(),
             group_type: CustomProxyGroupType::UrlTest,
             members: vec!["SubHK".into(), "SubJP".into()],
+            sources: Vec::new(),
             interval_secs: Some(180),
             tolerance_ms: Some(40),
         };
@@ -7042,7 +7063,7 @@ mod tests {
         let plain_json =
             build_backup_json(&cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
         let plain_info = inspect_backup_json(&plain_json).unwrap();
-        assert_eq!(plain_info.schema_version, 5);
+        assert_eq!(plain_info.schema_version, 6);
         assert_eq!(plain_info.min_reader_schema, 5);
         let plain_prepared =
             prepare_backup_import(&plain_json, None, 19080, &[], None).unwrap();
@@ -7053,8 +7074,61 @@ mod tests {
         let enc_json =
             build_backup_json(&cfg, &mihomo_cfg, None, None, None, true, Some("strong-pass")).unwrap();
         let enc_info = inspect_backup_json(&enc_json).unwrap();
-        assert_eq!(enc_info.schema_version, 5);
+        assert_eq!(enc_info.schema_version, 6);
         assert_eq!(enc_info.min_reader_schema, 5);
+        let enc_prepared =
+            prepare_backup_import(&enc_json, Some("strong-pass"), 19080, &[], None).unwrap();
+        assert!(enc_prepared.preview.unknown_fields.is_empty());
+        assert_eq!(enc_prepared.app_config.custom_proxy_groups, vec![group]);
+    }
+
+    #[test]
+    fn backup_schema_v6_custom_proxy_group_sources_roundtrip() {
+        use antlane_common::{CustomProxyGroupConfig, CustomProxyGroupSource, CustomProxyGroupType};
+        let mihomo_cfg = MihomoConfig::default();
+        let sub_id = Uuid::new_v4();
+        let mut cfg = AppConfig::default();
+        let group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "香港自动".into(),
+            group_type: CustomProxyGroupType::UrlTest,
+            members: Vec::new(),
+            sources: vec![
+                CustomProxyGroupSource {
+                    profile_id: None,
+                    include_filter: Some("(?i)香港|HK".into()),
+                    exclude_filter: Some("过期|流量".into()),
+                },
+                CustomProxyGroupSource {
+                    profile_id: Some(sub_id),
+                    include_filter: Some("(?i)港|HKG".into()),
+                    exclude_filter: None,
+                },
+            ],
+            interval_secs: Some(300),
+            tolerance_ms: Some(50),
+        };
+        cfg.custom_proxy_groups.push(group.clone());
+
+        let plain_json =
+            build_backup_json(&cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
+        let plain_info = inspect_backup_json(&plain_json).unwrap();
+        assert_eq!(plain_info.schema_version, 6);
+        assert_eq!(plain_info.min_reader_schema, 6);
+        let plain_prepared =
+            prepare_backup_import(&plain_json, None, 19080, &[], None).unwrap();
+        assert!(
+            plain_prepared.preview.unknown_fields.is_empty(),
+            "unexpected unknown fields: {:?}",
+            plain_prepared.preview.unknown_fields
+        );
+        assert_eq!(plain_prepared.app_config.custom_proxy_groups, vec![group.clone()]);
+
+        let enc_json =
+            build_backup_json(&cfg, &mihomo_cfg, None, None, None, true, Some("strong-pass")).unwrap();
+        let enc_info = inspect_backup_json(&enc_json).unwrap();
+        assert_eq!(enc_info.schema_version, 6);
+        assert_eq!(enc_info.min_reader_schema, 6);
         let enc_prepared =
             prepare_backup_import(&enc_json, Some("strong-pass"), 19080, &[], None).unwrap();
         assert!(enc_prepared.preview.unknown_fields.is_empty());

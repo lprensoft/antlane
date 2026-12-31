@@ -2858,6 +2858,19 @@ pub enum CustomProxyGroupType {
     UrlTest,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CustomProxyGroupSource {
+    /// `None` = follow current active profile; `Some(uuid)` = pin specific subscription profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<Uuid>,
+    /// Optional RE2-compatible regex matching node names (empty/None = all static nodes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_filter: Option<String>,
+    /// Optional RE2-compatible regex excluding matched node names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_filter: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomProxyGroupConfig {
     pub id: Uuid,
@@ -2866,6 +2879,8 @@ pub struct CustomProxyGroupConfig {
     pub group_type: CustomProxyGroupType,
     #[serde(default)]
     pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<CustomProxyGroupSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { api } from "../api";
+import { buildCustomProxyGroupOptions } from "../customProxyGroupHelpers";
 import type { TranslationKey } from "../i18n";
 import {
   SHIM_ROUTE_MIHOMO_PREFIX,
@@ -142,8 +143,16 @@ export function ShimsTabPanel({
     return m;
   }, [proxies]);
 
+  const customProxyGroups = status?.config.custom_proxy_groups ?? [];
   const routeOptions = useMemo<SelectOption[]>(() => {
-    const groups = (mihomoProxiesSnap?.groups ?? []).filter((g) => !g.hidden);
+    const customGroupOpts = buildCustomProxyGroupOptions(
+      customProxyGroups,
+      t("rules.customGroupOptGroup"),
+      mihomoProxiesSnap?.groups,
+    );
+    const groups = (mihomoProxiesSnap?.groups ?? []).filter(
+      (g) => !g.hidden && !customGroupOpts.nameSet.has(g.name),
+    );
     const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
       (n) => !parseCustomProxyMihomoName(n) && !isCrossProfileMihomoName(n),
     );
@@ -151,6 +160,10 @@ export function ShimsTabPanel({
 
     const opts: SelectOption[] = [
       { value: "", label: t("shims.routeDefault") },
+      ...customGroupOpts.options.map((o) => ({
+        ...o,
+        value: makeShimMihomoRouteOptionValue(o.value),
+      })),
       ...proxies.map((p) => ({
         value: makeShimProxyRouteOptionValue(p.id),
         group: t("rules.customProxyOptGroup"),
@@ -195,6 +208,7 @@ export function ShimsTabPanel({
     }
     return opts;
   }, [
+    customProxyGroups,
     formRoute,
     mihomoProxiesSnap,
     profileBindableNodes,

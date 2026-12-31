@@ -3553,6 +3553,7 @@ impl AntlaneEngine {
                     name: g.name,
                     group_type: g.group_type,
                     members: g.members,
+                    sources: g.sources,
                     interval_secs: g.interval_secs,
                     tolerance_ms: g.tolerance_ms,
                     privileged_bound,
@@ -6548,8 +6549,50 @@ impl AntlaneEngine {
             ));
         }
         group.name = name_trimmed;
-        if group.members.is_empty() || group.members.len() > 64 {
-            return Err(anyhow!("自定义代理组成员数量必须在 1 到 64 个之间"));
+        if group.members.is_empty() && group.sources.is_empty() {
+            return Err(anyhow!("自定义代理组至少需要一个手动成员或一个动态订阅来源"));
+        }
+        if group.members.len() > 64 {
+            return Err(anyhow!("自定义代理组手动成员数量不能超过 64 个"));
+        }
+        if group.sources.len() > crate::mihomo::MAX_CUSTOM_GROUP_SOURCES {
+            return Err(anyhow!(
+                "自定义代理组动态订阅来源数量不能超过 {} 个",
+                crate::mihomo::MAX_CUSTOM_GROUP_SOURCES
+            ));
+        }
+        let mut seen_sources = HashSet::new();
+        for src in &mut group.sources {
+            for (label, field) in [
+                ("包含筛选正则", &mut src.include_filter),
+                ("排除筛选正则", &mut src.exclude_filter),
+            ] {
+                if let Some(raw) = field.take() {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        if trimmed.chars().any(|c| c.is_control()) {
+                            return Err(anyhow!("{label}包含非法控制字符"));
+                        }
+                        if trimmed.chars().count() > crate::mihomo::MAX_CUSTOM_GROUP_FILTER_CHARS {
+                            return Err(anyhow!(
+                                "{label}长度不能超过 {} 个字符",
+                                crate::mihomo::MAX_CUSTOM_GROUP_FILTER_CHARS
+                            ));
+                        }
+                        crate::mihomo::compile_custom_group_filter_regex(trimmed)
+                            .map_err(|e| anyhow!("{label}无效: {e}"))?;
+                        *field = Some(trimmed.to_string());
+                    }
+                }
+            }
+            let dedup_key = (
+                src.profile_id,
+                src.include_filter.clone(),
+                src.exclude_filter.clone(),
+            );
+            if !seen_sources.insert(dedup_key) {
+                return Err(anyhow!("动态订阅来源不能重复"));
+            }
         }
         let mut seen_members = HashSet::new();
         for m in &group.members {
@@ -9402,6 +9445,15 @@ impl AntlaneEngine {
         self.mihomo.list_all_profile_bindable_nodes()
     }
 
+    pub fn preview_custom_proxy_group_sources(
+        &self,
+        members: &[String],
+        sources: &[antlane_common::CustomProxyGroupSource],
+    ) -> Result<antlane_common::CustomProxyGroupSourcesPreview> {
+        self.mihomo
+            .preview_custom_proxy_group_sources(members, sources)
+    }
+
     pub async fn add_remote_mihomo_profile(
         &self,
         name: Option<String>,
@@ -11172,6 +11224,31 @@ impl AntlaneEngine {
             {
                 return Err(anyhow!(
                     "无法删除该订阅：系统应用更新通道正在引用该订阅中的节点，请先修改对应配置"
+                ));
+            }
+            if let Some(g) = cfg.custom_proxy_groups.iter().find(|g| {
+                g.sources
+                    .iter()
+                    .any(|s| s.profile_id == Some(deleted_profile_id))
+                    || g.members.iter().any(|m| {
+                        parse_cross_profile_node_mihomo_name(m)
+                            .is_some_and(|(pid, _)| pid == deleted_profile_id)
+                    })
+            }) {
+                return Err(anyhow!(
+                    "无法删除该订阅：自定义代理组「{}」正在引用该订阅，请先修改或删除对应代理组",
+                    g.name
+                ));
+            }
+            if let Some(p) = cfg.proxies.iter().find(|p| {
+                p.dialer_proxy
+                    .as_deref()
+                    .and_then(parse_cross_profile_node_mihomo_name)
+                    .is_some_and(|(pid, _)| pid == deleted_profile_id)
+            }) {
+                return Err(anyhow!(
+                    "无法删除该订阅：独立代理「{}」的前置中转正在引用该订阅中的节点，请先修改对应代理",
+                    p.name
                 ));
             }
         }
@@ -37561,6 +37638,7 @@ rules:
             name: "RelayEntry".into(),
             group_type: CustomProxyGroupType::Fallback,
             members: vec![custom_proxy_mihomo_name(hk.id)],
+            sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
         };
@@ -37679,6 +37757,7 @@ rules:
             name: "CorpRelay".into(),
             group_type: CustomProxyGroupType::Select,
             members: vec![custom_proxy_mihomo_name(hk.id)],
+            sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
         };
@@ -37693,6 +37772,7 @@ rules:
             name: "LocalRelay".into(),
             group_type: CustomProxyGroupType::Select,
             members: vec![custom_proxy_mihomo_name(hk.id)],
+            sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
         };
@@ -37737,6 +37817,7 @@ rules:
             name: "WslRelay".into(),
             group_type: CustomProxyGroupType::Select,
             members: vec![custom_proxy_mihomo_name(hk.id)],
+            sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
         };
@@ -37750,6 +37831,7 @@ rules:
             name: "AppRelay".into(),
             group_type: CustomProxyGroupType::Select,
             members: vec![custom_proxy_mihomo_name(hk.id)],
+            sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
         };
@@ -37794,6 +37876,7 @@ rules:
             name: "GroupG".into(),
             group_type: CustomProxyGroupType::Select,
             members: vec![custom_proxy_mihomo_name(a.id)],
+            sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
         };
@@ -37809,6 +37892,192 @@ rules:
             .await
             .expect_err("saving proxy A with dialer_proxy=GroupG containing A must be rejected");
         assert!(err.to_string().contains("循环依赖"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn custom_proxy_group_dynamic_sources_validation() {
+        use antlane_common::CustomProxyGroupSource;
+
+        let tmp_dir = std::env::temp_dir().join(format!("antlane-cpg-src-val-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(tmp_dir.join("config.json"));
+
+        let sub_id = Uuid::new_v4();
+
+        // 1. Dynamic-only group (empty members, non-empty sources) is allowed and normalizes blank filters
+        let valid = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "HKAuto".into(),
+            group_type: CustomProxyGroupType::UrlTest,
+            members: Vec::new(),
+            sources: vec![CustomProxyGroupSource {
+                profile_id: Some(sub_id),
+                include_filter: Some("  (?i)香港|HK  ".into()),
+                exclude_filter: Some("   ".into()),
+            }],
+            interval_secs: Some(300),
+            tolerance_ms: Some(50),
+        };
+        engine
+            .save_custom_proxy_group_for_caller(valid.clone(), false)
+            .await
+            .unwrap();
+        {
+            let cfg = engine.state.config.read().unwrap();
+            let saved = cfg.find_custom_proxy_group(valid.id).unwrap();
+            assert_eq!(saved.sources[0].include_filter.as_deref(), Some("(?i)香港|HK"));
+            assert_eq!(saved.sources[0].exclude_filter, None);
+        }
+
+        // 2. Both members and sources empty must be rejected
+        let empty = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "EmptyGroup".into(),
+            group_type: CustomProxyGroupType::Select,
+            members: Vec::new(),
+            sources: Vec::new(),
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        assert!(engine.save_custom_proxy_group_for_caller(empty, true).await.is_err());
+
+        // 3. Invalid regex rejected
+        let mut bad_re = valid.clone();
+        bad_re.sources[0].include_filter = Some("(unclosed".into());
+        assert!(engine.save_custom_proxy_group_for_caller(bad_re, true).await.is_err());
+
+        // 4. Control characters rejected
+        let mut bad_ctrl = valid.clone();
+        bad_ctrl.sources[0].include_filter = Some("HK\nJP".into());
+        assert!(engine.save_custom_proxy_group_for_caller(bad_ctrl, true).await.is_err());
+
+        // 5. Overlong filter (> 512 chars) rejected
+        let mut bad_len = valid.clone();
+        bad_len.sources[0].exclude_filter = Some("a".repeat(513));
+        assert!(engine.save_custom_proxy_group_for_caller(bad_len, true).await.is_err());
+
+        // 6. Duplicate identical sources rejected
+        let mut dup_src = valid.clone();
+        dup_src.sources.push(CustomProxyGroupSource {
+            profile_id: Some(sub_id),
+            include_filter: Some("(?i)香港|HK".into()),
+            exclude_filter: None,
+        });
+        assert!(engine.save_custom_proxy_group_for_caller(dup_src, true).await.is_err());
+
+        // 7. > 16 sources rejected
+        let mut too_many = valid.clone();
+        too_many.sources = (0..17)
+            .map(|_| CustomProxyGroupSource {
+                profile_id: Some(Uuid::new_v4()),
+                include_filter: None,
+                exclude_filter: None,
+            })
+            .collect();
+        assert!(engine.save_custom_proxy_group_for_caller(too_many, true).await.is_err());
+
+        // 8. Standard user blocked from editing privileged dynamic-source group
+        engine
+            .save_system_updater_config(SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("HKAuto".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            })
+            .await
+            .unwrap();
+        assert!(engine.save_custom_proxy_group_for_caller(valid, false).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn delete_profile_blocks_profiles_referenced_by_custom_groups_or_proxy_dialers() {
+        use antlane_common::{
+            cross_profile_node_mihomo_name, CustomProxyGroupSource,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!("antlane-del-prof-ref-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(tmp_dir.join("config.json"));
+
+        let sub_src = Uuid::new_v4();
+        let sub_mem = Uuid::new_v4();
+        let sub_dp = Uuid::new_v4();
+        let sub_free = Uuid::new_v4();
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.custom_proxy_groups.push(CustomProxyGroupConfig {
+                id: Uuid::new_v4(),
+                name: "SrcGroup".into(),
+                group_type: CustomProxyGroupType::Select,
+                members: Vec::new(),
+                sources: vec![CustomProxyGroupSource {
+                    profile_id: Some(sub_src),
+                    include_filter: Some("HK".into()),
+                    exclude_filter: None,
+                }],
+                interval_secs: None,
+                tolerance_ms: None,
+            });
+            cfg.custom_proxy_groups.push(CustomProxyGroupConfig {
+                id: Uuid::new_v4(),
+                name: "MemGroup".into(),
+                group_type: CustomProxyGroupType::Select,
+                members: vec![cross_profile_node_mihomo_name(sub_mem, "HK-01").unwrap()],
+                sources: Vec::new(),
+                interval_secs: None,
+                tolerance_ms: None,
+            });
+            cfg.proxies.push(ProxyServerConfig {
+                id: Uuid::new_v4(),
+                name: "DialerProxy".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "198.51.100.1".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+                tls: false,
+                tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: Some(cross_profile_node_mihomo_name(sub_dp, "Relay-01").unwrap()),
+            });
+        }
+
+        let err_src = engine
+            .commit_profile_deletion_in_presets(sub_src, false, None)
+            .expect_err("profile referenced by group.sources must be protected");
+        assert!(
+            err_src.to_string().contains("SrcGroup"),
+            "unexpected error: {err_src}"
+        );
+
+        let err_mem = engine
+            .commit_profile_deletion_in_presets(sub_mem, false, None)
+            .expect_err("profile referenced by group.members must be protected");
+        assert!(
+            err_mem.to_string().contains("MemGroup"),
+            "unexpected error: {err_mem}"
+        );
+
+        let err_dp = engine
+            .commit_profile_deletion_in_presets(sub_dp, false, None)
+            .expect_err("profile referenced by proxy dialer_proxy must be protected");
+        assert!(
+            err_dp.to_string().contains("DialerProxy"),
+            "unexpected error: {err_dp}"
+        );
+
+        // Unreferenced non-active profile deletion succeeds cleanly
+        engine
+            .commit_profile_deletion_in_presets(sub_free, false, None)
+            .expect("unreferenced profile should be deletable");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
