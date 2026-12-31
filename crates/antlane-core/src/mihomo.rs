@@ -89002,9 +89002,11 @@ proxies:
             interval_secs: Some(300),
             tolerance_ms: None,
         };
-        let compute_fb_route = |first: &str, second: &str| {
+        let compute_fb_route = |first: (&str, &str), second: (&str, &str)| {
+            let (first_name, first_server) = first;
+            let (second_name, second_server) = second;
             let sub_yaml = format!(
-                "proxies:\n  - name: \"{first}\"\n    type: ss\n    server: 203.0.113.10\n    port: 8388\n    cipher: aes-128-gcm\n    password: pw\n  - name: \"{second}\"\n    type: ss\n    server: 203.0.113.20\n    port: 8388\n    cipher: aes-128-gcm\n    password: pw\n"
+                "proxies:\n  - name: \"{first_name}\"\n    type: ss\n    server: {first_server}\n    port: 8388\n    cipher: aes-128-gcm\n    password: pw\n  - name: \"{second_name}\"\n    type: ss\n    server: {second_server}\n    port: 8388\n    cipher: aes-128-gcm\n    password: pw\n"
             );
             let mut names = HashMap::new();
             names.insert(sub_b, "SubB".to_string());
@@ -89034,8 +89036,8 @@ proxies:
             )
             .unwrap()
         };
-        let r_order_1 = compute_fb_route("HK-A", "HK-B");
-        let r_order_2 = compute_fb_route("HK-B", "HK-A");
+        let r_order_1 = compute_fb_route(("HK-A", "203.0.113.10"), ("HK-B", "203.0.113.20"));
+        let r_order_2 = compute_fb_route(("HK-B", "203.0.113.20"), ("HK-A", "203.0.113.10"));
         assert_ne!(
             r_order_1, r_order_2,
             "fallback group route fingerprint must depend on ordered effective members"

@@ -2045,21 +2045,36 @@ export function ProxiesPage({
                       <Button
                         size="sm"
                         disabled={
-                          remainingSourceSlots === 0 ||
-                          availableSourceChoices.length === 0
+                          (remainingSourceSlots === 0 && pendingSourceIds.length === 0) ||
+                          (availableSourceChoices.length === 0 && !showSourcePicker)
                         }
                         onClick={() => setShowSourcePicker((v) => !v)}
                       >
                         <PlusIcon width={13} height={13} />
-                        <span>{t("customGroups.addSourceBtn")}</span>
+                        <span>
+                          {!showSourcePicker && pendingSourceIds.length > 0
+                            ? t("customGroups.addSourceBtnWithCount", {
+                                count: pendingSourceIds.length,
+                              })
+                            : t("customGroups.addSourceBtn")}
+                        </span>
                       </Button>
                     </div>
                   </div>
                   <span className="inline-hint">
-                    {t("customGroups.sourcesRemainingHint", {
-                      remaining: remainingSourceSlots,
-                      max: MAX_CUSTOM_GROUP_SOURCES,
-                    })}
+                    {pendingSourceIds.length > 0
+                      ? t("customGroups.sourcesRemainingHintWithPending", {
+                          remaining: Math.max(
+                            0,
+                            remainingSourceSlots - pendingSourceIds.length,
+                          ),
+                          pending: pendingSourceIds.length,
+                          max: MAX_CUSTOM_GROUP_SOURCES,
+                        })
+                      : t("customGroups.sourcesRemainingHint", {
+                          remaining: remainingSourceSlots,
+                          max: MAX_CUSTOM_GROUP_SOURCES,
+                        })}
                   </span>
 
                   <div className="custom-group-preset-bar">
@@ -2328,17 +2343,27 @@ export function ProxiesPage({
                         <div className="custom-group-preview-head">
                           <span>
                             {sourcesPreview.totalUniqueDynamic > 0
-                              ? t("customGroups.sourcePreviewSummary", {
-                                  total: sourcesPreview.totalUniqueDynamic,
-                                  detail: sourcesPreview.perSource
+                              ? (() => {
+                                  const detail = sourcesPreview.perSource
                                     .map(
                                       (s) =>
                                         `${s.sourceLabel}: ${t("customGroups.sourceMatchedCount", {
                                           count: s.matchedCount,
                                         })}`,
                                     )
-                                    .join("、"),
-                                })
+                                    .join("、");
+                                  return sourcesPreview.rawDynamicMatchCount >
+                                    sourcesPreview.totalUniqueDynamic
+                                    ? t("customGroups.sourcePreviewSummaryDedup", {
+                                        raw: sourcesPreview.rawDynamicMatchCount,
+                                        added: sourcesPreview.totalUniqueDynamic,
+                                        detail,
+                                      })
+                                    : t("customGroups.sourcePreviewSummary", {
+                                        total: sourcesPreview.totalUniqueDynamic,
+                                        detail,
+                                      });
+                                })()
                               : sourcesPreview.rawDynamicMatchCount > 0
                                 ? t("customGroups.sourcePreviewAllOverlap", {
                                     raw: sourcesPreview.rawDynamicMatchCount,
@@ -2392,19 +2417,38 @@ export function ProxiesPage({
                     <button
                       type="button"
                       className="custom-group-inline-link-btn"
-                      disabled={remainingMemberSlots === 0 && !showBatchMembers}
+                      disabled={
+                        remainingMemberSlots === 0 &&
+                        !showBatchMembers &&
+                        batchSelectedMembers.length === 0
+                      }
                       onClick={() => setShowBatchMembers((v) => !v)}
                     >
                       {showBatchMembers
                         ? t("customGroups.batchAddClose")
-                        : t("customGroups.batchAddBtn")}
+                        : batchSelectedMembers.length > 0
+                          ? t("customGroups.batchAddBtnWithCount", {
+                              count: batchSelectedMembers.length,
+                            })
+                          : t("customGroups.batchAddBtn")}
                     </button>
                   </div>
                   <span className="inline-hint">
-                    {t("customGroups.membersRemainingHint", {
-                      remaining: remainingMemberSlots,
-                      max: MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
-                    })}
+                    {batchSelectedMembers.length > 0
+                      ? t("customGroups.membersRemainingHintWithPending", {
+                          remaining: Math.max(
+                            0,
+                            MAX_CUSTOM_GROUP_MANUAL_MEMBERS -
+                              groupMembers.length -
+                              batchSelectedMembers.length,
+                          ),
+                          pending: batchSelectedMembers.length,
+                          max: MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
+                        })
+                      : t("customGroups.membersRemainingHint", {
+                          remaining: remainingMemberSlots,
+                          max: MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
+                        })}
                   </span>
                   <div className="custom-group-member-picker">
                     <CustomSelect<string>
