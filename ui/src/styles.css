@@ -3735,7 +3735,7 @@ tbody tr:hover td {
 
 .cselect-option:hover:not(:disabled),
 .cselect-option.is-highlighted:not(:disabled) {
-  background: var(--nav-hover-bg);
+  background: var(--card-hover);
   color: var(--text);
 }
 
@@ -3827,7 +3827,7 @@ tbody tr:hover td {
 }
 
 .cselect-search-clear:hover {
-  background: var(--nav-hover-bg);
+  background: var(--card-hover);
   color: var(--text);
 }
 
@@ -4814,7 +4814,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 .proxy-group-header:hover:not(.is-search-locked) {
-  background: var(--nav-hover-bg);
+  background: var(--card-hover);
 }
 
 .proxy-group-header.is-search-locked {
@@ -6244,7 +6244,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 
 .rule-split-menu-item:hover:not(:disabled),
 .rule-split-menu-item:focus-visible:not(:disabled) {
-  background: var(--nav-hover-bg);
+  background: var(--card-hover);
   color: var(--text);
   outline: none;
 }

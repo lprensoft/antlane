@@ -1074,3 +1074,30 @@ describe("custom theme CSS rounded-rectangle compliance", () => {
     );
   });
 });
+
+describe("dropdown and Atelier dark hover highlight contrast", () => {
+  it("uses --card-hover for dropdown options and keeps Atelier dark nav tokens distinct", () => {
+    const stylesCss = fs.readFileSync(path.join(uiRoot, "src/styles.css"), "utf8");
+    const optionBlock = stylesCss.match(
+      /\.cselect-option:hover:not\(:disabled\),\s*\.cselect-option\.is-highlighted:not\(:disabled\)\s*\{([^}]*)\}/,
+    );
+    assert.ok(optionBlock, "cselect-option hover block must exist");
+    assert.match(optionBlock[1], /background\s*:\s*var\(--card-hover\)\s*;/);
+
+    const atelierCss = fs.readFileSync(path.join(uiRoot, "src/atelier.css"), "utf8");
+    const darkBlock = atelierCss.match(
+      /html\[data-palette="atelier"\]\[data-theme="dark"\]\s*\{([^}]*)\}/,
+    );
+    assert.ok(darkBlock, "Atelier dark block must exist");
+    const getVar = (name) => {
+      const m = darkBlock[1].match(new RegExp(`${name}\\s*:\\s*(#[0-9a-fA-F]{3,8})\\s*;`));
+      return m ? m[1].toLowerCase() : null;
+    };
+    const cardBg = getVar("--card-bg");
+    const navHover = getVar("--nav-hover-bg");
+    const navActive = getVar("--nav-active-bg");
+    assert.ok(cardBg && navHover && navActive, "Atelier dark tokens must be defined");
+    assert.notEqual(navHover, cardBg, "--nav-hover-bg must differ from --card-bg");
+    assert.notEqual(navActive, navHover, "--nav-active-bg must differ from --nav-hover-bg");
+  });
+});
