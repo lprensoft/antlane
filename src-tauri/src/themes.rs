@@ -1577,10 +1577,43 @@ pub fn background_color_for_custom_theme(dir: &Path, slug: &str, is_light: bool)
     parse_color_strict(hex).ok().map(Rgba::to_tauri_color)
 }
 
+/// Maps a user-facing template base to one of the built-in palettes that ship
+/// a starter template; unknown values fall back to the default palette.
+pub fn template_base(base: &str) -> &'static str {
+    let trimmed = base.trim();
+    BUILTIN_PALETTE_IDS
+        .iter()
+        .copied()
+        .find(|id| id.eq_ignore_ascii_case(trimmed))
+        .unwrap_or("default")
+}
+
+/// Suggested file name for an exported starter template.
+pub fn template_file_name(base: &str) -> String {
+    match template_base(base) {
+        "default" => "my-custom-theme.antlane-theme.json".to_string(),
+        other => format!("my-{other}-theme.antlane-theme.json"),
+    }
+}
+
+/// Returns `(slug, canonical_json)` for an installed custom theme so it can be
+/// shared as-is. Accepts either the bare slug or the `custom:<slug>` palette id.
+pub fn export_custom_theme_json_in_dir(dir: &Path, id: &str) -> Result<(String, String), String> {
+    let trimmed = id.trim();
+    let slug = custom_theme_slug(trimmed)
+        .or_else(|| is_valid_theme_slug(trimmed).then_some(trimmed))
+        .ok_or_else(|| "主题 id 无效".to_string())?;
+    match load_custom_theme_by_slug_detailed(dir, slug) {
+        Ok(theme) => Ok((slug.to_string(), theme.canonical_json)),
+        Err(ThemeLoadError::NotFound) => Err(format!("未找到自定义主题：{slug}")),
+        Err(ThemeLoadError::Invalid(msg)) => Err(format!("自定义主题文件无效：{msg}")),
+        Err(ThemeLoadError::Io(err)) => Err(format!("读取自定义主题失败：{err}")),
+    }
+}
+
 pub fn build_theme_template_json(base: &str) -> String {
-    let is_atelier = base.trim().eq_ignore_ascii_case("atelier");
-    let (id, name, desc, dark_colors, light_colors, dark_shadow, light_shadow) = if is_atelier {
-        (
+    let (id, name, desc, dark_colors, light_colors, dark_shadow, light_shadow) = match template_base(base) {
+        "atelier" => (
             "my-atelier-theme",
             "My Atelier Theme",
             "Starter template based on Antlane Atelier palette.",
@@ -1652,9 +1685,182 @@ pub fn build_theme_template_json(base: &str) -> String {
             ],
             CardShadowPreset::Elevated,
             CardShadowPreset::Elevated,
-        )
-    } else {
-        (
+        ),
+        "spring" => (
+            "my-spring-theme",
+            "My Spring Festival Theme",
+            "Starter template based on Antlane Spring Festival palette (colors only; ornaments stay built-in).",
+            vec![
+                ("shell_bg", "#140c0b"),
+                ("pane_bg", "#1b1110"),
+                ("card_bg", "#221615"),
+                ("card_hover", "#2c1d1b"),
+                ("input_bg", "#170f0e"),
+                ("icon_badge_bg", "#2e1e1c"),
+                ("nav_active_bg", "#33201d"),
+                ("nav_hover_bg", "#2a1a18"),
+                ("seg_track_bg", "#150d0c"),
+                ("seg_active_bg", "#3a2622"),
+                ("border", "#3d2a26"),
+                ("border_strong", "#573d37"),
+                ("divider", "#301f1c"),
+                ("text", "#f5ece6"),
+                ("text_secondary", "#dccfc7"),
+                ("muted", "#b3a199"),
+                ("accent", "#f0c36a"),
+                ("accent_hover", "#f7d38a"),
+                ("accent_fg", "#2a1a08"),
+                ("ok", "#8fcfa4"),
+                ("info", "#9db8d6"),
+                ("warn", "#ff9a52"),
+                ("danger", "#ff7a8a"),
+                ("lane_proxy", "#f0c36a"),
+                ("lane_direct", "#9db8d6"),
+                ("lane_block", "#ff7a8a"),
+                ("traffic_up", "#f0c36a"),
+                ("traffic_down", "#9db8d6"),
+                ("proto_udp", "#d2b2f2"),
+                ("proto_dns", "#8fcfa4"),
+                ("target_host", "#efc08a"),
+                ("toggle_off_bg", "#1d1311"),
+                ("toggle_off_border", "#7a625a"),
+                ("toggle_off_knob", "#c4b0a7"),
+                ("toggle_knob", "#2a1a08"),
+                ("tooltip_bg", "#2e1e1c"),
+                ("tooltip_border", "#5a403a"),
+                ("tooltip_text", "#fbf3ee"),
+            ],
+            vec![
+                ("shell_bg", "#f6e6da"),
+                ("pane_bg", "#fdf8f2"),
+                ("card_bg", "#fffcf7"),
+                ("card_hover", "#f6ebe0"),
+                ("input_bg", "#fffcf7"),
+                ("icon_badge_bg", "#f5e7da"),
+                ("nav_active_bg", "#f0d8c6"),
+                ("nav_hover_bg", "#f1e0d2"),
+                ("seg_track_bg", "#f3e5d8"),
+                ("seg_active_bg", "#ffffff"),
+                ("border", "#ead7c6"),
+                ("border_strong", "#d9bfa9"),
+                ("divider", "#f0e2d5"),
+                ("text", "#2a1612"),
+                ("text_secondary", "#4a2f27"),
+                ("muted", "#6e534a"),
+                ("accent", "#8a5300"),
+                ("accent_hover", "#6f4200"),
+                ("accent_fg", "#ffffff"),
+                ("ok", "#1b6b44"),
+                ("info", "#3d5a80"),
+                ("warn", "#ab390b"),
+                ("danger", "#b4232f"),
+                ("lane_proxy", "#8a5300"),
+                ("lane_direct", "#3d5a80"),
+                ("lane_block", "#b4232f"),
+                ("traffic_up", "#8a5300"),
+                ("traffic_down", "#3d5a80"),
+                ("proto_udp", "#7c3aed"),
+                ("proto_dns", "#1b6b44"),
+                ("target_host", "#8a4b14"),
+                ("toggle_off_bg", "#f3e5d8"),
+                ("toggle_off_border", "#a3877a"),
+                ("toggle_off_knob", "#6e534a"),
+                ("toggle_knob", "#ffffff"),
+                ("tooltip_bg", "#ffffff"),
+                ("tooltip_border", "#ead7c6"),
+                ("tooltip_text", "#2a1612"),
+            ],
+            CardShadowPreset::Elevated,
+            CardShadowPreset::Elevated,
+        ),
+        "eve" => (
+            "my-eve-theme",
+            "My New Year's Eve Theme",
+            "Starter template based on Antlane New Year's Eve palette (colors only; ornaments stay built-in).",
+            vec![
+                ("shell_bg", "#080c1c"),
+                ("pane_bg", "#0c1226"),
+                ("card_bg", "#111833"),
+                ("card_hover", "#18213f"),
+                ("input_bg", "#0a0f22"),
+                ("icon_badge_bg", "#1a2346"),
+                ("nav_active_bg", "#1d2750"),
+                ("nav_hover_bg", "#161e3d"),
+                ("seg_track_bg", "#090e20"),
+                ("seg_active_bg", "#222c58"),
+                ("border", "#253055"),
+                ("border_strong", "#36447a"),
+                ("divider", "#1b2444"),
+                ("text", "#eef1fa"),
+                ("text_secondary", "#c8cfe4"),
+                ("muted", "#9aa3c2"),
+                ("accent", "#f2d28b"),
+                ("accent_hover", "#f8e0a8"),
+                ("accent_fg", "#1e1808"),
+                ("ok", "#7fd6b0"),
+                ("info", "#8fb4ff"),
+                ("warn", "#ff9f5a"),
+                ("danger", "#ff7b8c"),
+                ("lane_proxy", "#f2d28b"),
+                ("lane_direct", "#8fb4ff"),
+                ("lane_block", "#ff7b8c"),
+                ("traffic_up", "#f2d28b"),
+                ("traffic_down", "#8fb4ff"),
+                ("proto_udp", "#c9a7ff"),
+                ("proto_dns", "#7fd6b0"),
+                ("target_host", "#f0cf98"),
+                ("toggle_off_bg", "#0f1530"),
+                ("toggle_off_border", "#5d6893"),
+                ("toggle_off_knob", "#aab3d4"),
+                ("toggle_knob", "#1e1808"),
+                ("tooltip_bg", "#1a2346"),
+                ("tooltip_border", "#3a4880"),
+                ("tooltip_text", "#f4f6fc"),
+            ],
+            vec![
+                ("shell_bg", "#e9edf7"),
+                ("pane_bg", "#f7f8fc"),
+                ("card_bg", "#ffffff"),
+                ("card_hover", "#edf0f8"),
+                ("input_bg", "#ffffff"),
+                ("icon_badge_bg", "#e8ecf6"),
+                ("nav_active_bg", "#dbe2f3"),
+                ("nav_hover_bg", "#e3e8f4"),
+                ("seg_track_bg", "#e6eaf4"),
+                ("seg_active_bg", "#ffffff"),
+                ("border", "#d6dcec"),
+                ("border_strong", "#b9c2dc"),
+                ("divider", "#e4e8f2"),
+                ("text", "#141a33"),
+                ("text_secondary", "#353d5e"),
+                ("muted", "#5a6385"),
+                ("accent", "#263d8f"),
+                ("accent_hover", "#1d3075"),
+                ("accent_fg", "#ffffff"),
+                ("ok", "#146e4c"),
+                ("info", "#1e669e"),
+                ("warn", "#994e0a"),
+                ("danger", "#b82738"),
+                ("lane_proxy", "#263d8f"),
+                ("lane_direct", "#1e669e"),
+                ("lane_block", "#b82738"),
+                ("traffic_up", "#263d8f"),
+                ("traffic_down", "#1e669e"),
+                ("proto_udp", "#6d3fc0"),
+                ("proto_dns", "#146e4c"),
+                ("target_host", "#7a5410"),
+                ("toggle_off_bg", "#e6eaf4"),
+                ("toggle_off_border", "#8790b0"),
+                ("toggle_off_knob", "#5a6385"),
+                ("toggle_knob", "#ffffff"),
+                ("tooltip_bg", "#ffffff"),
+                ("tooltip_border", "#d6dcec"),
+                ("tooltip_text", "#141a33"),
+            ],
+            CardShadowPreset::Elevated,
+            CardShadowPreset::Elevated,
+        ),
+        _ => (
             "my-custom-theme",
             "My Custom Theme",
             "Starter template based on Antlane Default palette.",
@@ -1740,7 +1946,7 @@ pub fn build_theme_template_json(base: &str) -> String {
             ],
             CardShadowPreset::None,
             CardShadowPreset::Subtle,
-        )
+        ),
     };
 
     let manifest = CustomThemeManifest {
@@ -2063,7 +2269,7 @@ mod tests {
 
     #[test]
     fn templates_are_valid_schema_v1() {
-        for base in ["default", "atelier"] {
+        for base in BUILTIN_PALETTE_IDS.iter().copied() {
             let tpl = build_theme_template_json(base);
             let validated = validate_theme_json(&tpl).unwrap();
             assert_eq!(validated.manifest.schema_version, SCHEMA_VERSION);
@@ -2076,6 +2282,97 @@ mod tests {
                 .collect();
             assert!(unknown_warnings.is_empty(), "unexpected unknown keys in {base}: {unknown_warnings:?}");
         }
+    }
+
+    #[test]
+    fn template_base_and_file_names_cover_every_builtin_palette() {
+        assert_eq!(template_base("default"), "default");
+        assert_eq!(template_base(" Atelier "), "atelier");
+        assert_eq!(template_base("SPRING"), "spring");
+        assert_eq!(template_base("eve"), "eve");
+        assert_eq!(template_base("custom:nord"), "default");
+        assert_eq!(template_base("../evil"), "default");
+        assert_eq!(template_file_name("default"), "my-custom-theme.antlane-theme.json");
+        assert_eq!(template_file_name("atelier"), "my-atelier-theme.antlane-theme.json");
+        assert_eq!(template_file_name("spring"), "my-spring-theme.antlane-theme.json");
+        assert_eq!(template_file_name("eve"), "my-eve-theme.antlane-theme.json");
+        let ids: Vec<String> = BUILTIN_PALETTE_IDS
+            .iter()
+            .map(|base| validate_theme_json(&build_theme_template_json(base)).unwrap().manifest.id)
+            .collect();
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "template ids must be distinct: {ids:?}");
+    }
+
+    /// Festive templates are hand-copied from the bundled stylesheets; keep them
+    /// in sync so an exported starter really looks like the built-in palette.
+    #[test]
+    fn festive_templates_match_bundled_stylesheets() {
+        let sources = [
+            ("spring", include_str!("../../ui/src/spring.css")),
+            ("eve", include_str!("../../ui/src/eve.css")),
+        ];
+        // Tokens the stylesheets derive from other tokens instead of declaring.
+        let derived = [
+            "lane_proxy", "lane_direct", "lane_block", "traffic_up", "traffic_down", "proto_dns",
+            "toggle_knob",
+        ];
+        for (id, css) in sources {
+            let manifest = validate_theme_json(&build_theme_template_json(id)).unwrap().manifest;
+            for (mode, variant) in [("dark", manifest.dark.unwrap()), ("light", manifest.light.unwrap())] {
+                let selector = format!("html[data-palette=\"{id}\"][data-theme=\"{mode}\"] {{");
+                let start = css.find(&selector).unwrap_or_else(|| panic!("{id} {mode} block"));
+                let block = &css[start..start + css[start..].find('}').unwrap()];
+                let css_value = |name: &str| -> String {
+                    let needle = format!("{name}:");
+                    let at = block.find(&needle).unwrap_or_else(|| panic!("{id} {mode} {name}"));
+                    block[at + needle.len()..].split(';').next().unwrap().trim().to_lowercase()
+                };
+                for (token, value) in &variant.colors {
+                    let expected = match token.as_str() {
+                        "shell_bg" => css_value(&format!("--{id}-shell")),
+                        "lane_proxy" | "traffic_up" => css_value("--accent"),
+                        "lane_direct" | "traffic_down" => css_value("--info"),
+                        "lane_block" => css_value("--danger"),
+                        "proto_dns" => css_value("--ok"),
+                        "toggle_knob" => css_value("--accent-fg"),
+                        other => css_value(&format!("--{}", other.replace('_', "-"))),
+                    };
+                    let expected = if expected == "#fff" { "#ffffff".to_string() } else { expected };
+                    assert_eq!(value, &expected, "{id} {mode} template token {token}");
+                }
+                for token in derived {
+                    assert!(variant.colors.contains_key(token), "{id} {mode} template missing {token}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn export_custom_theme_returns_reimportable_canonical_json() {
+        let dir = unique_temp_dir("export");
+        let raw = serde_json::json!({
+            "schema_version": 1,
+            "id": "nord-frost",
+            "name": "Nord Frost",
+            "dark": { "colors": { "accent": "#88C0D0" } }
+        })
+        .to_string();
+        import_custom_theme_in_dir(&dir, &raw).unwrap();
+
+        for id in ["nord-frost", "custom:nord-frost", " nord-frost "] {
+            let (slug, json) = export_custom_theme_json_in_dir(&dir, id).unwrap();
+            assert_eq!(slug, "nord-frost");
+            let reparsed = validate_theme_json(&json).unwrap();
+            assert_eq!(reparsed.manifest.id, "nord-frost");
+            assert_eq!(reparsed.canonical_json, json, "export must already be canonical");
+        }
+        assert!(export_custom_theme_json_in_dir(&dir, "missing-theme").is_err());
+        assert!(export_custom_theme_json_in_dir(&dir, "../evil").is_err());
+        assert!(export_custom_theme_json_in_dir(&dir, "spring").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

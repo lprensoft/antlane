@@ -10303,19 +10303,6 @@ html[data-palette-texture="on"] :where(
   flex-wrap: wrap;
 }
 
-.theme-manager-template-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.theme-manager-template-label {
-  font-size: 12px;
-  color: var(--muted);
-  margin-right: 2px;
-}
-
 .theme-manager-list {
   display: flex;
   flex-direction: column;

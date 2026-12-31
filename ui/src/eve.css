@@ -152,6 +152,11 @@ html[data-palette="eve"] .titlebar {
   box-shadow: inset 0 2px 0 var(--eve-decor);
 }
 
+/* Mark the active sidebar item with the palette's gold instead of the ambient state color. */
+html[data-palette="eve"] .nav-item::before {
+  background: var(--eve-decor);
+}
+
 html[data-palette="eve"] .titlebar-name::after {
   content: "岁" / "";
   display: inline-block;

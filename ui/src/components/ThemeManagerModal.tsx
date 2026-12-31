@@ -1,7 +1,11 @@
 import { useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
-import { DEFAULT_THEME_PALETTE, type CustomThemesLoadState } from "../theme";
+import {
+  DEFAULT_THEME_PALETTE,
+  type BuiltinThemePalette,
+  type CustomThemesLoadState,
+} from "../theme";
 import type {
   CustomThemePreview,
   InstalledCustomTheme,
@@ -245,7 +249,7 @@ export function ThemeManagerModal({
     }
   };
 
-  const handleExportTemplate = async (base: "default" | "atelier") => {
+  const handleExportTemplate = async (base: BuiltinThemePalette) => {
     setErrorMsg(null);
     setNoticeMsg(null);
     setBusy(true);
@@ -253,6 +257,24 @@ export function ThemeManagerModal({
       const savedPath = await api.exportThemeTemplate(base);
       if (savedPath) {
         setNoticeMsg(t("themeManager.templateExported", { path: savedPath }));
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportCustom = async (item: InstalledCustomTheme) => {
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setBusy(true);
+    try {
+      const savedPath = await api.exportCustomTheme(item.id);
+      if (savedPath) {
+        setNoticeMsg(
+          t("themeManager.themeExported", { name: item.name, path: savedPath }),
+        );
       }
     } catch (err) {
       setErrorMsg(String(err));
@@ -284,30 +306,36 @@ export function ThemeManagerModal({
     }
   };
 
-  const builtinItems = [
+  const builtinItems: {
+    paletteId: BuiltinThemePalette;
+    name: string;
+    subtitle: string;
+    dark: ThemeSwatches;
+    light: ThemeSwatches;
+  }[] = [
     {
-      paletteId: "default" as ThemePalette,
+      paletteId: "default",
       name: t("theme.paletteDefault"),
       subtitle: t("themeManager.builtinDefaultDesc"),
       dark: DEFAULT_DARK_SWATCHES,
       light: DEFAULT_LIGHT_SWATCHES,
     },
     {
-      paletteId: "atelier" as ThemePalette,
+      paletteId: "atelier",
       name: t("theme.paletteAtelier"),
       subtitle: t("themeManager.builtinAtelierDesc"),
       dark: ATELIER_DARK_SWATCHES,
       light: ATELIER_LIGHT_SWATCHES,
     },
     {
-      paletteId: "spring" as ThemePalette,
+      paletteId: "spring",
       name: t("theme.paletteSpring"),
       subtitle: t("themeManager.builtinSpringDesc"),
       dark: SPRING_DARK_SWATCHES,
       light: SPRING_LIGHT_SWATCHES,
     },
     {
-      paletteId: "eve" as ThemePalette,
+      paletteId: "eve",
       name: t("theme.paletteEve"),
       subtitle: t("themeManager.builtinEveDesc"),
       dark: EVE_DARK_SWATCHES,
@@ -350,31 +378,9 @@ export function ThemeManagerModal({
           disabled={busy || Boolean(deletingId)}
           onClick={handlePickAndPreview}
         >
-          <UploadIcon width={14} height={14} />
+          <DownloadIcon width={14} height={14} />
           {t("themeManager.importBtn")}
         </Button>
-
-        <div className="theme-manager-template-actions">
-          <span className="theme-manager-template-label">
-            {t("themeManager.exportTemplateLabel")}
-          </span>
-          <Button
-            size="sm"
-            disabled={busy || Boolean(deletingId)}
-            onClick={() => handleExportTemplate("default")}
-          >
-            <DownloadIcon width={13} height={13} />
-            {t("theme.paletteDefault")}
-          </Button>
-          <Button
-            size="sm"
-            disabled={busy || Boolean(deletingId)}
-            onClick={() => handleExportTemplate("atelier")}
-          >
-            <DownloadIcon width={13} height={13} />
-            {t("theme.paletteAtelier")}
-          </Button>
-        </div>
       </div>
 
       {errorMsg && (
@@ -568,6 +574,16 @@ export function ThemeManagerModal({
               <div className="theme-manager-item-actions">
                 <Button
                   size="sm"
+                  disabled={busy || Boolean(deletingId)}
+                  title={t("themeManager.exportTemplateHint")}
+                  aria-label={t("themeManager.exportAria", { name: item.name })}
+                  onClick={() => void handleExportTemplate(item.paletteId)}
+                >
+                  <UploadIcon width={13} height={13} />
+                  {t("themeManager.exportBtn")}
+                </Button>
+                <Button
+                  size="sm"
                   disabled={isActive || busy || Boolean(deletingId)}
                   onClick={() => onSelectPalette(item.paletteId)}
                 >
@@ -645,6 +661,15 @@ export function ThemeManagerModal({
                   </div>
                 </div>
                 <div className="theme-manager-item-actions">
+                  <Button
+                    size="sm"
+                    disabled={busy || Boolean(deletingId)}
+                    aria-label={t("themeManager.exportAria", { name: item.name })}
+                    onClick={() => void handleExportCustom(item)}
+                  >
+                    <UploadIcon width={13} height={13} />
+                    {t("themeManager.exportBtn")}
+                  </Button>
                   <Button
                     size="sm"
                     disabled={isActive || busy || Boolean(deletingId)}

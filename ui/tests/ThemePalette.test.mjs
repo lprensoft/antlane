@@ -294,7 +294,10 @@ describe("builtin theme palette catalog and i18n coverage", () => {
       "themeManager.title",
       "themeManager.subtitle",
       "themeManager.importBtn",
-      "themeManager.exportTemplateLabel",
+      "themeManager.exportBtn",
+      "themeManager.exportAria",
+      "themeManager.exportTemplateHint",
+      "themeManager.themeExported",
       "themeManager.templateExported",
       "themeManager.previewTitle",
       "themeManager.newThemeBadge",
@@ -1295,5 +1298,60 @@ describe("theme manager built-in list affordances", () => {
       modal,
       /<span className="theme-manager-item-sub" title=\{item\.subtitle\}>\s*\{item\.subtitle\}/,
     );
+  });
+});
+
+describe("theme manager import/export affordances and themed sidebar accent", () => {
+  const read = (rel) => fs.readFileSync(path.join(uiRoot, rel), "utf8");
+
+  it("uses download for import, upload for export, and exports from every theme row", () => {
+    const modal = read("src/components/ThemeManagerModal.tsx");
+    const toolbar = modal.slice(
+      modal.indexOf('className="theme-manager-toolbar"'),
+      modal.indexOf("{errorMsg &&"),
+    );
+    assert.match(toolbar, /<DownloadIcon[^>]*\/>\s*\{t\("themeManager\.importBtn"\)\}/);
+    assert.doesNotMatch(toolbar, /UploadIcon|handleExportTemplate|exportTemplateLabel/);
+    assert.doesNotMatch(modal, /theme-manager-template-/);
+
+    // Built-in rows export a starter template; custom rows export the installed pack.
+    // Both place Export (upload icon) immediately before Use.
+    for (const handler of [
+      /handleExportTemplate\(item\.paletteId\)/,
+      /handleExportCustom\(item\)/,
+    ]) {
+      const at = modal.search(handler);
+      assert.ok(at > 0, `missing export handler ${handler}`);
+      const after = modal.slice(at, at + 600);
+      assert.match(after, /<UploadIcon[^>]*\/>\s*\{t\("themeManager\.exportBtn"\)\}/);
+      assert.match(after, /themeManager\.(useBtn|inUseBtn)/);
+    }
+    assert.doesNotMatch(modal, /<DownloadIcon[^>]*\/>\s*\{t\("themeManager\.exportBtn"\)\}/);
+
+    const api = read("src/api.ts");
+    assert.match(api, /exportThemeTemplate: \(base: "default" \| "atelier" \| "spring" \| "eve"\)/);
+    assert.match(api, /exportCustomTheme: \(id: string\) =>\s*invoke<string \| null>\("export_custom_theme", \{ id \}\)/);
+  });
+
+  it("aligns the manage-themes button height with the palette select", () => {
+    const settings = read("src/pages/SettingsPage.tsx");
+    const control = settings.slice(settings.indexOf('className="theme-palette-control"'));
+    const button = control.match(/<Button([^>]*)onClick=\{\(\) => setShowThemeManagerModal\(true\)\}/);
+    assert.ok(button, "manage themes button must exist");
+    assert.doesNotMatch(button[1], /size="sm"/, "must use the md height of CustomSelect");
+  });
+
+  it("marks the active sidebar item with the palette color instead of the state color", () => {
+    const expected = { atelier: "--accent", spring: "--spring-decor", eve: "--eve-decor" };
+    for (const [id, token] of Object.entries(expected)) {
+      const css = read(`src/${id}.css`);
+      assert.match(
+        css,
+        new RegExp(`html\\[data-palette="${id}"\\] \\.nav-item::before \\{\\s*background: var\\(${token}\\);`),
+        `${id} sidebar indicator`,
+      );
+    }
+    // The default palette keeps the ambient protection-state indicator.
+    assert.match(read("src/styles.css"), /\.nav-item::before \{[^}]*background: var\(--state-color\);/);
   });
 });

@@ -155,3 +155,8 @@ html[data-palette="atelier"] .dash-chip.is-on {
 html[data-palette="atelier"] .btn.is-danger:hover:not(:disabled) {
   color: var(--accent-fg);
 }
+
+/* Mark the active sidebar item with the palette accent instead of the ambient state color. */
+html[data-palette="atelier"] .nav-item::before {
+  background: var(--accent);
+}

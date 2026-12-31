@@ -152,6 +152,11 @@ html[data-palette="spring"] .titlebar {
   box-shadow: inset 0 2px 0 var(--spring-decor);
 }
 
+/* Mark the active sidebar item with the palette's vermilion instead of the ambient state color. */
+html[data-palette="spring"] .nav-item::before {
+  background: var(--spring-decor);
+}
+
 html[data-palette="spring"] .titlebar-name::after {
   content: "春" / "";
   display: inline-block;
