@@ -1031,12 +1031,27 @@ const MODAL_SCRIM: Rgba = Rgba { r: 15, g: 23, b: 42, a: 133 };
 
 /// Opaque, effective surfaces a control can sit on, composited the same way the
 /// stylesheet layers them (root -> shell -> pane -> card, plus modal cards over
-/// the backdrop scrim).
+/// the backdrop scrim, and cards nested inside either, e.g. theme manager rows).
 struct SurfaceStack {
     shell: Rgba,
     pane: Rgba,
     card: Rgba,
     modal_card: Rgba,
+    nested_card: Rgba,
+    nested_modal_card: Rgba,
+}
+
+impl SurfaceStack {
+    /// Every surface a solid danger button can be painted on.
+    fn control_surfaces(&self) -> [Rgba; 5] {
+        [
+            self.pane,
+            self.card,
+            self.modal_card,
+            self.nested_card,
+            self.nested_modal_card,
+        ]
+    }
 }
 
 fn resolve_surface_stack(variant: &ThemeVariantManifest, is_light: bool) -> SurfaceStack {
@@ -1056,20 +1071,21 @@ fn resolve_surface_stack(variant: &ThemeVariantManifest, is_light: bool) -> Surf
         pane,
         card,
         modal_card,
+        nested_card: flatten(card_bg, card),
+        nested_modal_card: flatten(card_bg, modal_card),
     }
 }
 
 /// Picks the hover label color for solid danger buttons (`background: var(--danger)`)
 /// and returns it with its worst-case contrast. Danger buttons appear on the
-/// workspace, inside cards and inside modals, so a translucent danger tone is
-/// judged against every one of those surfaces and the candidate with the best
-/// worst-case ratio wins. Pure black is only tried when neither regular ink
-/// reaches 4.5:1.
+/// workspace, inside cards, inside modals and on cards nested in either, so a
+/// translucent danger tone is judged against every one of those surfaces and the
+/// candidate with the best worst-case ratio wins. Pure black is only tried when
+/// neither regular ink reaches 4.5:1.
 fn danger_button_fg_with_ratio(variant: &ThemeVariantManifest, is_light: bool) -> (&'static str, f64) {
     let d_danger = if is_light { DEFAULT_LIGHT_DANGER } else { DEFAULT_DARK_DANGER };
     let danger = resolve_token_rgba(Some(variant), "danger", d_danger);
-    let stack = resolve_surface_stack(variant, is_light);
-    let surfaces = [stack.pane, stack.card, stack.modal_card];
+    let surfaces = resolve_surface_stack(variant, is_light).control_surfaces();
     let worst = |ink: &str| -> f64 {
         let fg = parse_color_strict(ink).expect("danger ink hex");
         surfaces
@@ -2493,7 +2509,8 @@ mod tests {
         let danger = resolve_token_rgba(Some(variant), "danger", d);
         let stack = resolve_surface_stack(variant, is_light);
         let fg = parse_color_strict(ink).unwrap();
-        [stack.pane, stack.card, stack.modal_card]
+        stack
+            .control_surfaces()
             .iter()
             .map(|s| contrast_ratio_over(fg, danger, *s))
             .fold(f64::INFINITY, f64::min)
@@ -2571,6 +2588,41 @@ mod tests {
             ),
             vec!["low_contrast_danger_fg".to_string()]
         );
+    }
+
+    /// Theme manager rows are cards inside the modal card: a translucent card_bg
+    /// stacks twice there, which must be part of the worst case.
+    #[test]
+    fn nested_modal_cards_are_part_of_the_danger_worst_case() {
+        let variant = danger_variant(&[("card_bg", "#ffffff33"), ("danger", "#ff7a8a80")]);
+        let stack = resolve_surface_stack(&variant, false);
+        let danger = parse_color_strict("#ff7a8a80").unwrap();
+        let white = parse_color_strict(DANGER_FG_LIGHT_INK).unwrap();
+        let on = |surface: Rgba| contrast_ratio_over(white, danger, surface);
+        // Single-layer surfaces pass; only the nested modal card drops below 4.5.
+        for surface in [stack.pane, stack.card, stack.modal_card] {
+            assert!(on(surface) >= 4.5, "single-layer surface {:.2}:1", on(surface));
+        }
+        assert!(on(stack.nested_modal_card) < 4.0, "nested {:.2}:1", on(stack.nested_modal_card));
+
+        let (ink, ratio) = danger_button_fg_with_ratio(&variant, false);
+        assert_eq!(ink, DANGER_FG_LIGHT_INK);
+        let nested_worst = on(stack.nested_card).min(on(stack.nested_modal_card));
+        assert!(nested_worst < 4.0, "nested worst {nested_worst:.2}:1");
+        assert!((ratio - nested_worst).abs() < 1e-9, "worst case comes from a nested card ({ratio:.2}:1)");
+        assert_eq!(
+            danger_warning_codes(
+                "dark",
+                serde_json::json!({ "card_bg": "#ffffff33", "danger": "#ff7a8a80" })
+            ),
+            vec!["low_contrast_danger_fg".to_string()]
+        );
+
+        // Opaque cards collapse every nested surface onto the plain card.
+        let opaque = danger_variant(&[("card_bg", "#221615"), ("danger", "#ff7a8a")]);
+        let s = resolve_surface_stack(&opaque, false);
+        assert_eq!(s.nested_card, s.card);
+        assert_eq!(s.nested_modal_card, s.card);
     }
 
     #[test]
