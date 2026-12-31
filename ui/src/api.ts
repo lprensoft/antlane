@@ -421,8 +421,10 @@ export const api = {
     }),
   deleteCustomTheme: (id: string) =>
     invoke<DeleteCustomThemeResult>("delete_custom_theme", { id }),
-  exportThemeTemplate: (base: "default" | "atelier") =>
+  exportThemeTemplate: (base: "default" | "atelier" | "spring" | "eve") =>
     invoke<string | null>("export_theme_template", { base }),
+  exportCustomTheme: (id: string) =>
+    invoke<string | null>("export_custom_theme", { id }),
   isWindowMicaActive: () => invoke<boolean>("is_window_mica_active"),
   windowStartDragging: () => invoke<void>("window_start_dragging"),
   windowMinimize: () => invoke<void>("window_minimize"),

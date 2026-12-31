@@ -1,7 +1,11 @@
 import { useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
-import { DEFAULT_THEME_PALETTE, type CustomThemesLoadState } from "../theme";
+import {
+  DEFAULT_THEME_PALETTE,
+  type BuiltinThemePalette,
+  type CustomThemesLoadState,
+} from "../theme";
 import type {
   CustomThemePreview,
   InstalledCustomTheme,
@@ -61,6 +65,50 @@ const ATELIER_LIGHT_SWATCHES: ThemeSwatches = {
   ok: "#006c46",
   warn: "#9a4018",
   danger: "#ac2943",
+};
+
+const SPRING_DARK_SWATCHES: ThemeSwatches = {
+  shell_bg: "#140c0b",
+  pane_bg: "#1b1110",
+  card_bg: "#221615",
+  text: "#f5ece6",
+  accent: "#f0c36a",
+  ok: "#8fcfa4",
+  warn: "#ff9a52",
+  danger: "#ff7a8a",
+};
+
+const SPRING_LIGHT_SWATCHES: ThemeSwatches = {
+  shell_bg: "#f6e6da",
+  pane_bg: "#fdf8f2",
+  card_bg: "#fffcf7",
+  text: "#2a1612",
+  accent: "#8a5300",
+  ok: "#1b6b44",
+  warn: "#ab390b",
+  danger: "#b4232f",
+};
+
+const EVE_DARK_SWATCHES: ThemeSwatches = {
+  shell_bg: "#080c1c",
+  pane_bg: "#0c1226",
+  card_bg: "#111833",
+  text: "#eef1fa",
+  accent: "#f2d28b",
+  ok: "#7fd6b0",
+  warn: "#ff9f5a",
+  danger: "#ff7b8c",
+};
+
+const EVE_LIGHT_SWATCHES: ThemeSwatches = {
+  shell_bg: "#e9edf7",
+  pane_bg: "#f7f8fc",
+  card_bg: "#ffffff",
+  text: "#141a33",
+  accent: "#263d8f",
+  ok: "#146e4c",
+  warn: "#994e0a",
+  danger: "#b82738",
 };
 
 function swatchColors(swatches: ThemeSwatches): string[] {
@@ -201,7 +249,7 @@ export function ThemeManagerModal({
     }
   };
 
-  const handleExportTemplate = async (base: "default" | "atelier") => {
+  const handleExportTemplate = async (base: BuiltinThemePalette) => {
     setErrorMsg(null);
     setNoticeMsg(null);
     setBusy(true);
@@ -209,6 +257,24 @@ export function ThemeManagerModal({
       const savedPath = await api.exportThemeTemplate(base);
       if (savedPath) {
         setNoticeMsg(t("themeManager.templateExported", { path: savedPath }));
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportCustom = async (item: InstalledCustomTheme) => {
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setBusy(true);
+    try {
+      const savedPath = await api.exportCustomTheme(item.id);
+      if (savedPath) {
+        setNoticeMsg(
+          t("themeManager.themeExported", { name: item.name, path: savedPath }),
+        );
       }
     } catch (err) {
       setErrorMsg(String(err));
@@ -240,20 +306,40 @@ export function ThemeManagerModal({
     }
   };
 
-  const builtinItems = [
+  const builtinItems: {
+    paletteId: BuiltinThemePalette;
+    name: string;
+    subtitle: string;
+    dark: ThemeSwatches;
+    light: ThemeSwatches;
+  }[] = [
     {
-      paletteId: "default" as ThemePalette,
+      paletteId: "default",
       name: t("theme.paletteDefault"),
       subtitle: t("themeManager.builtinDefaultDesc"),
       dark: DEFAULT_DARK_SWATCHES,
       light: DEFAULT_LIGHT_SWATCHES,
     },
     {
-      paletteId: "atelier" as ThemePalette,
+      paletteId: "atelier",
       name: t("theme.paletteAtelier"),
       subtitle: t("themeManager.builtinAtelierDesc"),
       dark: ATELIER_DARK_SWATCHES,
       light: ATELIER_LIGHT_SWATCHES,
+    },
+    {
+      paletteId: "spring",
+      name: t("theme.paletteSpring"),
+      subtitle: t("themeManager.builtinSpringDesc"),
+      dark: SPRING_DARK_SWATCHES,
+      light: SPRING_LIGHT_SWATCHES,
+    },
+    {
+      paletteId: "eve",
+      name: t("theme.paletteEve"),
+      subtitle: t("themeManager.builtinEveDesc"),
+      dark: EVE_DARK_SWATCHES,
+      light: EVE_LIGHT_SWATCHES,
     },
   ];
 
@@ -292,49 +378,37 @@ export function ThemeManagerModal({
           disabled={busy || Boolean(deletingId)}
           onClick={handlePickAndPreview}
         >
-          <UploadIcon width={14} height={14} />
+          <DownloadIcon width={14} height={14} />
           {t("themeManager.importBtn")}
         </Button>
-
-        <div className="theme-manager-template-actions">
-          <span className="theme-manager-template-label">
-            {t("themeManager.exportTemplateLabel")}
-          </span>
-          <Button
-            size="sm"
-            disabled={busy || Boolean(deletingId)}
-            onClick={() => handleExportTemplate("default")}
-          >
-            <DownloadIcon width={13} height={13} />
-            {t("theme.paletteDefault")}
-          </Button>
-          <Button
-            size="sm"
-            disabled={busy || Boolean(deletingId)}
-            onClick={() => handleExportTemplate("atelier")}
-          >
-            <DownloadIcon width={13} height={13} />
-            {t("theme.paletteAtelier")}
-          </Button>
-        </div>
       </div>
 
-      {errorMsg && (
-        <Banner
-          tone="danger"
-          compact
-          icon={<AlertIcon width={14} height={14} />}
-          description={errorMsg}
-        />
-      )}
+      {(errorMsg || noticeMsg) && (
+        // Sticky so results of row-level actions (export, delete) stay visible
+        // even when the list is scrolled far below the toolbar.
+        <div
+          className="theme-manager-feedback"
+          role={errorMsg ? "alert" : "status"}
+          aria-live={errorMsg ? "assertive" : "polite"}
+        >
+          {errorMsg && (
+            <Banner
+              tone="danger"
+              compact
+              icon={<AlertIcon width={14} height={14} />}
+              description={errorMsg}
+            />
+          )}
 
-      {noticeMsg && (
-        <Banner
-          tone="accent"
-          compact
-          icon={<CheckCircleIcon width={14} height={14} />}
-          description={noticeMsg}
-        />
+          {noticeMsg && (
+            <Banner
+              tone="accent"
+              compact
+              icon={<CheckCircleIcon width={14} height={14} />}
+              description={noticeMsg}
+            />
+          )}
+        </div>
       )}
 
       {preview && (
@@ -496,16 +570,28 @@ export function ThemeManagerModal({
                 <SwatchPair dark={item.dark} light={item.light} />
                 <div className="theme-manager-item-meta">
                   <div className="theme-manager-item-title-row">
-                    <span className="theme-manager-item-name">{item.name}</span>
+                    <span className="theme-manager-item-name" title={item.name}>{item.name}</span>
                     <Badge>{t("themeManager.builtinBadge")}</Badge>
                     {isActive && (
                       <Badge tone="accent">{t("themeManager.activeBadge")}</Badge>
                     )}
                   </div>
-                  <span className="theme-manager-item-sub">{item.subtitle}</span>
+                  <span className="theme-manager-item-sub" title={item.subtitle}>
+                    {item.subtitle}
+                  </span>
                 </div>
               </div>
               <div className="theme-manager-item-actions">
+                <Button
+                  size="sm"
+                  disabled={busy || Boolean(deletingId)}
+                  title={t("themeManager.exportTemplateHint")}
+                  aria-label={t("themeManager.exportAria", { name: item.name })}
+                  onClick={() => void handleExportTemplate(item.paletteId)}
+                >
+                  <UploadIcon width={13} height={13} />
+                  {t("themeManager.exportBtn")}
+                </Button>
                 <Button
                   size="sm"
                   disabled={isActive || busy || Boolean(deletingId)}
@@ -569,7 +655,7 @@ export function ThemeManagerModal({
                   />
                   <div className="theme-manager-item-meta">
                     <div className="theme-manager-item-title-row">
-                      <span className="theme-manager-item-name">{item.name}</span>
+                      <span className="theme-manager-item-name" title={item.name}>{item.name}</span>
                       {item.has_texture && (
                         <Badge tone="info">
                           {t("themeManager.textureBadgeShort")}
@@ -585,6 +671,15 @@ export function ThemeManagerModal({
                   </div>
                 </div>
                 <div className="theme-manager-item-actions">
+                  <Button
+                    size="sm"
+                    disabled={busy || Boolean(deletingId)}
+                    aria-label={t("themeManager.exportAria", { name: item.name })}
+                    onClick={() => void handleExportCustom(item)}
+                  >
+                    <UploadIcon width={13} height={13} />
+                    {t("themeManager.exportBtn")}
+                  </Button>
                   <Button
                     size="sm"
                     disabled={isActive || busy || Boolean(deletingId)}

@@ -127,6 +127,14 @@ describe("theme palette validation and normalization", () => {
     assert.equal(mod.DEFAULT_THEME_PALETTE, "default");
     assert.equal(mod.isThemePalette("default"), true);
     assert.equal(mod.isThemePalette("atelier"), true);
+    assert.equal(mod.isThemePalette("spring"), true);
+    assert.equal(mod.isThemePalette("eve"), true);
+    assert.equal(mod.isCustomThemePalette("spring"), false);
+    assert.equal(mod.isCustomThemePalette("eve"), false);
+    // Built-in ids live outside the custom: namespace, so existing custom
+    // themes that happen to use the same slug keep working.
+    assert.equal(mod.isCustomThemePalette("custom:spring"), true);
+    assert.equal(mod.isCustomThemePalette("custom:eve"), true);
     assert.equal(mod.isThemePalette("custom:nord-frost"), true);
     assert.equal(mod.isCustomThemePalette("custom:nord-frost"), true);
     assert.equal(mod.isCustomThemePalette("custom:a"), true);
@@ -152,6 +160,10 @@ describe("theme palette validation and normalization", () => {
     }
 
     assert.equal(mod.normalizeThemePalette("atelier"), "atelier");
+    assert.equal(mod.normalizeThemePalette("spring"), "spring");
+    assert.equal(mod.normalizeThemePalette("eve"), "eve");
+    assert.equal(mod.normalizeThemePalette("Spring"), "default");
+    assert.equal(mod.normalizeThemePalette(" eve "), "default");
     assert.equal(mod.normalizeThemePalette("default"), "default");
     assert.equal(mod.normalizeThemePalette("custom:nord-frost"), "custom:nord-frost");
   });
@@ -239,6 +251,18 @@ describe("applyThemePalette and DOM coexistence with data-theme", () => {
     assert.equal("paletteTexture" in root.dataset, false);
     assert.equal(mockDoc.getElementById(mod.CUSTOM_THEME_STYLE_ID), null);
 
+    for (const festive of ["spring", "eve"]) {
+      mod.applyThemePalette("custom:nord-frost", root, {
+        css: `html[data-palette="custom:nord-frost"] { --accent: #88c0d0; }`,
+        hasTexture: true,
+      });
+      mod.applyThemePalette(festive, root);
+      assert.equal(root.dataset.palette, festive);
+      assert.equal("paletteTexture" in root.dataset, false);
+      assert.equal(mockDoc.getElementById(mod.CUSTOM_THEME_STYLE_ID), null);
+      assert.equal(root.dataset.theme, "dark");
+    }
+
     mod.applyThemePalette("default", root);
     assert.equal("palette" in root.dataset, false);
     assert.equal("paletteTexture" in root.dataset, false);
@@ -252,10 +276,10 @@ describe("applyThemePalette and DOM coexistence with data-theme", () => {
 });
 
 describe("builtin theme palette catalog and i18n coverage", () => {
-  it("lists default and atelier and translates all theme manager keys across four locales", () => {
+  it("lists all built-in palettes and translates all theme manager keys across four locales", () => {
     assert.deepEqual(
       mod.BUILTIN_THEME_PALETTES.map((p) => p.id),
-      ["default", "atelier"],
+      ["default", "atelier", "spring", "eve"],
     );
 
     const locales = ["zh-CN", "zh-TW", "en", "ru"];
@@ -270,7 +294,10 @@ describe("builtin theme palette catalog and i18n coverage", () => {
       "themeManager.title",
       "themeManager.subtitle",
       "themeManager.importBtn",
-      "themeManager.exportTemplateLabel",
+      "themeManager.exportBtn",
+      "themeManager.exportAria",
+      "themeManager.exportTemplateHint",
+      "themeManager.themeExported",
       "themeManager.templateExported",
       "themeManager.previewTitle",
       "themeManager.newThemeBadge",
@@ -291,6 +318,8 @@ describe("builtin theme palette catalog and i18n coverage", () => {
       "themeManager.activeBadge",
       "themeManager.builtinDefaultDesc",
       "themeManager.builtinAtelierDesc",
+      "themeManager.builtinSpringDesc",
+      "themeManager.builtinEveDesc",
       "themeManager.emptyCustom",
       "themeManager.useBtn",
       "themeManager.inUseBtn",
@@ -353,6 +382,35 @@ describe("index.html pre-paint palette script parity with theme.ts", () => {
         storage: { [mod.THEME_PALETTE_STORAGE_KEY]: "invalid" },
         windowInject: { __ANTLANE_PALETTE__: "evil" },
         expectedPalette: undefined,
+        expectedTexture: undefined,
+        expectedStyle: false,
+      },
+      {
+        name: "stored spring palette renders pre-paint",
+        storage: { [mod.THEME_PALETTE_STORAGE_KEY]: "spring" },
+        windowInject: { __ANTLANE_PALETTE__: "atelier" },
+        expectedPalette: "spring",
+        expectedTexture: undefined,
+        expectedStyle: false,
+      },
+      {
+        name: "empty localStorage falls back to injected eve",
+        storage: {},
+        windowInject: { __ANTLANE_PALETTE__: "eve" },
+        expectedPalette: "eve",
+        expectedTexture: undefined,
+        expectedStyle: false,
+      },
+      {
+        name: "stored eve palette drops stale custom cache",
+        storage: {
+          [mod.THEME_PALETTE_STORAGE_KEY]: "eve",
+          [mod.THEME_PALETTE_CSS_ID_STORAGE_KEY]: "custom:nord-frost",
+          [mod.THEME_PALETTE_CSS_STORAGE_KEY]: customCss,
+          [mod.THEME_PALETTE_TEXTURE_STORAGE_KEY]: "1",
+        },
+        windowInject: {},
+        expectedPalette: "eve",
         expectedTexture: undefined,
         expectedStyle: false,
       },
@@ -1027,6 +1085,15 @@ describe("resolveBackupRestoredPalette", () => {
     assert.deepEqual(builtin, { kind: "apply", palette: "atelier" });
     assert.equal(fetchCount, 0);
 
+    for (const festive of ["spring", "eve"]) {
+      const restored = await mod.resolveBackupRestoredPalette(festive, async () => {
+        fetchCount += 1;
+        return installed;
+      });
+      assert.deepEqual(restored, { kind: "apply", palette: festive });
+    }
+    assert.equal(fetchCount, 0);
+
     // Invalid palette ignored
     const invalid = await mod.resolveBackupRestoredPalette("custom:../bad", async () => {
       fetchCount += 1;
@@ -1101,5 +1168,252 @@ describe("dropdown and Atelier dark hover highlight contrast", () => {
     assert.notEqual(cardHover, cardBg, "--card-hover must differ from --card-bg");
     assert.notEqual(navHover, cardBg, "--nav-hover-bg must differ from --card-bg");
     assert.notEqual(navActive, navHover, "--nav-active-bg must differ from --nav-hover-bg");
+  });
+});
+
+describe("festive built-in palettes (spring / eve) stylesheet contract", () => {
+  const REQUIRED_TOKENS = [
+    "--pane-bg", "--card-bg", "--card-hover", "--input-bg", "--icon-badge-bg",
+    "--nav-active-bg", "--nav-hover-bg", "--seg-track-bg", "--seg-active-bg",
+    "--border", "--border-strong", "--divider", "--text", "--text-secondary",
+    "--muted", "--accent", "--accent-hover", "--accent-fg", "--ok", "--info",
+    "--warn", "--danger", "--proto-udp", "--target-host", "--toggle-off-bg",
+    "--toggle-off-border", "--toggle-off-knob", "--tooltip-bg", "--tooltip-border",
+    "--tooltip-text",
+  ];
+
+  const luminance = (hex) => {
+    let h = hex.replace("#", "");
+    if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+    const [r, g, b] = [0, 2, 4].map((i) => {
+      const c = parseInt(h.slice(i, i + 2), 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (a, b) => {
+    const [x, y] = [luminance(a), luminance(b)];
+    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+  };
+  // Flatten `color-mix(in srgb, fg a%, transparent)` painted over an opaque base.
+  const overlay = (fg, base, alpha) =>
+    "#" +
+    [1, 3, 5]
+      .map((i) => {
+        const f = parseInt(fg.slice(i, i + 2), 16);
+        const b = parseInt(base.slice(i, i + 2), 16);
+        return Math.round(f * alpha + b * (1 - alpha)).toString(16).padStart(2, "0");
+      })
+      .join("");
+  // Tinted badge backgrounds: `.badge.ok` mixes 12% inline in styles.css, the
+  // rest come from the *-soft tokens defined in each festive stylesheet.
+  const BADGE_TINTS = { "--ok": 0.12, "--accent": 0.12, "--info": 0.1, "--warn": 0.1, "--danger": 0.1 };
+
+  for (const id of ["spring", "eve"]) {
+    it(`${id}: defines complete, distinct and legible dark/light tokens`, () => {
+      const css = fs.readFileSync(path.join(uiRoot, `src/${id}.css`), "utf8");
+      for (const mode of ["dark", "light"]) {
+        const block = css.match(
+          new RegExp(`html\\[data-palette="${id}"\\]\\[data-theme="${mode}"\\]\\s*\\{([^}]*)\\}`),
+        );
+        assert.ok(block, `${id} ${mode} block must exist`);
+        const getVar = (name) => {
+          const m = block[1].match(new RegExp(`${name}\\s*:\\s*(#[0-9a-fA-F]{3,8})\\s*;`));
+          return m ? m[1].toLowerCase() : null;
+        };
+        for (const token of REQUIRED_TOKENS) {
+          assert.ok(getVar(token), `${id} ${mode} must define ${token}`);
+        }
+        const label = `${id} ${mode}`;
+        assert.notEqual(getVar("--card-hover"), getVar("--card-bg"), `${label} card hover`);
+        assert.notEqual(getVar("--nav-hover-bg"), getVar("--card-bg"), `${label} nav hover`);
+        assert.notEqual(getVar("--nav-active-bg"), getVar("--nav-hover-bg"), `${label} nav active`);
+        assert.notEqual(getVar("--accent"), getVar("--danger"), `${label} accent vs danger`);
+        assert.notEqual(getVar("--accent"), getVar("--ok"), `${label} accent vs ok`);
+
+        const card = getVar("--card-bg");
+        assert.ok(contrast(getVar("--text"), card) >= 7, `${label} text contrast`);
+        assert.ok(contrast(getVar("--muted"), card) >= 4.5, `${label} muted contrast`);
+        assert.ok(contrast(getVar("--accent-fg"), getVar("--accent")) >= 4.5, `${label} accent-fg contrast`);
+        for (const token of ["--accent", "--ok", "--info", "--warn", "--danger"]) {
+          assert.ok(contrast(getVar(token), card) >= 3, `${label} ${token} contrast`);
+        }
+
+        // 11px badge text must stay >= 4.5:1 against its own tint, both at rest
+        // and over hovered rows or the bare workspace.
+        for (const [token, alpha] of Object.entries(BADGE_TINTS)) {
+          const fg = getVar(token);
+          for (const base of ["--card-bg", "--card-hover", "--pane-bg"]) {
+            const ratio = contrast(fg, overlay(fg, getVar(base), alpha));
+            assert.ok(
+              ratio >= 4.5,
+              `${label} ${token} badge over ${base} is ${ratio.toFixed(2)}:1`,
+            );
+          }
+        }
+      }
+    });
+
+    it(`${id}: keeps decoration out of state semantics and follows geometry rules`, () => {
+      const css = fs.readFileSync(path.join(uiRoot, `src/${id}.css`), "utf8");
+      for (const [token, alpha] of Object.entries(BADGE_TINTS)) {
+        if (token === "--ok") continue;
+        const name = `${token}-soft`.replace("--", "");
+        assert.match(
+          css,
+          new RegExp(`--${name}\\s*:\\s*color-mix\\(in srgb, var\\(${token}\\) ${Math.round(alpha * 100)}%, transparent\\)`),
+          `${id} ${name} must match the tint used by the badge contrast check`,
+        );
+      }
+      assert.match(css, /--state-color\s*:\s*var\(--ok\)\s*;/);
+      assert.doesNotMatch(
+        css,
+        new RegExp(`--(accent|danger|warn|ok|info|lane-[a-z]+|state-color)\\s*:\\s*var\\(--${id}-decor\\)`),
+        "decorative color must never drive semantic tokens",
+      );
+      assert.equal(/border-radius\s*:\s*(999\d*px|50%)/i.test(css), false, "no pill radius");
+      assert.match(css, /prefers-reduced-transparency/);
+      assert.equal(/@keyframes|animation\s*:/.test(css), false, "festive palettes stay static");
+
+      for (const m of css.matchAll(/url\("\.\/([^"]+)"\)/g)) {
+        assert.ok(fs.existsSync(path.join(uiRoot, "src", m[1])), `missing asset ${m[1]}`);
+      }
+      const main = fs.readFileSync(path.join(uiRoot, "src/main.tsx"), "utf8");
+      assert.match(main, new RegExp(`import "\\./${id}\\.css";`));
+    });
+  }
+});
+
+describe("theme manager built-in list affordances", () => {
+  it("keeps the badge tint the contrast check assumes and exposes full built-in descriptions", () => {
+    const stylesCss = fs.readFileSync(path.join(uiRoot, "src/styles.css"), "utf8");
+    assert.match(
+      stylesCss,
+      /\.badge\.ok\s*\{[^}]*background\s*:\s*color-mix\(in srgb, var\(--ok\) 12%, transparent\)/,
+    );
+    // Built-in descriptions are single-line ellipsized; long locales need the
+    // full text on hover, like custom theme rows already provide.
+    const modal = fs.readFileSync(path.join(uiRoot, "src/components/ThemeManagerModal.tsx"), "utf8");
+    assert.match(
+      modal,
+      /<span className="theme-manager-item-sub" title=\{item\.subtitle\}>\s*\{item\.subtitle\}/,
+    );
+  });
+});
+
+describe("theme manager import/export affordances and themed sidebar accent", () => {
+  const read = (rel) => fs.readFileSync(path.join(uiRoot, rel), "utf8");
+
+  it("uses download for import, upload for export, and exports from every theme row", () => {
+    const modal = read("src/components/ThemeManagerModal.tsx");
+    const toolbar = modal.slice(
+      modal.indexOf('className="theme-manager-toolbar"'),
+      modal.indexOf("{errorMsg &&"),
+    );
+    assert.match(toolbar, /<DownloadIcon[^>]*\/>\s*\{t\("themeManager\.importBtn"\)\}/);
+    assert.doesNotMatch(toolbar, /UploadIcon|handleExportTemplate|exportTemplateLabel/);
+    assert.doesNotMatch(modal, /theme-manager-template-/);
+
+    // Built-in rows export a starter template; custom rows export the installed pack.
+    // Both place Export (upload icon) immediately before Use.
+    for (const handler of [
+      /handleExportTemplate\(item\.paletteId\)/,
+      /handleExportCustom\(item\)/,
+    ]) {
+      const at = modal.search(handler);
+      assert.ok(at > 0, `missing export handler ${handler}`);
+      const after = modal.slice(at, at + 600);
+      assert.match(after, /<UploadIcon[^>]*\/>\s*\{t\("themeManager\.exportBtn"\)\}/);
+      assert.match(after, /themeManager\.(useBtn|inUseBtn)/);
+    }
+    assert.doesNotMatch(modal, /<DownloadIcon[^>]*\/>\s*\{t\("themeManager\.exportBtn"\)\}/);
+
+    const api = read("src/api.ts");
+    assert.match(api, /exportThemeTemplate: \(base: "default" \| "atelier" \| "spring" \| "eve"\)/);
+    assert.match(api, /exportCustomTheme: \(id: string\) =>\s*invoke<string \| null>\("export_custom_theme", \{ id \}\)/);
+  });
+
+  it("aligns the manage-themes button height with the palette select", () => {
+    const settings = read("src/pages/SettingsPage.tsx");
+    const control = settings.slice(settings.indexOf('className="theme-palette-control"'));
+    const button = control.match(/<Button([^>]*)onClick=\{\(\) => setShowThemeManagerModal\(true\)\}/);
+    assert.ok(button, "manage themes button must exist");
+    assert.doesNotMatch(button[1], /size="sm"/, "must use the md height of CustomSelect");
+  });
+
+  it("marks the active sidebar item with the palette color instead of the state color", () => {
+    const expected = { atelier: "--accent", spring: "--spring-decor", eve: "--eve-decor" };
+    for (const [id, token] of Object.entries(expected)) {
+      const css = read(`src/${id}.css`);
+      assert.match(
+        css,
+        new RegExp(`html\\[data-palette="${id}"\\] \\.nav-item::before \\{\\s*background: var\\(${token}\\);`),
+        `${id} sidebar indicator`,
+      );
+    }
+    // The default palette keeps the ambient protection-state indicator.
+    assert.match(read("src/styles.css"), /\.nav-item::before \{[^}]*background: var\(--state-color\);/);
+  });
+});
+
+describe("theme manager review follow-ups", () => {
+  const read = (rel) => fs.readFileSync(path.join(uiRoot, rel), "utf8");
+  const hex = (h) => {
+    const s = h.replace("#", "");
+    return s.length === 3 ? s.split("").map((c) => c + c).join("") : s;
+  };
+  const lum = (h) => {
+    const s = hex(h);
+    const [r, g, b] = [0, 2, 4].map((i) => {
+      const c = parseInt(s.slice(i, i + 2), 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const ratio = (a, b) => {
+    const [x, y] = [lum(a), lum(b)];
+    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+  };
+
+  it("routes solid danger-button labels through --danger-fg with legible built-in values", () => {
+    assert.match(
+      read("src/styles.css"),
+      /\.btn\.is-danger:hover:not\(:disabled\) \{[^}]*color: var\(--danger-fg, #ffffff\);/,
+    );
+    for (const id of ["atelier", "spring", "eve"]) {
+      const css = read(`src/${id}.css`);
+      assert.match(css, /--danger-fg: var\(--accent-fg\);/, `${id} sets --danger-fg`);
+      assert.doesNotMatch(css, /\.btn\.is-danger:hover/, `${id} must not hard-code the hover label`);
+      for (const mode of ["dark", "light"]) {
+        const block = css.match(
+          new RegExp(`html\\[data-palette="${id}"\\]\\[data-theme="${mode}"\\]\\s*\\{([^}]*)\\}`),
+        )[1];
+        const v = (n) => block.match(new RegExp(`${n}\\s*:\\s*(#[0-9a-fA-F]{3,6})\\s*;`))[1];
+        const r = ratio(v("--accent-fg"), v("--danger"));
+        assert.ok(r >= 4.5, `${id} ${mode} danger hover label is ${r.toFixed(2)}:1`);
+      }
+    }
+  });
+
+  it("keeps action feedback pinned and announced, and truncates long theme names", () => {
+    const modal = read("src/components/ThemeManagerModal.tsx");
+    const feedback = modal.slice(modal.indexOf('className="theme-manager-feedback"'));
+    assert.ok(feedback.length > 0, "feedback wrapper must exist");
+    assert.match(feedback, /role=\{errorMsg \? "alert" : "status"\}/);
+    const wrapper = feedback.slice(0, feedback.indexOf("</div>"));
+    assert.ok(wrapper.includes("{errorMsg && ("), "errors live in the pinned wrapper");
+    assert.ok(wrapper.includes("{noticeMsg && ("), "notices live in the pinned wrapper");
+
+    const css = read("src/styles.css");
+    assert.match(css, /\.theme-manager-feedback \{[^}]*position: sticky;[^}]*top: 0;[^}]*background: var\(--card-bg\);/);
+    assert.match(
+      css,
+      /\.theme-manager-item-name \{[^}]*min-width: 0;[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/,
+    );
+    const names = modal.match(/<span className="theme-manager-item-name"[^>]*>/g) ?? [];
+    assert.equal(names.length, 2, "built-in and custom rows render a name");
+    for (const tag of names) {
+      assert.match(tag, /title=\{item\.name\}/);
+    }
   });
 });

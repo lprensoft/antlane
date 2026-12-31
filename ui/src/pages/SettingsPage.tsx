@@ -1302,7 +1302,7 @@ export function SettingsPage({
                   })),
                 ]}
               />
-              <Button size="sm" onClick={() => setShowThemeManagerModal(true)}>
+              <Button onClick={() => setShowThemeManagerModal(true)}>
                 {t("themeManager.openBtn")}
               </Button>
             </div>

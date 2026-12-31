@@ -1,0 +1,188 @@
+/* Opt in on <html> with data-palette="eve". Antlane resolves data-theme. */
+/* New Year's Eve, dark: midnight sky, champagne gold and starlight. */
+html[data-palette="eve"][data-theme="dark"] {
+  --eve-shell: #080c1c;
+  --pane-bg: #0c1226;
+  --card-bg: #111833;
+  --card-hover: #18213f;
+  --input-bg: #0a0f22;
+  --icon-badge-bg: #1a2346;
+  --nav-active-bg: #1d2750;
+  --nav-hover-bg: #161e3d;
+  --seg-track-bg: #090e20;
+  --seg-active-bg: #222c58;
+  --border: #253055;
+  --border-strong: #36447a;
+  --divider: #1b2444;
+  --text: #eef1fa;
+  --text-secondary: #c8cfe4;
+  --muted: #9aa3c2;
+  --accent: #f2d28b;
+  --accent-hover: #f8e0a8;
+  --accent-fg: #1e1808;
+  --ok: #7fd6b0;
+  --info: #8fb4ff;
+  --warn: #ff9f5a;
+  --danger: #ff7b8c;
+  --proto-udp: #c9a7ff;
+  --target-host: #f0cf98;
+  --toggle-off-bg: #0f1530;
+  --toggle-off-border: #5d6893;
+  --toggle-off-knob: #aab3d4;
+  --tooltip-bg: #1a2346;
+  --tooltip-border: #3a4880;
+  --tooltip-text: #f4f6fc;
+  --shadow-card: inset 0 1px rgb(200 215 255 / 5%), 0 3px 7px rgb(0 0 0 / 20%),
+    0 12px 26px -16px rgb(0 0 10 / 70%);
+  /* Decorative gold: never used for state, only for ornaments. */
+  --eve-decor: #e9c46a;
+  --eve-decor-fg: #1e1808;
+  --eve-stars: url("./theme-assets/eve-stars-dark.svg");
+  --eve-ornament: url("./theme-assets/eve-ornament-dark.svg");
+  --eve-tint: 89%;
+}
+
+/* New Year's Eve, light: first-snow dawn with midnight-blue ink. */
+html[data-palette="eve"][data-theme="light"] {
+  --eve-shell: #e9edf7;
+  --pane-bg: #f7f8fc;
+  --card-bg: #ffffff;
+  --card-hover: #edf0f8;
+  --input-bg: #ffffff;
+  --icon-badge-bg: #e8ecf6;
+  --nav-active-bg: #dbe2f3;
+  --nav-hover-bg: #e3e8f4;
+  --seg-track-bg: #e6eaf4;
+  --seg-active-bg: #ffffff;
+  --border: #d6dcec;
+  --border-strong: #b9c2dc;
+  --divider: #e4e8f2;
+  --text: #141a33;
+  --text-secondary: #353d5e;
+  --muted: #5a6385;
+  --accent: #263d8f;
+  --accent-hover: #1d3075;
+  --accent-fg: #ffffff;
+  --ok: #146e4c;
+  --info: #1e669e;
+  --warn: #994e0a;
+  --danger: #b82738;
+  --proto-udp: #6d3fc0;
+  --target-host: #7a5410;
+  --toggle-off-bg: #e6eaf4;
+  --toggle-off-border: #8790b0;
+  --toggle-off-knob: #5a6385;
+  --tooltip-bg: #fff;
+  --tooltip-border: #d6dcec;
+  --tooltip-text: #141a33;
+  --shadow-card: inset 0 1px #fff, 0 2px 4px rgb(20 30 80 / 4%),
+    0 14px 24px -17px rgb(30 45 110 / 24%);
+  --eve-decor: #b8892c;
+  --eve-decor-fg: #ffffff;
+  --eve-stars: url("./theme-assets/eve-stars-light.svg");
+  --eve-ornament: url("./theme-assets/eve-ornament-light.svg");
+  --eve-tint: 92%;
+}
+
+html[data-palette="eve"] {
+  --shell-bg: var(--eve-shell);
+  --eve-pitch: 160px 160px;
+  /* Firework burst hangs off the workspace corner and scrolls with content. */
+  --workspace-surface: var(--eve-ornament) right -40px top -40px / 176px 176px no-repeat local,
+    var(--eve-stars) 0 0 / var(--eve-pitch) repeat, var(--pane-bg);
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 38%, transparent);
+  --info-soft: color-mix(in srgb, var(--info) 10%, transparent);
+  --info-border: color-mix(in srgb, var(--info) 34%, transparent);
+  --danger-soft: color-mix(in srgb, var(--danger) 10%, transparent);
+  --danger-border: color-mix(in srgb, var(--danger) 36%, transparent);
+  --warn-soft: color-mix(in srgb, var(--warn) 10%, transparent);
+  --warn-border: color-mix(in srgb, var(--warn) 34%, transparent);
+  --nav-count-bg: var(--icon-badge-bg);
+  --subtab-count-active-fg: var(--accent);
+  --seg-active-shadow: 0 1px 3px rgb(5 10 40 / 14%), inset 0 0 0 1px var(--border);
+  --toggle-knob: var(--accent-fg);
+  --danger-fg: var(--accent-fg);
+  --traffic-up: var(--accent);
+  --traffic-down: var(--info);
+  --lane-proxy: var(--accent);
+  --lane-direct: var(--info);
+  --lane-block: var(--danger);
+  --proto-dns: var(--ok);
+  --state-color: var(--ok);
+  --table-stripe-bg: color-mix(in srgb, var(--info) 3%, transparent);
+  --table-header-sep: var(--border);
+  --scrollbar-thumb: color-mix(in srgb, var(--muted) 32%, transparent);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--muted) 58%, transparent);
+  accent-color: var(--accent);
+}
+
+html[data-palette="eve"] ::selection {
+  color: var(--text);
+  background: color-mix(in srgb, var(--info) 28%, var(--card-bg));
+}
+
+/* Keep the native backdrop visible through the shell, with a single tint. */
+html[data-palette="eve"][data-mica="on"] {
+  --shell-bg: transparent;
+}
+
+html[data-palette="eve"][data-mica="on"] body {
+  background: color-mix(in srgb, var(--eve-shell) var(--eve-tint), transparent);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  html[data-palette="eve"][data-mica="on"] body {
+    background: var(--eve-shell);
+  }
+}
+
+/* Use static backgrounds below content, never an overlay over text or icons. */
+html[data-palette="eve"] :where(
+  .titlebar, .sidebar, .dash-card, .setting-card, .form-card, .routing-card,
+  .routing-template-card, .conn-log-card, .modal-card, .profile-card, .empty-card,
+  .syslog-card, .traffic-chart-card, .traffic-table-card, .proxy-group-card,
+  .proxy-node-card:not(.is-selected), .backup-summary-card, .lane-card
+) {
+  background-image: var(--eve-stars);
+  background-size: var(--eve-pitch);
+}
+
+/* Gold ornaments: a thin festive rule on the titlebar and a seal stamp. */
+html[data-palette="eve"] .titlebar {
+  box-shadow: inset 0 2px 0 var(--eve-decor);
+}
+
+/* Mark the active sidebar item with the palette's gold instead of the ambient state color. */
+html[data-palette="eve"] .nav-item::before {
+  background: var(--eve-decor);
+}
+
+html[data-palette="eve"] .titlebar-name::after {
+  content: "岁" / "";
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 3px;
+  border-radius: 4px;
+  background: var(--eve-decor);
+  color: var(--eve-decor-fg);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0;
+  vertical-align: 1px;
+}
+
+/* The accent is distinct from a healthy state. */
+html[data-palette="eve"] :is(.status-dot.ok, .nav-status-dot.is-active, .rule-exit-ai-dot.is-ok) {
+  background-color: var(--ok);
+}
+
+html[data-palette="eve"] :is(.badge.ok, .dash-ai-pill.is-ok .dash-ai-status, .lane-card-row dd.is-ok) {
+  color: var(--ok);
+}
+
+html[data-palette="eve"] .dash-chip.is-on {
+  background-color: color-mix(in srgb, var(--ok) 10%, transparent);
+  color: var(--ok);
+}

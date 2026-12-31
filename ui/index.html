@@ -30,8 +30,12 @@
               v !== "custom:atelier"
             );
           }
+          var builtinPalettes = ["default", "atelier", "spring", "eve"];
+          function isBuiltinPalette(v) {
+            return typeof v === "string" && builtinPalettes.indexOf(v) !== -1;
+          }
           function isValidPalette(v) {
-            return v === "default" || v === "atelier" || isValidCustomPalette(v);
+            return isBuiltinPalette(v) || isValidCustomPalette(v);
           }
           var nativePaletteFallback = window.__ANTLANE_PALETTE_FALLBACK__ === true;
           var savedPalette;
@@ -100,8 +104,8 @@
           } else {
             if (existingStyle && existingStyle.remove) existingStyle.remove();
             delete document.documentElement.dataset.paletteTexture;
-            if (savedPalette === "atelier") {
-              document.documentElement.dataset.palette = "atelier";
+            if (isBuiltinPalette(savedPalette) && savedPalette !== "default") {
+              document.documentElement.dataset.palette = savedPalette;
             } else {
               delete document.documentElement.dataset.palette;
             }

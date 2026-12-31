@@ -65,8 +65,8 @@ pub fn normalize_theme_mode(mode: &str) -> &'static str {
 
 pub fn normalize_theme_palette_owned(palette: &str) -> String {
     let trimmed = palette.trim();
-    if trimmed == "atelier" {
-        "atelier".to_string()
+    if trimmed != DEFAULT_THEME_PALETTE && crate::themes::is_builtin_palette(trimmed) {
+        trimmed.to_string()
     } else if crate::themes::custom_theme_slug(trimmed).is_some() {
         trimmed.to_string()
     } else {
@@ -403,6 +403,10 @@ pub fn background_color_for_palette_and_is_light_in_dir(
     match (normalized.as_str(), is_light) {
         ("atelier", true) => tauri::window::Color(0xE9, 0xEE, 0xEB, 0xFF),
         ("atelier", false) => tauri::window::Color(0x0E, 0x0F, 0x12, 0xFF),
+        ("spring", true) => tauri::window::Color(0xF6, 0xE6, 0xDA, 0xFF),
+        ("spring", false) => tauri::window::Color(0x14, 0x0C, 0x0B, 0xFF),
+        ("eve", true) => tauri::window::Color(0xE9, 0xED, 0xF7, 0xFF),
+        ("eve", false) => tauri::window::Color(0x08, 0x0C, 0x1C, 0xFF),
         (id, light) => {
             if let (Some(dir), Some(slug)) = (themes_dir, crate::themes::custom_theme_slug(id)) {
                 if let Some(color) = crate::themes::background_color_for_custom_theme(dir, slug, light)
@@ -451,8 +455,13 @@ pub fn build_window_init_script_with_themes_dir(
         parts.push(MICA_INIT_SCRIPT.to_string());
     }
     let normalized = normalize_theme_palette_owned(theme_palette);
-    if normalized == "atelier" {
-        parts.push(r#"window.__ANTLANE_PALETTE__ = "atelier";"#.to_string());
+    if normalized != DEFAULT_THEME_PALETTE && crate::themes::is_builtin_palette(&normalized) {
+        // Built-in ids come from a static allow-list, but still go through the
+        // JSON encoder so nothing user-controlled is ever spliced in raw.
+        parts.push(format!(
+            "window.__ANTLANE_PALETTE__ = {};",
+            to_safe_js_string(&normalized)
+        ));
     } else if let (Some(dir), Some(slug)) =
         (themes_dir, crate::themes::custom_theme_slug(&normalized))
     {
@@ -730,6 +739,13 @@ mod tests {
     fn normalize_palette_background_and_init_script() {
         assert_eq!(normalize_theme_palette_owned("atelier"), "atelier");
         assert_eq!(normalize_theme_palette_owned(" atelier "), "atelier");
+        assert_eq!(normalize_theme_palette_owned("spring"), "spring");
+        assert_eq!(normalize_theme_palette_owned(" eve "), "eve");
+        assert_eq!(normalize_theme_palette_owned("Spring"), "default");
+        assert_eq!(
+            normalize_theme_palette_owned("custom:spring"),
+            "custom:spring"
+        );
         assert_eq!(normalize_theme_palette_owned("default"), "default");
         assert_eq!(
             normalize_theme_palette_owned("custom:nord-frost"),
@@ -758,6 +774,30 @@ mod tests {
         assert_eq!(
             resolve_background_color_for_palette("dark", "atelier"),
             tauri::window::Color(0x0E, 0x0F, 0x12, 0xFF)
+        );
+        assert_eq!(
+            background_color_for_palette_and_is_light("spring", true),
+            tauri::window::Color(0xF6, 0xE6, 0xDA, 0xFF)
+        );
+        assert_eq!(
+            background_color_for_palette_and_is_light("spring", false),
+            tauri::window::Color(0x14, 0x0C, 0x0B, 0xFF)
+        );
+        assert_eq!(
+            background_color_for_palette_and_is_light("eve", true),
+            tauri::window::Color(0xE9, 0xED, 0xF7, 0xFF)
+        );
+        assert_eq!(
+            resolve_background_color_for_palette("dark", "eve"),
+            tauri::window::Color(0x08, 0x0C, 0x1C, 0xFF)
+        );
+        assert_eq!(
+            build_window_init_script(false, "spring").as_deref(),
+            Some(r#"window.__ANTLANE_PALETTE__ = "spring";"#)
+        );
+        assert_eq!(
+            build_window_init_script(false, " eve ").as_deref(),
+            Some(r#"window.__ANTLANE_PALETTE__ = "eve";"#)
         );
 
         assert_eq!(build_window_init_script(false, "default"), None);

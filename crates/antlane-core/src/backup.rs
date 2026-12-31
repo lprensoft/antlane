@@ -2263,7 +2263,7 @@ fn parse_tolerant_routing_templates(
 }
 
 fn is_valid_backup_theme_palette(palette: &str) -> bool {
-    if matches!(palette, "default" | "atelier") {
+    if matches!(palette, "default" | "atelier" | "spring" | "eve") {
         return true;
     }
     let Some(slug) = palette.strip_prefix("custom:") else {
@@ -3879,8 +3879,33 @@ mod tests {
             .iter()
             .any(|w| w.code == "ui_prefs_partial" || w.code == "ui_prefs_ignored"));
 
+        for festive in ["spring", "eve", "custom:spring"] {
+            let mut festive_val: Value = serde_json::from_str(&json).unwrap();
+            festive_val["payload"]["ui_prefs"]["theme_palette"] = Value::String(festive.into());
+            let festive_json = serde_json::to_string(&festive_val).unwrap();
+            let festive_prepared =
+                prepare_backup_import(&festive_json, None, 19081, &[], None).unwrap();
+            assert_eq!(
+                festive_prepared
+                    .ui_prefs
+                    .as_ref()
+                    .unwrap()
+                    .theme_palette
+                    .as_deref(),
+                Some(festive),
+                "expected built-in palette to roundtrip: {festive}"
+            );
+            assert!(!festive_prepared
+                .preview
+                .warnings
+                .iter()
+                .any(|w| w.code == "ui_prefs_partial" || w.code == "ui_prefs_ignored"));
+        }
+
         for invalid_str in [
             "custom-future",
+            "Spring",
+            " eve",
             "custom:",
             "custom:../evil",
             "custom:UPPER",

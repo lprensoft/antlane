@@ -7,7 +7,7 @@ Antlane supports declarative JSON theme packs (`.antlane-theme.json`) to customi
 ## Quick Start
 
 1. Open **Settings → Theme Style → Manage Themes**.
-2. Click **Default** or **Atelier** under **Export Template** to save a starter `.antlane-theme.json` file.
+2. Click **Export** next to any built-in theme (**Default**, **Atelier**, **Spring Festival**, or **New Year's Eve**) to save a colors-only starter `.antlane-theme.json` file (built-in textures, ornaments, and seals are not exported). Installed custom themes also have an **Export** button that saves the original theme pack for sharing.
 3. Edit `id`, `name`, and any tokens under `dark` / `light` with your preferred editor.
 4. Back in **Manage Themes**, click **Import Theme** and select your `.antlane-theme.json` file.
 5. Inspect the dark/light swatches, texture indicator, and WCAG contrast hints in the import preview:
@@ -163,4 +163,4 @@ Security & size limits:
 - **Zero-flash startup**: The desktop host injects the active custom theme CSS safely via `serde_json` before first paint, paired with `localStorage` caching.
 - **WCAG contrast warnings**: Import preview checks `text` vs `pane_bg`/`card_bg` (recommended `>= 4.5:1`) and `accent_fg` vs `accent` (recommended `>= 3.0:1`), emitting non-blocking warnings when below threshold.
 - **Backup compatibility**: Backups store `theme_palette` (including `custom:<id>`). Restoring on a machine without that custom theme installed cleanly falls back to **Default** with a friendly notice.
-- **Sharing**: Share the single `.antlane-theme.json` file; recipients import and preview it in **Settings → Theme Style → Manage Themes → Import Theme**.
+- **Sharing**: Click **Export** next to a custom theme in **Manage Themes** to get the single `.antlane-theme.json` file; recipients import and preview it in **Settings → Theme Style → Manage Themes → Import Theme**.

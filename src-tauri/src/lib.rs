@@ -2397,17 +2397,27 @@ fn delete_custom_theme(
 
 #[tauri::command]
 async fn export_theme_template(base: String) -> Result<Option<String>, String> {
-    let normalized_base = if base.trim().eq_ignore_ascii_case("atelier") {
-        "atelier"
-    } else {
-        "default"
-    };
-    let default_name = if normalized_base == "atelier" {
-        "my-atelier-theme.antlane-theme.json"
-    } else {
-        "my-custom-theme.antlane-theme.json"
-    };
+    let normalized_base = themes::template_base(&base);
+    let default_name = themes::template_file_name(normalized_base);
     let content = themes::build_theme_template_json(normalized_base);
+    save_theme_json_with_dialog(default_name, content).await
+}
+
+#[tauri::command]
+async fn export_custom_theme(app: tauri::AppHandle, id: String) -> Result<Option<String>, String> {
+    let dir = themes::themes_dir(&app)
+        .ok_or_else(|| "无法解析自定义主题存储目录".to_string())?;
+    let (slug, content) =
+        tokio::task::spawn_blocking(move || themes::export_custom_theme_json_in_dir(&dir, &id))
+            .await
+            .map_err(map_err)??;
+    save_theme_json_with_dialog(format!("{slug}.antlane-theme.json"), content).await
+}
+
+async fn save_theme_json_with_dialog(
+    default_name: String,
+    content: String,
+) -> Result<Option<String>, String> {
     let picked = tokio::task::spawn_blocking(move || {
         rfd::FileDialog::new()
             .add_filter("Antlane Theme Pack (JSON)", &["json"])
@@ -3119,6 +3129,7 @@ pub fn run() {
             import_custom_theme,
             delete_custom_theme,
             export_theme_template,
+            export_custom_theme,
             is_window_mica_active,
             window_start_dragging,
             window_minimize,

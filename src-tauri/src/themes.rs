@@ -293,6 +293,14 @@ pub struct ValidatedCustomTheme {
     pub css: String,
 }
 
+/// Palette ids rendered by stylesheets bundled with the app. They live outside
+/// the `custom:` namespace, so they never collide with installed theme packs.
+pub const BUILTIN_PALETTE_IDS: &[&str] = &["default", "atelier", "spring", "eve"];
+
+pub fn is_builtin_palette(palette: &str) -> bool {
+    BUILTIN_PALETTE_IDS.contains(&palette)
+}
+
 pub fn is_valid_theme_slug(slug: &str) -> bool {
     if slug.is_empty() || slug.len() > MAX_SLUG_LEN {
         return false;
@@ -312,10 +320,7 @@ pub fn is_valid_theme_slug(slug: &str) -> bool {
 #[cfg(test)]
 pub fn is_valid_palette_id(palette: &str) -> bool {
     let trimmed = palette.trim();
-    match trimmed {
-        "default" | "atelier" => true,
-        _ => custom_theme_slug(trimmed).is_some(),
-    }
+    is_builtin_palette(trimmed) || custom_theme_slug(trimmed).is_some()
 }
 
 pub fn custom_theme_slug(palette: &str) -> Option<&str> {
@@ -856,56 +861,16 @@ fn check_variant_contrast(
     is_light: bool,
     warnings: &mut Vec<ThemeWarning>,
 ) {
-    let (_d_shell, d_pane, d_card, d_text, d_accent, d_accent_fg, root_backdrop) = if is_light {
-        (
-            DEFAULT_LIGHT_SHELL,
-            DEFAULT_LIGHT_PANE,
-            DEFAULT_LIGHT_CARD,
-            DEFAULT_LIGHT_TEXT,
-            DEFAULT_LIGHT_ACCENT,
-            DEFAULT_LIGHT_ACCENT_FG,
-            Rgba {
-                r: 255,
-                g: 255,
-                b: 255,
-                a: 255,
-            },
-        )
+    let (d_text, d_accent, d_accent_fg) = if is_light {
+        (DEFAULT_LIGHT_TEXT, DEFAULT_LIGHT_ACCENT, DEFAULT_LIGHT_ACCENT_FG)
     } else {
-        (
-            DEFAULT_DARK_SHELL,
-            DEFAULT_DARK_PANE,
-            DEFAULT_DARK_CARD,
-            DEFAULT_DARK_TEXT,
-            DEFAULT_DARK_ACCENT,
-            DEFAULT_DARK_ACCENT_FG,
-            Rgba {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 255,
-            },
-        )
+        (DEFAULT_DARK_TEXT, DEFAULT_DARK_ACCENT, DEFAULT_DARK_ACCENT_FG)
     };
 
-    let shell_bg = resolve_effective_shell_rgba(Some(variant), is_light);
-    let shell_eff = if shell_bg.a == 255 {
-        shell_bg
-    } else {
-        shell_bg.blend_over(root_backdrop)
-    };
-    let pane_bg = resolve_token_rgba(Some(variant), "pane_bg", d_pane);
-    let pane_eff = if pane_bg.a == 255 {
-        pane_bg
-    } else {
-        pane_bg.blend_over(shell_eff)
-    };
-    let card_bg = resolve_token_rgba(Some(variant), "card_bg", d_card);
-    let card_eff = if card_bg.a == 255 {
-        card_bg
-    } else {
-        card_bg.blend_over(pane_eff)
-    };
+    let stack = resolve_surface_stack(variant, is_light);
+    let shell_eff = stack.shell;
+    let pane_eff = stack.pane;
+    let card_eff = stack.card;
     let text = resolve_token_rgba(Some(variant), "text", d_text);
     let accent = resolve_token_rgba(Some(variant), "accent", d_accent);
     let accent_fg = resolve_token_rgba(Some(variant), "accent_fg", d_accent_fg);
@@ -939,6 +904,18 @@ fn check_variant_contrast(
                 "{variant_name} 模式 accent_fg 与 accent 对比度偏低（{accent_ratio:.2}:1，建议 >= 3.0:1）"
             ),
         });
+    }
+    if variant.colors.contains_key("danger") {
+        let (ink, danger_ratio) = danger_button_fg_with_ratio(variant, is_light);
+        if danger_ratio < MIN_TEXT_CONTRAST {
+            warnings.push(ThemeWarning {
+                code: "low_contrast_danger_fg".to_string(),
+                variant: Some(variant_name.to_string()),
+                message: format!(
+                    "{variant_name} 模式 danger 按钮悬停文字在页面、卡片或弹窗中的最低对比度偏低（{ink} 为 {danger_ratio:.2}:1，建议 >= 4.5:1），请避免半透明或中等亮度的 danger 色"
+                ),
+            });
+        }
     }
 }
 
@@ -1040,6 +1017,100 @@ fn append_mica_nav_overrides(
     }
 }
 
+/// Light label for solid danger buttons (the stylesheet default).
+pub const DANGER_FG_LIGHT_INK: &str = "#ffffff";
+/// Dark label used when the danger tone is too light for white text.
+pub const DANGER_FG_DARK_INK: &str = "#1a1a1a";
+/// Last-resort label for mid-luminance danger tones where neither of the above
+/// reaches 4.5:1 (e.g. `#ff0000`).
+pub const DANGER_FG_BLACK_INK: &str = "#000000";
+const MIN_TEXT_CONTRAST: f64 = 4.5;
+
+/// `.modal-backdrop` scrim: `rgba(15, 23, 42, 0.52)`.
+const MODAL_SCRIM: Rgba = Rgba { r: 15, g: 23, b: 42, a: 133 };
+
+/// Opaque, effective surfaces a control can sit on, composited the same way the
+/// stylesheet layers them (root -> shell -> pane -> card, plus modal cards over
+/// the backdrop scrim, and cards nested inside either, e.g. theme manager rows).
+struct SurfaceStack {
+    shell: Rgba,
+    pane: Rgba,
+    card: Rgba,
+    modal_card: Rgba,
+    nested_card: Rgba,
+    nested_modal_card: Rgba,
+}
+
+impl SurfaceStack {
+    /// Every surface a solid danger button can be painted on.
+    fn control_surfaces(&self) -> [Rgba; 5] {
+        [
+            self.pane,
+            self.card,
+            self.modal_card,
+            self.nested_card,
+            self.nested_modal_card,
+        ]
+    }
+}
+
+fn resolve_surface_stack(variant: &ThemeVariantManifest, is_light: bool) -> SurfaceStack {
+    let (d_pane, d_card, root_backdrop) = if is_light {
+        (DEFAULT_LIGHT_PANE, DEFAULT_LIGHT_CARD, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    } else {
+        (DEFAULT_DARK_PANE, DEFAULT_DARK_CARD, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    };
+    let flatten = |c: Rgba, under: Rgba| if c.a == 255 { c } else { c.blend_over(under) };
+    let shell = flatten(resolve_effective_shell_rgba(Some(variant), is_light), root_backdrop);
+    let pane = flatten(resolve_token_rgba(Some(variant), "pane_bg", d_pane), shell);
+    let card_bg = resolve_token_rgba(Some(variant), "card_bg", d_card);
+    let card = flatten(card_bg, pane);
+    let modal_card = flatten(card_bg, MODAL_SCRIM.blend_over(pane));
+    SurfaceStack {
+        shell,
+        pane,
+        card,
+        modal_card,
+        nested_card: flatten(card_bg, card),
+        nested_modal_card: flatten(card_bg, modal_card),
+    }
+}
+
+/// Picks the hover label color for solid danger buttons (`background: var(--danger)`)
+/// and returns it with its worst-case contrast. Danger buttons appear on the
+/// workspace, inside cards, inside modals and on cards nested in either, so a
+/// translucent danger tone is judged against every one of those surfaces and the
+/// candidate with the best worst-case ratio wins. Pure black is only tried when
+/// neither regular ink reaches 4.5:1.
+fn danger_button_fg_with_ratio(variant: &ThemeVariantManifest, is_light: bool) -> (&'static str, f64) {
+    let d_danger = if is_light { DEFAULT_LIGHT_DANGER } else { DEFAULT_DARK_DANGER };
+    let danger = resolve_token_rgba(Some(variant), "danger", d_danger);
+    let surfaces = resolve_surface_stack(variant, is_light).control_surfaces();
+    let worst = |ink: &str| -> f64 {
+        let fg = parse_color_strict(ink).expect("danger ink hex");
+        surfaces
+            .iter()
+            .map(|surface| contrast_ratio_over(fg, danger, *surface))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let light = (DANGER_FG_LIGHT_INK, worst(DANGER_FG_LIGHT_INK));
+    let dark = (DANGER_FG_DARK_INK, worst(DANGER_FG_DARK_INK));
+    let best = if light.1 >= dark.1 { light } else { dark };
+    if best.1 >= MIN_TEXT_CONTRAST {
+        return best;
+    }
+    let black = (DANGER_FG_BLACK_INK, worst(DANGER_FG_BLACK_INK));
+    if black.1 > best.1 {
+        black
+    } else {
+        best
+    }
+}
+
+fn danger_button_fg(variant: &ThemeVariantManifest, is_light: bool) -> &'static str {
+    danger_button_fg_with_ratio(variant, is_light).0
+}
+
 fn append_variant_css(css: &mut String, variant: &ThemeVariantManifest, is_light: bool) {
     if !variant.colors.contains_key("shell_bg") {
         if let Some(pane) = variant.colors.get("pane_bg") {
@@ -1083,6 +1154,7 @@ fn append_variant_css(css: &mut String, variant: &ThemeVariantManifest, is_light
     if variant.colors.contains_key("danger") {
         css.push_str("  --danger-soft: color-mix(in srgb, var(--danger) 10%, transparent);\n");
         css.push_str("  --danger-border: color-mix(in srgb, var(--danger) 36%, transparent);\n");
+        css.push_str(&format!("  --danger-fg: {};\n", danger_button_fg(variant, is_light)));
         if !variant.colors.contains_key("lane_block") {
             css.push_str("  --lane-block: var(--danger);\n");
         }
@@ -1572,10 +1644,43 @@ pub fn background_color_for_custom_theme(dir: &Path, slug: &str, is_light: bool)
     parse_color_strict(hex).ok().map(Rgba::to_tauri_color)
 }
 
+/// Maps a user-facing template base to one of the built-in palettes that ship
+/// a starter template; unknown values fall back to the default palette.
+pub fn template_base(base: &str) -> &'static str {
+    let trimmed = base.trim();
+    BUILTIN_PALETTE_IDS
+        .iter()
+        .copied()
+        .find(|id| id.eq_ignore_ascii_case(trimmed))
+        .unwrap_or("default")
+}
+
+/// Suggested file name for an exported starter template.
+pub fn template_file_name(base: &str) -> String {
+    match template_base(base) {
+        "default" => "my-custom-theme.antlane-theme.json".to_string(),
+        other => format!("my-{other}-theme.antlane-theme.json"),
+    }
+}
+
+/// Returns `(slug, canonical_json)` for an installed custom theme so it can be
+/// shared as-is. Accepts either the bare slug or the `custom:<slug>` palette id.
+pub fn export_custom_theme_json_in_dir(dir: &Path, id: &str) -> Result<(String, String), String> {
+    let trimmed = id.trim();
+    let slug = custom_theme_slug(trimmed)
+        .or_else(|| is_valid_theme_slug(trimmed).then_some(trimmed))
+        .ok_or_else(|| "主题 id 无效".to_string())?;
+    match load_custom_theme_by_slug_detailed(dir, slug) {
+        Ok(theme) => Ok((slug.to_string(), theme.canonical_json)),
+        Err(ThemeLoadError::NotFound) => Err(format!("未找到自定义主题：{slug}")),
+        Err(ThemeLoadError::Invalid(msg)) => Err(format!("自定义主题文件无效：{msg}")),
+        Err(ThemeLoadError::Io(err)) => Err(format!("读取自定义主题失败：{err}")),
+    }
+}
+
 pub fn build_theme_template_json(base: &str) -> String {
-    let is_atelier = base.trim().eq_ignore_ascii_case("atelier");
-    let (id, name, desc, dark_colors, light_colors, dark_shadow, light_shadow) = if is_atelier {
-        (
+    let (id, name, desc, dark_colors, light_colors, dark_shadow, light_shadow) = match template_base(base) {
+        "atelier" => (
             "my-atelier-theme",
             "My Atelier Theme",
             "Starter template based on Antlane Atelier palette.",
@@ -1647,9 +1752,182 @@ pub fn build_theme_template_json(base: &str) -> String {
             ],
             CardShadowPreset::Elevated,
             CardShadowPreset::Elevated,
-        )
-    } else {
-        (
+        ),
+        "spring" => (
+            "my-spring-theme",
+            "My Spring Festival Theme",
+            "Starter template based on Antlane Spring Festival palette (colors only; ornaments stay built-in).",
+            vec![
+                ("shell_bg", "#140c0b"),
+                ("pane_bg", "#1b1110"),
+                ("card_bg", "#221615"),
+                ("card_hover", "#2c1d1b"),
+                ("input_bg", "#170f0e"),
+                ("icon_badge_bg", "#2e1e1c"),
+                ("nav_active_bg", "#33201d"),
+                ("nav_hover_bg", "#2a1a18"),
+                ("seg_track_bg", "#150d0c"),
+                ("seg_active_bg", "#3a2622"),
+                ("border", "#3d2a26"),
+                ("border_strong", "#573d37"),
+                ("divider", "#301f1c"),
+                ("text", "#f5ece6"),
+                ("text_secondary", "#dccfc7"),
+                ("muted", "#b3a199"),
+                ("accent", "#f0c36a"),
+                ("accent_hover", "#f7d38a"),
+                ("accent_fg", "#2a1a08"),
+                ("ok", "#8fcfa4"),
+                ("info", "#9db8d6"),
+                ("warn", "#ff9a52"),
+                ("danger", "#ff7a8a"),
+                ("lane_proxy", "#f0c36a"),
+                ("lane_direct", "#9db8d6"),
+                ("lane_block", "#ff7a8a"),
+                ("traffic_up", "#f0c36a"),
+                ("traffic_down", "#9db8d6"),
+                ("proto_udp", "#d2b2f2"),
+                ("proto_dns", "#8fcfa4"),
+                ("target_host", "#efc08a"),
+                ("toggle_off_bg", "#1d1311"),
+                ("toggle_off_border", "#7a625a"),
+                ("toggle_off_knob", "#c4b0a7"),
+                ("toggle_knob", "#2a1a08"),
+                ("tooltip_bg", "#2e1e1c"),
+                ("tooltip_border", "#5a403a"),
+                ("tooltip_text", "#fbf3ee"),
+            ],
+            vec![
+                ("shell_bg", "#f6e6da"),
+                ("pane_bg", "#fdf8f2"),
+                ("card_bg", "#fffcf7"),
+                ("card_hover", "#f6ebe0"),
+                ("input_bg", "#fffcf7"),
+                ("icon_badge_bg", "#f5e7da"),
+                ("nav_active_bg", "#f0d8c6"),
+                ("nav_hover_bg", "#f1e0d2"),
+                ("seg_track_bg", "#f3e5d8"),
+                ("seg_active_bg", "#ffffff"),
+                ("border", "#ead7c6"),
+                ("border_strong", "#d9bfa9"),
+                ("divider", "#f0e2d5"),
+                ("text", "#2a1612"),
+                ("text_secondary", "#4a2f27"),
+                ("muted", "#6e534a"),
+                ("accent", "#8a5300"),
+                ("accent_hover", "#6f4200"),
+                ("accent_fg", "#ffffff"),
+                ("ok", "#1b6b44"),
+                ("info", "#3d5a80"),
+                ("warn", "#ab390b"),
+                ("danger", "#b4232f"),
+                ("lane_proxy", "#8a5300"),
+                ("lane_direct", "#3d5a80"),
+                ("lane_block", "#b4232f"),
+                ("traffic_up", "#8a5300"),
+                ("traffic_down", "#3d5a80"),
+                ("proto_udp", "#7c3aed"),
+                ("proto_dns", "#1b6b44"),
+                ("target_host", "#8a4b14"),
+                ("toggle_off_bg", "#f3e5d8"),
+                ("toggle_off_border", "#a3877a"),
+                ("toggle_off_knob", "#6e534a"),
+                ("toggle_knob", "#ffffff"),
+                ("tooltip_bg", "#ffffff"),
+                ("tooltip_border", "#ead7c6"),
+                ("tooltip_text", "#2a1612"),
+            ],
+            CardShadowPreset::Elevated,
+            CardShadowPreset::Elevated,
+        ),
+        "eve" => (
+            "my-eve-theme",
+            "My New Year's Eve Theme",
+            "Starter template based on Antlane New Year's Eve palette (colors only; ornaments stay built-in).",
+            vec![
+                ("shell_bg", "#080c1c"),
+                ("pane_bg", "#0c1226"),
+                ("card_bg", "#111833"),
+                ("card_hover", "#18213f"),
+                ("input_bg", "#0a0f22"),
+                ("icon_badge_bg", "#1a2346"),
+                ("nav_active_bg", "#1d2750"),
+                ("nav_hover_bg", "#161e3d"),
+                ("seg_track_bg", "#090e20"),
+                ("seg_active_bg", "#222c58"),
+                ("border", "#253055"),
+                ("border_strong", "#36447a"),
+                ("divider", "#1b2444"),
+                ("text", "#eef1fa"),
+                ("text_secondary", "#c8cfe4"),
+                ("muted", "#9aa3c2"),
+                ("accent", "#f2d28b"),
+                ("accent_hover", "#f8e0a8"),
+                ("accent_fg", "#1e1808"),
+                ("ok", "#7fd6b0"),
+                ("info", "#8fb4ff"),
+                ("warn", "#ff9f5a"),
+                ("danger", "#ff7b8c"),
+                ("lane_proxy", "#f2d28b"),
+                ("lane_direct", "#8fb4ff"),
+                ("lane_block", "#ff7b8c"),
+                ("traffic_up", "#f2d28b"),
+                ("traffic_down", "#8fb4ff"),
+                ("proto_udp", "#c9a7ff"),
+                ("proto_dns", "#7fd6b0"),
+                ("target_host", "#f0cf98"),
+                ("toggle_off_bg", "#0f1530"),
+                ("toggle_off_border", "#5d6893"),
+                ("toggle_off_knob", "#aab3d4"),
+                ("toggle_knob", "#1e1808"),
+                ("tooltip_bg", "#1a2346"),
+                ("tooltip_border", "#3a4880"),
+                ("tooltip_text", "#f4f6fc"),
+            ],
+            vec![
+                ("shell_bg", "#e9edf7"),
+                ("pane_bg", "#f7f8fc"),
+                ("card_bg", "#ffffff"),
+                ("card_hover", "#edf0f8"),
+                ("input_bg", "#ffffff"),
+                ("icon_badge_bg", "#e8ecf6"),
+                ("nav_active_bg", "#dbe2f3"),
+                ("nav_hover_bg", "#e3e8f4"),
+                ("seg_track_bg", "#e6eaf4"),
+                ("seg_active_bg", "#ffffff"),
+                ("border", "#d6dcec"),
+                ("border_strong", "#b9c2dc"),
+                ("divider", "#e4e8f2"),
+                ("text", "#141a33"),
+                ("text_secondary", "#353d5e"),
+                ("muted", "#5a6385"),
+                ("accent", "#263d8f"),
+                ("accent_hover", "#1d3075"),
+                ("accent_fg", "#ffffff"),
+                ("ok", "#146e4c"),
+                ("info", "#1e669e"),
+                ("warn", "#994e0a"),
+                ("danger", "#b82738"),
+                ("lane_proxy", "#263d8f"),
+                ("lane_direct", "#1e669e"),
+                ("lane_block", "#b82738"),
+                ("traffic_up", "#263d8f"),
+                ("traffic_down", "#1e669e"),
+                ("proto_udp", "#6d3fc0"),
+                ("proto_dns", "#146e4c"),
+                ("target_host", "#7a5410"),
+                ("toggle_off_bg", "#e6eaf4"),
+                ("toggle_off_border", "#8790b0"),
+                ("toggle_off_knob", "#5a6385"),
+                ("toggle_knob", "#ffffff"),
+                ("tooltip_bg", "#ffffff"),
+                ("tooltip_border", "#d6dcec"),
+                ("tooltip_text", "#141a33"),
+            ],
+            CardShadowPreset::Elevated,
+            CardShadowPreset::Elevated,
+        ),
+        _ => (
             "my-custom-theme",
             "My Custom Theme",
             "Starter template based on Antlane Default palette.",
@@ -1735,7 +2013,7 @@ pub fn build_theme_template_json(base: &str) -> String {
             ],
             CardShadowPreset::None,
             CardShadowPreset::Subtle,
-        )
+        ),
     };
 
     let manifest = CustomThemeManifest {
@@ -1862,7 +2140,16 @@ mod tests {
 
         assert!(is_valid_palette_id("default"));
         assert!(is_valid_palette_id("atelier"));
+        assert!(is_valid_palette_id("spring"));
+        assert!(is_valid_palette_id("eve"));
         assert!(is_valid_palette_id("custom:nord-frost"));
+        // Built-in festive ids are not reserved slugs: pre-existing custom
+        // packs named "spring" / "eve" keep loading under `custom:`.
+        assert!(is_valid_theme_slug("spring"));
+        assert!(is_valid_theme_slug("eve"));
+        assert!(is_valid_palette_id("custom:spring"));
+        assert!(is_valid_palette_id("custom:eve"));
+        assert!(!is_valid_palette_id("Spring"));
         assert!(!is_valid_palette_id("custom:default"));
         assert!(!is_valid_palette_id("custom:atelier"));
         assert!(!is_valid_palette_id("custom:"));
@@ -2049,7 +2336,7 @@ mod tests {
 
     #[test]
     fn templates_are_valid_schema_v1() {
-        for base in ["default", "atelier"] {
+        for base in BUILTIN_PALETTE_IDS.iter().copied() {
             let tpl = build_theme_template_json(base);
             let validated = validate_theme_json(&tpl).unwrap();
             assert_eq!(validated.manifest.schema_version, SCHEMA_VERSION);
@@ -2062,6 +2349,311 @@ mod tests {
                 .collect();
             assert!(unknown_warnings.is_empty(), "unexpected unknown keys in {base}: {unknown_warnings:?}");
         }
+    }
+
+    #[test]
+    fn template_base_and_file_names_cover_every_builtin_palette() {
+        assert_eq!(template_base("default"), "default");
+        assert_eq!(template_base(" Atelier "), "atelier");
+        assert_eq!(template_base("SPRING"), "spring");
+        assert_eq!(template_base("eve"), "eve");
+        assert_eq!(template_base("custom:nord"), "default");
+        assert_eq!(template_base("../evil"), "default");
+        assert_eq!(template_file_name("default"), "my-custom-theme.antlane-theme.json");
+        assert_eq!(template_file_name("atelier"), "my-atelier-theme.antlane-theme.json");
+        assert_eq!(template_file_name("spring"), "my-spring-theme.antlane-theme.json");
+        assert_eq!(template_file_name("eve"), "my-eve-theme.antlane-theme.json");
+        let ids: Vec<String> = BUILTIN_PALETTE_IDS
+            .iter()
+            .map(|base| validate_theme_json(&build_theme_template_json(base)).unwrap().manifest.id)
+            .collect();
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "template ids must be distinct: {ids:?}");
+    }
+
+    /// Festive templates are hand-copied from the bundled stylesheets; keep them
+    /// in sync so an exported starter really looks like the built-in palette.
+    #[test]
+    fn festive_templates_match_bundled_stylesheets() {
+        let sources = [
+            ("spring", include_str!("../../ui/src/spring.css")),
+            ("eve", include_str!("../../ui/src/eve.css")),
+        ];
+        // Tokens the stylesheets derive from other tokens instead of declaring.
+        let derived = [
+            "lane_proxy", "lane_direct", "lane_block", "traffic_up", "traffic_down", "proto_dns",
+            "toggle_knob",
+        ];
+        for (id, css) in sources {
+            let manifest = validate_theme_json(&build_theme_template_json(id)).unwrap().manifest;
+            for (mode, variant) in [("dark", manifest.dark.unwrap()), ("light", manifest.light.unwrap())] {
+                let selector = format!("html[data-palette=\"{id}\"][data-theme=\"{mode}\"] {{");
+                let start = css.find(&selector).unwrap_or_else(|| panic!("{id} {mode} block"));
+                let block = &css[start..start + css[start..].find('}').unwrap()];
+                let css_value = |name: &str| -> String {
+                    let needle = format!("{name}:");
+                    let at = block.find(&needle).unwrap_or_else(|| panic!("{id} {mode} {name}"));
+                    block[at + needle.len()..].split(';').next().unwrap().trim().to_lowercase()
+                };
+                for (token, value) in &variant.colors {
+                    let expected = match token.as_str() {
+                        "shell_bg" => css_value(&format!("--{id}-shell")),
+                        "lane_proxy" | "traffic_up" => css_value("--accent"),
+                        "lane_direct" | "traffic_down" => css_value("--info"),
+                        "lane_block" => css_value("--danger"),
+                        "proto_dns" => css_value("--ok"),
+                        "toggle_knob" => css_value("--accent-fg"),
+                        other => css_value(&format!("--{}", other.replace('_', "-"))),
+                    };
+                    let expected = if expected == "#fff" { "#ffffff".to_string() } else { expected };
+                    assert_eq!(value, &expected, "{id} {mode} template token {token}");
+                }
+                for token in derived {
+                    assert!(variant.colors.contains_key(token), "{id} {mode} template missing {token}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn export_custom_theme_returns_reimportable_canonical_json() {
+        let dir = unique_temp_dir("export");
+        let raw = serde_json::json!({
+            "schema_version": 1,
+            "id": "nord-frost",
+            "name": "Nord Frost",
+            "dark": { "colors": { "accent": "#88C0D0" } }
+        })
+        .to_string();
+        import_custom_theme_in_dir(&dir, &raw).unwrap();
+
+        for id in ["nord-frost", "custom:nord-frost", " nord-frost "] {
+            let (slug, json) = export_custom_theme_json_in_dir(&dir, id).unwrap();
+            assert_eq!(slug, "nord-frost");
+            let reparsed = validate_theme_json(&json).unwrap();
+            assert_eq!(reparsed.manifest.id, "nord-frost");
+            assert_eq!(reparsed.canonical_json, json, "export must already be canonical");
+        }
+        assert!(export_custom_theme_json_in_dir(&dir, "missing-theme").is_err());
+        assert!(export_custom_theme_json_in_dir(&dir, "../evil").is_err());
+        assert!(export_custom_theme_json_in_dir(&dir, "spring").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn danger_fg_in_block(css: &str, theme_attr: &str) -> Option<String> {
+        let marker = format!("[data-theme=\"{theme_attr}\"] {{");
+        let start = css.find(&marker)?;
+        let block = &css[start..start + css[start..].find('}')?];
+        let at = block.find("--danger-fg:")?;
+        Some(block[at + "--danger-fg:".len()..].split(';').next()?.trim().to_string())
+    }
+
+    /// Re-importing an exported festive template must keep danger-button hover
+    /// labels as legible as the built-in palette (which pairs them with dark ink).
+    #[test]
+    fn exported_templates_keep_danger_button_hover_legible() {
+        for base in BUILTIN_PALETTE_IDS.iter().copied() {
+            let validated = validate_theme_json(&build_theme_template_json(base)).unwrap();
+            let css = &validated.css;
+            for (mode, variant, is_light) in [
+                ("dark", validated.manifest.dark.as_ref().unwrap(), false),
+                ("light", validated.manifest.light.as_ref().unwrap(), true),
+            ] {
+                let fg = danger_fg_in_block(css, mode)
+                    .unwrap_or_else(|| panic!("{base} {mode} must emit --danger-fg"));
+                let danger = parse_color_strict(&variant.colors["danger"]).unwrap();
+                let card = parse_color_strict(&variant.colors["card_bg"]).unwrap();
+                let ratio = contrast_ratio_over(parse_color_strict(&fg).unwrap(), danger, card);
+                assert!(ratio >= 4.5, "{base} {mode} danger hover label {fg} is {ratio:.2}:1");
+                assert_eq!(fg, danger_button_fg(variant, is_light));
+            }
+        }
+        // Light danger tones flip to dark ink; deep ones keep the white default.
+        let spring = validate_theme_json(&build_theme_template_json("spring")).unwrap();
+        assert_eq!(danger_fg_in_block(&spring.css, "dark").as_deref(), Some(DANGER_FG_DARK_INK));
+        assert_eq!(danger_fg_in_block(&spring.css, "light").as_deref(), Some(DANGER_FG_LIGHT_INK));
+        let eve = validate_theme_json(&build_theme_template_json("eve")).unwrap();
+        assert_eq!(danger_fg_in_block(&eve.css, "dark").as_deref(), Some(DANGER_FG_DARK_INK));
+    }
+
+    #[test]
+    fn danger_fg_is_only_emitted_when_the_variant_overrides_danger() {
+        let validated = validate_theme_json(
+            &serde_json::json!({
+                "schema_version": 1,
+                "id": "accent-only",
+                "name": "Accent Only",
+                "dark": { "colors": { "accent": "#88c0d0" } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!validated.css.contains("--danger-fg"));
+    }
+
+    fn danger_variant(colors: &[(&str, &str)]) -> ThemeVariantManifest {
+        ThemeVariantManifest {
+            colors: colors
+                .iter()
+                .map(|(k, v)| (k.to_string(), parse_color_strict(v).unwrap().to_canonical_hex()))
+                .collect(),
+            card_shadow: None,
+            mica_tint: None,
+        }
+    }
+
+    fn worst_danger_contrast(variant: &ThemeVariantManifest, is_light: bool, ink: &str) -> f64 {
+        let d = if is_light { DEFAULT_LIGHT_DANGER } else { DEFAULT_DARK_DANGER };
+        let danger = resolve_token_rgba(Some(variant), "danger", d);
+        let stack = resolve_surface_stack(variant, is_light);
+        let fg = parse_color_strict(ink).unwrap();
+        stack
+            .control_surfaces()
+            .iter()
+            .map(|s| contrast_ratio_over(fg, danger, *s))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    fn danger_warning_codes(mode: &str, colors: serde_json::Value) -> Vec<String> {
+        let raw = serde_json::json!({
+            "schema_version": 1,
+            "id": "danger-probe",
+            "name": "Danger Probe",
+            mode: { "colors": colors }
+        })
+        .to_string();
+        validate_theme_json(&raw)
+            .unwrap()
+            .warnings
+            .into_iter()
+            .map(|w| w.code)
+            .filter(|c| c == "low_contrast_danger_fg")
+            .collect()
+    }
+
+    /// Mid-luminance reds reach 4.5:1 with neither white nor #1a1a1a, but do with black.
+    #[test]
+    fn mid_luminance_danger_falls_back_to_pure_black() {
+        for danger in ["#ff0000", "#e53935", "#ee3333"] {
+            for is_light in [false, true] {
+                let variant = danger_variant(&[("danger", danger)]);
+                assert!(worst_danger_contrast(&variant, is_light, DANGER_FG_LIGHT_INK) < 4.5);
+                assert!(worst_danger_contrast(&variant, is_light, DANGER_FG_DARK_INK) < 4.5);
+                let (ink, ratio) = danger_button_fg_with_ratio(&variant, is_light);
+                assert_eq!(ink, DANGER_FG_BLACK_INK, "{danger} light={is_light}");
+                assert!(ratio >= 4.5, "{danger} light={is_light} black is {ratio:.2}:1");
+            }
+            let mode = "dark";
+            assert!(danger_warning_codes(mode, serde_json::json!({ "danger": danger })).is_empty());
+        }
+        // Ordinary tones keep their usual ink instead of jumping to pure black.
+        let deep = danger_variant(&[("danger", "#b4232f")]);
+        assert_eq!(danger_button_fg(&deep, true), DANGER_FG_LIGHT_INK);
+        let light = danger_variant(&[("danger", "#ff7a8a")]);
+        assert_eq!(danger_button_fg(&light, false), DANGER_FG_DARK_INK);
+    }
+
+    /// Translucent cards/danger tones are composited through the real surface
+    /// stack, including modal cards over the backdrop scrim.
+    #[test]
+    fn translucent_danger_uses_every_surface_and_warns_when_none_pass() {
+        let colors = [("card_bg", "#ffffff33"), ("danger", "#b91c1ca6")];
+        let variant = danger_variant(&colors);
+        let stack = resolve_surface_stack(&variant, true);
+        let danger = parse_color_strict("#b91c1ca6").unwrap();
+        let dark = parse_color_strict(DANGER_FG_DARK_INK).unwrap();
+        let white = parse_color_strict(DANGER_FG_LIGHT_INK).unwrap();
+        // Inside a modal the scrim darkens the stack: white wins, dark ink fails.
+        assert!(contrast_ratio_over(dark, danger, stack.modal_card) < 3.5);
+        assert!(contrast_ratio_over(white, danger, stack.modal_card) > 5.0);
+        // On the plain workspace the opposite holds.
+        assert!(contrast_ratio_over(white, danger, stack.pane) < 4.0);
+
+        let (ink, ratio) = danger_button_fg_with_ratio(&variant, true);
+        assert_ne!(ink, DANGER_FG_DARK_INK, "dark ink fails inside modals");
+        for candidate in [DANGER_FG_LIGHT_INK, DANGER_FG_DARK_INK, DANGER_FG_BLACK_INK] {
+            assert!(
+                ratio >= worst_danger_contrast(&variant, true, candidate) - 1e-9,
+                "{ink} ({ratio:.2}) must have the best worst-case vs {candidate}"
+            );
+        }
+        // No single label passes on every surface, so the author is told at import.
+        assert!(ratio < 4.5);
+        assert_eq!(
+            danger_warning_codes(
+                "light",
+                serde_json::json!({ "card_bg": "#ffffff33", "danger": "#b91c1ca6" })
+            ),
+            vec!["low_contrast_danger_fg".to_string()]
+        );
+    }
+
+    /// Theme manager rows are cards inside the modal card: a translucent card_bg
+    /// stacks twice there, which must be part of the worst case.
+    #[test]
+    fn nested_modal_cards_are_part_of_the_danger_worst_case() {
+        let variant = danger_variant(&[("card_bg", "#ffffff33"), ("danger", "#ff7a8a80")]);
+        let stack = resolve_surface_stack(&variant, false);
+        let danger = parse_color_strict("#ff7a8a80").unwrap();
+        let white = parse_color_strict(DANGER_FG_LIGHT_INK).unwrap();
+        let on = |surface: Rgba| contrast_ratio_over(white, danger, surface);
+        // Single-layer surfaces pass; both nested cards drop below 4.5.
+        for surface in [stack.pane, stack.card, stack.modal_card] {
+            assert!(on(surface) >= 4.5, "single-layer surface {:.2}:1", on(surface));
+        }
+        assert!(on(stack.nested_modal_card) < 4.0, "nested {:.2}:1", on(stack.nested_modal_card));
+
+        let (ink, ratio) = danger_button_fg_with_ratio(&variant, false);
+        assert_eq!(ink, DANGER_FG_LIGHT_INK);
+        let nested_worst = on(stack.nested_card).min(on(stack.nested_modal_card));
+        assert!(nested_worst < 4.0, "nested worst {nested_worst:.2}:1");
+        assert!((ratio - nested_worst).abs() < 1e-9, "worst case comes from a nested card ({ratio:.2}:1)");
+        assert_eq!(
+            danger_warning_codes(
+                "dark",
+                serde_json::json!({ "card_bg": "#ffffff33", "danger": "#ff7a8a80" })
+            ),
+            vec!["low_contrast_danger_fg".to_string()]
+        );
+
+        // Opaque cards collapse every nested surface onto the plain card.
+        let opaque = danger_variant(&[("card_bg", "#221615"), ("danger", "#ff7a8a")]);
+        let s = resolve_surface_stack(&opaque, false);
+        assert_eq!(s.nested_card, s.card);
+        assert_eq!(s.nested_modal_card, s.card);
+    }
+
+    /// Guards the modal-nested surface on its own: here it is the only surface
+    /// that fails, so dropping it from `control_surfaces` would silence the warning.
+    #[test]
+    fn nested_modal_card_alone_can_trigger_the_danger_warning() {
+        let colors = [("card_bg", "#00000033"), ("danger", "#ff666666")];
+        let variant = danger_variant(&colors);
+        let stack = resolve_surface_stack(&variant, true);
+        let danger = parse_color_strict("#ff666666").unwrap();
+        let black = parse_color_strict(DANGER_FG_BLACK_INK).unwrap();
+        let on = |surface: Rgba| contrast_ratio_over(black, danger, surface);
+        for (name, surface) in [
+            ("pane", stack.pane),
+            ("card", stack.card),
+            ("modal_card", stack.modal_card),
+            ("nested_card", stack.nested_card),
+        ] {
+            assert!(on(surface) >= 4.5, "{name} {:.2}:1", on(surface));
+        }
+        assert!(on(stack.nested_modal_card) < 4.5, "nested modal {:.2}:1", on(stack.nested_modal_card));
+
+        let (_, ratio) = danger_button_fg_with_ratio(&variant, true);
+        assert!(ratio < 4.5, "worst case must include the nested modal card ({ratio:.2}:1)");
+        assert_eq!(
+            danger_warning_codes(
+                "light",
+                serde_json::json!({ "card_bg": "#00000033", "danger": "#ff666666" })
+            ),
+            vec!["low_contrast_danger_fg".to_string()]
+        );
     }
 
     #[test]
