@@ -102,6 +102,7 @@ html[data-palette="spring"] {
   --subtab-count-active-fg: var(--accent);
   --seg-active-shadow: 0 1px 3px rgb(40 10 5 / 14%), inset 0 0 0 1px var(--border);
   --toggle-knob: var(--accent-fg);
+  --danger-fg: var(--accent-fg);
   --traffic-up: var(--accent);
   --traffic-down: var(--info);
   --lane-proxy: var(--accent);
@@ -184,8 +185,4 @@ html[data-palette="spring"] :is(.badge.ok, .dash-ai-pill.is-ok .dash-ai-status, 
 html[data-palette="spring"] .dash-chip.is-on {
   background-color: color-mix(in srgb, var(--ok) 10%, transparent);
   color: var(--ok);
-}
-
-html[data-palette="spring"] .btn.is-danger:hover:not(:disabled) {
-  color: var(--accent-fg);
 }

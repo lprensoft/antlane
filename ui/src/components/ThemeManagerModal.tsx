@@ -383,22 +383,32 @@ export function ThemeManagerModal({
         </Button>
       </div>
 
-      {errorMsg && (
-        <Banner
-          tone="danger"
-          compact
-          icon={<AlertIcon width={14} height={14} />}
-          description={errorMsg}
-        />
-      )}
+      {(errorMsg || noticeMsg) && (
+        // Sticky so results of row-level actions (export, delete) stay visible
+        // even when the list is scrolled far below the toolbar.
+        <div
+          className="theme-manager-feedback"
+          role={errorMsg ? "alert" : "status"}
+          aria-live={errorMsg ? "assertive" : "polite"}
+        >
+          {errorMsg && (
+            <Banner
+              tone="danger"
+              compact
+              icon={<AlertIcon width={14} height={14} />}
+              description={errorMsg}
+            />
+          )}
 
-      {noticeMsg && (
-        <Banner
-          tone="accent"
-          compact
-          icon={<CheckCircleIcon width={14} height={14} />}
-          description={noticeMsg}
-        />
+          {noticeMsg && (
+            <Banner
+              tone="accent"
+              compact
+              icon={<CheckCircleIcon width={14} height={14} />}
+              description={noticeMsg}
+            />
+          )}
+        </div>
       )}
 
       {preview && (
@@ -560,7 +570,7 @@ export function ThemeManagerModal({
                 <SwatchPair dark={item.dark} light={item.light} />
                 <div className="theme-manager-item-meta">
                   <div className="theme-manager-item-title-row">
-                    <span className="theme-manager-item-name">{item.name}</span>
+                    <span className="theme-manager-item-name" title={item.name}>{item.name}</span>
                     <Badge>{t("themeManager.builtinBadge")}</Badge>
                     {isActive && (
                       <Badge tone="accent">{t("themeManager.activeBadge")}</Badge>
@@ -645,7 +655,7 @@ export function ThemeManagerModal({
                   />
                   <div className="theme-manager-item-meta">
                     <div className="theme-manager-item-title-row">
-                      <span className="theme-manager-item-name">{item.name}</span>
+                      <span className="theme-manager-item-name" title={item.name}>{item.name}</span>
                       {item.has_texture && (
                         <Badge tone="info">
                           {t("themeManager.textureBadgeShort")}

@@ -1045,6 +1045,36 @@ fn append_mica_nav_overrides(
     }
 }
 
+/// Light label for solid danger buttons (the stylesheet default).
+pub const DANGER_FG_LIGHT_INK: &str = "#ffffff";
+/// Dark label used when the danger tone is too light for white text.
+pub const DANGER_FG_DARK_INK: &str = "#1a1a1a";
+
+/// Picks the hover label color for solid danger buttons (`background: var(--danger)`).
+/// Light danger tones (typical in dark variants) need dark ink, mirroring how the
+/// built-in palettes pair `--danger-fg` with their dark accent foreground.
+fn danger_button_fg(variant: &ThemeVariantManifest, is_light: bool) -> &'static str {
+    let (d_danger, d_card) = if is_light {
+        (DEFAULT_LIGHT_DANGER, DEFAULT_LIGHT_CARD)
+    } else {
+        (DEFAULT_DARK_DANGER, DEFAULT_DARK_CARD)
+    };
+    let danger = resolve_token_rgba(Some(variant), "danger", d_danger);
+    let card = resolve_token_rgba(Some(variant), "card_bg", d_card).blend_over(Rgba {
+        r: if is_light { 255 } else { 0 },
+        g: if is_light { 255 } else { 0 },
+        b: if is_light { 255 } else { 0 },
+        a: 255,
+    });
+    let light_ink = parse_color_strict(DANGER_FG_LIGHT_INK).expect("light ink hex");
+    let dark_ink = parse_color_strict(DANGER_FG_DARK_INK).expect("dark ink hex");
+    if contrast_ratio_over(light_ink, danger, card) >= contrast_ratio_over(dark_ink, danger, card) {
+        DANGER_FG_LIGHT_INK
+    } else {
+        DANGER_FG_DARK_INK
+    }
+}
+
 fn append_variant_css(css: &mut String, variant: &ThemeVariantManifest, is_light: bool) {
     if !variant.colors.contains_key("shell_bg") {
         if let Some(pane) = variant.colors.get("pane_bg") {
@@ -1088,6 +1118,7 @@ fn append_variant_css(css: &mut String, variant: &ThemeVariantManifest, is_light
     if variant.colors.contains_key("danger") {
         css.push_str("  --danger-soft: color-mix(in srgb, var(--danger) 10%, transparent);\n");
         css.push_str("  --danger-border: color-mix(in srgb, var(--danger) 36%, transparent);\n");
+        css.push_str(&format!("  --danger-fg: {};\n", danger_button_fg(variant, is_light)));
         if !variant.colors.contains_key("lane_block") {
             css.push_str("  --lane-block: var(--danger);\n");
         }
@@ -2373,6 +2404,57 @@ mod tests {
         assert!(export_custom_theme_json_in_dir(&dir, "../evil").is_err());
         assert!(export_custom_theme_json_in_dir(&dir, "spring").is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn danger_fg_in_block(css: &str, theme_attr: &str) -> Option<String> {
+        let marker = format!("[data-theme=\"{theme_attr}\"] {{");
+        let start = css.find(&marker)?;
+        let block = &css[start..start + css[start..].find('}')?];
+        let at = block.find("--danger-fg:")?;
+        Some(block[at + "--danger-fg:".len()..].split(';').next()?.trim().to_string())
+    }
+
+    /// Re-importing an exported festive template must keep danger-button hover
+    /// labels as legible as the built-in palette (which pairs them with dark ink).
+    #[test]
+    fn exported_templates_keep_danger_button_hover_legible() {
+        for base in BUILTIN_PALETTE_IDS.iter().copied() {
+            let validated = validate_theme_json(&build_theme_template_json(base)).unwrap();
+            let css = &validated.css;
+            for (mode, variant, is_light) in [
+                ("dark", validated.manifest.dark.as_ref().unwrap(), false),
+                ("light", validated.manifest.light.as_ref().unwrap(), true),
+            ] {
+                let fg = danger_fg_in_block(css, mode)
+                    .unwrap_or_else(|| panic!("{base} {mode} must emit --danger-fg"));
+                let danger = parse_color_strict(&variant.colors["danger"]).unwrap();
+                let card = parse_color_strict(&variant.colors["card_bg"]).unwrap();
+                let ratio = contrast_ratio_over(parse_color_strict(&fg).unwrap(), danger, card);
+                assert!(ratio >= 4.5, "{base} {mode} danger hover label {fg} is {ratio:.2}:1");
+                assert_eq!(fg, danger_button_fg(variant, is_light));
+            }
+        }
+        // Light danger tones flip to dark ink; deep ones keep the white default.
+        let spring = validate_theme_json(&build_theme_template_json("spring")).unwrap();
+        assert_eq!(danger_fg_in_block(&spring.css, "dark").as_deref(), Some(DANGER_FG_DARK_INK));
+        assert_eq!(danger_fg_in_block(&spring.css, "light").as_deref(), Some(DANGER_FG_LIGHT_INK));
+        let eve = validate_theme_json(&build_theme_template_json("eve")).unwrap();
+        assert_eq!(danger_fg_in_block(&eve.css, "dark").as_deref(), Some(DANGER_FG_DARK_INK));
+    }
+
+    #[test]
+    fn danger_fg_is_only_emitted_when_the_variant_overrides_danger() {
+        let validated = validate_theme_json(
+            &serde_json::json!({
+                "schema_version": 1,
+                "id": "accent-only",
+                "name": "Accent Only",
+                "dark": { "colors": { "accent": "#88c0d0" } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!validated.css.contains("--danger-fg"));
     }
 
     #[test]

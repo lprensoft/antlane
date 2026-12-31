@@ -93,6 +93,7 @@ html[data-palette="atelier"] {
   --subtab-count-active-fg: var(--accent);
   --seg-active-shadow: 0 1px 3px rgb(10 15 32 / 14%), inset 0 0 0 1px var(--border);
   --toggle-knob: var(--accent-fg);
+  --danger-fg: var(--accent-fg);
   --traffic-up: var(--accent);
   --traffic-down: var(--info);
   --lane-proxy: var(--accent);
@@ -150,10 +151,6 @@ html[data-palette="atelier"] :is(.badge.ok, .dash-ai-pill.is-ok .dash-ai-status,
 html[data-palette="atelier"] .dash-chip.is-on {
   background-color: color-mix(in srgb, var(--ok) 10%, transparent);
   color: var(--ok);
-}
-
-html[data-palette="atelier"] .btn.is-danger:hover:not(:disabled) {
-  color: var(--accent-fg);
 }
 
 /* Mark the active sidebar item with the palette accent instead of the ambient state color. */

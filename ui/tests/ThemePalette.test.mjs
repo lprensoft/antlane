@@ -1355,3 +1355,65 @@ describe("theme manager import/export affordances and themed sidebar accent", ()
     assert.match(read("src/styles.css"), /\.nav-item::before \{[^}]*background: var\(--state-color\);/);
   });
 });
+
+describe("theme manager review follow-ups", () => {
+  const read = (rel) => fs.readFileSync(path.join(uiRoot, rel), "utf8");
+  const hex = (h) => {
+    const s = h.replace("#", "");
+    return s.length === 3 ? s.split("").map((c) => c + c).join("") : s;
+  };
+  const lum = (h) => {
+    const s = hex(h);
+    const [r, g, b] = [0, 2, 4].map((i) => {
+      const c = parseInt(s.slice(i, i + 2), 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const ratio = (a, b) => {
+    const [x, y] = [lum(a), lum(b)];
+    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+  };
+
+  it("routes solid danger-button labels through --danger-fg with legible built-in values", () => {
+    assert.match(
+      read("src/styles.css"),
+      /\.btn\.is-danger:hover:not\(:disabled\) \{[^}]*color: var\(--danger-fg, #ffffff\);/,
+    );
+    for (const id of ["atelier", "spring", "eve"]) {
+      const css = read(`src/${id}.css`);
+      assert.match(css, /--danger-fg: var\(--accent-fg\);/, `${id} sets --danger-fg`);
+      assert.doesNotMatch(css, /\.btn\.is-danger:hover/, `${id} must not hard-code the hover label`);
+      for (const mode of ["dark", "light"]) {
+        const block = css.match(
+          new RegExp(`html\\[data-palette="${id}"\\]\\[data-theme="${mode}"\\]\\s*\\{([^}]*)\\}`),
+        )[1];
+        const v = (n) => block.match(new RegExp(`${n}\\s*:\\s*(#[0-9a-fA-F]{3,6})\\s*;`))[1];
+        const r = ratio(v("--accent-fg"), v("--danger"));
+        assert.ok(r >= 4.5, `${id} ${mode} danger hover label is ${r.toFixed(2)}:1`);
+      }
+    }
+  });
+
+  it("keeps action feedback pinned and announced, and truncates long theme names", () => {
+    const modal = read("src/components/ThemeManagerModal.tsx");
+    const feedback = modal.slice(modal.indexOf('className="theme-manager-feedback"'));
+    assert.ok(feedback.length > 0, "feedback wrapper must exist");
+    assert.match(feedback, /role=\{errorMsg \? "alert" : "status"\}/);
+    const wrapper = feedback.slice(0, feedback.indexOf("</div>"));
+    assert.ok(wrapper.includes("{errorMsg && ("), "errors live in the pinned wrapper");
+    assert.ok(wrapper.includes("{noticeMsg && ("), "notices live in the pinned wrapper");
+
+    const css = read("src/styles.css");
+    assert.match(css, /\.theme-manager-feedback \{[^}]*position: sticky;[^}]*top: 0;[^}]*background: var\(--card-bg\);/);
+    assert.match(
+      css,
+      /\.theme-manager-item-name \{[^}]*min-width: 0;[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/,
+    );
+    const names = modal.match(/<span className="theme-manager-item-name"[^>]*>/g) ?? [];
+    assert.equal(names.length, 2, "built-in and custom rows render a name");
+    for (const tag of names) {
+      assert.match(tag, /title=\{item\.name\}/);
+    }
+  });
+});
