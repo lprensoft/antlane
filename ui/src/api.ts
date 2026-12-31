@@ -14,6 +14,8 @@ import type {
   ConnectionEvent,
   CustomListenerConfig,
   CustomProxyGroupConfig,
+  CustomProxyGroupSource,
+  CustomProxyGroupSourcesPreview,
   CustomThemePreview,
   DefaultAppPolicy,
   DeleteCustomThemeResult,
@@ -148,6 +150,14 @@ export const api = {
   saveProxy: (proxy: ProxyServerConfig) => invoke<void>("save_proxy", { proxy }),
   parseCustomProxyNode: (input: string) =>
     invoke<ParsedCustomProxyPreview>("parse_custom_proxy_node", { input }),
+  previewCustomProxyGroupSources: (
+    members: string[],
+    sources: CustomProxyGroupSource[],
+  ) =>
+    invoke<CustomProxyGroupSourcesPreview>(
+      "preview_custom_proxy_group_sources",
+      { members, sources },
+    ),
   deleteProxy: (proxyId: string) => invoke<void>("delete_proxy", { proxyId }),
   saveCustomProxyGroup: (group: CustomProxyGroupConfig) =>
     invoke<void>("save_custom_proxy_group", { group }),

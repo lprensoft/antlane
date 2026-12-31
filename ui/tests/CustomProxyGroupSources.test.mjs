@@ -235,4 +235,13 @@ describe("custom proxy group dynamic sources helpers", () => {
       "订阅B / 🇭🇰 香港 01",
     );
   });
+
+  it("enables unicode flag in offline fallback preview regex for \\p{...} classes", () => {
+    const han = helpers.compilePreviewRegex("(?i)\\p{Han}");
+    assert.equal(han.error, null);
+    assert.ok(han.regex instanceof RegExp);
+    assert.equal(han.regex.unicode, true);
+    assert.equal(han.regex.test("香港-01"), true);
+    assert.equal(han.regex.test("US-01"), false);
+  });
 });

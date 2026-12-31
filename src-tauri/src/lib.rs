@@ -577,6 +577,21 @@ async fn parse_custom_proxy_node(
 }
 
 #[tauri::command]
+async fn preview_custom_proxy_group_sources(
+    members: Vec<String>,
+    sources: Vec<antlane_common::CustomProxyGroupSource>,
+) -> Result<antlane_common::CustomProxyGroupSourcesPreview, String> {
+    match ipc_client::request(IpcRequest::PreviewCustomProxyGroupSources { members, sources })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::CustomProxyGroupSourcesPreviewed { preview } => Ok(preview),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
 async fn save_proxy(proxy: ProxyServerConfig) -> Result<(), String> {
     match ipc_client::request(IpcRequest::SaveProxyV3 {
         proxy: proxy.clone(),
@@ -3020,6 +3035,7 @@ pub fn run() {
             flush_dns_cache,
             save_proxy,
             parse_custom_proxy_node,
+            preview_custom_proxy_group_sources,
             delete_proxy,
             save_custom_proxy_group,
             delete_custom_proxy_group,

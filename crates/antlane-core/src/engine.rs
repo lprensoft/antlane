@@ -9445,6 +9445,15 @@ impl AntlaneEngine {
         self.mihomo.list_all_profile_bindable_nodes()
     }
 
+    pub fn preview_custom_proxy_group_sources(
+        &self,
+        members: &[String],
+        sources: &[antlane_common::CustomProxyGroupSource],
+    ) -> antlane_common::CustomProxyGroupSourcesPreview {
+        self.mihomo
+            .preview_custom_proxy_group_sources(members, sources)
+    }
+
     pub async fn add_remote_mihomo_profile(
         &self,
         name: Option<String>,
@@ -11215,6 +11224,31 @@ impl AntlaneEngine {
             {
                 return Err(anyhow!(
                     "无法删除该订阅：系统应用更新通道正在引用该订阅中的节点，请先修改对应配置"
+                ));
+            }
+            if let Some(g) = cfg.custom_proxy_groups.iter().find(|g| {
+                g.sources
+                    .iter()
+                    .any(|s| s.profile_id == Some(deleted_profile_id))
+                    || g.members.iter().any(|m| {
+                        parse_cross_profile_node_mihomo_name(m)
+                            .is_some_and(|(pid, _)| pid == deleted_profile_id)
+                    })
+            }) {
+                return Err(anyhow!(
+                    "无法删除该订阅：自定义代理组「{}」正在引用该订阅，请先修改或删除对应代理组",
+                    g.name
+                ));
+            }
+            if let Some(p) = cfg.proxies.iter().find(|p| {
+                p.dialer_proxy
+                    .as_deref()
+                    .and_then(parse_cross_profile_node_mihomo_name)
+                    .is_some_and(|(pid, _)| pid == deleted_profile_id)
+            }) {
+                return Err(anyhow!(
+                    "无法删除该订阅：独立代理「{}」的前置中转正在引用该订阅中的节点，请先修改对应代理",
+                    p.name
                 ));
             }
         }
@@ -37955,6 +37989,95 @@ rules:
             .await
             .unwrap();
         assert!(engine.save_custom_proxy_group_for_caller(valid, false).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn delete_profile_blocks_profiles_referenced_by_custom_groups_or_proxy_dialers() {
+        use antlane_common::{
+            cross_profile_node_mihomo_name, CustomProxyGroupSource,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!("antlane-del-prof-ref-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(tmp_dir.join("config.json"));
+
+        let sub_src = Uuid::new_v4();
+        let sub_mem = Uuid::new_v4();
+        let sub_dp = Uuid::new_v4();
+        let sub_free = Uuid::new_v4();
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.custom_proxy_groups.push(CustomProxyGroupConfig {
+                id: Uuid::new_v4(),
+                name: "SrcGroup".into(),
+                group_type: CustomProxyGroupType::Select,
+                members: Vec::new(),
+                sources: vec![CustomProxyGroupSource {
+                    profile_id: Some(sub_src),
+                    include_filter: Some("HK".into()),
+                    exclude_filter: None,
+                }],
+                interval_secs: None,
+                tolerance_ms: None,
+            });
+            cfg.custom_proxy_groups.push(CustomProxyGroupConfig {
+                id: Uuid::new_v4(),
+                name: "MemGroup".into(),
+                group_type: CustomProxyGroupType::Select,
+                members: vec![cross_profile_node_mihomo_name(sub_mem, "HK-01").unwrap()],
+                sources: Vec::new(),
+                interval_secs: None,
+                tolerance_ms: None,
+            });
+            cfg.proxies.push(ProxyServerConfig {
+                id: Uuid::new_v4(),
+                name: "DialerProxy".into(),
+                protocol: ProxyProtocol::Socks5,
+                host: "198.51.100.1".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                udp_enabled: true,
+                probe_target: None,
+                tls: false,
+                tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: Some(cross_profile_node_mihomo_name(sub_dp, "Relay-01").unwrap()),
+            });
+        }
+
+        let err_src = engine
+            .commit_profile_deletion_in_presets(sub_src, false, None)
+            .expect_err("profile referenced by group.sources must be protected");
+        assert!(
+            err_src.to_string().contains("SrcGroup"),
+            "unexpected error: {err_src}"
+        );
+
+        let err_mem = engine
+            .commit_profile_deletion_in_presets(sub_mem, false, None)
+            .expect_err("profile referenced by group.members must be protected");
+        assert!(
+            err_mem.to_string().contains("MemGroup"),
+            "unexpected error: {err_mem}"
+        );
+
+        let err_dp = engine
+            .commit_profile_deletion_in_presets(sub_dp, false, None)
+            .expect_err("profile referenced by proxy dialer_proxy must be protected");
+        assert!(
+            err_dp.to_string().contains("DialerProxy"),
+            "unexpected error: {err_dp}"
+        );
+
+        // Unreferenced non-active profile deletion succeeds cleanly
+        engine
+            .commit_profile_deletion_in_presets(sub_free, false, None)
+            .expect("unreferenced profile should be deletable");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

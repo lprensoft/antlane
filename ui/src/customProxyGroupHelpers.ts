@@ -10,6 +10,7 @@ import {
 
 export const MAX_CUSTOM_GROUP_EXPANDED_MEMBERS = 256;
 export const MAX_CUSTOM_GROUP_SOURCES = 16;
+export const MAX_CUSTOM_GROUP_MANUAL_MEMBERS = 64;
 
 export const DEFAULT_EXCLUDE_INFO_FILTER =
   "官网|套餐|流量|到期|重置|剩余|过期|有效|网址|订阅";
@@ -99,13 +100,12 @@ export function compilePreviewRegex(pattern: string): CompiledPreviewRegex {
     return { regex: null, error: null };
   }
   let body = trimmed;
-  let flags = "";
+  const flagSet = new Set<string>();
   const match = LEADING_INLINE_FLAGS_RE.exec(body);
   if (match) {
     const rawFlags = match[1];
     body = body.slice(match[0].length);
     let enabled = true;
-    const flagSet = new Set<string>();
     for (const ch of rawFlags) {
       if (ch === "-") {
         enabled = false;
@@ -116,8 +116,15 @@ export function compilePreviewRegex(pattern: string): CompiledPreviewRegex {
         else flagSet.delete(ch);
       }
     }
-    flags = Array.from(flagSet).join("");
   }
+  if (/\\[pP]\{/.test(body)) {
+    flagSet.add("u");
+    body = body.replace(
+      /(\\[pP]\{)(Han|Hiragana|Katakana|Hangul|Latin|Cyrillic|Greek|Arabic|Hebrew|Thai)(\})/g,
+      "$1Script=$2$3",
+    );
+  }
+  const flags = Array.from(flagSet).join("");
   try {
     return { regex: new RegExp(body, flags), error: null };
   } catch (err) {

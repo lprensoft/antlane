@@ -10346,6 +10346,11 @@ body.is-resizing-sidebar * {
   white-space: nowrap;
 }
 
+.custom-group-check-item:has(input:disabled) {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .custom-group-source-list {
   display: flex;
   flex-direction: column;

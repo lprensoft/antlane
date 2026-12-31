@@ -685,6 +685,33 @@ pub struct CustomProxyGroupRuntimeStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomProxyGroupSourcePreviewEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<Uuid>,
+    pub source_label: String,
+    pub missing_profile: bool,
+    pub matched_count: usize,
+    #[serde(default)]
+    pub matched_nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomProxyGroupSourcesPreview {
+    #[serde(default)]
+    pub per_source: Vec<CustomProxyGroupSourcePreviewEntry>,
+    pub total_dynamic_count: usize,
+    pub total_combined_count: usize,
+    pub truncated: bool,
+    pub has_errors: bool,
+    #[serde(default)]
+    pub all_dynamic_nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedCustomProxyPreview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_name: Option<String>,
@@ -1855,6 +1882,12 @@ pub enum IpcRequest {
     SaveCustomProxyGroup { group: CustomProxyGroupConfig },
     DeleteCustomProxyGroup { group_id: Uuid },
     ParseCustomProxyNode { input: String },
+    PreviewCustomProxyGroupSources {
+        #[serde(default)]
+        members: Vec<String>,
+        #[serde(default)]
+        sources: Vec<CustomProxyGroupSource>,
+    },
     TestProxy { proxy: ProxyServerConfig },
     TestProxyV2 { proxy: ProxyServerConfig },
     TestProxyV3 { proxy: ProxyServerConfig },
@@ -2163,6 +2196,7 @@ impl IpcRequest {
             | Self::ListMihomoProfiles
             | Self::ListProfileBindableNodes
             | Self::ParseCustomProxyNode { .. }
+            | Self::PreviewCustomProxyGroupSources { .. }
             | Self::AddRemoteMihomoProfile { .. }
             | Self::UpdateMihomoProfileMeta { .. }
             | Self::RefreshMihomoProfile { .. }
@@ -2279,6 +2313,9 @@ pub enum IpcResponse {
     UserStatus { data: Box<UserEngineStatus> },
     Events { items: Vec<ConnectionEvent> },
     ParsedCustomProxyNode(ParsedCustomProxyPreview),
+    CustomProxyGroupSourcesPreviewed {
+        preview: CustomProxyGroupSourcesPreview,
+    },
     ProxyTested { result: ProxyHealthStatus },
     RunningProcesses { items: Vec<RunningProcessInfo> },
     ProcessLineageSnapshot { snapshot: ProcessLineageSnapshot },
@@ -2475,6 +2512,10 @@ mod tests {
             IpcRequest::GetUserStatus,
             IpcRequest::ListMihomoProfiles,
             IpcRequest::ListProfileBindableNodes,
+            IpcRequest::PreviewCustomProxyGroupSources {
+                members: Vec::new(),
+                sources: Vec::new(),
+            },
             IpcRequest::AddRemoteMihomoProfile {
                 name: None,
                 url: "https://example.com/sub".to_string(),

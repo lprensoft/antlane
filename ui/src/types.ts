@@ -551,6 +551,25 @@ export interface CustomProxyGroupRuntimeStatus {
   reason?: string | null;
 }
 
+export interface CustomProxyGroupSourcePreviewEntry {
+  profile_id?: string | null;
+  source_label: string;
+  missing_profile: boolean;
+  matched_count: number;
+  matched_nodes: string[];
+  include_error?: string | null;
+  exclude_error?: string | null;
+}
+
+export interface CustomProxyGroupSourcesPreview {
+  per_source: CustomProxyGroupSourcePreviewEntry[];
+  total_dynamic_count: number;
+  total_combined_count: number;
+  truncated: boolean;
+  has_errors: boolean;
+  all_dynamic_nodes: string[];
+}
+
 export interface UserCustomProxyGroupInfo {
   id: string;
   name: string;

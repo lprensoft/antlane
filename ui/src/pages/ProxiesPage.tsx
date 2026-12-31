@@ -1,6 +1,8 @@
 import {
   useCallback,
+  useEffect,
   useMemo,
+  useRef,
   useState,
   type Dispatch,
   type FormEvent,
@@ -22,6 +24,7 @@ import {
 import { getStatusPresetToken } from "../presetConflict";
 import {
   DEFAULT_EXCLUDE_INFO_FILTER,
+  MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
   MAX_CUSTOM_GROUP_SOURCES,
   REGION_FILTER_PRESETS,
   mergeIncludeFilterPreset,
@@ -40,6 +43,7 @@ import {
   type CustomProxyGroupConfig,
   type CustomProxyGroupRuntimeStatus,
   type CustomProxyGroupSource,
+  type CustomProxyGroupSourcesPreview,
   type CustomProxyGroupType,
   type EngineStatus,
   type Locale,
@@ -216,6 +220,9 @@ export function ProxiesPage({
   const [batchMemberSearch, setBatchMemberSearch] = useState("");
   const [batchSelectedMembers, setBatchSelectedMembers] = useState<string[]>([]);
   const [pendingMember, setPendingMember] = useState("");
+  const [backendSourcesPreview, setBackendSourcesPreview] =
+    useState<CustomProxyGroupSourcesPreview | null>(null);
+  const previewReqSeqRef = useRef(0);
   const [groupInterval, setGroupInterval] = useState("300");
   const [groupTolerance, setGroupTolerance] = useState("50");
   const [savingGroup, setSavingGroup] = useState(false);
@@ -531,7 +538,7 @@ export function ProxiesPage({
     t,
   ]);
 
-  const sourcesPreview = useMemo(
+  const localSourcesPreview = useMemo(
     () =>
       previewDynamicSources({
         sources: groupSources,
@@ -552,6 +559,90 @@ export function ProxiesPage({
       t,
     ],
   );
+
+  const normalizedGroupSourcesKey = useMemo(
+    () =>
+      JSON.stringify(
+        groupSources.map((s) => ({
+          profile_id: s.profile_id || null,
+          include_filter: s.include_filter?.trim() || null,
+          exclude_filter: s.exclude_filter?.trim() || null,
+        })),
+      ),
+    [groupSources],
+  );
+
+  useEffect(() => {
+    if (!groupEditorOpen || groupSources.length === 0 || serviceOffline) {
+      previewReqSeqRef.current += 1;
+      setBackendSourcesPreview(null);
+      return;
+    }
+    const seq = ++previewReqSeqRef.current;
+    const payloadSources: CustomProxyGroupSource[] = JSON.parse(
+      normalizedGroupSourcesKey,
+    );
+    const membersSnapshot = [...groupMembers];
+    const timer = window.setTimeout(() => {
+      api
+        .previewCustomProxyGroupSources(membersSnapshot, payloadSources)
+        .then((res) => {
+          if (previewReqSeqRef.current === seq) {
+            setBackendSourcesPreview(res);
+          }
+        })
+        .catch(() => {
+          if (previewReqSeqRef.current === seq) {
+            setBackendSourcesPreview(null);
+          }
+        });
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [
+    groupEditorOpen,
+    groupSources.length,
+    normalizedGroupSourcesKey,
+    groupMembers,
+    serviceOffline,
+  ]);
+
+  const sourcesPreview = useMemo(() => {
+    if (
+      backendSourcesPreview &&
+      backendSourcesPreview.per_source.length === groupSources.length
+    ) {
+      return {
+        perSource: backendSourcesPreview.per_source.map((entry, index) => ({
+          index,
+          profileId: entry.profile_id ?? null,
+          sourceLabel: entry.source_label,
+          matchedCount: entry.matched_count,
+          matchedNodes: entry.matched_nodes,
+          displayNodes: entry.matched_nodes,
+          includeError: entry.include_error ?? null,
+          excludeError: entry.exclude_error ?? null,
+          missingProfile: entry.missing_profile,
+        })),
+        totalUniqueDynamic: backendSourcesPreview.total_dynamic_count,
+        totalUniqueCombined: backendSourcesPreview.total_combined_count,
+        combinedDisplayNodes: backendSourcesPreview.all_dynamic_nodes,
+        truncated: backendSourcesPreview.truncated,
+        hasErrors: backendSourcesPreview.has_errors,
+      };
+    }
+    return localSourcesPreview;
+  }, [backendSourcesPreview, groupSources.length, localSourcesPreview]);
+
+  const remainingSourceSlots = Math.max(
+    0,
+    MAX_CUSTOM_GROUP_SOURCES - groupSources.length,
+  );
+  const atSourceLimit = pendingSourceIds.length >= remainingSourceSlots;
+  const remainingMemberSlots = Math.max(
+    0,
+    MAX_CUSTOM_GROUP_MANUAL_MEMBERS - groupMembers.length,
+  );
+  const atMemberLimit = batchSelectedMembers.length >= remainingMemberSlots;
 
   const availableSourceChoices = useMemo(() => {
     const existingKeys = new Set(
@@ -602,6 +693,7 @@ export function ProxiesPage({
     setBatchMemberSearch("");
     setBatchSelectedMembers([]);
     setPendingMember("");
+    setBackendSourcesPreview(null);
     setGroupInterval("300");
     setGroupTolerance("50");
   };
@@ -627,6 +719,7 @@ export function ProxiesPage({
     setBatchMemberSearch("");
     setBatchSelectedMembers([]);
     setPendingMember("");
+    setBackendSourcesPreview(null);
     setGroupInterval(String(g.interval_secs ?? 300));
     setGroupTolerance(String(g.tolerance_ms ?? 50));
     onError(null);
@@ -667,7 +760,7 @@ export function ProxiesPage({
       onError(t("customGroups.sourcesLimitErr"));
       return;
     }
-    if (sourcesPreview.hasErrors) {
+    if (backendSourcesPreview?.has_errors) {
       onError(t("customGroups.sourceRegexInvalidErr"));
       return;
     }
@@ -1907,7 +2000,7 @@ export function ProxiesPage({
                       <Button
                         size="sm"
                         disabled={
-                          groupSources.length >= MAX_CUSTOM_GROUP_SOURCES ||
+                          remainingSourceSlots === 0 ||
                           availableSourceChoices.length === 0
                         }
                         onClick={() => setShowSourcePicker((v) => !v)}
@@ -1917,6 +2010,12 @@ export function ProxiesPage({
                       </Button>
                     </div>
                   </div>
+                  <span className="inline-hint">
+                    {t("customGroups.sourcesRemainingHint", {
+                      remaining: remainingSourceSlots,
+                      max: MAX_CUSTOM_GROUP_SOURCES,
+                    })}
+                  </span>
 
                   <div className="custom-group-preset-bar">
                     <span className="custom-group-preset-label">
@@ -1945,6 +2044,7 @@ export function ProxiesPage({
                           <div className="custom-group-check-grid">
                             {availableSourceChoices.map((choice) => {
                               const checked = pendingSourceIds.includes(choice.key);
+                              const checkboxDisabled = !checked && atSourceLimit;
                               return (
                                 <label
                                   key={choice.key}
@@ -1953,10 +2053,13 @@ export function ProxiesPage({
                                   <input
                                     type="checkbox"
                                     checked={checked}
+                                    disabled={checkboxDisabled}
                                     onChange={(e) => {
                                       setPendingSourceIds((prev) =>
                                         e.target.checked
-                                          ? [...prev, choice.key]
+                                          ? prev.length < remainingSourceSlots
+                                            ? [...prev, choice.key]
+                                            : prev
                                           : prev.filter((id) => id !== choice.key),
                                       );
                                     }}
@@ -1979,10 +2082,13 @@ export function ProxiesPage({
                             <Button
                               size="sm"
                               variant="primary"
-                              disabled={pendingSourceIds.length === 0}
+                              disabled={
+                                pendingSourceIds.length === 0 ||
+                                remainingSourceSlots === 0
+                              }
                               onClick={() => {
                                 const toAdd: CustomProxyGroupSource[] = pendingSourceIds
-                                  .slice(0, MAX_CUSTOM_GROUP_SOURCES - groupSources.length)
+                                  .slice(0, remainingSourceSlots)
                                   .map((key) => ({
                                     profile_id: key === "__active__" ? null : key,
                                     include_filter: null,
@@ -2219,6 +2325,7 @@ export function ProxiesPage({
                     <button
                       type="button"
                       className="custom-group-inline-link-btn"
+                      disabled={remainingMemberSlots === 0 && !showBatchMembers}
                       onClick={() => setShowBatchMembers((v) => !v)}
                     >
                       {showBatchMembers
@@ -2226,6 +2333,12 @@ export function ProxiesPage({
                         : t("customGroups.batchAddBtn")}
                     </button>
                   </div>
+                  <span className="inline-hint">
+                    {t("customGroups.membersRemainingHint", {
+                      remaining: remainingMemberSlots,
+                      max: MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
+                    })}
+                  </span>
                   <div className="custom-group-member-picker">
                     <CustomSelect<string>
                       fullWidth
@@ -2237,9 +2350,15 @@ export function ProxiesPage({
                       onChange={setPendingMember}
                     />
                     <Button
-                      disabled={!pendingMember}
+                      disabled={!pendingMember || remainingMemberSlots === 0}
                       onClick={() => {
-                        if (!pendingMember || groupMembers.includes(pendingMember)) return;
+                        if (
+                          !pendingMember ||
+                          remainingMemberSlots === 0 ||
+                          groupMembers.includes(pendingMember)
+                        ) {
+                          return;
+                        }
                         setGroupMembers((prev) => [...prev, pendingMember]);
                         setPendingMember("");
                       }}
@@ -2260,6 +2379,7 @@ export function ProxiesPage({
                       <div className="custom-group-check-grid">
                         {batchFilteredMemberOptions.map((opt) => {
                           const checked = batchSelectedMembers.includes(opt.value);
+                          const checkboxDisabled = !checked && atMemberLimit;
                           return (
                             <label
                               key={opt.value}
@@ -2268,10 +2388,13 @@ export function ProxiesPage({
                               <input
                                 type="checkbox"
                                 checked={checked}
+                                disabled={checkboxDisabled}
                                 onChange={(e) => {
                                   setBatchSelectedMembers((prev) =>
                                     e.target.checked
-                                      ? [...prev, opt.value]
+                                      ? prev.length < remainingMemberSlots
+                                        ? [...prev, opt.value]
+                                        : prev
                                       : prev.filter((v) => v !== opt.value),
                                   );
                                 }}
@@ -2285,12 +2408,18 @@ export function ProxiesPage({
                         <Button
                           size="sm"
                           variant="primary"
-                          disabled={batchSelectedMembers.length === 0}
+                          disabled={
+                            batchSelectedMembers.length === 0 ||
+                            remainingMemberSlots === 0
+                          }
                           onClick={() => {
                             setGroupMembers((prev) => {
                               const next = [...prev];
                               for (const val of batchSelectedMembers) {
-                                if (!next.includes(val) && next.length < 64) {
+                                if (
+                                  !next.includes(val) &&
+                                  next.length < MAX_CUSTOM_GROUP_MANUAL_MEMBERS
+                                ) {
                                   next.push(val);
                                 }
                               }
