@@ -155,8 +155,9 @@ describe("custom proxy group dynamic sources helpers", () => {
 
     assert.equal(preview.hasErrors, false);
     assert.equal(preview.truncated, false);
-    assert.equal(preview.totalUniqueDynamic, 3);
-    // static "HK-Active-01" overlaps with active dynamic "HK-Active-01", so total combined is 3
+    assert.equal(preview.rawDynamicMatchCount, 3);
+    // static "HK-Active-01" overlaps with active dynamic "HK-Active-01", so only 2 dynamic nodes are newly added
+    assert.equal(preview.totalUniqueDynamic, 2);
     assert.equal(preview.totalUniqueCombined, 3);
     assert.deepEqual(preview.combinedDisplayNodes, [
       "订阅A / 🇭🇰 香港 01",
@@ -171,13 +172,14 @@ describe("custom proxy group dynamic sources helpers", () => {
     }));
     const subId = "33333333-3333-4333-8333-333333333333";
     const missingId = "44444444-4444-4444-8444-444444444444";
+    const overlapXp = types.crossProfileNodeMihomoName(subId, "HK-0");
     const preview = helpers.previewDynamicSources({
       sources: [
         { profile_id: subId, include_filter: "^HK-", exclude_filter: null },
         { profile_id: missingId, include_filter: null, exclude_filter: null },
         { profile_id: subId, include_filter: "[bad", exclude_filter: null },
       ],
-      staticMembers: [],
+      staticMembers: [overlapXp],
       activeProfileId: null,
       activeProfileLabel: "当前激活订阅",
       profileBindableNodes: [
@@ -188,6 +190,10 @@ describe("custom proxy group dynamic sources helpers", () => {
     });
     assert.equal(preview.truncated, true);
     assert.equal(preview.totalUniqueCombined, 256);
+    assert.equal(preview.totalUniqueDynamic, 255);
+    assert.equal(preview.rawDynamicMatchCount, 270);
+    assert.equal(preview.combinedDisplayNodes.length, 255);
+    assert.equal(preview.combinedDisplayNodes.includes("大订阅 / HK-0"), false);
     assert.equal(preview.perSource[1].missingProfile, true);
     assert.equal(preview.hasErrors, true);
     assert.ok(preview.perSource[2].includeError);
@@ -243,5 +249,75 @@ describe("custom proxy group dynamic sources helpers", () => {
     assert.equal(han.regex.unicode, true);
     assert.equal(han.regex.test("香港-01"), true);
     assert.equal(han.regex.test("US-01"), false);
+  });
+
+  it("invalidates authoritative backend preview immediately on regex, profile, or node-list changes", () => {
+    const base = {
+      members: ["Static-1"],
+      sources: [{ profile_id: null, include_filter: "(unclosed", exclude_filter: null }],
+      activeProfileId: "sub-a",
+      activeProfileUpdatedAtMs: 1000,
+      runtimeConfigGeneration: 1,
+      profileBindableNodes: [
+        { profile_id: "sub-a", profile_name: "A", nodes: [{ name: "HK-1", proxy_type: "ss" }] },
+      ],
+      activeBindableNodes: ["HK-1"],
+    };
+    const errKey = helpers.buildSourcesPreviewCacheKey(base);
+    const cachedErr = {
+      key: errKey,
+      data: {
+        per_source: [],
+        total_dynamic_count: 0,
+        raw_dynamic_match_count: 0,
+        total_combined_count: 1,
+        truncated: false,
+        has_errors: true,
+        all_dynamic_nodes: [],
+      },
+    };
+    assert.equal(helpers.resolveAuthoritativeBackendPreview(cachedErr, errKey)?.has_errors, true);
+
+    // Fixing invalid regex immediately invalidates previous error result during debounce / in-flight IPC
+    const fixedKey = helpers.buildSourcesPreviewCacheKey({
+      ...base,
+      sources: [{ profile_id: null, include_filter: "HK", exclude_filter: null }],
+    });
+    assert.notEqual(fixedKey, errKey);
+    assert.equal(helpers.resolveAuthoritativeBackendPreview(cachedErr, fixedKey), null);
+
+    // Switching active profile or updating bindable nodes invalidates cache key
+    const switchedKey = helpers.buildSourcesPreviewCacheKey({
+      ...base,
+      activeProfileId: "sub-b",
+    });
+    assert.notEqual(switchedKey, errKey);
+    assert.equal(helpers.resolveAuthoritativeBackendPreview(cachedErr, switchedKey), null);
+
+    const nodesUpdatedKey = helpers.buildSourcesPreviewCacheKey({
+      ...base,
+      profileBindableNodes: [
+        { profile_id: "sub-a", profile_name: "A", nodes: [{ name: "HK-2", proxy_type: "ss" }] },
+      ],
+    });
+    assert.notEqual(nodesUpdatedKey, errKey);
+    assert.equal(helpers.resolveAuthoritativeBackendPreview(cachedErr, nodesUpdatedKey), null);
+
+    const activeNodesUpdatedKey = helpers.buildSourcesPreviewCacheKey({
+      ...base,
+      activeBindableNodes: ["HK-1", "HK-2"],
+    });
+    assert.notEqual(activeNodesUpdatedKey, errKey);
+    assert.equal(helpers.resolveAuthoritativeBackendPreview(cachedErr, activeNodesUpdatedKey), null);
+  });
+
+  it("keeps overflow items instead of silently dropping when mixing single-add and batch-add", () => {
+    const existing = Array.from({ length: 62 }, (_, i) => `M-${i}`);
+    // Simulate single-add of "C" while batch picker has ["A", "B"] checked
+    const afterSingleAdd = [...existing, "C"];
+    const result = helpers.applyBatchAdditionsWithLimit(afterSingleAdd, ["A", "B"], 64);
+    assert.equal(result.next.length, 64);
+    assert.deepEqual(result.added, ["A"]);
+    assert.deepEqual(result.overflow, ["B"]);
   });
 });

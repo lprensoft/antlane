@@ -3274,6 +3274,8 @@ fn strip_reserved_custom_proxies_from_root(root: &mut Mapping) {
 
 pub const MAX_CUSTOM_GROUP_EXPANDED_MEMBERS: usize = 256;
 pub const MAX_CUSTOM_GROUP_SOURCES: usize = 16;
+pub const MAX_CUSTOM_GROUP_MANUAL_MEMBERS: usize = 64;
+pub const MAX_CUSTOM_GROUP_PREVIEW_NODES_PER_SOURCE: usize = 64;
 pub const MAX_CUSTOM_GROUP_FILTER_CHARS: usize = 512;
 
 pub(crate) fn compile_custom_group_filter_regex(pattern: &str) -> Result<regex::Regex> {
@@ -3456,6 +3458,7 @@ where
 /// Runs a fixed-point convergence loop handling mutual references such as:
 /// `US-Res-1 (custom proxy) -> RelayGroup (custom group) -> Self-HK (custom proxy)`.
 /// Callers MUST call `inject_cross_profile_proxies` BEFORE calling this function.
+#[cfg(test)]
 fn inject_custom_proxies_and_groups(
     root: &mut Mapping,
     custom_proxies: &[ProxyServerConfig],
@@ -12492,6 +12495,7 @@ fn extract_proxy_delay_ms(
         .filter(|&d| d > 0)
 }
 
+#[cfg(test)]
 fn parse_proxies_response_with_options(
     status: u16,
     body: &[u8],
@@ -12507,6 +12511,7 @@ fn parse_proxies_response_with_options(
     )
 }
 
+#[cfg(test)]
 fn parse_proxies_response_with_options_and_delay_url(
     status: u16,
     body: &[u8],
@@ -14612,6 +14617,7 @@ fn compute_system_updater_runtime_route(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compute_system_updater_runtime_route_with_binary_kind(
     mode: MihomoMode,
@@ -15022,6 +15028,26 @@ fn compute_system_updater_runtime_route_with_binary_kind_and_sources(
             for gid in &reachable_group_ids {
                 if let Some(group) = custom_proxy_groups.iter().find(|g| g.id == *gid) {
                     hash_custom_proxy_group_params(&mut hasher, group);
+                    if let Some(seq) = parsed_profile_root
+                        .as_ref()
+                        .and_then(|r| find_group_mapping(r, &group.name))
+                        .and_then(|gm| mapping_get_ci(gm, "proxies"))
+                        .and_then(Value::as_sequence)
+                    {
+                        hasher.update([1u8]);
+                        hasher.update((seq.len() as u64).to_le_bytes());
+                        for item in seq {
+                            if let Some(name) = yaml_mihomo_string(item) {
+                                hasher.update([1u8]);
+                                hasher.update((name.len() as u64).to_le_bytes());
+                                hasher.update(name.as_bytes());
+                            } else {
+                                hasher.update([0u8]);
+                            }
+                        }
+                    } else {
+                        hasher.update([0u8]);
+                    }
                     if matches!(
                         group.group_type,
                         CustomProxyGroupType::Fallback | CustomProxyGroupType::UrlTest
@@ -23636,10 +23662,25 @@ impl MihomoManager {
         &self,
         members: &[String],
         sources: &[antlane_common::CustomProxyGroupSource],
-    ) -> antlane_common::CustomProxyGroupSourcesPreview {
+    ) -> Result<antlane_common::CustomProxyGroupSourcesPreview> {
         use antlane_common::{
             CustomProxyGroupSourcePreviewEntry, CustomProxyGroupSourcesPreview,
         };
+
+        if sources.len() > MAX_CUSTOM_GROUP_SOURCES {
+            bail!("自定义代理组动态来源数量不能超过 {MAX_CUSTOM_GROUP_SOURCES} 个");
+        }
+        if members.len() > MAX_CUSTOM_GROUP_MANUAL_MEMBERS {
+            bail!("自定义代理组手动成员数量不能超过 {MAX_CUSTOM_GROUP_MANUAL_MEMBERS} 个");
+        }
+        for m in members {
+            if m.chars().any(|c| c.is_control()) {
+                bail!("自定义代理组成员名称包含非法控制字符");
+            }
+            if m.chars().count() > 512 {
+                bail!("自定义代理组成员名称过长（不能超过 512 个字符）");
+            }
+        }
 
         let all_profiles = self.list_all_profile_bindable_nodes();
         let profile_by_id: HashMap<Uuid, &ProfileBindableNodesEntry> = all_profiles
@@ -23658,10 +23699,10 @@ impl MihomoManager {
             .filter(|m| !m.trim().is_empty())
             .cloned()
             .collect();
-        let mut seen_dynamic: HashSet<String> = HashSet::new();
-        let mut all_dynamic_nodes: Vec<String> = Vec::new();
+        let mut seen_raw_dynamic: HashSet<String> = HashSet::new();
+        let mut effective_dynamic_nodes: Vec<String> = Vec::new();
         let mut truncated = false;
-        let mut has_errors = sources.len() > MAX_CUSTOM_GROUP_SOURCES;
+        let mut has_errors = false;
         let mut per_source: Vec<CustomProxyGroupSourcePreviewEntry> =
             Vec::with_capacity(sources.len());
 
@@ -23721,6 +23762,7 @@ impl MihomoManager {
                 }
             };
 
+            let mut matched_count = 0usize;
             let mut matched_nodes: Vec<String> = Vec::new();
             if include_error.is_none() && exclude_error.is_none() {
                 if let Some(candidates) = candidates_opt {
@@ -23746,22 +23788,23 @@ impl MihomoManager {
                             None => node_name.clone(),
                             Some(_) => format!("{source_label} / {node_name}"),
                         };
-                        matched_nodes.push(display.clone());
-                        if seen_dynamic.insert(encoded_key.clone()) {
-                            all_dynamic_nodes.push(display);
+                        matched_count += 1;
+                        if matched_nodes.len() < MAX_CUSTOM_GROUP_PREVIEW_NODES_PER_SOURCE {
+                            matched_nodes.push(display.clone());
                         }
+                        seen_raw_dynamic.insert(encoded_key.clone());
                         if !seen_combined.contains(&encoded_key) {
                             if seen_combined.len() >= MAX_CUSTOM_GROUP_EXPANDED_MEMBERS {
                                 truncated = true;
                             } else {
                                 seen_combined.insert(encoded_key);
+                                effective_dynamic_nodes.push(display);
                             }
                         }
                     }
                 }
             }
 
-            let matched_count = matched_nodes.len();
             per_source.push(CustomProxyGroupSourcePreviewEntry {
                 profile_id: source.profile_id,
                 source_label,
@@ -23773,14 +23816,15 @@ impl MihomoManager {
             });
         }
 
-        CustomProxyGroupSourcesPreview {
+        Ok(CustomProxyGroupSourcesPreview {
             per_source,
-            total_dynamic_count: seen_dynamic.len(),
+            total_dynamic_count: effective_dynamic_nodes.len(),
+            raw_dynamic_match_count: seen_raw_dynamic.len(),
             total_combined_count: seen_combined.len(),
             truncated,
             has_errors,
-            all_dynamic_nodes,
-        }
+            all_dynamic_nodes: effective_dynamic_nodes,
+        })
     }
 
     #[cfg(test)]
@@ -88906,7 +88950,7 @@ proxies:
         let compute_route = |sub_b_yaml: String| {
             let mut names = HashMap::new();
             names.insert(sub_b, "SubB".to_string());
-            let mut val: Value = serde_yaml::from_str(active_yaml).unwrap();
+            let val: Value = serde_yaml::from_str(active_yaml).unwrap();
             let (expanded, extra_xp) = expand_custom_proxy_group_sources(
                 val.as_mapping(),
                 true,
@@ -88943,6 +88987,59 @@ proxies:
         assert_eq!(r_base, r_us_changed, "unmatched US-01 change must NOT alter route fingerprint");
         assert_ne!(r_base, r_dialer_1, "adding dialer-proxy hop to HK-01 must alter route fingerprint");
         assert_ne!(r_dialer_1, r_dialer_2, "changing HK-01 dialer-proxy hop must alter route fingerprint");
+
+        // Fallback group must also reflect ordered effective members (e.g. [HK-A, HK-B] vs [HK-B, HK-A])
+        let fb_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "FallbackHK".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: Vec::new(),
+            sources: vec![CustomProxyGroupSource {
+                profile_id: Some(sub_b),
+                include_filter: Some("HK".to_string()),
+                exclude_filter: None,
+            }],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        let compute_fb_route = |first: &str, second: &str| {
+            let sub_yaml = format!(
+                "proxies:\n  - name: \"{first}\"\n    type: ss\n    server: 203.0.113.10\n    port: 8388\n    cipher: aes-128-gcm\n    password: pw\n  - name: \"{second}\"\n    type: ss\n    server: 203.0.113.20\n    port: 8388\n    cipher: aes-128-gcm\n    password: pw\n"
+            );
+            let mut names = HashMap::new();
+            names.insert(sub_b, "SubB".to_string());
+            let val: Value = serde_yaml::from_str(active_yaml).unwrap();
+            let (expanded, extra_xp) = expand_custom_proxy_group_sources(
+                val.as_mapping(),
+                true,
+                &[fb_group.clone()],
+                &names,
+                |id| (id == sub_b).then(|| sub_yaml.clone()),
+            );
+            let xp_proxies = resolve_cross_profile_proxies_from_targets(&extra_xp, |id| {
+                (id == sub_b).then(|| sub_yaml.clone())
+            });
+            compute_system_updater_runtime_route_with_binary_kind_and_sources(
+                MihomoMode::Rule,
+                &SystemUpdaterRoutingMode::PinnedTarget("FallbackHK".to_string()),
+                None,
+                Some(active_yaml),
+                &[],
+                &[],
+                &[fb_group.clone()],
+                &xp_proxies,
+                DEFAULT_DELAY_TEST_URL,
+                false,
+                Some(&expanded),
+            )
+            .unwrap()
+        };
+        let r_order_1 = compute_fb_route("HK-A", "HK-B");
+        let r_order_2 = compute_fb_route("HK-B", "HK-A");
+        assert_ne!(
+            r_order_1, r_order_2,
+            "fallback group route fingerprint must depend on ordered effective members"
+        );
     }
 
     #[tokio::test]
@@ -89053,21 +89150,23 @@ proxies:
             });
         }
 
-        let preview = mgr.preview_custom_proxy_group_sources(
-            &[],
-            &[
-                CustomProxyGroupSource {
-                    profile_id: Some(sub_a_id),
-                    include_filter: Some(r"\p{Han}".to_string()),
-                    exclude_filter: None,
-                },
-                CustomProxyGroupSource {
-                    profile_id: None,
-                    include_filter: Some("(unclosed".to_string()),
-                    exclude_filter: None,
-                },
-            ],
-        );
+        let preview = mgr
+            .preview_custom_proxy_group_sources(
+                &[],
+                &[
+                    CustomProxyGroupSource {
+                        profile_id: Some(sub_a_id),
+                        include_filter: Some(r"\p{Han}".to_string()),
+                        exclude_filter: None,
+                    },
+                    CustomProxyGroupSource {
+                        profile_id: None,
+                        include_filter: Some("(unclosed".to_string()),
+                        exclude_filter: None,
+                    },
+                ],
+            )
+            .unwrap();
 
         assert!(preview.has_errors);
         assert_eq!(preview.per_source.len(), 2);
@@ -89075,6 +89174,71 @@ proxies:
         assert_eq!(preview.per_source[0].matched_count, 1);
         assert_eq!(preview.per_source[0].matched_nodes, vec!["订阅A / 香港-01"]);
         assert!(preview.per_source[1].include_error.is_some());
+
+        // Hard limit rejections before scanning profiles or compiling regex
+        let too_many_sources: Vec<CustomProxyGroupSource> = (0..=MAX_CUSTOM_GROUP_SOURCES)
+            .map(|_| CustomProxyGroupSource::default())
+            .collect();
+        assert!(mgr.preview_custom_proxy_group_sources(&[], &too_many_sources).is_err());
+
+        let too_many_members: Vec<String> = (0..=MAX_CUSTOM_GROUP_MANUAL_MEMBERS)
+            .map(|i| format!("M-{i}"))
+            .collect();
+        assert!(mgr.preview_custom_proxy_group_sources(&too_many_members, &[]).is_err());
+        assert!(mgr.preview_custom_proxy_group_sources(&["bad\nname".to_string()], &[]).is_err());
+
+        // Effective vs raw counts + 64-entry per-source cap + 256 combined cap
+        let big_sub_id = Uuid::new_v4();
+        let mut big_yaml = String::from("proxies:\n");
+        for i in 0..270 {
+            big_yaml.push_str(&format!(
+                "  - name: \"HK-{i:03}\"\n    type: ss\n    server: 198.51.100.1\n    port: {}\n    cipher: aes-128-gcm\n    password: pw\n",
+                10000 + i
+            ));
+        }
+        write_profile_yaml(&mgr.home_dir, big_sub_id, &big_yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: big_sub_id,
+                name: "大订阅".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 0,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+        }
+        let overlap_xp = cross_profile_node_mihomo_name(big_sub_id, "HK-000").unwrap();
+        let big_preview = mgr
+            .preview_custom_proxy_group_sources(
+                &[overlap_xp],
+                &[CustomProxyGroupSource {
+                    profile_id: Some(big_sub_id),
+                    include_filter: Some("^HK-".to_string()),
+                    exclude_filter: None,
+                }],
+            )
+            .unwrap();
+        assert!(!big_preview.has_errors);
+        assert!(big_preview.truncated);
+        assert_eq!(big_preview.total_combined_count, 256);
+        assert_eq!(big_preview.total_dynamic_count, 255);
+        assert_eq!(big_preview.raw_dynamic_match_count, 270);
+        assert_eq!(big_preview.all_dynamic_nodes.len(), 255);
+        assert_eq!(big_preview.per_source[0].matched_count, 270);
+        assert_eq!(
+            big_preview.per_source[0].matched_nodes.len(),
+            MAX_CUSTOM_GROUP_PREVIEW_NODES_PER_SOURCE
+        );
+        assert!(
+            !big_preview.all_dynamic_nodes.iter().any(|n| n == "大订阅 / HK-000"),
+            "already-present manual member must not be repeated in effective all_dynamic_nodes"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -27,8 +27,11 @@ import {
   MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
   MAX_CUSTOM_GROUP_SOURCES,
   REGION_FILTER_PRESETS,
+  applyBatchAdditionsWithLimit,
+  buildSourcesPreviewCacheKey,
   mergeIncludeFilterPreset,
   previewDynamicSources,
+  resolveAuthoritativeBackendPreview,
 } from "../customProxyGroupHelpers";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
@@ -220,8 +223,10 @@ export function ProxiesPage({
   const [batchMemberSearch, setBatchMemberSearch] = useState("");
   const [batchSelectedMembers, setBatchSelectedMembers] = useState<string[]>([]);
   const [pendingMember, setPendingMember] = useState("");
-  const [backendSourcesPreview, setBackendSourcesPreview] =
-    useState<CustomProxyGroupSourcesPreview | null>(null);
+  const [backendSourcesPreview, setBackendSourcesPreview] = useState<{
+    key: string;
+    data: CustomProxyGroupSourcesPreview;
+  } | null>(null);
   const previewReqSeqRef = useRef(0);
   const [groupInterval, setGroupInterval] = useState("300");
   const [groupTolerance, setGroupTolerance] = useState("50");
@@ -572,13 +577,40 @@ export function ProxiesPage({
     [groupSources],
   );
 
+  const previewRequestKey = useMemo(
+    () =>
+      buildSourcesPreviewCacheKey({
+        members: groupMembers,
+        sources: groupSources,
+        activeProfileId: status?.mihomo?.active_profile_id ?? null,
+        activeProfileUpdatedAtMs:
+          status?.mihomo?.active_profile_updated_at_ms ?? null,
+        runtimeConfigGeneration:
+          status?.mihomo?.runtime_config_generation ?? null,
+        profileBindableNodes,
+        activeBindableNodes: mihomoProxiesSnap?.bindable_nodes ?? [],
+      }),
+    [
+      groupMembers,
+      groupSources,
+      status?.mihomo?.active_profile_id,
+      status?.mihomo?.active_profile_updated_at_ms,
+      status?.mihomo?.runtime_config_generation,
+      profileBindableNodes,
+      mihomoProxiesSnap?.bindable_nodes,
+    ],
+  );
+
   useEffect(() => {
+    // Immediately invalidate any previous preview result so stale errors/nodes
+    // never linger during debounce or in-flight IPC.
+    previewReqSeqRef.current += 1;
+    setBackendSourcesPreview(null);
     if (!groupEditorOpen || groupSources.length === 0 || serviceOffline) {
-      previewReqSeqRef.current += 1;
-      setBackendSourcesPreview(null);
       return;
     }
-    const seq = ++previewReqSeqRef.current;
+    const seq = previewReqSeqRef.current;
+    const reqKey = previewRequestKey;
     const payloadSources: CustomProxyGroupSource[] = JSON.parse(
       normalizedGroupSourcesKey,
     );
@@ -588,7 +620,7 @@ export function ProxiesPage({
         .previewCustomProxyGroupSources(membersSnapshot, payloadSources)
         .then((res) => {
           if (previewReqSeqRef.current === seq) {
-            setBackendSourcesPreview(res);
+            setBackendSourcesPreview({ key: reqKey, data: res });
           }
         })
         .catch(() => {
@@ -603,16 +635,26 @@ export function ProxiesPage({
     groupSources.length,
     normalizedGroupSourcesKey,
     groupMembers,
+    previewRequestKey,
     serviceOffline,
   ]);
 
+  const activeBackendSourcesPreview = useMemo(
+    () =>
+      resolveAuthoritativeBackendPreview(
+        backendSourcesPreview,
+        previewRequestKey,
+      ),
+    [backendSourcesPreview, previewRequestKey],
+  );
+
   const sourcesPreview = useMemo(() => {
     if (
-      backendSourcesPreview &&
-      backendSourcesPreview.per_source.length === groupSources.length
+      activeBackendSourcesPreview &&
+      activeBackendSourcesPreview.per_source.length === groupSources.length
     ) {
       return {
-        perSource: backendSourcesPreview.per_source.map((entry, index) => ({
+        perSource: activeBackendSourcesPreview.per_source.map((entry, index) => ({
           index,
           profileId: entry.profile_id ?? null,
           sourceLabel: entry.source_label,
@@ -623,15 +665,18 @@ export function ProxiesPage({
           excludeError: entry.exclude_error ?? null,
           missingProfile: entry.missing_profile,
         })),
-        totalUniqueDynamic: backendSourcesPreview.total_dynamic_count,
-        totalUniqueCombined: backendSourcesPreview.total_combined_count,
-        combinedDisplayNodes: backendSourcesPreview.all_dynamic_nodes,
-        truncated: backendSourcesPreview.truncated,
-        hasErrors: backendSourcesPreview.has_errors,
+        totalUniqueDynamic: activeBackendSourcesPreview.total_dynamic_count,
+        rawDynamicMatchCount:
+          activeBackendSourcesPreview.raw_dynamic_match_count ??
+          activeBackendSourcesPreview.total_dynamic_count,
+        totalUniqueCombined: activeBackendSourcesPreview.total_combined_count,
+        combinedDisplayNodes: activeBackendSourcesPreview.all_dynamic_nodes,
+        truncated: activeBackendSourcesPreview.truncated,
+        hasErrors: activeBackendSourcesPreview.has_errors,
       };
     }
     return localSourcesPreview;
-  }, [backendSourcesPreview, groupSources.length, localSourcesPreview]);
+  }, [activeBackendSourcesPreview, groupSources.length, localSourcesPreview]);
 
   const remainingSourceSlots = Math.max(
     0,
@@ -760,7 +805,7 @@ export function ProxiesPage({
       onError(t("customGroups.sourcesLimitErr"));
       return;
     }
-    if (backendSourcesPreview?.has_errors) {
+    if (activeBackendSourcesPreview?.has_errors) {
       onError(t("customGroups.sourceRegexInvalidErr"));
       return;
     }
@@ -2087,16 +2132,34 @@ export function ProxiesPage({
                                 remainingSourceSlots === 0
                               }
                               onClick={() => {
-                                const toAdd: CustomProxyGroupSource[] = pendingSourceIds
-                                  .slice(0, remainingSourceSlots)
-                                  .map((key) => ({
+                                const existingKeys = groupSources.map((s) =>
+                                  s.profile_id ? s.profile_id.toLowerCase() : "__active__",
+                                );
+                                const { added, overflow } = applyBatchAdditionsWithLimit(
+                                  existingKeys,
+                                  pendingSourceIds,
+                                  MAX_CUSTOM_GROUP_SOURCES,
+                                );
+                                if (added.length > 0) {
+                                  const toAdd: CustomProxyGroupSource[] = added.map((key) => ({
                                     profile_id: key === "__active__" ? null : key,
                                     include_filter: null,
                                     exclude_filter: DEFAULT_EXCLUDE_INFO_FILTER,
                                   }));
-                                setGroupSources((prev) => [...prev, ...toAdd]);
-                                setPendingSourceIds([]);
-                                setShowSourcePicker(false);
+                                  setGroupSources((prev) => [...prev, ...toAdd]);
+                                }
+                                if (overflow.length > 0) {
+                                  setPendingSourceIds(overflow);
+                                  onError(
+                                    t("customGroups.batchSourcesOverflowErr", {
+                                      max: MAX_CUSTOM_GROUP_SOURCES,
+                                      count: overflow.length,
+                                    }),
+                                  );
+                                } else {
+                                  setPendingSourceIds([]);
+                                  setShowSourcePicker(false);
+                                }
                               }}
                             >
                               {t("customGroups.addSelectedSourcesBtn", {
@@ -2276,7 +2339,11 @@ export function ProxiesPage({
                                     )
                                     .join("、"),
                                 })
-                              : t("customGroups.sourcePreviewSummaryEmpty")}
+                              : sourcesPreview.rawDynamicMatchCount > 0
+                                ? t("customGroups.sourcePreviewAllOverlap", {
+                                    raw: sourcesPreview.rawDynamicMatchCount,
+                                  })
+                                : t("customGroups.sourcePreviewSummaryEmpty")}
                             {groupMembers.length > 0 && sourcesPreview.totalUniqueDynamic > 0
                               ? ` · ${t("customGroups.sourcePreviewCombined", {
                                   count: sourcesPreview.totalUniqueCombined,
@@ -2350,7 +2417,13 @@ export function ProxiesPage({
                       onChange={setPendingMember}
                     />
                     <Button
-                      disabled={!pendingMember || remainingMemberSlots === 0}
+                      disabled={
+                        !pendingMember ||
+                        remainingMemberSlots === 0 ||
+                        (!batchSelectedMembers.includes(pendingMember) &&
+                          groupMembers.length + batchSelectedMembers.length >=
+                            MAX_CUSTOM_GROUP_MANUAL_MEMBERS)
+                      }
                       onClick={() => {
                         if (
                           !pendingMember ||
@@ -2359,7 +2432,17 @@ export function ProxiesPage({
                         ) {
                           return;
                         }
+                        if (
+                          !batchSelectedMembers.includes(pendingMember) &&
+                          groupMembers.length + batchSelectedMembers.length >=
+                            MAX_CUSTOM_GROUP_MANUAL_MEMBERS
+                        ) {
+                          return;
+                        }
                         setGroupMembers((prev) => [...prev, pendingMember]);
+                        setBatchSelectedMembers((prev) =>
+                          prev.filter((v) => v !== pendingMember),
+                        );
                         setPendingMember("");
                       }}
                     >
@@ -2413,21 +2496,25 @@ export function ProxiesPage({
                             remainingMemberSlots === 0
                           }
                           onClick={() => {
-                            setGroupMembers((prev) => {
-                              const next = [...prev];
-                              for (const val of batchSelectedMembers) {
-                                if (
-                                  !next.includes(val) &&
-                                  next.length < MAX_CUSTOM_GROUP_MANUAL_MEMBERS
-                                ) {
-                                  next.push(val);
-                                }
-                              }
-                              return next;
-                            });
-                            setBatchSelectedMembers([]);
-                            setBatchMemberSearch("");
-                            setShowBatchMembers(false);
+                            const { next, overflow } = applyBatchAdditionsWithLimit(
+                              groupMembers,
+                              batchSelectedMembers,
+                              MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
+                            );
+                            setGroupMembers(next);
+                            if (overflow.length > 0) {
+                              setBatchSelectedMembers(overflow);
+                              onError(
+                                t("customGroups.batchMembersOverflowErr", {
+                                  max: MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
+                                  count: overflow.length,
+                                }),
+                              );
+                            } else {
+                              setBatchSelectedMembers([]);
+                              setBatchMemberSearch("");
+                              setShowBatchMembers(false);
+                            }
                           }}
                         >
                           {t("customGroups.batchAddApply", {

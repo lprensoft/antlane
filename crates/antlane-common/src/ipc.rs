@@ -704,6 +704,8 @@ pub struct CustomProxyGroupSourcesPreview {
     #[serde(default)]
     pub per_source: Vec<CustomProxyGroupSourcePreviewEntry>,
     pub total_dynamic_count: usize,
+    #[serde(default)]
+    pub raw_dynamic_match_count: usize,
     pub total_combined_count: usize,
     pub truncated: bool,
     pub has_errors: bool,

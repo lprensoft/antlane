@@ -240,7 +240,12 @@ impl RequestHandler for ServiceIpcHandler {
                     })
                     .await
                     {
-                        Ok(preview) => IpcResponse::CustomProxyGroupSourcesPreviewed { preview },
+                        Ok(Ok(preview)) => {
+                            IpcResponse::CustomProxyGroupSourcesPreviewed { preview }
+                        }
+                        Ok(Err(e)) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
                         Err(e) => IpcResponse::Error {
                             message: format!("预览自定义代理组动态来源失败: {e}"),
                         },
@@ -393,7 +398,12 @@ impl RequestHandler for ServiceUserIpcHandler {
                     })
                     .await
                     {
-                        Ok(preview) => IpcResponse::CustomProxyGroupSourcesPreviewed { preview },
+                        Ok(Ok(preview)) => {
+                            IpcResponse::CustomProxyGroupSourcesPreviewed { preview }
+                        }
+                        Ok(Err(e)) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
                         Err(e) => IpcResponse::Error {
                             message: format!("预览自定义代理组动态来源失败: {e}"),
                         },
@@ -899,8 +909,11 @@ impl RequestHandler for AntlaneEngine {
                     items: self.list_profile_bindable_nodes(),
                 },
                 IpcRequest::PreviewCustomProxyGroupSources { members, sources } => {
-                    IpcResponse::CustomProxyGroupSourcesPreviewed {
-                        preview: self.preview_custom_proxy_group_sources(&members, &sources),
+                    match self.preview_custom_proxy_group_sources(&members, &sources) {
+                        Ok(preview) => IpcResponse::CustomProxyGroupSourcesPreviewed { preview },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
                     }
                 }
                 IpcRequest::AddRemoteMihomoProfile {
@@ -3242,6 +3255,7 @@ mod tests {
                             preview: antlane_common::CustomProxyGroupSourcesPreview {
                                 per_source: vec![],
                                 total_dynamic_count: 0,
+                                raw_dynamic_match_count: 0,
                                 total_combined_count: 0,
                                 truncated: false,
                                 has_errors: false,

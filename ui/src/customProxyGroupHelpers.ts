@@ -4,6 +4,7 @@ import {
   parseCustomProxyMihomoName,
   type CustomProxyGroupConfig,
   type CustomProxyGroupSource,
+  type CustomProxyGroupSourcesPreview,
   type MihomoProxiesSnapshot,
   type ProfileBindableNodesEntry,
 } from "./types";
@@ -170,8 +171,12 @@ export interface SourcePreviewResult {
 
 export interface DynamicSourcesPreview {
   perSource: SourcePreviewResult[];
+  /** Count of effective newly added dynamic members (after dedup against manual members & 256 cap). */
   totalUniqueDynamic: number;
+  /** Total unique dynamic matches before manual-member dedup & 256 cap. */
+  rawDynamicMatchCount: number;
   totalUniqueCombined: number;
+  /** Effective newly added dynamic members only (excludes manual members and truncated overflow). */
   combinedDisplayNodes: string[];
   truncated: boolean;
   hasErrors: boolean;
@@ -246,8 +251,8 @@ export function previewDynamicSources({
   const seenCombined = new Set<string>(
     staticMembers.filter((m) => m.trim().length > 0),
   );
-  const seenDynamic = new Set<string>();
-  const combinedDisplayNodes: string[] = [];
+  const seenRawDynamic = new Set<string>();
+  const effectiveDynamicNodes: string[] = [];
   let truncated = false;
   let hasErrors = false;
 
@@ -302,15 +307,13 @@ export function previewDynamicSources({
         const encodedKey = pid
           ? (crossProfileNodeMihomoName(pid, nodeName) ?? `${pid}::${nodeName}`)
           : nodeName;
-        if (!seenDynamic.has(encodedKey)) {
-          seenDynamic.add(encodedKey);
-        }
+        seenRawDynamic.add(encodedKey);
         if (!seenCombined.has(encodedKey)) {
           if (seenCombined.size >= MAX_CUSTOM_GROUP_EXPANDED_MEMBERS) {
             truncated = true;
           } else {
             seenCombined.add(encodedKey);
-            combinedDisplayNodes.push(display);
+            effectiveDynamicNodes.push(display);
           }
         }
       }
@@ -331,12 +334,85 @@ export function previewDynamicSources({
 
   return {
     perSource,
-    totalUniqueDynamic: seenDynamic.size,
+    totalUniqueDynamic: effectiveDynamicNodes.length,
+    rawDynamicMatchCount: seenRawDynamic.size,
     totalUniqueCombined: seenCombined.size,
-    combinedDisplayNodes,
+    combinedDisplayNodes: effectiveDynamicNodes,
     truncated,
     hasErrors,
   };
+}
+
+export interface SourcesPreviewCacheKeyParams {
+  members: readonly string[];
+  sources: readonly CustomProxyGroupSource[];
+  activeProfileId?: string | null;
+  activeProfileUpdatedAtMs?: number | null;
+  runtimeConfigGeneration?: number | null;
+  profileBindableNodes: readonly ProfileBindableNodesEntry[];
+  activeBindableNodes: readonly string[];
+}
+
+export function buildSourcesPreviewCacheKey({
+  members,
+  sources,
+  activeProfileId,
+  activeProfileUpdatedAtMs,
+  runtimeConfigGeneration,
+  profileBindableNodes,
+  activeBindableNodes,
+}: SourcesPreviewCacheKeyParams): string {
+  const normalizedSources = sources.map((s) => ({
+    profile_id: s.profile_id?.trim() || null,
+    include_filter: s.include_filter?.trim() || null,
+    exclude_filter: s.exclude_filter?.trim() || null,
+  }));
+  const profilesSig = profileBindableNodes.map((e) => [
+    e.profile_id,
+    e.profile_name,
+    e.nodes.map((n) => n.name),
+  ]);
+  return JSON.stringify({
+    members,
+    sources: normalizedSources,
+    activeProfileId: activeProfileId ?? null,
+    activeProfileUpdatedAtMs: activeProfileUpdatedAtMs ?? null,
+    runtimeConfigGeneration: runtimeConfigGeneration ?? null,
+    activeBindableNodes,
+    profilesSig,
+  });
+}
+
+export function resolveAuthoritativeBackendPreview(
+  cached: { key: string; data: CustomProxyGroupSourcesPreview } | null,
+  currentKey: string,
+): CustomProxyGroupSourcesPreview | null {
+  if (!cached || cached.key !== currentKey) {
+    return null;
+  }
+  return cached.data;
+}
+
+export function applyBatchAdditionsWithLimit(
+  existing: readonly string[],
+  selected: readonly string[],
+  maxLimit: number,
+): { next: string[]; added: string[]; overflow: string[] } {
+  const next = [...existing];
+  const seen = new Set(existing);
+  const added: string[] = [];
+  const overflow: string[] = [];
+  for (const item of selected) {
+    if (seen.has(item)) continue;
+    if (next.length >= maxLimit) {
+      overflow.push(item);
+      continue;
+    }
+    seen.add(item);
+    next.push(item);
+    added.push(item);
+  }
+  return { next, added, overflow };
 }
 
 export interface TargetSelectOption {

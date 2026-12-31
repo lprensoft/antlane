@@ -9449,7 +9449,7 @@ impl AntlaneEngine {
         &self,
         members: &[String],
         sources: &[antlane_common::CustomProxyGroupSource],
-    ) -> antlane_common::CustomProxyGroupSourcesPreview {
+    ) -> Result<antlane_common::CustomProxyGroupSourcesPreview> {
         self.mihomo
             .preview_custom_proxy_group_sources(members, sources)
     }

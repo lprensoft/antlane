@@ -564,6 +564,7 @@ export interface CustomProxyGroupSourcePreviewEntry {
 export interface CustomProxyGroupSourcesPreview {
   per_source: CustomProxyGroupSourcePreviewEntry[];
   total_dynamic_count: number;
+  raw_dynamic_match_count?: number;
   total_combined_count: number;
   truncated: boolean;
   has_errors: boolean;
