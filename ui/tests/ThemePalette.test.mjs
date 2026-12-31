@@ -1192,6 +1192,19 @@ describe("festive built-in palettes (spring / eve) stylesheet contract", () => {
     const [x, y] = [luminance(a), luminance(b)];
     return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
   };
+  // Flatten `color-mix(in srgb, fg a%, transparent)` painted over an opaque base.
+  const overlay = (fg, base, alpha) =>
+    "#" +
+    [1, 3, 5]
+      .map((i) => {
+        const f = parseInt(fg.slice(i, i + 2), 16);
+        const b = parseInt(base.slice(i, i + 2), 16);
+        return Math.round(f * alpha + b * (1 - alpha)).toString(16).padStart(2, "0");
+      })
+      .join("");
+  // Tinted badge backgrounds: `.badge.ok` mixes 12% inline in styles.css, the
+  // rest come from the *-soft tokens defined in each festive stylesheet.
+  const BADGE_TINTS = { "--ok": 0.12, "--accent": 0.12, "--info": 0.1, "--warn": 0.1, "--danger": 0.1 };
 
   for (const id of ["spring", "eve"]) {
     it(`${id}: defines complete, distinct and legible dark/light tokens`, () => {
@@ -1222,11 +1235,33 @@ describe("festive built-in palettes (spring / eve) stylesheet contract", () => {
         for (const token of ["--accent", "--ok", "--info", "--warn", "--danger"]) {
           assert.ok(contrast(getVar(token), card) >= 3, `${label} ${token} contrast`);
         }
+
+        // 11px badge text must stay >= 4.5:1 against its own tint, both at rest
+        // and over hovered rows or the bare workspace.
+        for (const [token, alpha] of Object.entries(BADGE_TINTS)) {
+          const fg = getVar(token);
+          for (const base of ["--card-bg", "--card-hover", "--pane-bg"]) {
+            const ratio = contrast(fg, overlay(fg, getVar(base), alpha));
+            assert.ok(
+              ratio >= 4.5,
+              `${label} ${token} badge over ${base} is ${ratio.toFixed(2)}:1`,
+            );
+          }
+        }
       }
     });
 
     it(`${id}: keeps decoration out of state semantics and follows geometry rules`, () => {
       const css = fs.readFileSync(path.join(uiRoot, `src/${id}.css`), "utf8");
+      for (const [token, alpha] of Object.entries(BADGE_TINTS)) {
+        if (token === "--ok") continue;
+        const name = `${token}-soft`.replace("--", "");
+        assert.match(
+          css,
+          new RegExp(`--${name}\\s*:\\s*color-mix\\(in srgb, var\\(${token}\\) ${Math.round(alpha * 100)}%, transparent\\)`),
+          `${id} ${name} must match the tint used by the badge contrast check`,
+        );
+      }
       assert.match(css, /--state-color\s*:\s*var\(--ok\)\s*;/);
       assert.doesNotMatch(
         css,
@@ -1244,4 +1279,21 @@ describe("festive built-in palettes (spring / eve) stylesheet contract", () => {
       assert.match(main, new RegExp(`import "\\./${id}\\.css";`));
     });
   }
+});
+
+describe("theme manager built-in list affordances", () => {
+  it("keeps the badge tint the contrast check assumes and exposes full built-in descriptions", () => {
+    const stylesCss = fs.readFileSync(path.join(uiRoot, "src/styles.css"), "utf8");
+    assert.match(
+      stylesCss,
+      /\.badge\.ok\s*\{[^}]*background\s*:\s*color-mix\(in srgb, var\(--ok\) 12%, transparent\)/,
+    );
+    // Built-in descriptions are single-line ellipsized; long locales need the
+    // full text on hover, like custom theme rows already provide.
+    const modal = fs.readFileSync(path.join(uiRoot, "src/components/ThemeManagerModal.tsx"), "utf8");
+    assert.match(
+      modal,
+      /<span className="theme-manager-item-sub" title=\{item\.subtitle\}>\s*\{item\.subtitle\}/,
+    );
+  });
 });

@@ -63,10 +63,10 @@ html[data-palette="eve"][data-theme="light"] {
   --accent: #263d8f;
   --accent-hover: #1d3075;
   --accent-fg: #ffffff;
-  --ok: #167a55;
-  --info: #1f6aa5;
-  --warn: #a1520b;
-  --danger: #c42a3c;
+  --ok: #146e4c;
+  --info: #1e669e;
+  --warn: #994e0a;
+  --danger: #b82738;
   --proto-udp: #6d3fc0;
   --target-host: #7a5410;
   --toggle-off-bg: #e6eaf4;

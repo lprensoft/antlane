@@ -80,8 +80,8 @@ const SPRING_LIGHT_SWATCHES: ThemeSwatches = {
   card_bg: "#fffcf7",
   text: "#2a1612",
   accent: "#8a5300",
-  ok: "#1f7a4d",
-  warn: "#c2410c",
+  ok: "#1b6b44",
+  warn: "#ab390b",
   danger: "#b4232f",
 };
 
@@ -102,9 +102,9 @@ const EVE_LIGHT_SWATCHES: ThemeSwatches = {
   card_bg: "#ffffff",
   text: "#141a33",
   accent: "#263d8f",
-  ok: "#167a55",
-  warn: "#a1520b",
-  danger: "#c42a3c",
+  ok: "#146e4c",
+  warn: "#994e0a",
+  danger: "#b82738",
 };
 
 function swatchColors(swatches: ThemeSwatches): string[] {
@@ -560,7 +560,9 @@ export function ThemeManagerModal({
                       <Badge tone="accent">{t("themeManager.activeBadge")}</Badge>
                     )}
                   </div>
-                  <span className="theme-manager-item-sub">{item.subtitle}</span>
+                  <span className="theme-manager-item-sub" title={item.subtitle}>
+                    {item.subtitle}
+                  </span>
                 </div>
               </div>
               <div className="theme-manager-item-actions">
