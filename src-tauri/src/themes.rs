@@ -2599,7 +2599,7 @@ mod tests {
         let danger = parse_color_strict("#ff7a8a80").unwrap();
         let white = parse_color_strict(DANGER_FG_LIGHT_INK).unwrap();
         let on = |surface: Rgba| contrast_ratio_over(white, danger, surface);
-        // Single-layer surfaces pass; only the nested modal card drops below 4.5.
+        // Single-layer surfaces pass; both nested cards drop below 4.5.
         for surface in [stack.pane, stack.card, stack.modal_card] {
             assert!(on(surface) >= 4.5, "single-layer surface {:.2}:1", on(surface));
         }
@@ -2623,6 +2623,37 @@ mod tests {
         let s = resolve_surface_stack(&opaque, false);
         assert_eq!(s.nested_card, s.card);
         assert_eq!(s.nested_modal_card, s.card);
+    }
+
+    /// Guards the modal-nested surface on its own: here it is the only surface
+    /// that fails, so dropping it from `control_surfaces` would silence the warning.
+    #[test]
+    fn nested_modal_card_alone_can_trigger_the_danger_warning() {
+        let colors = [("card_bg", "#00000033"), ("danger", "#ff666666")];
+        let variant = danger_variant(&colors);
+        let stack = resolve_surface_stack(&variant, true);
+        let danger = parse_color_strict("#ff666666").unwrap();
+        let black = parse_color_strict(DANGER_FG_BLACK_INK).unwrap();
+        let on = |surface: Rgba| contrast_ratio_over(black, danger, surface);
+        for (name, surface) in [
+            ("pane", stack.pane),
+            ("card", stack.card),
+            ("modal_card", stack.modal_card),
+            ("nested_card", stack.nested_card),
+        ] {
+            assert!(on(surface) >= 4.5, "{name} {:.2}:1", on(surface));
+        }
+        assert!(on(stack.nested_modal_card) < 4.5, "nested modal {:.2}:1", on(stack.nested_modal_card));
+
+        let (_, ratio) = danger_button_fg_with_ratio(&variant, true);
+        assert!(ratio < 4.5, "worst case must include the nested modal card ({ratio:.2}:1)");
+        assert_eq!(
+            danger_warning_codes(
+                "light",
+                serde_json::json!({ "card_bg": "#00000033", "danger": "#ff666666" })
+            ),
+            vec!["low_contrast_danger_fg".to_string()]
+        );
     }
 
     #[test]
