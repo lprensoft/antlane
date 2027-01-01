@@ -37498,6 +37498,7 @@ rules:
                     direct_dns_port: None,
                     is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
                     preset_id: None,
                     process_creation_time: 500,
                     created_at: std::time::Instant::now(),

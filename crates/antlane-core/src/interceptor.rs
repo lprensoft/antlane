@@ -7717,6 +7717,7 @@ fn handle_ipv4_tcp_packet(
                         direct_dns_port: Some(dns_port),
                         is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
                         preset_id: match &resolved_opt {
                             Some(r) => r.preset_id,
                             None => state.current_active_preset_id(),
@@ -7810,6 +7811,7 @@ fn handle_ipv4_tcp_packet(
                         direct_dns_port: None,
                         is_fake_ip_fallback: true,
                         is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
                         preset_id: match &resolved_opt {
                             Some(r) => r.preset_id,
                             None => state.current_active_preset_id(),
@@ -7956,6 +7958,7 @@ fn handle_ipv4_tcp_packet(
                         direct_dns_port: None,
                         is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
                         preset_id: state.current_active_preset_id(),
                         process_creation_time: 0,
                         kill_switch: false,
@@ -8022,6 +8025,9 @@ fn handle_ipv4_tcp_packet(
                                 direct_dns_port: None,
                                 is_fake_ip_fallback: !is_direct_fake_ip,
                                 is_conditional_direct_fake_ip: is_direct_fake_ip,
+                                matched_scope_domain: state
+                                    .dns_ech_cache
+                                    .lookup_domain_for_ip(dst_ip),
                                 preset_id: resolved.preset_id,
                                 process_creation_time: resolved.creation_time,
                                 kill_switch: false,
@@ -8371,7 +8377,8 @@ fn handle_ipv4_tcp_packet(
                     root_process_name: resolved.root_process_name,
                     direct_dns_port: None,
                     is_fake_ip_fallback: false,
-            is_conditional_direct_fake_ip: false,
+                    is_conditional_direct_fake_ip: false,
+                    matched_scope_domain: conditional_matched_domain,
                     preset_id: resolved.preset_id,
                     process_creation_time: resolved.creation_time,
                     kill_switch: resolved.rule.kill_switch,
@@ -13984,9 +13991,11 @@ pub(crate) fn is_relayed_tcp_flow_still_authorized(
     state: &SharedInterceptorState,
     flow: &NatFlowEntry,
     orig_dst_ip: Ipv4Addr,
-    display_domain: Option<&str>,
+    authoritative_domain: Option<&str>,
     active_split: Option<&ActiveSplitLaneState>,
 ) -> bool {
+    let effective_scope_domain =
+        authoritative_domain.or(flow.matched_scope_domain.as_deref());
     if flow.is_conditional_direct_fake_ip {
         let cfg = state.config.read().unwrap().clone();
         if !cfg.engine_enabled {
@@ -14016,7 +14025,7 @@ pub(crate) fn is_relayed_tcp_flow_still_authorized(
                 &resolved.rule,
                 IpAddr::V4(orig_dst_ip),
                 flow.orig_dst_port,
-                display_domain,
+                effective_scope_domain,
             )
             .is_none();
     }
@@ -14043,7 +14052,7 @@ pub(crate) fn is_relayed_tcp_flow_still_authorized(
             rule,
             IpAddr::V4(orig_dst_ip),
             flow.orig_dst_port,
-            display_domain,
+            effective_scope_domain,
         )
         .is_none()
     {
@@ -14056,7 +14065,7 @@ pub(crate) fn is_relayed_tcp_flow_still_authorized(
         &flow.process_name,
         flow.root_process_name.is_some(),
         IpAddr::V4(orig_dst_ip),
-        display_domain,
+        authoritative_domain,
         flow.orig_dst_port,
     );
     match (active_split, current) {
@@ -14291,11 +14300,12 @@ fn is_tcp_flow_still_authorized_inner(
         return resolved.rule.id == flow.rule_id
             && resolved.rule.enabled
             && resolved.rule.has_target_scope()
-            && evaluate_rule_target_scope(
+            && matches_rule_target_scope_with_domain(
                 state,
                 &resolved.rule,
                 IpAddr::V4(orig_dst_ip),
                 flow.orig_dst_port,
+                flow.matched_scope_domain.as_deref(),
             )
             .is_none();
     }
@@ -15876,6 +15886,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             kill_switch: true,
@@ -16064,6 +16075,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             kill_switch: true,
@@ -16257,6 +16269,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             kill_switch: false,
@@ -17100,6 +17113,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             kill_switch: true,
@@ -18334,6 +18348,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             kill_switch: true,
@@ -22391,6 +22406,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             kill_switch: false,
@@ -22592,6 +22608,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             created_at: Instant::now(),
@@ -22677,6 +22694,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             created_at: Instant::now(),
@@ -22821,6 +22839,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             created_at: Instant::now(),
@@ -22963,6 +22982,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             created_at: Instant::now(),
@@ -24168,6 +24188,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             if_idx: 0,
@@ -24294,6 +24315,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             if_idx: 0,
@@ -24868,6 +24890,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             kill_switch: true,
@@ -24894,6 +24917,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             kill_switch: false,
@@ -28226,6 +28250,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             kill_switch: true,
@@ -28499,6 +28524,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
             kill_switch: true,
@@ -28832,6 +28858,7 @@ mod tests {
             direct_dns_port: Some(1053),
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 1000 + pid as u64,
             kill_switch: false,
@@ -29170,6 +29197,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: true,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 1000 + pid as u64,
             kill_switch: false,
@@ -29265,6 +29293,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 1,
             kill_switch: false,
@@ -29511,6 +29540,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 1,
             kill_switch: false,
@@ -29606,6 +29636,181 @@ mod tests {
         assert_eq!(forwarded, expected);
         assert_eq!(cache.lookup_domain_for_ip(v4).as_deref(), Some("tcp-v4.example"));
         assert_eq!(cache.lookup_domain_for_ipv6(v6).as_deref(), Some("tcp-v6.example"));
+    }
+
+    #[test]
+    fn ech_conditional_proxy_survives_cache_clear_and_revokes_on_scope_edit_or_block() {
+        let state = make_forward_test_state();
+        let pid = std::process::id();
+        let exe_path = std::env::current_exe().unwrap();
+        let exe_str = exe_path.to_string_lossy().into_owned();
+        let exe_name = exe_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .to_string();
+
+        *state.mihomo_proxy.write().unwrap() = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 31000,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        });
+        state.health.write().unwrap().insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: true,
+                latency_ms: Some(1),
+                last_checked_ms: 1,
+                last_error: None,
+            },
+        );
+
+        // 1. Conditional Proxy rule for +.openai.com on a shared CDN IP (api.openai.com + unrelated.com)
+        let shared_ip = Ipv4Addr::new(104, 18, 1, 2);
+        let now = Instant::now();
+        state.dns_ech_cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("api.openai.com", shared_ip, 60),
+            now,
+        );
+        state.dns_ech_cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("unrelated.com", shared_ip, 60),
+            now,
+        );
+        let rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "OpenAI".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: exe_str.clone(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                domains: vec!["+.openai.com".into()],
+                ..Default::default()
+            }),
+        };
+        state.config.write().unwrap().rules = vec![rule.clone()];
+        state.process_tree.update_rules(&[rule.clone()]);
+
+        // 2. ECH flow connects with authoritative_domain = None and matched_scope_domain from SYN-time eval
+        let syn_matched = evaluate_rule_target_scope(&state, &rule, IpAddr::V4(shared_ip), 443)
+            .expect("SYN should match +.openai.com via Proxy semantics");
+        assert_eq!(syn_matched.as_deref(), Some("api.openai.com"));
+        let flow = NatFlowEntry {
+            flow_id: 11,
+            orig_dst_port: 443,
+            if_idx: 0,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id: rule.id,
+            rule_name: rule.name.clone(),
+            mihomo_target: None,
+            upstream_fingerprint: None,
+            rule_match_mode: MatchMode::ExecutablePath,
+            rule_pattern: AppConfig::normalize_pattern(MatchMode::ExecutablePath, &exe_str),
+            pid,
+            process_name: exe_name,
+            process_path: exe_str.clone(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            is_conditional_direct_fake_ip: false,
+            matched_scope_domain: syn_matched,
+            preset_id: None,
+            process_creation_time: 0,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+
+        // 3. Initial re-authorization -> true
+        assert!(is_relayed_tcp_flow_still_authorized(&state, &flow, shared_ip, None, None));
+
+        // 4. Simulate saving an unrelated rule for another app + clear_caches()
+        let unrelated_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "OtherApp".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "other_unrelated_app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: None,
+        };
+        let rules_with_unrelated = vec![rule.clone(), unrelated_rule];
+        state.config.write().unwrap().rules = rules_with_unrelated.clone();
+        state.process_tree.update_rules(&rules_with_unrelated);
+        state.clear_caches();
+        assert_eq!(state.dns_ech_cache.lookup_domain_for_ip(shared_ip), None);
+
+        // 5. Even with DnsEchCache completely cleared, active ECH flow stays authorized -> true
+        assert!(is_relayed_tcp_flow_still_authorized(&state, &flow, shared_ip, None, None));
+
+        // 6. Edit target_scope to +.anthropic.com -> immediately revoked -> false
+        let mut edited_rule = rule.clone();
+        edited_rule.target_scope = Some(antlane_common::FlowTargetCriteria {
+            domains: vec!["+.anthropic.com".into()],
+            ..Default::default()
+        });
+        state.config.write().unwrap().rules = vec![edited_rule.clone()];
+        state.process_tree.update_rules(&[edited_rule]);
+        assert!(!is_relayed_tcp_flow_still_authorized(&state, &flow, shared_ip, None, None));
+
+        // 7. Restore original rule, then add higher-priority Block rule for the PID -> immediately revoked -> false
+        let higher_block = AppRule {
+            id: Uuid::new_v4(),
+            name: "HigherBlock".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: exe_str,
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: None,
+        };
+        let with_block = vec![higher_block, rule];
+        state.config.write().unwrap().rules = with_block.clone();
+        state.process_tree.update_rules(&with_block);
+        assert!(!is_relayed_tcp_flow_still_authorized(&state, &flow, shared_ip, None, None));
     }
 
     #[test]
