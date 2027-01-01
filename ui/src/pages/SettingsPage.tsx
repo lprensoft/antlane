@@ -46,6 +46,7 @@ import { BUILTIN_THEME_PALETTES, type CustomThemesLoadState } from "../theme";
 import { MihomoCoreUpdateModal } from "../components/MihomoCoreUpdateModal";
 import { ThemeManagerModal } from "../components/ThemeManagerModal";
 import { computeCoreMissingStates } from "../mihomoCoreUpdateHelpers";
+import { canShowCurrentChangelogButton } from "../updateModalHelpers";
 import {
   AlertIcon,
   CheckCircleIcon,
@@ -3037,7 +3038,7 @@ export function SettingsPage({
                     : t("settings.versionCheckBtn")}
                 </span>
               </Button>
-              {updateInfo?.has_update && (
+              {updateInfo?.has_update ? (
                 <Button
                   variant="primary"
                   size="sm"
@@ -3047,6 +3048,17 @@ export function SettingsPage({
                   <DownloadIcon />
                   <span>{t("settings.versionUpdateBtn")}</span>
                 </Button>
+              ) : (
+                canShowCurrentChangelogButton(updateInfo) && (
+                  <Button
+                    size="sm"
+                    disabled={updateChecking || updateRunning}
+                    onClick={onOpenUpdateModal}
+                  >
+                    <FileIcon />
+                    <span>{t("settings.versionChangelogBtn")}</span>
+                  </Button>
+                )
               )}
             </>
           }

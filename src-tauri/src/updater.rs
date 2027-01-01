@@ -117,6 +117,7 @@ pub struct UpdateCheckResult {
     pub asset_name: Option<String>,
     pub asset_size: Option<u64>,
     pub releases: Vec<ReleaseNoteEntry>,
+    pub current_release: Option<ReleaseNoteEntry>,
     pub used_proxy_name: Option<String>,
 }
 
@@ -1047,6 +1048,38 @@ struct SelectedUpdates {
     asset_url: Option<String>,
     checksums_url: Option<String>,
     releases: Vec<ReleaseNoteEntry>,
+    current_release: Option<ReleaseNoteEntry>,
+}
+
+fn build_release_note_entry(ver: &semver::Version, release: GitHubRelease) -> ReleaseNoteEntry {
+    let body = release.body.as_deref().unwrap_or("");
+    let (notes_zh, notes_en, notes_raw) = split_bilingual_notes(body);
+    let is_pre = release.prerelease || !ver.pre.is_empty();
+    let html_url = if is_allowed_github_url(&release.html_url) {
+        release.html_url
+    } else {
+        format!(
+            "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tag/{}",
+            release.tag_name
+        )
+    };
+    ReleaseNoteEntry {
+        version: ver.to_string(),
+        tag: release.tag_name.clone(),
+        name: release
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&release.tag_name)
+            .to_string(),
+        published_at: release.published_at,
+        prerelease: is_pre,
+        html_url,
+        notes_zh,
+        notes_en,
+        notes_raw,
+    }
 }
 
 fn select_updates(
@@ -1061,25 +1094,40 @@ fn select_updates(
         checksums_asset: Option<GitHubAsset>,
     }
 
-    let mut candidates: Vec<Candidate> = raw_releases
-        .into_iter()
-        .filter(|r| !r.draft)
-        .filter_map(|r| {
-            let ver = validate_release_tag(&r.tag_name, current_ver).ok()?;
-            let is_pre = r.prerelease || !ver.pre.is_empty();
-            if !include_prerelease && is_pre {
-                return None;
+    let mut current_release: Option<ReleaseNoteEntry> = None;
+    let mut candidates: Vec<Candidate> = Vec::new();
+
+    for r in raw_releases {
+        if r.draft {
+            continue;
+        }
+        if let Ok(ver) = validate_release_tag_inner(&r.tag_name, current_ver, true) {
+            let entry = build_release_note_entry(&ver, r);
+            match &current_release {
+                None => current_release = Some(entry),
+                Some(existing) if existing.notes_raw.is_empty() && !entry.notes_raw.is_empty() => {
+                    current_release = Some(entry);
+                }
+                _ => {}
             }
-            let zip_asset = pick_windows_zip_asset(&r.tag_name, &r.assets).cloned();
-            let checksums_asset = pick_checksums_asset(&r.assets).cloned();
-            Some(Candidate {
-                ver,
-                release: r,
-                zip_asset,
-                checksums_asset,
-            })
-        })
-        .collect();
+            continue;
+        }
+        let Ok(ver) = validate_release_tag(&r.tag_name, current_ver) else {
+            continue;
+        };
+        let is_pre = r.prerelease || !ver.pre.is_empty();
+        if !include_prerelease && is_pre {
+            continue;
+        }
+        let zip_asset = pick_windows_zip_asset(&r.tag_name, &r.assets).cloned();
+        let checksums_asset = pick_checksums_asset(&r.assets).cloned();
+        candidates.push(Candidate {
+            ver,
+            release: r,
+            zip_asset,
+            checksums_asset,
+        });
+    }
 
     candidates.sort_by(|a, b| b.ver.cmp(&a.ver));
 
@@ -1102,6 +1150,7 @@ fn select_updates(
             asset_url: None,
             checksums_url: None,
             releases: Vec::new(),
+            current_release,
         };
     };
 
@@ -1114,29 +1163,7 @@ fn select_updates(
     let entries = candidates
         .into_iter()
         .filter(|c| c.ver <= target_ver)
-        .map(|c| {
-            let body = c.release.body.as_deref().unwrap_or("");
-            let (notes_zh, notes_en, notes_raw) = split_bilingual_notes(body);
-            let is_pre = c.release.prerelease || !c.ver.pre.is_empty();
-            ReleaseNoteEntry {
-                version: c.ver.to_string(),
-                tag: c.release.tag_name.clone(),
-                name: c
-                    .release
-                    .name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&c.release.tag_name)
-                    .to_string(),
-                published_at: c.release.published_at,
-                prerelease: is_pre,
-                html_url: c.release.html_url,
-                notes_zh,
-                notes_en,
-                notes_raw,
-            }
-        })
+        .map(|c| build_release_note_entry(&c.ver, c.release))
         .collect();
 
     SelectedUpdates {
@@ -1148,6 +1175,7 @@ fn select_updates(
         asset_url: Some(zip.browser_download_url),
         checksums_url: Some(sums.browser_download_url),
         releases: entries,
+        current_release,
     }
 }
 
@@ -2631,6 +2659,7 @@ pub async fn check_for_updates(
         asset_name: selected.asset_name,
         asset_size: selected.asset_size,
         releases: selected.releases,
+        current_release: selected.current_release,
         used_proxy_name: proxy.map(|p| p.proxy_name),
     };
 
@@ -2945,10 +2974,18 @@ mod tests {
         assert_eq!(with_pre.latest_version.as_deref(), Some("0.1.0-beta.4"));
         let versions: Vec<&str> = with_pre.releases.iter().map(|r| r.version.as_str()).collect();
         assert_eq!(versions, vec!["0.1.0-beta.4", "0.1.0-beta.3"]);
+        assert_eq!(
+            with_pre.current_release.as_ref().map(|r| r.version.as_str()),
+            Some("0.1.0-beta.2")
+        );
 
         let stable_only = select_updates(&current, raw, false);
         assert!(stable_only.latest_version.is_none());
         assert!(stable_only.releases.is_empty());
+        assert_eq!(
+            stable_only.current_release.as_ref().map(|r| r.version.as_str()),
+            Some("0.1.0-beta.2")
+        );
 
         let raw_with_stable = vec![
             make_release("v0.1.0-beta.3", true, true, true),
@@ -2957,6 +2994,71 @@ mod tests {
         let stable_found = select_updates(&current, raw_with_stable, false);
         assert_eq!(stable_found.latest_version.as_deref(), Some("0.1.0"));
         assert_eq!(stable_found.releases.len(), 1);
+        assert!(stable_found.current_release.is_none());
+    }
+
+    #[test]
+    fn select_updates_populates_current_release_when_up_to_date_without_assets() {
+        let current = semver::Version::parse("1.10.0").unwrap();
+        let raw = vec![
+            make_release("v1.9.0", false, false, false),
+            make_release("v1.10.0", false, false, false),
+        ];
+
+        let selected = select_updates(&current, raw, false);
+        assert!(selected.latest_tag.is_none());
+        assert!(selected.releases.is_empty());
+        let cur = selected.current_release.expect("expected current_release");
+        assert_eq!(cur.version, "1.10.0");
+        assert_eq!(cur.tag, "v1.10.0");
+        assert!(!cur.prerelease);
+        assert_eq!(cur.published_at.as_deref(), Some("2026-11-28T10:00:00Z"));
+        assert_eq!(
+            cur.html_url,
+            "https://github.com/lprensoft/antlane/releases/tag/v1.10.0"
+        );
+        assert!(cur.notes_zh.as_deref().is_some_and(|s| s.contains("中文项")));
+        assert!(cur
+            .notes_en
+            .as_deref()
+            .is_some_and(|s| s.contains("English item")));
+    }
+
+    #[test]
+    fn select_updates_populates_current_prerelease_even_when_prerelease_disabled() {
+        let current = semver::Version::parse("0.1.0-beta.2").unwrap();
+        let raw = vec![make_release("v0.1.0-beta.2", true, false, false)];
+
+        let selected = select_updates(&current, raw, false);
+        assert!(selected.latest_tag.is_none());
+        assert!(selected.releases.is_empty());
+        let cur = selected.current_release.expect("expected current_release");
+        assert_eq!(cur.version, "0.1.0-beta.2");
+        assert!(cur.prerelease);
+    }
+
+    #[test]
+    fn select_updates_ignores_draft_and_sanitizes_current_release_url_and_prefers_non_empty_notes() {
+        let current = semver::Version::parse("1.10.0").unwrap();
+        let mut draft_rel = make_release("v1.10.0", false, false, false);
+        draft_rel.draft = true;
+        draft_rel.body = Some("draft body".to_string());
+
+        let mut empty_rel = make_release("v1.10.0", false, false, false);
+        empty_rel.body = Some(String::new());
+        empty_rel.html_url = "https://evil.example/fake".to_string();
+
+        let mut good_rel = make_release("v1.10.0", false, false, false);
+        good_rel.html_url = "javascript:alert(1)".to_string();
+
+        let selected = select_updates(&current, vec![draft_rel, empty_rel, good_rel], false);
+        let cur = selected.current_release.expect("expected current_release");
+        assert_eq!(
+            cur.html_url,
+            "https://github.com/lprensoft/antlane/releases/tag/v1.10.0"
+        );
+        assert!(cur.notes_zh.as_deref().is_some_and(|s| s.contains("中文项")));
+        assert!(!cur.notes_raw.contains("draft body"));
     }
 
     #[test]
@@ -3572,6 +3674,7 @@ mod tests {
             asset_name: None,
             asset_size: None,
             releases: vec![],
+            current_release: None,
             used_proxy_name: None,
         };
         *state.cached_check.lock().unwrap() = Some(CachedCheckResult {
