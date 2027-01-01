@@ -832,9 +832,11 @@ describe("styles.css regression checks for dated logs, collapsed sidebar, and UA
           break;
         }
       }
-      return sizes.map((w, i) =>
-        i === 0 || i === tracks.length - 1 ? w - (2 + padX) : w - 2 * padX,
-      );
+      return sizes.map((w, i) => {
+        const borderLeft = i === 0 ? 0 : 1;
+        const pad = i === 0 || i === tracks.length - 1 ? 2 + padX : 2 * padX;
+        return w - pad - borderLeft;
+      });
     };
 
     for (const width of [bp + 1, 816]) {
@@ -849,7 +851,12 @@ describe("styles.css regression checks for dated logs, collapsed sidebar, and UA
     // In 2-row mode (<= 799px), verify top 4 equal columns keep comfortable room.
     for (const width of [741, 620]) {
       const colW = width / 4;
-      const topInner = [colW - (2 + padX), colW - 2 * padX, colW - 2 * padX, colW - (2 + padX)];
+      const topInner = [
+        colW - (2 + padX),
+        colW - (2 * padX + 1),
+        colW - (2 * padX + 1),
+        colW - (2 + padX + 1),
+      ];
       for (const [idx, iw] of topInner.entries()) {
         assert.ok(iw >= 120, `2-row col ${idx + 1} inner width at ${width}px (${iw}) < 120px`);
       }
