@@ -42,7 +42,7 @@ fn is_allowed_page(page: &str) -> bool {
 }
 
 fn is_allowed_proxy_sub_tab(tab: &str) -> bool {
-    matches!(tab, "mihomo" | "providers" | "external")
+    matches!(tab, "mihomo" | "groups" | "providers" | "external")
 }
 
 fn is_allowed_rules_sub_tab(tab: &str) -> bool {
@@ -410,6 +410,17 @@ mod tests {
     #[test]
     fn cli_arg_round_trips_for_sub_tabs_and_traffic() {
         let cases = [
+            RelaunchViewState {
+                page: "proxies".to_string(),
+                proxy_sub_tab: Some("groups".to_string()),
+                rules_sub_tab: None,
+                routing_sub_tab: None,
+                logs_sub_tab: None,
+                connections_sub_tab: None,
+                traffic_tab: None,
+                traffic_range: None,
+                scroll_top: Some(240),
+            },
             RelaunchViewState {
                 page: "proxies".to_string(),
                 proxy_sub_tab: Some("external".to_string()),

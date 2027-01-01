@@ -1226,13 +1226,13 @@ export function ProxiesPage({
     }
   };
 
-  const coreStoppedBanner =
+  const renderCoreStoppedBanner = (description: string) =>
     !serviceOffline && status?.mihomo && !status.mihomo.running ? (
       <Banner
         tone="warn"
         icon={<AlertIcon />}
         title={t("proxies.coreStoppedTitle")}
-        description={t("proxies.coreStoppedHint")}
+        description={description}
         actions={
           !status.mihomo.enabled ? (
             <Button
@@ -1257,26 +1257,27 @@ export function ProxiesPage({
         title={t("proxies.title")}
         actions={
           proxySubTab === "groups" ? (
-            <Button
-              variant="primary"
-              disabled={serviceOffline}
-              onClick={() => {
-                if (groupEditorOpen && !editingGroup) {
-                  setShowGroupForm(false);
-                } else {
-                  resetGroupForm();
-                  setShowGroupForm(true);
-                  onScrollTop();
-                }
-              }}
-            >
-              <PlusIcon />
-              <span>
-                {groupEditorOpen && !editingGroup
-                  ? t("proxies.collapseForm")
-                  : t("customGroups.addBtn")}
-              </span>
-            </Button>
+            !editingGroup ? (
+              <Button
+                variant="primary"
+                disabled={serviceOffline}
+                onClick={() => {
+                  if (groupEditorOpen) {
+                    setShowGroupForm(false);
+                  } else {
+                    setShowGroupForm(true);
+                    onScrollTop();
+                  }
+                }}
+              >
+                <PlusIcon />
+                <span>
+                  {groupEditorOpen
+                    ? t("proxies.collapseForm")
+                    : t("customGroups.addBtn")}
+                </span>
+              </Button>
+            ) : undefined
           ) : proxySubTab === "external" ? (
             <Button
               variant="primary"
@@ -1547,7 +1548,7 @@ export function ProxiesPage({
 
       {proxySubTab === "external" && (
         <>
-          {coreStoppedBanner}
+          {renderCoreStoppedBanner(t("proxies.coreStoppedHint"))}
 
           {proxyEditorOpen && (
             <form className="form-card" onSubmit={(e) => void handleSaveProxy(e)}>
@@ -2095,7 +2096,7 @@ export function ProxiesPage({
 
       {proxySubTab === "groups" && (
         <>
-          {coreStoppedBanner}
+          {renderCoreStoppedBanner(t("customGroups.coreStoppedHint"))}
           <SettingGroup title={t("customGroups.title")}>
             <div className="custom-group-subtitle">{t("customGroups.subtitle")}</div>
             {groupEditorOpen && (
