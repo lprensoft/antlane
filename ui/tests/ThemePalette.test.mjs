@@ -1417,10 +1417,10 @@ describe("theme manager review follow-ups", () => {
     }
   });
 
-  it("composites danger-soft button backgrounds over --input-bg so corner ornaments never bleed through", () => {
+  it("composites danger-soft button backgrounds with color-mix over --input-bg to preserve transitions", () => {
     const css = read("src/styles.css");
     const expectedBg =
-      /background:\s*linear-gradient\(var\(--danger-soft\),\s*var\(--danger-soft\)\),\s*var\(--input-bg\);/;
+      /background:\s*color-mix\(in srgb,\s*var\(--danger\)\s*var\(--danger-soft-pct,\s*10%\),\s*var\(--input-bg\)\);/;
     for (const selector of [
       /\.btn\.is-danger\s*\{([^}]*)\}/,
       /\.btn\.is-warn:hover:not\(:disabled\)\s*\{([^}]*)\}/,
@@ -1428,6 +1428,24 @@ describe("theme manager review follow-ups", () => {
       const match = css.match(selector);
       assert.ok(match, `expected rule matching ${selector}`);
       assert.match(match[1], expectedBg);
+      assert.doesNotMatch(match[1], /linear-gradient/);
+    }
+
+    const darkBlock = css.match(/:root,\s*\[data-theme="dark"\]\s*\{([^}]*)\}/)[1];
+    assert.match(darkBlock, /--danger-soft:\s*rgba\([^)]*,\s*0\.14\);/);
+    assert.match(darkBlock, /--danger-soft-pct:\s*14%;/);
+
+    const lightBlock = css.match(/\[data-theme="light"\]\s*\{([^}]*)\}/)[1];
+    assert.match(lightBlock, /--danger-soft:\s*rgba\([^)]*,\s*0\.09\);/);
+    assert.match(lightBlock, /--danger-soft-pct:\s*9%;/);
+
+    for (const id of ["atelier", "spring", "eve"]) {
+      const paletteCss = read(`src/${id}.css`);
+      assert.match(
+        paletteCss,
+        /--danger-soft:\s*color-mix\(in srgb,\s*var\(--danger\)\s*10%,\s*transparent\);/,
+      );
+      assert.match(paletteCss, /--danger-soft-pct:\s*10%;/);
     }
   });
 });

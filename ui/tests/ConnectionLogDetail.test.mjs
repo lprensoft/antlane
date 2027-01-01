@@ -196,7 +196,7 @@ describe("connectionLogHelpers", () => {
     const hoverBlock = hoverMatch[1];
     assert.match(
       hoverBlock,
-      /background:\s*linear-gradient\(var\(--danger-soft\),\s*var\(--danger-soft\)\),\s*var\(--input-bg\);/,
+      /background:\s*color-mix\(in srgb,\s*var\(--danger\)\s*var\(--danger-soft-pct,\s*10%\),\s*var\(--input-bg\)\);/,
     );
     assert.match(hoverBlock, /border-color:\s*var\(--danger-border\);/);
     assert.match(hoverBlock, /color:\s*var\(--danger\);/);
