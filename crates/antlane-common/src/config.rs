@@ -2856,6 +2856,26 @@ pub enum CustomProxyGroupType {
     Select,
     Fallback,
     UrlTest,
+    LoadBalance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadBalanceStrategy {
+    #[default]
+    ConsistentHashing,
+    RoundRobin,
+    StickySessions,
+}
+
+impl LoadBalanceStrategy {
+    pub fn as_mihomo_str(self) -> &'static str {
+        match self {
+            Self::ConsistentHashing => "consistent-hashing",
+            Self::RoundRobin => "round-robin",
+            Self::StickySessions => "sticky-sessions",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2885,6 +2905,8 @@ pub struct CustomProxyGroupConfig {
     pub interval_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerance_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<LoadBalanceStrategy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

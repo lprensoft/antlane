@@ -320,4 +320,98 @@ describe("custom proxy group dynamic sources helpers", () => {
     assert.deepEqual(result.added, ["A"]);
     assert.deepEqual(result.overflow, ["B"]);
   });
+
+  it("formats load_balance fallback label cleanly without underscore when live.now is absent", () => {
+    assert.equal(helpers.formatCustomProxyGroupTypeFallback("select"), "select");
+    assert.equal(helpers.formatCustomProxyGroupTypeFallback("fallback"), "fallback");
+    assert.equal(helpers.formatCustomProxyGroupTypeFallback("url_test"), "url-test");
+    assert.equal(helpers.formatCustomProxyGroupTypeFallback("load_balance"), "load-balance");
+
+    const { options, nameSet } = helpers.buildCustomProxyGroupOptions(
+      [
+        {
+          id: "lb-1",
+          name: "均衡入口",
+          group_type: "load_balance",
+          members: ["SubHK", "SubJP"],
+          strategy: "consistent_hashing",
+        },
+        {
+          id: "ut-1",
+          name: "测速入口",
+          group_type: "url_test",
+          members: ["SubHK"],
+        },
+        {
+          id: "lb-2",
+          name: "带实时状态",
+          group_type: "load_balance",
+          members: ["SubHK"],
+          strategy: "round_robin",
+        },
+      ],
+      "自定义代理组",
+      [{ name: "带实时状态", now: "SubHK", group_type: "load-balance" }],
+    );
+    assert.equal(options.length, 3);
+    assert.equal(options[0].label, "均衡入口 (load-balance)");
+    assert.equal(options[1].label, "测速入口 (url-test)");
+    assert.equal(options[2].label, "带实时状态 (SubHK)");
+    assert.equal(nameSet.has("均衡入口"), true);
+  });
+
+  it("defines all load-balance custom group i18n keys across all 4 locales", () => {
+    const i18nSrc = fs.readFileSync(path.join(uiRoot, "src/i18n.ts"), "utf8");
+    const requiredKeys = [
+      "customGroups.typeLoadBalance",
+      "customGroups.strategyLabel",
+      "customGroups.strategyConsistentHashing",
+      "customGroups.strategyRoundRobin",
+      "customGroups.strategyStickySessions",
+      "customGroups.strategyDescConsistentHashing",
+      "customGroups.strategyDescRoundRobin",
+      "customGroups.strategyDescStickySessions",
+    ];
+    for (const key of requiredKeys) {
+      const escaped = key.replace(/\./g, "\\.");
+      const matches = i18nSrc.match(new RegExp(`"${escaped}":\\s*"[^"]+"`, "g")) ?? [];
+      assert.equal(
+        matches.length,
+        4,
+        `Expected ${key} in all 4 locales, found ${matches.length}`,
+      );
+    }
+  });
+
+  it("excludes broken custom groups and checks live group type before showing load-balance strategy badge", () => {
+    const collidingBroken = {
+      id: "AAAA-1111",
+      name: "Same",
+      group_type: "load_balance",
+      members: ["SubHK"],
+      strategy: "round_robin",
+    };
+    const activeLb = {
+      id: "BBBB-2222",
+      name: "ActiveLB",
+      group_type: "load_balance",
+      members: ["SubHK", "SubJP"],
+      strategy: "sticky_sessions",
+    };
+    const statuses = [
+      { id: "aaaa-1111", name: "Same", state: "broken", missing_members: [] },
+      { id: "bbbb-2222", name: "ActiveLB", state: "degraded", missing_members: ["Old"] },
+    ];
+
+    const map = helpers.buildActiveCustomGroupMap([collidingBroken, activeLb], statuses);
+    assert.equal(map.has("Same"), false);
+    assert.equal(map.has("ActiveLB"), true);
+
+    assert.equal(helpers.shouldShowLoadBalanceStrategyBadge("Selector", map.get("Same")), false);
+    assert.equal(helpers.shouldShowLoadBalanceStrategyBadge("Selector", collidingBroken), false);
+    assert.equal(helpers.shouldShowLoadBalanceStrategyBadge("LoadBalance", map.get("ActiveLB")), true);
+    assert.equal(helpers.shouldShowLoadBalanceStrategyBadge("load-balance", map.get("ActiveLB")), true);
+    assert.equal(helpers.shouldShowLoadBalanceStrategyBadge("Selector", map.get("ActiveLB")), false);
+    assert.equal(helpers.shouldShowLoadBalanceStrategyBadge("URLTest", map.get("ActiveLB")), false);
+  });
 });

@@ -727,7 +727,11 @@ pub fn build_backup_json_v3(
         .app_config
         .custom_proxy_groups
         .iter()
-        .any(|g| !g.sources.is_empty())
+        .any(|g| {
+            !g.sources.is_empty()
+                || g.group_type == antlane_common::CustomProxyGroupType::LoadBalance
+                || g.strategy.is_some()
+        })
     {
         CUSTOM_PROXY_GROUP_SOURCES_MIN_READER_SCHEMA_VERSION
     } else if !payload.app_config.custom_proxy_groups.is_empty() {
@@ -1039,6 +1043,7 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                         "sources",
                         "interval_secs",
                         "tolerance_ms",
+                        "strategy",
                     ],
                     &mut out,
                 );
@@ -7081,6 +7086,7 @@ mod tests {
             sources: Vec::new(),
             interval_secs: Some(180),
             tolerance_ms: Some(40),
+            strategy: None,
         };
         cfg.custom_proxy_groups.push(group.clone());
 
@@ -7132,6 +7138,7 @@ mod tests {
             ],
             interval_secs: Some(300),
             tolerance_ms: Some(50),
+            strategy: None,
         };
         cfg.custom_proxy_groups.push(group.clone());
 
@@ -7157,6 +7164,56 @@ mod tests {
         let enc_prepared =
             prepare_backup_import(&enc_json, Some("strong-pass"), 19080, &[], None).unwrap();
         assert!(enc_prepared.preview.unknown_fields.is_empty());
+        assert_eq!(enc_prepared.app_config.custom_proxy_groups, vec![group]);
+    }
+
+    #[test]
+    fn backup_schema_v6_load_balance_custom_proxy_group_roundtrip() {
+        use antlane_common::{CustomProxyGroupConfig, CustomProxyGroupType, LoadBalanceStrategy};
+        let mihomo_cfg = MihomoConfig::default();
+        let mut cfg = AppConfig::default();
+        let group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "均衡出口".into(),
+            group_type: CustomProxyGroupType::LoadBalance,
+            members: vec!["SubHK".into(), "SubJP".into()],
+            sources: Vec::new(),
+            interval_secs: Some(240),
+            tolerance_ms: None,
+            strategy: Some(LoadBalanceStrategy::StickySessions),
+        };
+        cfg.custom_proxy_groups.push(group.clone());
+
+        let plain_json =
+            build_backup_json(&cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
+        let plain_info = inspect_backup_json(&plain_json).unwrap();
+        assert_eq!(plain_info.schema_version, 6);
+        assert_eq!(plain_info.min_reader_schema, 6);
+        let plain_prepared =
+            prepare_backup_import(&plain_json, None, 19080, &[], None).unwrap();
+        assert!(
+            plain_prepared.preview.unknown_fields.is_empty(),
+            "unexpected unknown fields: {:?}",
+            plain_prepared.preview.unknown_fields
+        );
+        assert_eq!(
+            plain_prepared.app_config.custom_proxy_groups,
+            vec![group.clone()]
+        );
+
+        let enc_json =
+            build_backup_json(&cfg, &mihomo_cfg, None, None, None, true, Some("strong-pass"))
+                .unwrap();
+        let enc_info = inspect_backup_json(&enc_json).unwrap();
+        assert_eq!(enc_info.schema_version, 6);
+        assert_eq!(enc_info.min_reader_schema, 6);
+        let enc_prepared =
+            prepare_backup_import(&enc_json, Some("strong-pass"), 19080, &[], None).unwrap();
+        assert!(
+            enc_prepared.preview.unknown_fields.is_empty(),
+            "unexpected unknown fields: {:?}",
+            enc_prepared.preview.unknown_fields
+        );
         assert_eq!(enc_prepared.app_config.custom_proxy_groups, vec![group]);
     }
 }

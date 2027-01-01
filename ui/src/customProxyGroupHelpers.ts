@@ -3,8 +3,10 @@ import {
   isCrossProfileMihomoName,
   parseCustomProxyMihomoName,
   type CustomProxyGroupConfig,
+  type CustomProxyGroupRuntimeStatus,
   type CustomProxyGroupSource,
   type CustomProxyGroupSourcesPreview,
+  type CustomProxyGroupType,
   type MihomoProxiesSnapshot,
   type ProfileBindableNodesEntry,
 } from "./types";
@@ -421,6 +423,21 @@ export interface TargetSelectOption {
   group?: string;
 }
 
+export function formatCustomProxyGroupTypeFallback(
+  groupType: CustomProxyGroupType,
+): string {
+  switch (groupType) {
+    case "select":
+      return "select";
+    case "fallback":
+      return "fallback";
+    case "url_test":
+      return "url-test";
+    case "load_balance":
+      return "load-balance";
+  }
+}
+
 export function buildCustomProxyGroupOptions(
   customProxyGroups: CustomProxyGroupConfig[] | undefined,
   groupLabel: string,
@@ -441,7 +458,7 @@ export function buildCustomProxyGroupOptions(
     if (!trimmed || nameSet.has(trimmed)) continue;
     nameSet.add(trimmed);
     const live = liveByName.get(trimmed);
-    const suffix = live?.now || g.group_type;
+    const suffix = live?.now || formatCustomProxyGroupTypeFallback(g.group_type);
     options.push({
       value: trimmed,
       group: groupLabel,
@@ -449,4 +466,39 @@ export function buildCustomProxyGroupOptions(
     });
   }
   return { options, nameSet };
+}
+
+export function isLiveLoadBalanceGroupType(
+  groupType: string | null | undefined,
+): boolean {
+  return (groupType ?? "").trim().toLowerCase().replace(/[-_\s]/g, "") === "loadbalance";
+}
+
+export function buildActiveCustomGroupMap(
+  customProxyGroups: readonly CustomProxyGroupConfig[] | undefined,
+  statuses: readonly CustomProxyGroupRuntimeStatus[] | undefined,
+): Map<string, CustomProxyGroupConfig> {
+  const brokenIds = new Set<string>();
+  for (const st of statuses ?? []) {
+    if (st.state === "broken") {
+      brokenIds.add(st.id.toLowerCase());
+    }
+  }
+  const map = new Map<string, CustomProxyGroupConfig>();
+  for (const g of customProxyGroups ?? []) {
+    if (brokenIds.has(g.id.toLowerCase())) continue;
+    map.set(g.name, g);
+  }
+  return map;
+}
+
+export function shouldShowLoadBalanceStrategyBadge(
+  liveGroupType: string | null | undefined,
+  customGroup: CustomProxyGroupConfig | undefined,
+): boolean {
+  return Boolean(
+    customGroup &&
+      customGroup.group_type === "load_balance" &&
+      isLiveLoadBalanceGroupType(liveGroupType),
+  );
 }

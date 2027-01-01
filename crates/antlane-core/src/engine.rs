@@ -3556,6 +3556,7 @@ impl AntlaneEngine {
                     sources: g.sources,
                     interval_secs: g.interval_secs,
                     tolerance_ms: g.tolerance_ms,
+                    strategy: g.strategy,
                     privileged_bound,
                 }
             })
@@ -6631,6 +6632,7 @@ impl AntlaneEngine {
             CustomProxyGroupType::Select => {
                 group.interval_secs = None;
                 group.tolerance_ms = None;
+                group.strategy = None;
             }
             CustomProxyGroupType::Fallback => {
                 if let Some(iv) = group.interval_secs {
@@ -6639,6 +6641,7 @@ impl AntlaneEngine {
                     }
                 }
                 group.tolerance_ms = None;
+                group.strategy = None;
             }
             CustomProxyGroupType::UrlTest => {
                 if let Some(iv) = group.interval_secs {
@@ -6651,6 +6654,16 @@ impl AntlaneEngine {
                         return Err(anyhow!("测速容差（tolerance_ms）必须在 0 到 1000 毫秒之间"));
                     }
                 }
+                group.strategy = None;
+            }
+            CustomProxyGroupType::LoadBalance => {
+                if let Some(iv) = group.interval_secs {
+                    if !(60..=3600).contains(&iv) {
+                        return Err(anyhow!("探测间隔（interval_secs）必须在 60 到 3600 秒之间"));
+                    }
+                }
+                group.tolerance_ms = None;
+                group.strategy = Some(group.strategy.unwrap_or_default());
             }
         }
 
@@ -37641,6 +37654,7 @@ rules:
             sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
+            strategy: None,
         };
         engine
             .save_custom_proxy_group_for_caller(group.clone(), false)
@@ -37760,6 +37774,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         assert!(engine
             .save_custom_proxy_group_for_caller(create_upd, false)
@@ -37775,6 +37790,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         engine
             .save_custom_proxy_group_for_caller(local.clone(), false)
@@ -37820,6 +37836,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         assert!(engine
             .save_custom_proxy_group_for_caller(create_wsl, false)
@@ -37834,6 +37851,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         assert!(engine
             .save_custom_proxy_group_for_caller(create_rule, false)
@@ -37879,6 +37897,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         engine
             .save_custom_proxy_group_for_caller(g, true)
@@ -37919,6 +37938,7 @@ rules:
             }],
             interval_secs: Some(300),
             tolerance_ms: Some(50),
+            strategy: None,
         };
         engine
             .save_custom_proxy_group_for_caller(valid.clone(), false)
@@ -37940,6 +37960,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         assert!(engine.save_custom_proxy_group_for_caller(empty, true).await.is_err());
 
@@ -38021,6 +38042,7 @@ rules:
                 }],
                 interval_secs: None,
                 tolerance_ms: None,
+                strategy: None,
             });
             cfg.custom_proxy_groups.push(CustomProxyGroupConfig {
                 id: Uuid::new_v4(),
@@ -38030,6 +38052,7 @@ rules:
                 sources: Vec::new(),
                 interval_secs: None,
                 tolerance_ms: None,
+                strategy: None,
             });
             cfg.proxies.push(ProxyServerConfig {
                 id: Uuid::new_v4(),
@@ -38078,6 +38101,117 @@ rules:
         engine
             .commit_profile_deletion_in_presets(sub_free, false, None)
             .expect("unreferenced profile should be deletable");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn load_balance_custom_proxy_group_validation_and_normalization() {
+        use antlane_common::LoadBalanceStrategy;
+        let tmp_dir = std::env::temp_dir().join(format!("antlane-lb-val-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(tmp_dir.join("config.json"));
+
+        // 1. LoadBalance defaults strategy to ConsistentHashing and strips tolerance_ms to None
+        let lb_default = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "LBDefault".into(),
+            group_type: CustomProxyGroupType::LoadBalance,
+            members: vec!["NodeA".into(), "NodeB".into()],
+            sources: Vec::new(),
+            interval_secs: Some(180),
+            tolerance_ms: Some(80),
+            strategy: None,
+        };
+        engine
+            .save_custom_proxy_group_for_caller(lb_default.clone(), true)
+            .await
+            .unwrap();
+        {
+            let cfg = engine.state.config.read().unwrap();
+            let saved = cfg.find_custom_proxy_group(lb_default.id).unwrap();
+            assert_eq!(saved.interval_secs, Some(180));
+            assert_eq!(saved.tolerance_ms, None);
+            assert_eq!(saved.strategy, Some(LoadBalanceStrategy::ConsistentHashing));
+        }
+
+        // 2. LoadBalance preserves explicit RoundRobin / StickySessions strategies
+        let mut lb_rr = lb_default.clone();
+        lb_rr.strategy = Some(LoadBalanceStrategy::RoundRobin);
+        engine
+            .save_custom_proxy_group_for_caller(lb_rr.clone(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            engine
+                .state
+                .config
+                .read()
+                .unwrap()
+                .find_custom_proxy_group(lb_default.id)
+                .unwrap()
+                .strategy,
+            Some(LoadBalanceStrategy::RoundRobin)
+        );
+
+        let mut lb_ss = lb_default.clone();
+        lb_ss.strategy = Some(LoadBalanceStrategy::StickySessions);
+        engine
+            .save_custom_proxy_group_for_caller(lb_ss, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            engine
+                .state
+                .config
+                .read()
+                .unwrap()
+                .find_custom_proxy_group(lb_default.id)
+                .unwrap()
+                .strategy,
+            Some(LoadBalanceStrategy::StickySessions)
+        );
+
+        // 3. Out-of-range interval_secs rejected for LoadBalance
+        let mut bad_low = lb_default.clone();
+        bad_low.interval_secs = Some(59);
+        assert!(engine
+            .save_custom_proxy_group_for_caller(bad_low, true)
+            .await
+            .is_err());
+
+        let mut bad_high = lb_default.clone();
+        bad_high.interval_secs = Some(3601);
+        assert!(engine
+            .save_custom_proxy_group_for_caller(bad_high, true)
+            .await
+            .is_err());
+
+        // 4. Switching back to Select / Fallback / UrlTest strips strategy to None
+        for other_type in [
+            CustomProxyGroupType::Select,
+            CustomProxyGroupType::Fallback,
+            CustomProxyGroupType::UrlTest,
+        ] {
+            let mut g = lb_default.clone();
+            g.group_type = other_type;
+            g.interval_secs = Some(300);
+            g.tolerance_ms = Some(50);
+            g.strategy = Some(LoadBalanceStrategy::RoundRobin);
+            engine
+                .save_custom_proxy_group_for_caller(g, true)
+                .await
+                .unwrap();
+            let cfg = engine.state.config.read().unwrap();
+            let saved = cfg.find_custom_proxy_group(lb_default.id).unwrap();
+            assert_eq!(saved.strategy, None, "strategy must be stripped for {other_type:?}");
+            if other_type == CustomProxyGroupType::Select {
+                assert_eq!(saved.interval_secs, None);
+                assert_eq!(saved.tolerance_ms, None);
+            } else if other_type == CustomProxyGroupType::Fallback {
+                assert_eq!(saved.tolerance_ms, None);
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

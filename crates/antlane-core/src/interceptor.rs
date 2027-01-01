@@ -4417,6 +4417,7 @@ impl SharedInterceptorState {
                         antlane_common::CustomProxyGroupType::Select => 1u8,
                         antlane_common::CustomProxyGroupType::Fallback => 2u8,
                         antlane_common::CustomProxyGroupType::UrlTest => 3u8,
+                        antlane_common::CustomProxyGroupType::LoadBalance => 4u8,
                     };
                     hasher.update([ty_byte]);
                     match group.interval_secs {
@@ -4432,6 +4433,16 @@ impl SharedInterceptorState {
                             hasher.update(v.to_le_bytes());
                         }
                         None => hasher.update([0u8]),
+                    }
+                    if group.group_type == antlane_common::CustomProxyGroupType::LoadBalance {
+                        let strategy_tag = match group.strategy.unwrap_or_default() {
+                            antlane_common::LoadBalanceStrategy::ConsistentHashing => 0u8,
+                            antlane_common::LoadBalanceStrategy::RoundRobin => 1u8,
+                            antlane_common::LoadBalanceStrategy::StickySessions => 2u8,
+                        };
+                        hasher.update([1u8, strategy_tag]);
+                    } else {
+                        hasher.update([0u8]);
                     }
                     hasher.update((group.members.len() as u64).to_le_bytes());
                     for member in group.members.iter().rev() {
@@ -26762,6 +26773,7 @@ mod tests {
             sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
+            strategy: None,
         });
 
         let fp1 = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
@@ -26774,10 +26786,25 @@ mod tests {
         let fp3 = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
         assert_ne!(fp2, fp3);
 
+        // Switching to LoadBalance and changing strategy updates fingerprint
+        cfg.custom_proxy_groups[0].group_type = CustomProxyGroupType::LoadBalance;
+        cfg.custom_proxy_groups[0].tolerance_ms = None;
+        cfg.custom_proxy_groups[0].strategy = Some(antlane_common::LoadBalanceStrategy::ConsistentHashing);
+        let fp_lb_ch = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
+        assert_ne!(fp3, fp_lb_ch);
+
+        cfg.custom_proxy_groups[0].strategy = Some(antlane_common::LoadBalanceStrategy::RoundRobin);
+        let fp_lb_rr = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
+        assert_ne!(fp_lb_ch, fp_lb_rr);
+
+        cfg.custom_proxy_groups[0].strategy = Some(antlane_common::LoadBalanceStrategy::StickySessions);
+        let fp_lb_ss = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
+        assert_ne!(fp_lb_rr, fp_lb_ss);
+
         // Transitive change on antlane-custom-* member updates fingerprint
         cfg.proxies[0].port = 2080;
         let fp4 = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
-        assert_ne!(fp3, fp4);
+        assert_ne!(fp_lb_ss, fp4);
     }
 
     #[test]
@@ -26837,6 +26864,7 @@ mod tests {
             sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
+            strategy: None,
         };
         let rule = AppRule {
             id: rule_id,
@@ -27005,10 +27033,52 @@ mod tests {
         // Restore group and mutate member proxy port -> also revokes the live TCP flow
         {
             let mut g = state.config.write().unwrap();
-            *g = cfg;
+            *g = cfg.clone();
             g.proxies[0].port = 2080;
         }
         assert!(!is_tcp_flow_still_authorized(&state, &flow, dst));
+
+        // LoadBalance strategy change also revokes existing TCP flow
+        let mut lb_cfg = cfg;
+        lb_cfg.custom_proxy_groups[0].group_type = CustomProxyGroupType::LoadBalance;
+        lb_cfg.custom_proxy_groups[0].strategy =
+            Some(antlane_common::LoadBalanceStrategy::ConsistentHashing);
+        let lb_fp =
+            SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(group_name), &lb_cfg);
+        assert!(lb_fp.is_some());
+        {
+            let mut g = state.config.write().unwrap();
+            *g = lb_cfg.clone();
+        }
+        let mut lb_flow = flow;
+        lb_flow.upstream_fingerprint = lb_fp;
+        assert!(is_tcp_flow_still_authorized(&state, &lb_flow, dst));
+        {
+            let mut g = state.config.write().unwrap();
+            g.custom_proxy_groups[0].strategy =
+                Some(antlane_common::LoadBalanceStrategy::RoundRobin);
+        }
+        assert!(!is_tcp_flow_still_authorized(&state, &lb_flow, dst));
+        {
+            let mut g = state.config.write().unwrap();
+            g.custom_proxy_groups[0].strategy =
+                Some(antlane_common::LoadBalanceStrategy::StickySessions);
+        }
+        assert!(!is_tcp_flow_still_authorized(&state, &lb_flow, dst));
+        assert_ne!(
+            SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(group_name), &{
+                let mut c = lb_cfg.clone();
+                c.custom_proxy_groups[0].strategy =
+                    Some(antlane_common::LoadBalanceStrategy::RoundRobin);
+                c
+            }),
+            SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(group_name), &{
+                let mut c = lb_cfg;
+                c.custom_proxy_groups[0].strategy =
+                    Some(antlane_common::LoadBalanceStrategy::StickySessions);
+                c
+            })
+        );
     }
 
     #[test]
@@ -27046,6 +27116,7 @@ mod tests {
             sources: vec![src_a.clone(), src_b.clone()],
             interval_secs: Some(300),
             tolerance_ms: Some(50),
+            strategy: None,
         });
         let rule = AppRule {
             id: rule_id,
