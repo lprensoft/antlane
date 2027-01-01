@@ -356,6 +356,7 @@ export function CustomSelect<T extends string = string>({
       }
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         if (searchable && searchQueryRef.current.length > 0) {
           setSearchQuery("");
           setHighlightedValue(null);

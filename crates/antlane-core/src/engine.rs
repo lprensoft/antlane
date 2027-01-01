@@ -66,12 +66,13 @@ use antlane_common::{
     ProcessLineageSnapshot, ProfileBindableNodesEntry, ProxyHealthStatus, ProxyProtocol, ProxyServerConfig,
     RedactedCustomListenerInfo, RoutingTemplate, RoutingTemplateDetail, RuleAction,
     RuleDeleteResult, RuleDirectBlockInfo, RuleExitGuardPhase, RuleExitGuardStatus, RuleSaveResult,
+    RulesBatchSaveResult,
     RunSessionPolicy, RunningProcessInfo, SplitLaneTarget, SubscriptionRoutingSummary,
     SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot, UserCustomProxyGroupInfo,
     UserEngineStatus,
     UserMihomoConfigPatch, UserMihomoStatus, UserProxyInfo, WfpFilterRecord, WslProxyConfig,
     BUILTIN_MIHOMO_PROXY_ID, CUSTOM_LISTENER_PREFIX, CUSTOM_PROXY_MIHOMO_PREFIX,
-    DEFAULT_POLICY_RULE_ID, DEFAULT_PRESET_ID, KS_AUTO_GROUP_PREFIX, MAX_PRESETS,
+    DEFAULT_POLICY_RULE_ID, DEFAULT_PRESET_ID, KS_AUTO_GROUP_PREFIX, MAX_BATCH_RULES, MAX_PRESETS,
     MAX_PRESET_NAME_CHARS, MIXED_PORT_LISTENER_NAME, SYSTEM_UPDATER_RULE_ID,
     TRAFFIC_MIXED_PORT_KEY, parse_custom_listener_mihomo_name, traffic_custom_listener_key,
 };
@@ -7711,265 +7712,355 @@ impl AntlaneEngine {
 
     pub async fn save_rule_with_result_expected(
         &self,
-        mut rule: AppRule,
+        rule: AppRule,
         expected_preset_id: Option<Uuid>,
         expected_revision: Option<u64>,
     ) -> Result<RuleSaveResult> {
+        let res = self
+            .save_rules_internal(vec![rule], expected_preset_id, expected_revision)
+            .await?;
+        let saved_rule = res
+            .rules
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("保存规则失败：内部结果为空"))?;
+        Ok(RuleSaveResult {
+            persisted: res.persisted,
+            rule: saved_rule,
+            apply_error: res.apply_error,
+        })
+    }
+
+    pub async fn save_rules_batch_with_result(
+        &self,
+        rules: Vec<AppRule>,
+    ) -> Result<RulesBatchSaveResult> {
+        self.save_rules_batch_with_result_expected(rules, None, None)
+            .await
+    }
+
+    pub async fn save_rules_batch_with_result_expected(
+        &self,
+        rules: Vec<AppRule>,
+        expected_preset_id: Option<Uuid>,
+        expected_revision: Option<u64>,
+    ) -> Result<RulesBatchSaveResult> {
+        if rules.is_empty() {
+            return Err(anyhow!("批量保存的规则列表不能为空"));
+        }
+        if rules.len() > MAX_BATCH_RULES {
+            return Err(anyhow!("单次批量保存最多支持 {MAX_BATCH_RULES} 条规则"));
+        }
+        self.save_rules_internal(rules, expected_preset_id, expected_revision)
+            .await
+    }
+
+    async fn save_rules_internal(
+        &self,
+        mut rules: Vec<AppRule>,
+        expected_preset_id: Option<Uuid>,
+        expected_revision: Option<u64>,
+    ) -> Result<RulesBatchSaveResult> {
+
         self.ensure_config_writable()?;
         self.ensure_no_pending_switch_journal()?;
-        if is_reserved_rule_id(rule.id) {
-            return Err(anyhow!("规则 ID 为系统保留标识，不能用于普通应用规则"));
-        }
-        let _rule_guard = self.rule_mutation_lock.lock().await;
+                let _rule_guard = self.rule_mutation_lock.lock().await;
         self.ensure_mutation_preconditions_locked()?;
-        rule.pattern = AppConfig::normalize_pattern(rule.match_mode, &rule.pattern);
-        if rule.pattern.is_empty() {
-            return Err(anyhow!("规则目标路径或进程名不能为空"));
-        }
+
         let mihomo_exe = self.mihomo.active_binary_path();
-        validate_rule_target(rule.match_mode, &rule.pattern, mihomo_exe.as_deref())?;
-        if let Some(ref pf) = rule.process_filter {
-            let norm_pf = normalize_and_validate_process_filter(pf).map_err(|e| anyhow!(e))?;
-            if norm_pf.is_some() && rule.match_mode == MatchMode::PackageFamily {
-                return Err(anyhow!(
-                    "MSIX 应用包规则暂不支持精细进程过滤（命令行 / 工作目录）"
-                ));
-            }
-            rule.process_filter = norm_pf;
-        }
-        if rule.name.trim().is_empty() {
-            rule.name = match rule.match_mode {
-                MatchMode::ExecutablePath | MatchMode::ProcessName => Path::new(&rule.pattern)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&rule.pattern)
-                    .to_string(),
-                MatchMode::DirectoryPrefix => rule.pattern.clone(),
-                MatchMode::PackageFamily => rule
-                    .pattern
-                    .rsplit_once('_')
-                    .map(|(n, _)| n)
-                    .unwrap_or(&rule.pattern)
-                    .to_string(),
-            };
-        }
+        let profiles_list = self.mihomo.list_profiles().0;
+
+        let mut seen_batch_rule_ids = HashSet::with_capacity(rules.len());
+        let mut seen_batch_split_lane_ids = HashSet::new();
 
         let (prev_rules, next_rules_preview, default_policy, block_ipv6) = {
             let cfg = self.state.config.read().unwrap();
-            // Reject cross-rule UUID collision: rule.id must not collide with any other rule's split_lanes ID
-            if cfg.rules.iter().any(|other| {
-                other.id != rule.id && other.split_lanes.iter().any(|l| l.id == rule.id)
-            }) {
-                return Err(anyhow!(
-                    "规则 ID（{}）与其他规则的副通道分流 ID 冲突",
-                    rule.id
-                ));
-            }
-            match rule.action {
-                RuleAction::Proxy { proxy_id } => {
-                    if proxy_id != BUILTIN_MIHOMO_PROXY_ID {
-                        if !cfg.proxies.iter().any(|p| p.id == proxy_id) {
-                            return Err(anyhow!("所选独立代理服务器不存在，请先添加并保存"));
-                        }
-                        rule.action = RuleAction::Proxy {
-                            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-                        };
-                        rule.mihomo_target = Some(custom_proxy_mihomo_name(proxy_id));
-                    } else {
-                        rule.mihomo_target = rule
-                            .mihomo_target
-                            .take()
-                            .filter(|s| !s.trim().is_empty());
-                        if let Some(ref target) = rule.mihomo_target {
-                            if !is_valid_rule_target_input(target) {
-                                return Err(anyhow!("所选 mihomo 策略组或节点名称包含非法字符"));
-                            }
-                            if target
-                                .to_ascii_lowercase()
-                                .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
-                            {
-                                let Some(custom_id) = parse_custom_proxy_mihomo_name(target) else {
-                                    return Err(anyhow!("所选独立代理服务器不存在，请先添加并保存"));
-                                };
-                                if !cfg.proxies.iter().any(|p| p.id == custom_id) {
-                                    return Err(anyhow!("所选独立代理服务器不存在，请先添加并保存"));
-                                }
-                            } else if is_cross_profile_mihomo_name(target) {
-                                let Some((profile_id, _)) =
-                                    parse_cross_profile_node_mihomo_name(target)
-                                else {
-                                    return Err(anyhow!("所选跨订阅节点标识格式无效"));
-                                };
-                                if !self
-                                    .mihomo
-                                    .list_profiles()
-                                    .0
-                                    .iter()
-                                    .any(|p| p.id == profile_id)
-                                {
-                                    return Err(anyhow!("所选跨订阅节点对应的订阅不存在"));
-                                }
-                            }
-                        }
+
+            for rule in &mut rules {
+                if is_reserved_rule_id(rule.id) {
+                    return Err(anyhow!("规则 ID 为系统保留标识，不能用于普通应用规则"));
+                }
+                if !seen_batch_rule_ids.insert(rule.id) {
+                    return Err(anyhow!("批量保存中包含重复的规则 ID（{}）", rule.id));
+                }
+                rule.pattern = AppConfig::normalize_pattern(rule.match_mode, &rule.pattern);
+                if rule.pattern.is_empty() {
+                    return Err(anyhow!("规则目标路径或进程名不能为空"));
+                }
+                validate_rule_target(rule.match_mode, &rule.pattern, mihomo_exe.as_deref())?;
+                if let Some(ref pf) = rule.process_filter {
+                    let norm_pf =
+                        normalize_and_validate_process_filter(pf).map_err(|e| anyhow!(e))?;
+                    if norm_pf.is_some() && rule.match_mode == MatchMode::PackageFamily {
+                        return Err(anyhow!(
+                            "MSIX 应用包规则暂不支持精细进程过滤（命令行 / 工作目录）"
+                        ));
                     }
-                    if !rule.split_lanes.is_empty() {
-                        let normalized_lanes = normalize_and_validate_split_lanes(&rule.split_lanes)
-                            .map_err(|e| anyhow!(e))?;
-                        let profiles_list = self.mihomo.list_profiles().0;
-                        for lane in &normalized_lanes {
-                            if lane.id == rule.id || is_reserved_rule_id(lane.id) {
-                                return Err(anyhow!(
-                                    "副通道「{}」的 ID 与规则或系统保留标识冲突",
-                                    lane.name
-                                ));
+                    rule.process_filter = norm_pf;
+                }
+                if rule.name.trim().is_empty() {
+                    rule.name = match rule.match_mode {
+                        MatchMode::ExecutablePath | MatchMode::ProcessName => {
+                            Path::new(&rule.pattern)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&rule.pattern)
+                                .to_string()
+                        }
+                        MatchMode::DirectoryPrefix => rule.pattern.clone(),
+                        MatchMode::PackageFamily => rule
+                            .pattern
+                            .rsplit_once('_')
+                            .map(|(n, _)| n)
+                            .unwrap_or(&rule.pattern)
+                            .to_string(),
+                    };
+                }
+
+                match rule.action {
+                    RuleAction::Proxy { proxy_id } => {
+                        if proxy_id != BUILTIN_MIHOMO_PROXY_ID {
+                            if !cfg.proxies.iter().any(|p| p.id == proxy_id) {
+                                return Err(anyhow!("所选独立代理服务器不存在，请先添加并保存"));
                             }
-                            if cfg.rules.iter().any(|other| {
-                                other.id != rule.id
-                                    && (other.id == lane.id
-                                        || other.split_lanes.iter().any(|ol| ol.id == lane.id))
-                            }) {
-                                return Err(anyhow!(
-                                    "副通道「{}」的 ID（{}）与其他规则或其副通道 ID 冲突",
-                                    lane.name,
-                                    lane.id
-                                ));
-                            }
-                            if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
-                                if !is_valid_rule_target_input(mihomo_target) {
+                            rule.action = RuleAction::Proxy {
+                                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                            };
+                            rule.mihomo_target = Some(custom_proxy_mihomo_name(proxy_id));
+                        } else {
+                            rule.mihomo_target = rule
+                                .mihomo_target
+                                .take()
+                                .filter(|s| !s.trim().is_empty());
+                            if let Some(ref target) = rule.mihomo_target {
+                                if !is_valid_rule_target_input(target) {
                                     return Err(anyhow!(
-                                        "副通道「{}」所选 mihomo 策略组或节点名称包含非法字符",
-                                        lane.name
+                                        "所选 mihomo 策略组或节点名称包含非法字符"
                                     ));
                                 }
-                                if mihomo_target
+                                if target
                                     .to_ascii_lowercase()
                                     .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
                                 {
-                                    let Some(custom_id) =
-                                        parse_custom_proxy_mihomo_name(mihomo_target)
+                                    let Some(custom_id) = parse_custom_proxy_mihomo_name(target)
                                     else {
                                         return Err(anyhow!(
-                                            "副通道「{}」所选独立代理服务器不存在，请先添加并保存",
-                                            lane.name
+                                            "所选独立代理服务器不存在，请先添加并保存"
                                         ));
                                     };
                                     if !cfg.proxies.iter().any(|p| p.id == custom_id) {
                                         return Err(anyhow!(
-                                            "副通道「{}」所选独立代理服务器不存在，请先添加并保存",
-                                            lane.name
+                                            "所选独立代理服务器不存在，请先添加并保存"
                                         ));
                                     }
-                                } else if is_cross_profile_mihomo_name(mihomo_target) {
+                                } else if is_cross_profile_mihomo_name(target) {
                                     let Some((profile_id, _)) =
-                                        parse_cross_profile_node_mihomo_name(mihomo_target)
+                                        parse_cross_profile_node_mihomo_name(target)
                                     else {
-                                        return Err(anyhow!(
-                                            "副通道「{}」所选跨订阅节点标识格式无效",
-                                            lane.name
-                                        ));
+                                        return Err(anyhow!("所选跨订阅节点标识格式无效"));
                                     };
                                     if !profiles_list.iter().any(|p| p.id == profile_id) {
+                                        return Err(anyhow!("所选跨订阅节点对应的订阅不存在"));
+                                    }
+                                }
+                            }
+                        }
+                        if rule.kill_switch
+                            && rule
+                                .mihomo_target
+                                .as_deref()
+                                .is_some_and(is_direct_like_outbound)
+                        {
+                            return Err(anyhow!(
+                                "已开启防泄露（Kill Switch）的代理规则不允许直接绑定 DIRECT / PASS / COMPATIBLE，请先关闭防泄露或改为有效代理组/节点"
+                            ));
+                        }
+                        if !rule.split_lanes.is_empty() {
+                            let normalized_lanes =
+                                normalize_and_validate_split_lanes(&rule.split_lanes)
+                                    .map_err(|e| anyhow!(e))?;
+                            for lane in &normalized_lanes {
+                                if lane.id == rule.id || is_reserved_rule_id(lane.id) {
+                                    return Err(anyhow!(
+                                        "副通道「{}」的 ID 与规则或系统保留标识冲突",
+                                        lane.name
+                                    ));
+                                }
+                                if !seen_batch_split_lane_ids.insert(lane.id) {
+                                    return Err(anyhow!(
+                                        "副通道「{}」的 ID（{}）与批次内其他规则的副通道 ID 冲突",
+                                        lane.name,
+                                        lane.id
+                                    ));
+                                }
+                                if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
+                                    if !is_valid_rule_target_input(mihomo_target) {
                                         return Err(anyhow!(
-                                            "副通道「{}」所选跨订阅节点对应的订阅不存在",
+                                            "副通道「{}」所选 mihomo 策略组或节点名称包含非法字符",
+                                            lane.name
+                                        ));
+                                    }
+                                    if mihomo_target
+                                        .to_ascii_lowercase()
+                                        .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                                    {
+                                        let Some(custom_id) =
+                                            parse_custom_proxy_mihomo_name(mihomo_target)
+                                        else {
+                                            return Err(anyhow!(
+                                                "副通道「{}」所选独立代理服务器不存在，请先添加并保存",
+                                                lane.name
+                                            ));
+                                        };
+                                        if !cfg.proxies.iter().any(|p| p.id == custom_id) {
+                                            return Err(anyhow!(
+                                                "副通道「{}」所选独立代理服务器不存在，请先添加并保存",
+                                                lane.name
+                                            ));
+                                        }
+                                    } else if is_cross_profile_mihomo_name(mihomo_target) {
+                                        let Some((profile_id, _)) =
+                                            parse_cross_profile_node_mihomo_name(mihomo_target)
+                                        else {
+                                            return Err(anyhow!(
+                                                "副通道「{}」所选跨订阅节点标识格式无效",
+                                                lane.name
+                                            ));
+                                        };
+                                        if !profiles_list.iter().any(|p| p.id == profile_id) {
+                                            return Err(anyhow!(
+                                                "副通道「{}」所选跨订阅节点对应的订阅不存在",
+                                                lane.name
+                                            ));
+                                        }
+                                    }
+                                    if rule.kill_switch && is_direct_like_outbound(mihomo_target) {
+                                        return Err(anyhow!(
+                                            "已开启防泄露（Kill Switch）的代理规则不允许副通道「{}」的代理目标直接绑定 DIRECT / PASS / COMPATIBLE，如需直连请改用「直连出站」",
                                             lane.name
                                         ));
                                     }
                                 }
-                                if rule.kill_switch && is_direct_like_outbound(mihomo_target) {
-                                    return Err(anyhow!(
-                                        "已开启防泄露（Kill Switch）的代理规则不允许副通道「{}」的代理目标直接绑定 DIRECT / PASS / COMPATIBLE，如需直连请改用「直连出站」",
-                                        lane.name
-                                    ));
-                                }
                             }
+                            rule.split_lanes = normalized_lanes;
                         }
-                        rule.split_lanes = normalized_lanes;
-                    }
-                    if let Some(ref eg) = rule.exit_guard {
-                        let norm_eg =
-                            normalize_and_validate_exit_guard(eg).map_err(|e| anyhow!(e))?;
-                        if let ExitGuardAction::Failover {
-                            ref fallback_target,
-                            ..
-                        } = norm_eg.action
-                        {
-                            if !fallback_target.is_empty() {
-                                if !is_valid_rule_target_input(fallback_target) {
-                                    return Err(anyhow!(
-                                        "Exit Guard 备用出口所选 mihomo 策略组或节点名称包含非法字符"
-                                    ));
-                                }
-                                if rule.kill_switch && is_direct_like_outbound(fallback_target) {
-                                    return Err(anyhow!(
-                                        "已开启防泄露（Kill Switch）的代理规则不允许 Exit Guard 备用出口直接绑定 DIRECT / PASS / COMPATIBLE"
-                                    ));
-                                }
-                                if fallback_target
-                                    .to_ascii_lowercase()
-                                    .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
-                                {
-                                    let Some(custom_id) =
-                                        parse_custom_proxy_mihomo_name(fallback_target)
-                                    else {
+                        if let Some(ref eg) = rule.exit_guard {
+                            let norm_eg =
+                                normalize_and_validate_exit_guard(eg).map_err(|e| anyhow!(e))?;
+                            if let ExitGuardAction::Failover {
+                                ref fallback_target,
+                                ..
+                            } = norm_eg.action
+                            {
+                                if !fallback_target.is_empty() {
+                                    if !is_valid_rule_target_input(fallback_target) {
                                         return Err(anyhow!(
-                                            "Exit Guard 备用出口所选独立代理服务器不存在，请先添加并保存"
-                                        ));
-                                    };
-                                    if !cfg.proxies.iter().any(|p| p.id == custom_id) {
-                                        return Err(anyhow!(
-                                            "Exit Guard 备用出口所选独立代理服务器不存在，请先添加并保存"
+                                            "Exit Guard 备用出口所选 mihomo 策略组或节点名称包含非法字符"
                                         ));
                                     }
-                                } else if is_cross_profile_mihomo_name(fallback_target) {
-                                    let Some((profile_id, _)) =
-                                        parse_cross_profile_node_mihomo_name(fallback_target)
-                                    else {
-                                        return Err(anyhow!(
-                                            "Exit Guard 备用出口所选跨订阅节点标识格式无效"
-                                        ));
-                                    };
-                                    if !self
-                                        .mihomo
-                                        .list_profiles()
-                                        .0
-                                        .iter()
-                                        .any(|p| p.id == profile_id)
+                                    if rule.kill_switch
+                                        && is_direct_like_outbound(fallback_target)
                                     {
                                         return Err(anyhow!(
-                                            "Exit Guard 备用出口所选跨订阅节点对应的订阅不存在"
+                                            "已开启防泄露（Kill Switch）的代理规则不允许 Exit Guard 备用出口直接绑定 DIRECT / PASS / COMPATIBLE"
                                         ));
+                                    }
+                                    if fallback_target
+                                        .to_ascii_lowercase()
+                                        .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                                    {
+                                        let Some(custom_id) =
+                                            parse_custom_proxy_mihomo_name(fallback_target)
+                                        else {
+                                            return Err(anyhow!(
+                                                "Exit Guard 备用出口所选独立代理服务器不存在，请先添加并保存"
+                                            ));
+                                        };
+                                        if !cfg.proxies.iter().any(|p| p.id == custom_id) {
+                                            return Err(anyhow!(
+                                                "Exit Guard 备用出口所选独立代理服务器不存在，请先添加并保存"
+                                            ));
+                                        }
+                                    } else if is_cross_profile_mihomo_name(fallback_target) {
+                                        let Some((profile_id, _)) =
+                                            parse_cross_profile_node_mihomo_name(fallback_target)
+                                        else {
+                                            return Err(anyhow!(
+                                                "Exit Guard 备用出口所选跨订阅节点标识格式无效"
+                                            ));
+                                        };
+                                        if !profiles_list.iter().any(|p| p.id == profile_id) {
+                                            return Err(anyhow!(
+                                                "Exit Guard 备用出口所选跨订阅节点对应的订阅不存在"
+                                            ));
+                                        }
                                     }
                                 }
                             }
+                            rule.exit_guard = Some(norm_eg);
                         }
-                        rule.exit_guard = Some(norm_eg);
                     }
-                }
-                RuleAction::Direct | RuleAction::Block => {
-                    if !rule.split_lanes.is_empty() {
-                        return Err(anyhow!(
-                            "仅「走代理」规则支持配置副通道分流例外（Split-Lane）"
-                        ));
+                    RuleAction::Direct | RuleAction::Block => {
+                        if !rule.split_lanes.is_empty() {
+                            return Err(anyhow!(
+                                "仅「走代理」规则支持配置副通道分流例外（Split-Lane）"
+                            ));
+                        }
+                        if rule.exit_guard.is_some() {
+                            return Err(anyhow!(
+                                "仅「走代理」规则支持配置 AI 出口风控守护（Exit Guard）"
+                            ));
+                        }
+                        rule.mihomo_target = None;
+                        rule.allow_quic = false;
+                        rule.bypass_tailscale = false;
+                        rule.bypass_lan_direct = false;
+                        rule.split_lanes.clear();
+                        rule.exit_guard = None;
                     }
-                    if rule.exit_guard.is_some() {
-                        return Err(anyhow!(
-                            "仅「走代理」规则支持配置 AI 出口风控守护（Exit Guard）"
-                        ));
-                    }
-                    rule.mihomo_target = None;
-                    rule.allow_quic = false;
-                    rule.bypass_tailscale = false;
-                    rule.bypass_lan_direct = false;
-                    rule.split_lanes.clear();
-                    rule.exit_guard = None;
                 }
             }
+
+            // Cross-rule UUID collision checks across the batch and existing rules
+            for rule in &rules {
+                if seen_batch_split_lane_ids.contains(&rule.id) {
+                    return Err(anyhow!(
+                        "规则 ID（{}）与批次内其他规则的副通道分流 ID 冲突",
+                        rule.id
+                    ));
+                }
+                if cfg.rules.iter().any(|other| {
+                    !seen_batch_rule_ids.contains(&other.id)
+                        && other.split_lanes.iter().any(|l| l.id == rule.id)
+                }) {
+                    return Err(anyhow!(
+                        "规则 ID（{}）与其他规则的副通道分流 ID 冲突",
+                        rule.id
+                    ));
+                }
+                for lane in &rule.split_lanes {
+                    if cfg.rules.iter().any(|other| {
+                        !seen_batch_rule_ids.contains(&other.id)
+                            && (other.id == lane.id
+                                || other.split_lanes.iter().any(|ol| ol.id == lane.id))
+                    }) {
+                        return Err(anyhow!(
+                            "副通道「{}」的 ID（{}）与其他规则或其副通道 ID 冲突",
+                            lane.name,
+                            lane.id
+                        ));
+                    }
+                }
+            }
+
             let prev = cfg.rules.clone();
             let mut preview = prev.clone();
-            if let Some(existing) = preview.iter_mut().find(|r| r.id == rule.id) {
-                *existing = rule.clone();
-            } else {
-                preview.push(rule.clone());
+            for rule in &rules {
+                if let Some(existing) = preview.iter_mut().find(|r| r.id == rule.id) {
+                    *existing = rule.clone();
+                } else {
+                    preview.push(rule.clone());
+                }
             }
             (
                 prev,
@@ -7978,47 +8069,11 @@ impl AntlaneEngine {
                 cfg.block_ipv6_on_proxy,
             )
         };
+
         let prev_combined = self.effective_mihomo_rules(&prev_rules);
         let next_combined = self.effective_mihomo_rules(&next_rules_preview);
         let prev_bindings =
             extract_mihomo_rule_bindings_with_default(&prev_combined, &default_policy);
-        let uses_builtin_mihomo = matches!(
-            rule.action,
-            RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
-        );
-        if rule.kill_switch
-            && uses_builtin_mihomo
-            && rule
-                .mihomo_target
-                .as_deref()
-                .is_some_and(is_direct_like_outbound)
-        {
-            return Err(anyhow!(
-                "已开启防泄露（Kill Switch）的代理规则不允许直接绑定 DIRECT / PASS / COMPATIBLE，请先关闭防泄露或改为有效代理组/节点"
-            ));
-        }
-        let prev_split_lanes_snapshot = prev_rules
-            .iter()
-            .find(|r| r.id == rule.id)
-            .map(|r| r.split_lanes.clone())
-            .unwrap_or_default();
-        let split_lanes_changed = prev_split_lanes_snapshot != rule.split_lanes;
-        let activates_policy = rule.enabled
-            && uses_builtin_mihomo
-            && (rule.mihomo_target.is_some()
-                || rule.kill_switch
-                || rule.allow_quic
-                || rule.split_lanes.iter().any(|l| l.enabled)
-                || rule.exit_guard.as_ref().is_some_and(|eg| {
-                    eg.enabled
-                        && matches!(
-                            eg.action,
-                            ExitGuardAction::Failover {
-                                ref fallback_target,
-                                ..
-                            } if !fallback_target.trim().is_empty()
-                        )
-                }));
         let next_bindings =
             extract_mihomo_rule_bindings_with_default(&next_combined, &default_policy);
         let prev_ks_rules = extract_mihomo_kill_switch_rules(&prev_combined);
@@ -8030,10 +8085,39 @@ impl AntlaneEngine {
         let prev_split_direct = has_split_direct_rules(&prev_combined);
         let next_split_direct = has_split_direct_rules(&next_combined);
 
-        // Validate preset concurrency BEFORE mutating Mihomo or disk.
+        let split_lanes_changed = rules.iter().any(|rule| {
+            let prev_lanes = prev_rules
+                .iter()
+                .find(|r| r.id == rule.id)
+                .map(|r| r.split_lanes.as_slice())
+                .unwrap_or(&[]);
+            prev_lanes != rule.split_lanes.as_slice()
+        });
+        let activates_policy = rules.iter().any(|rule| {
+            let uses_builtin_mihomo = matches!(
+                rule.action,
+                RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+            );
+            rule.enabled
+                && uses_builtin_mihomo
+                && (rule.mihomo_target.is_some()
+                    || rule.kill_switch
+                    || rule.allow_quic
+                    || rule.split_lanes.iter().any(|l| l.enabled)
+                    || rule.exit_guard.as_ref().is_some_and(|eg| {
+                        eg.enabled
+                            && matches!(
+                                eg.action,
+                                ExitGuardAction::Failover {
+                                    ref fallback_target,
+                                    ..
+                                } if !fallback_target.trim().is_empty()
+                            )
+                    }))
+        });
+
         self.check_preset_expected(expected_preset_id, expected_revision)?;
 
-        // Create dedicated IN-NAME listeners / KS strict sub-rules and publish ports+blocks BEFORE routing traffic
         let mut pre_reloaded = false;
         if activates_policy {
             pre_reloaded = self
@@ -8064,27 +8148,30 @@ impl AntlaneEngine {
             );
         }
 
-        let saved_rule = rule.clone();
-        // Class A: write presets.json authority FIRST; once committed, never roll back presets.json.
+        let saved_rules = rules.clone();
         let mut apply_errors: Vec<String> = Vec::new();
         let (_prev_presets, next_cfg, save_cfg_err) = match self
             .commit_active_preset_and_app_config_class_a(
                 expected_preset_id,
                 expected_revision,
                 |preset| {
-                    if let Some(existing) = preset.rules.iter_mut().find(|r| r.id == saved_rule.id) {
-                        *existing = saved_rule.clone();
-                    } else {
-                        preset.rules.push(saved_rule.clone());
+                    for sr in &saved_rules {
+                        if let Some(existing) = preset.rules.iter_mut().find(|r| r.id == sr.id) {
+                            *existing = sr.clone();
+                        } else {
+                            preset.rules.push(sr.clone());
+                        }
                     }
                     clear_pending_selection_auth(preset);
                     Ok(())
                 },
                 |cfg| {
-                    if let Some(existing) = cfg.rules.iter_mut().find(|r| r.id == rule.id) {
-                        *existing = rule;
-                    } else {
-                        cfg.rules.push(rule);
+                    for rule in rules {
+                        if let Some(existing) = cfg.rules.iter_mut().find(|r| r.id == rule.id) {
+                            *existing = rule;
+                        } else {
+                            cfg.rules.push(rule);
+                        }
                     }
                 },
             ) {
@@ -8172,14 +8259,17 @@ impl AntlaneEngine {
                     }
                 }
                 Err(e) => {
-                    warn!("Failed updating mihomo rule policies after rule save: {}", e);
+                    warn!(
+                        "Failed updating mihomo rule policies after batch rule save: {}",
+                        e
+                    );
                     self.mark_mihomo_policy_resync_pending(std::time::Instant::now());
                     apply_errors.push(format!("Mihomo 策略同步失败: {e}"));
                 }
             }
         }
         if split_lanes_changed {
-            self.close_stale_mihomo_connections_best_effort("rule split-lane update")
+            self.close_stale_mihomo_connections_best_effort("rule batch split-lane update")
                 .await;
         }
         self.notify_exit_guard_recheck();
@@ -8188,9 +8278,9 @@ impl AntlaneEngine {
         } else {
             Some(format!("规则已保存，但{}", apply_errors.join("；")))
         };
-        Ok(RuleSaveResult {
+        Ok(RulesBatchSaveResult {
             persisted: true,
-            rule: saved_rule,
+            rules: saved_rules,
             apply_error,
         })
     }

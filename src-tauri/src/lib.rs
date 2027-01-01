@@ -27,6 +27,7 @@ use antlane_common::{
     PresetSwitchResult, ProfileBindableNodesEntry, ProcessLineageSnapshot, ProxyHealthStatus, ProxyServerConfig,
     RoutingTemplate,
     RoutingTemplateDetail, RuleAction, RuleDeleteResult, RuleExitGuardStatus, RuleSaveResult,
+    RulesBatchSaveResult,
     RunningProcessInfo,
     SubscriptionRoutingSummary, SystemUpdaterProxyConfig, TrafficBucketWindow,
     TrafficStatsSnapshot, UserMihomoConfigPatch, WslProxyConfig, BUILTIN_MIHOMO_PROXY_ID,
@@ -892,6 +893,29 @@ async fn save_rule(
                 }
                 _ => Err("Unexpected IPC response".into()),
             }
+        }
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn save_rules_batch(
+    rules: Vec<AppRule>,
+    expected_preset_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+) -> Result<RulesBatchSaveResult, String> {
+    match ipc_client::request(IpcRequest::SaveRulesBatch {
+        rules: rules.clone(),
+        expected_preset_id,
+        expected_revision,
+    })
+    .await
+    .map_err(map_err)?
+    {
+        IpcResponse::RulesBatchSaved { result } => Ok(*result),
+        IpcResponse::Error { message } if is_unknown_ipc_variant(&message, "save_rules_batch") => {
+            Err("当前后台服务版本不支持原子批量保存规则，请重启或更新 Antlane 服务后重试".into())
         }
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),
@@ -3059,6 +3083,7 @@ pub fn run() {
             delete_custom_proxy_group,
             test_proxy,
             save_rule,
+            save_rules_batch,
             delete_rule,
             emergency_unlock,
             sync_wfp,

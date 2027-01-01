@@ -632,6 +632,25 @@ impl RequestHandler for AntlaneEngine {
                         message: e.to_string(),
                     },
                 },
+                IpcRequest::SaveRulesBatch {
+                    rules,
+                    expected_preset_id,
+                    expected_revision,
+                } => match self
+                    .save_rules_batch_with_result_expected(
+                        rules,
+                        expected_preset_id,
+                        expected_revision,
+                    )
+                    .await
+                {
+                    Ok(result) => IpcResponse::RulesBatchSaved {
+                        result: Box::new(result),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
                 IpcRequest::DeleteRule {
                     rule_id,
                     expected_preset_id,
@@ -2944,6 +2963,27 @@ mod tests {
                 expected_preset_id: None,
                 expected_revision: None,
             },
+            IpcRequest::SaveRulesBatch {
+                rules: vec![antlane_common::AppRule {
+                    id: uuid::Uuid::new_v4(),
+                    name: "unpriv-batch".into(),
+                    enabled: true,
+                    match_mode: antlane_common::MatchMode::ProcessName,
+                    pattern: "unpriv-batch.exe".into(),
+                    include_children: false,
+                    kill_switch: false,
+                    action: antlane_common::RuleAction::Direct,
+                    mihomo_target: None,
+                    allow_quic: false,
+                    bypass_tailscale: false,
+                    bypass_lan_direct: false,
+                    split_lanes: Vec::new(),
+                    exit_guard: None,
+                    process_filter: None,
+                }],
+                expected_preset_id: None,
+                expected_revision: None,
+            },
             IpcRequest::SaveDirectBypassConfig {
                 config: antlane_common::DirectBypassConfig::default(),
             },
@@ -4344,6 +4384,174 @@ rules:
             other => panic!("expected RuleDeleted response, got {other:?}"),
         }
         assert!(engine.get_status().await.config.rules.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_rules_batch_saves_atomically_validates_all_and_enforces_admin() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-ipc-rules-batch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let make_rule = |name: &str, pattern: &str| antlane_common::AppRule {
+            id: uuid::Uuid::new_v4(),
+            name: name.into(),
+            enabled: true,
+            match_mode: antlane_common::MatchMode::ProcessName,
+            pattern: pattern.into(),
+            include_children: true,
+            kill_switch: false,
+            action: antlane_common::RuleAction::Direct,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+        };
+
+        // 1. Standard (non-elevated) callers are denied at the IPC permission gate.
+        let unpriv_req = IpcRequest::SaveRulesBatch {
+            rules: vec![make_rule("A", "a.exe")],
+            expected_preset_id: None,
+            expected_revision: None,
+        };
+        assert!(!unpriv_req.is_standard_user_allowed());
+        assert!(engine.get_status().await.config.rules.is_empty());
+
+        // 2. Invalid rule inside batch rejects entire batch without persisting any rule.
+        let shared_lane_id = uuid::Uuid::new_v4();
+        let make_proxy_with_lane = |name: &str, pattern: &str| antlane_common::AppRule {
+            id: uuid::Uuid::new_v4(),
+            name: name.into(),
+            enabled: true,
+            match_mode: antlane_common::MatchMode::ProcessName,
+            pattern: pattern.into(),
+            include_children: true,
+            kill_switch: false,
+            action: antlane_common::RuleAction::Proxy {
+                proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: vec![antlane_common::AppSplitLaneRule {
+                id: shared_lane_id,
+                name: "Shared".into(),
+                enabled: true,
+                criteria: antlane_common::SplitLaneMatchCriteria {
+                    child_processes: vec!["git.exe".into()],
+                    domains: Vec::new(),
+                    domain_presets: Vec::new(),
+                    combine_mode: antlane_common::SplitLaneCombineMode::Any,
+                },
+                target: antlane_common::SplitLaneTarget::Direct,
+            }],
+            exit_guard: None,
+            process_filter: None,
+        };
+
+        let collision_err = engine
+            .handle(
+                IpcRequest::SaveRulesBatch {
+                    rules: vec![
+                        make_proxy_with_lane("One", "one.exe"),
+                        make_proxy_with_lane("Two", "two.exe"),
+                    ],
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
+                std::process::id(),
+                true,
+            )
+            .await;
+        assert!(matches!(collision_err, IpcResponse::Error { .. }));
+        assert!(engine.get_status().await.config.rules.is_empty());
+
+        let empty_pat_err = engine
+            .handle(
+                IpcRequest::SaveRulesBatch {
+                    rules: vec![make_rule("Good", "good.exe"), make_rule("Bad", "   ")],
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
+                std::process::id(),
+                true,
+            )
+            .await;
+        assert!(matches!(empty_pat_err, IpcResponse::Error { .. }));
+        assert!(engine.get_status().await.config.rules.is_empty());
+
+        // 3. Valid batch of 3 rules persists atomically in one call.
+        engine.set_mock_wfp_sync_error_for_test(None);
+        let batch = vec![
+            make_rule("ChatGPT", "  ChatGPT.exe "),
+            make_rule("Claude", "Claude.exe"),
+            make_rule("Cursor", "Cursor.exe"),
+        ];
+        match engine
+            .handle(
+                IpcRequest::SaveRulesBatch {
+                    rules: batch,
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
+                std::process::id(),
+                true,
+            )
+            .await
+        {
+            IpcResponse::RulesBatchSaved { result } => {
+                assert!(result.persisted);
+                assert!(result.apply_error.is_none());
+                assert_eq!(result.rules.len(), 3);
+                assert_eq!(result.rules[0].pattern, "chatgpt.exe");
+                assert_eq!(result.rules[1].pattern, "claude.exe");
+                assert_eq!(result.rules[2].pattern, "cursor.exe");
+            }
+            other => panic!("expected RulesBatchSaved response, got {other:?}"),
+        }
+        assert_eq!(engine.get_status().await.config.rules.len(), 3);
+
+        // 4. Exceeding MAX_BATCH_RULES (65 rules) fails atomically without adding any rule.
+        let too_many: Vec<_> = (0..=antlane_common::MAX_BATCH_RULES)
+            .map(|i| make_rule(&format!("TooMany{i}"), &format!("toomany{i}.exe")))
+            .collect();
+        let max_err = engine
+            .handle(
+                IpcRequest::SaveRulesBatch {
+                    rules: too_many,
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
+                std::process::id(),
+                true,
+            )
+            .await;
+        assert!(matches!(max_err, IpcResponse::Error { .. }));
+        assert_eq!(engine.get_status().await.config.rules.len(), 3);
+
+        // 5. Stale expected_revision fails atomically without adding any rule.
+        let stale_err = engine
+            .handle(
+                IpcRequest::SaveRulesBatch {
+                    rules: vec![make_rule("StaleA", "stale-a.exe"), make_rule("StaleB", "stale-b.exe")],
+                    expected_preset_id: None,
+                    expected_revision: Some(u64::MAX),
+                },
+                std::process::id(),
+                true,
+            )
+            .await;
+        assert!(matches!(stale_err, IpcResponse::Error { .. }));
+        assert_eq!(engine.get_status().await.config.rules.len(), 3);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

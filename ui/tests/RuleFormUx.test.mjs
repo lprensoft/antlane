@@ -21,6 +21,16 @@ let createTargetPickTracker;
 let shouldAutofillRuleName;
 let detectCliTargetHint;
 let resolveInboundAuthPayload;
+let normalizeTargetKey;
+let buildExistingRuleTargetKeySet;
+let parseBatchManualTargets;
+let cloneSplitLanesWithFreshIds;
+let buildBatchRulesFromDraft;
+let countActiveAdvancedRuleOptions;
+let resolveRuleFormTargets;
+let canAddMorePickerTargets;
+let insertMultilineProcessPaste;
+let MAX_BATCH_RULES;
 let PASSWORD_MASK;
 let translate;
 
@@ -39,8 +49,17 @@ before(async () => {
           shouldAutofillRuleName,
           detectCliTargetHint,
           resolveInboundAuthPayload,
+          normalizeTargetKey,
+          buildExistingRuleTargetKeySet,
+          parseBatchManualTargets,
+          cloneSplitLanesWithFreshIds,
+          buildBatchRulesFromDraft,
+          countActiveAdvancedRuleOptions,
+          resolveRuleFormTargets,
+          canAddMorePickerTargets,
+          insertMultilineProcessPaste,
         } from "./src/ruleFormHelpers.ts";
-        export { PASSWORD_MASK } from "./src/types.ts";
+        export { MAX_BATCH_RULES, PASSWORD_MASK } from "./src/types.ts";
         export { translate } from "./src/i18n.ts";
       `,
       resolveDir: uiRoot,
@@ -76,6 +95,16 @@ before(async () => {
   shouldAutofillRuleName = mod.shouldAutofillRuleName;
   detectCliTargetHint = mod.detectCliTargetHint;
   resolveInboundAuthPayload = mod.resolveInboundAuthPayload;
+  normalizeTargetKey = mod.normalizeTargetKey;
+  buildExistingRuleTargetKeySet = mod.buildExistingRuleTargetKeySet;
+  parseBatchManualTargets = mod.parseBatchManualTargets;
+  cloneSplitLanesWithFreshIds = mod.cloneSplitLanesWithFreshIds;
+  buildBatchRulesFromDraft = mod.buildBatchRulesFromDraft;
+  countActiveAdvancedRuleOptions = mod.countActiveAdvancedRuleOptions;
+  resolveRuleFormTargets = mod.resolveRuleFormTargets;
+  canAddMorePickerTargets = mod.canAddMorePickerTargets;
+  insertMultilineProcessPaste = mod.insertMultilineProcessPaste;
+  MAX_BATCH_RULES = mod.MAX_BATCH_RULES;
   PASSWORD_MASK = mod.PASSWORD_MASK;
   translate = mod.translate;
 });
@@ -683,5 +712,333 @@ describe("rule split menu sizing and Chinese punctuation conventions", () => {
         );
       }
     }
+  });
+});
+
+describe("batch rule target helpers & advanced option counter", () => {
+  it("normalizes target keys and detects existing duplicates case-insensitively", () => {
+    assert.equal(
+      normalizeTargetKey("executable_path", '  "C:/Apps/Cursor/Cursor.exe"  '),
+      "executable_path:c:\\apps\\cursor\\cursor.exe",
+    );
+    assert.equal(
+      normalizeTargetKey("directory_prefix", "D:/Tools/Suite///"),
+      "directory_prefix:d:\\tools\\suite",
+    );
+    const existing = buildExistingRuleTargetKeySet([
+      { match_mode: "executable_path", pattern: "C:\\Apps\\Cursor\\Cursor.exe" },
+      { match_mode: "process_name", pattern: "curl.exe" },
+      { match_mode: "package_family", pattern: "Claude_pzs8sxrjxfjjc" },
+    ]);
+    assert.equal(
+      existing.has(normalizeTargetKey("executable_path", "c:/apps/cursor/cursor.exe")),
+      true,
+    );
+    assert.equal(
+      existing.has(normalizeTargetKey("process_name", "CURL.EXE")),
+      true,
+    );
+    assert.equal(
+      existing.has(normalizeTargetKey("package_family", "claude_pzs8sxrjxfjjc")),
+      true,
+    );
+    assert.equal(
+      existing.has(normalizeTargetKey("process_name", "git.exe")),
+      false,
+    );
+  });
+
+  it("parses batch manual process names and paths with deduplication", () => {
+    const procs = parseBatchManualTargets(
+      "ChatGPT.exe; claude.exe, CURSOR.EXE\nchatgpt.exe；",
+      "process_name",
+    );
+    assert.deepEqual(
+      procs.map((t) => [t.name, t.pattern]),
+      [
+        ["ChatGPT", "ChatGPT.exe"],
+        ["claude", "claude.exe"],
+        ["CURSOR", "CURSOR.EXE"],
+      ],
+    );
+
+    const paths = parseBatchManualTargets(
+      '"C:\\Apps\\A,1\\a.exe"\nC:/Apps/A,1/a.exe;D:\\Apps\\B.exe',
+      "executable_path",
+    );
+    assert.equal(paths.length, 2);
+    assert.equal(paths[0].pattern, "C:\\Apps\\A,1\\a.exe");
+    assert.equal(paths[1].pattern, "D:\\Apps\\B.exe");
+  });
+
+  it("splits batch draft into independent rules with fresh split-lane UUIDs and stripped incompatible fields", () => {
+    let seq = 0;
+    const nextId = () => `id-${++seq}`;
+    const lanes = [
+      {
+        id: "orig-lane-1",
+        name: "Packages",
+        enabled: true,
+        criteria: {
+          child_processes: ["cargo.exe"],
+          domains: ["+.crates.io"],
+          domain_presets: ["dev_packages"],
+          combine_mode: "any",
+        },
+        target: { type: "direct" },
+      },
+    ];
+    const cloned = cloneSplitLanesWithFreshIds(lanes, nextId);
+    assert.notEqual(cloned[0].id, lanes[0].id);
+    cloned[0].criteria.child_processes.push("git.exe");
+    assert.deepEqual(lanes[0].criteria.child_processes, ["cargo.exe"]);
+
+    seq = 0;
+    const rules = buildBatchRulesFromDraft({
+      targets: [
+        {
+          key: "k1",
+          name: "Cursor",
+          matchMode: "executable_path",
+          pattern: "C:\\Apps\\Cursor.exe",
+        },
+        {
+          key: "k2",
+          name: "Claude",
+          matchMode: "package_family",
+          pattern: "Claude_pzs8sxrjxfjjc",
+        },
+      ],
+      templateRule: {
+        enabled: true,
+        include_children: true,
+        kill_switch: true,
+        action: { type: "proxy", proxy_id: "__builtin_mihomo__" },
+        mihomo_target: "US-Auto",
+        allow_quic: false,
+        bypass_tailscale: true,
+        bypass_lan_direct: false,
+        split_lanes: lanes,
+        exit_guard: {
+          enabled: true,
+          allowed_countries: ["US"],
+          required_ai_services: ["chatgpt"],
+          pinned_ip: "1.2.3.4",
+          pinned_country_code: "US",
+          action: { type: "alert_only" },
+        },
+        process_filter: {
+          cmdline_patterns: ["foo"],
+          cwd_prefixes: [],
+          combine_mode: "all",
+        },
+      },
+      nextId,
+    });
+    assert.equal(rules.length, 2);
+    assert.notEqual(rules[0].id, rules[1].id);
+    assert.notEqual(rules[0].split_lanes[0].id, rules[1].split_lanes[0].id);
+    assert.equal(rules[0].exit_guard.pinned_ip, null);
+    assert.equal(rules[1].exit_guard.pinned_country_code, null);
+    assert.ok(rules[0].process_filter);
+    assert.equal(rules[1].process_filter, undefined);
+  });
+
+  it("counts active advanced rule options accurately across action and batch modes", () => {
+    assert.equal(
+      countActiveAdvancedRuleOptions({
+        actionType: "proxy",
+        allowQuic: true,
+        bypassTailscale: true,
+        bypassLanDirect: false,
+        splitLanesCount: 2,
+        exitGuardEnabled: true,
+        processFilterActiveCount: 3,
+        isBatchMode: false,
+        matchMode: "process_name",
+      }),
+      5,
+    );
+    assert.equal(
+      countActiveAdvancedRuleOptions({
+        actionType: "proxy",
+        allowQuic: false,
+        bypassTailscale: false,
+        bypassLanDirect: false,
+        splitLanesCount: 0,
+        exitGuardEnabled: false,
+        processFilterActiveCount: 2,
+        isBatchMode: true,
+        matchMode: "process_name",
+      }),
+      0,
+    );
+    assert.equal(
+      countActiveAdvancedRuleOptions({
+        actionType: "direct",
+        allowQuic: true,
+        bypassTailscale: true,
+        bypassLanDirect: true,
+        splitLanesCount: 1,
+        exitGuardEnabled: true,
+        processFilterActiveCount: 1,
+        isBatchMode: false,
+        matchMode: "executable_path",
+      }),
+      1,
+    );
+  });
+
+  it("provides all new modal and batch-add i18n keys across all 4 locales", () => {
+    const locales = ["zh-CN", "zh-TW", "en", "ru"];
+    const keys = [
+      "rules.formCreateSubtitle",
+      "rules.editorTabBasic",
+      "rules.editorTabAdvanced",
+      "rules.advancedNoneForAction",
+      "rules.advancedBatchPfNote",
+      "rules.pfJumpAdvancedBtn",
+      "rules.batchAddMoreBtn",
+      "rules.batchClearAllBtn",
+      "rules.batchSelectedTitle",
+      "rules.batchSplitSummary",
+      "rules.batchSaveAndCreate",
+      "rules.batchAlreadyExistsBadge",
+      "rules.batchManualMultiHint",
+      "rules.batchProcessFilterConflictWarn",
+      "rules.batchClearProcessFilterBtn",
+      "rules.batchProcessFilterConflictErr",
+      "rules.batchMaxExceededErr",
+      "rules.pickerMaxReachedTip",
+      "rules.pickerSelectedCount",
+      "rules.pickerMultiHint",
+      "rules.pickerClearSelection",
+      "rules.pickerConfirmCount",
+      "rules.pickerAlreadyExistsBadge",
+      "rules.pickerAlreadyExistsTip",
+    ];
+    for (const locale of locales) {
+      for (const key of keys) {
+        const val = translate(locale, key, { count: 3, max: 64 });
+        assert.equal(typeof val, "string", `${locale}:${key} must be a string`);
+        assert.ok(val.trim().length > 0, `${locale}:${key} must be non-empty`);
+      }
+    }
+  });
+
+  it("resolves rule form targets consistently across deduped single, delimited batch, edit mode, and max batch limit", () => {
+    const dedupedSingle = resolveRuleFormTargets({
+      editingRule: false,
+      batchTargets: [],
+      matchMode: "process_name",
+      pattern: "foo.exe;FOO.EXE",
+      ruleName: "",
+    });
+    assert.equal(dedupedSingle.isBatch, false);
+    assert.equal(dedupedSingle.normalizedSingleFromDelimited, true);
+    assert.equal(dedupedSingle.targets.length, 1);
+    assert.equal(dedupedSingle.targets[0].pattern, "foo.exe");
+
+    const manualBatch = resolveRuleFormTargets({
+      editingRule: false,
+      batchTargets: [],
+      matchMode: "process_name",
+      pattern: "node.exe;python.exe",
+      ruleName: "",
+    });
+    assert.equal(manualBatch.isBatch, true);
+    assert.equal(manualBatch.targets.length, 2);
+    assert.equal(manualBatch.exceedsMaxBatch, false);
+
+    const tooMany = Array.from({ length: MAX_BATCH_RULES + 1 }, (_, i) => ({
+      key: `process_name:app${i}.exe`,
+      name: `app${i}`,
+      matchMode: "process_name",
+      pattern: `app${i}.exe`,
+    }));
+    const overflow = resolveRuleFormTargets({
+      editingRule: false,
+      batchTargets: tooMany,
+      matchMode: "process_name",
+      pattern: "",
+      ruleName: "",
+    });
+    assert.equal(overflow.isBatch, true);
+    assert.equal(overflow.exceedsMaxBatch, true);
+
+    const editMode = resolveRuleFormTargets({
+      editingRule: true,
+      batchTargets: tooMany,
+      matchMode: "process_name",
+      pattern: "single.exe;other.exe",
+      ruleName: "My Rule",
+    });
+    assert.equal(editMode.isBatch, false);
+    assert.equal(editMode.targets.length, 1);
+    assert.equal(editMode.targets[0].pattern, "single.exe;other.exe");
+
+    assert.equal(canAddMorePickerTargets(MAX_BATCH_RULES - 1, false), true);
+    assert.equal(canAddMorePickerTargets(MAX_BATCH_RULES, false), false);
+    assert.equal(canAddMorePickerTargets(MAX_BATCH_RULES, true), true);
+    const helpersSrc = fs.readFileSync(
+      path.join(uiRoot, "src", "ruleFormHelpers.ts"),
+      "utf8",
+    );
+    assert.match(helpersSrc, /export const MAX_BATCH_RULES = 64;/);
+  });
+
+  it("guards Modal Escape handling with defaultPrevented and separates replace vs multi picker flows in RulesPage", () => {
+    const modalSrc = fs.readFileSync(
+      path.join(uiRoot, "src", "components", "ui", "Modal.tsx"),
+      "utf8",
+    );
+    assert.match(modalSrc, /ev\.key === "Escape" && !ev\.defaultPrevented && !preventClose/);
+
+    const tooltipSrc = fs.readFileSync(
+      path.join(uiRoot, "src", "components", "ui", "HelpTooltip.tsx"),
+      "utf8",
+    );
+    assert.match(tooltipSrc, /document\.addEventListener\("keydown", onKeyDown\)/);
+    assert.match(tooltipSrc, /e\.preventDefault\(\)/);
+
+    const rulesSrc = fs.readFileSync(
+      path.join(uiRoot, "src", "pages", "RulesPage.tsx"),
+      "utf8",
+    );
+    assert.match(rulesSrc, /handleOpenAppPicker\("replace"\)/);
+    assert.match(rulesSrc, /handleOpenAppPicker\("multi"\)/);
+    assert.match(rulesSrc, /className="rule-editor-error-bar"/);
+    assert.match(rulesSrc, /batchProcessFilterConflictErr/);
+    assert.doesNotMatch(rulesSrc, /resolvedFormTargets\.targets\.slice\(0, MAX_BATCH_RULES\)/);
+    assert.match(rulesSrc, /useMulti && resolvedFormTargets\.exceedsMaxBatch/);
+    assert.match(rulesSrc, /customRuleName: effectiveCustomRuleName/);
+  });
+
+  it("inserts multiline process pastes at cursor/selection without clobbering existing input", () => {
+    assert.equal(insertMultilineProcessPaste("a.exe;", "b.exe", 6, 6), null);
+    assert.equal(
+      insertMultilineProcessPaste("a.exe;", "b.exe\nc.exe", 6, 6),
+      "a.exe; b.exe; c.exe",
+    );
+    assert.equal(
+      insertMultilineProcessPaste("a.exe; ", "b.exe\r\nc.exe", 7, 7),
+      "a.exe; b.exe; c.exe",
+    );
+    assert.equal(
+      insertMultilineProcessPaste("a.exe", "b.exe\nc.exe", 5, 5),
+      "a.exe; b.exe; c.exe",
+    );
+    assert.equal(
+      insertMultilineProcessPaste("a.exe; old.exe; d.exe", "b.exe\nc.exe", 7, 14),
+      "a.exe; b.exe; c.exe; d.exe",
+    );
+    assert.equal(
+      insertMultilineProcessPaste("a.exe; d.exe", "b.exe\nc.exe", 7, 7),
+      "a.exe; b.exe; c.exe; d.exe",
+    );
+    assert.equal(
+      insertMultilineProcessPaste("a.exe; old.exe", "  \n  ", 5, 14),
+      "a.exe",
+    );
   });
 });

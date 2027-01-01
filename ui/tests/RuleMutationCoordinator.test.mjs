@@ -937,3 +937,111 @@ describe("createRuleMutationCoordinator concurrency & lifecycle", () => {
     ]);
   });
 });
+
+describe("saveBatchFormRules", () => {
+  it("saves a batch via saveRulesBatch, notifies local callback per rule, refreshes once, and reports partial apply_error", async () => {
+    const batchCalls = [];
+    const savedLocalIds = [];
+    const pendingEvents = [];
+    const errors = [];
+    let refreshCount = 0;
+    let successCalled = 0;
+
+    const coord = createRuleMutationCoordinator({
+      api: {
+        resolveRuleTargetFile: async () => {
+          throw new Error("unexpected resolve");
+        },
+        inspectRuleTargetPath: async () => null,
+        saveRule: async () => {
+          throw new Error("unexpected single save");
+        },
+        saveRulesBatch: async (rules, token) => {
+          batchCalls.push({ rules, token });
+          return {
+            persisted: true,
+            rules: rules.map((r) => ({ ...r, pattern: r.pattern.toLowerCase() })),
+            apply_error: "mock wfp partial",
+          };
+        },
+        deleteRule: async (id) => ({ persisted: true, rule_id: id }),
+      },
+      onRefreshStatus: async () => {
+        refreshCount += 1;
+      },
+      onOptimisticRulePatch: () => {},
+      onRuleSavedLocal: (saved) => savedLocalIds.push(saved.id),
+      onError: (err) => errors.push(String(err)),
+      onPendingChange: (_id, _pending, map) => pendingEvents.push(map),
+    });
+
+    const rules = [
+      makeRule({ id: "b1", name: "ChatGPT", match_mode: "process_name", pattern: "ChatGPT.exe" }),
+      makeRule({ id: "b2", name: "Claude", match_mode: "process_name", pattern: "Claude.exe" }),
+      makeRule({ id: "b3", name: "Cursor", match_mode: "process_name", pattern: "Cursor.exe" }),
+    ];
+
+    const outcome = await coord.saveBatchFormRules({
+      rules,
+      presetToken: { expectedPresetId: "p1", expectedRevision: 3 },
+      onSuccess: () => {
+        successCalled += 1;
+      },
+      onError: (err) => errors.push(`hook:${String(err)}`),
+    });
+
+    assert.deepEqual(outcome, { status: "partial", error: "mock wfp partial" });
+    assert.equal(batchCalls.length, 1);
+    assert.deepEqual(batchCalls[0].token, { expectedPresetId: "p1", expectedRevision: 3 });
+    assert.deepEqual(savedLocalIds, ["b1", "b2", "b3"]);
+    assert.equal(refreshCount, 1);
+    assert.equal(successCalled, 1);
+    assert.deepEqual(errors, ["mock wfp partial", "hook:mock wfp partial"]);
+    assert.deepEqual(pendingEvents[0], { b1: true, b2: true, b3: true });
+    assert.deepEqual(pendingEvents[1], {});
+  });
+
+  it("refuses non-atomic sequential fallback for multi-rule batches when saveRulesBatch is unavailable", async () => {
+    const singleCalls = [];
+    const savedLocalIds = [];
+    const errors = [];
+    const coord = createRuleMutationCoordinator({
+      api: {
+        resolveRuleTargetFile: async () => {
+          throw new Error("unexpected resolve");
+        },
+        inspectRuleTargetPath: async () => null,
+        saveRule: async (rule) => {
+          singleCalls.push(rule.id);
+          return { persisted: true, rule, apply_error: null };
+        },
+        deleteRule: async (id) => ({ persisted: true, rule_id: id }),
+      },
+      onRefreshStatus: async () => {},
+      onOptimisticRulePatch: () => {},
+      onRuleSavedLocal: (saved) => savedLocalIds.push(saved.id),
+      onError: (err) => errors.push(String(err)),
+    });
+
+    const multiOutcome = await coord.saveBatchFormRules({
+      rules: [
+        makeRule({ id: "s1", match_mode: "process_name", pattern: "a.exe" }),
+        makeRule({ id: "s2", match_mode: "process_name", pattern: "b.exe" }),
+      ],
+    });
+    assert.equal(multiOutcome.status, "error");
+    assert.deepEqual(singleCalls, []);
+    assert.deepEqual(savedLocalIds, []);
+    assert.equal(errors.length, 1);
+    assert.equal(coord.isPending("s1"), false);
+    assert.equal(coord.isPending("s2"), false);
+
+    // Single-rule invocation still works via saveRule when saveRulesBatch is omitted.
+    const singleOutcome = await coord.saveBatchFormRules({
+      rules: [makeRule({ id: "s3", match_mode: "process_name", pattern: "c.exe" })],
+    });
+    assert.equal(singleOutcome.status, "ok");
+    assert.deepEqual(singleCalls, ["s3"]);
+    assert.deepEqual(savedLocalIds, ["s3"]);
+  });
+});

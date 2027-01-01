@@ -1938,6 +1938,13 @@ pub enum IpcRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_revision: Option<u64>,
     },
+    SaveRulesBatch {
+        rules: Vec<AppRule>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_preset_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
     DeleteRule {
         rule_id: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2300,6 +2307,7 @@ impl IpcRequest {
             | Self::SaveMihomoConfig { .. }
             | Self::SaveRule { .. }
             | Self::SaveRuleV2 { .. }
+            | Self::SaveRulesBatch { .. }
             | Self::DeleteRule { .. }
             | Self::DeleteRuleV2 { .. }
             | Self::SetEngineEnabled { .. }
@@ -2448,6 +2456,7 @@ pub enum IpcResponse {
         warning: Option<String>,
     },
     RuleSaved { result: Box<RuleSaveResult> },
+    RulesBatchSaved { result: Box<RulesBatchSaveResult> },
     RuleDeleted { result: RuleDeleteResult },
     Presets { data: Box<PresetRegistrySnapshot> },
     PresetSwitched { result: PresetSwitchResult },
@@ -2465,6 +2474,14 @@ pub enum IpcResponse {
 pub struct RuleSaveResult {
     pub persisted: bool,
     pub rule: AppRule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RulesBatchSaveResult {
+    pub persisted: bool,
+    pub rules: Vec<AppRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apply_error: Option<String>,
 }
@@ -2762,7 +2779,12 @@ mod tests {
                 expected_revision: None,
             },
             IpcRequest::SaveRuleV2 {
-                rule: dummy_rule,
+                rule: dummy_rule.clone(),
+                expected_preset_id: None,
+                expected_revision: None,
+            },
+            IpcRequest::SaveRulesBatch {
+                rules: vec![dummy_rule],
                 expected_preset_id: None,
                 expected_revision: None,
             },
