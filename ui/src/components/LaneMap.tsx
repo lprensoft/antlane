@@ -71,6 +71,26 @@ function curve(x0: number, y0: number, x1: number, y1: number): string {
   return `M ${x0} ${y0} C ${x0 + dx * 0.55} ${y0}, ${x1 - dx * 0.45} ${y1}, ${x1} ${y1}`;
 }
 
+function AntlaneHubMark({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="6 5 87 87"
+      className={className}
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path
+        fill="currentColor"
+        d="M9 81.25 38 21Q41 14 49 14T60 21L70 42Q63 45 54 46L49 34 29 78Q27.5 81.25 24 81.25ZM64 70Q74 68 81 64L89 81.25H73Q70 81.25 68 78Z"
+      />
+      <path
+        fill="currentColor"
+        d="M35 82C43 45 70 63 90 31C85 70 57 58 35 82Z"
+      />
+    </svg>
+  );
+}
+
 export interface LaneCardPositionInput {
   anchorRect: {
     left: number;
@@ -453,7 +473,7 @@ export function LaneMap({
           {locked ? (
             <LockIcon width={26} height={26} className="lane-hub-lock" />
           ) : (
-            <img src="/app-icon.png" alt="" className="lane-hub-logo" draggable={false} />
+            <AntlaneHubMark className="lane-hub-logo" />
           )}
         </div>
         <div className="lane-hub-label">{hubLabel}</div>
