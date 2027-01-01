@@ -51,7 +51,7 @@ after(() => {
 });
 
 describe("LaneMap monochrome hub mark", () => {
-  it("renders transparent monochrome inline SVG hub mark when unlocked", () => {
+  it("renders monochrome icon-font hub mark when unlocked", () => {
     const html = renderToStaticMarkup(
       React.createElement(LaneMap, {
         apps: [],
@@ -64,16 +64,14 @@ describe("LaneMap monochrome hub mark", () => {
       }),
     );
 
-    const svgMatch = html.match(/<svg\b[^>]*class="lane-hub-logo"[^>]*>[\s\S]*?<\/svg>/);
-    assert.ok(svgMatch, "expected inline <svg class=\"lane-hub-logo\"> in hub");
-    assert.match(svgMatch[0], /viewBox="6 5 87 87"/);
+    const markMatch = html.match(/<span\b[^>]*class="ui-icon lane-hub-logo"[^>]*><\/span>/);
+    assert.ok(markMatch, 'expected <span class="ui-icon lane-hub-logo"> in hub');
+    assert.match(markMatch[0], /\baria-hidden="true"/);
+    assert.match(markMatch[0], /\bdata-icon="antlane-mark"/);
+    assert.match(markMatch[0], /\bdata-glyph="[^"]+"/);
+    assert.doesNotMatch(markMatch[0], /\bstyle=/);
 
-    const paths = svgMatch[0].match(/<path\b[^>]*>/g) ?? [];
-    assert.equal(paths.length, 2, "expected exactly 2 foreground paths without background tile");
-    for (const p of paths) {
-      assert.match(p, /fill="currentColor"/);
-    }
-
+    assert.doesNotMatch(html, /<svg\b[^>]*class="lane-hub-logo"/i);
     assert.doesNotMatch(html, /<img\b/i);
     assert.doesNotMatch(html, /app-icon\.png/i);
     assert.doesNotMatch(html, /#142748/i);
@@ -102,6 +100,7 @@ describe("LaneMap monochrome hub mark", () => {
 
     const logoBlock = styles.match(/\.lane-hub-logo\s*\{([^}]*)\}/);
     assert.ok(logoBlock, "expected .lane-hub-logo rule in styles.css");
+    assert.match(logoBlock[1], /\bfont-size:\s*34px\s*;/);
     assert.match(logoBlock[1], /\bcolor:\s*var\(--text\)\s*;/);
 
     const inactiveBlock = styles.match(

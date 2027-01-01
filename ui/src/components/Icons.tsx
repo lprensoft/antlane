@@ -284,3 +284,28 @@ export function ContentWidthIcon(props: IconProps) {
 export function PaletteIcon(props: IconProps) {
   return <IconBase name="palette" {...props} />;
 }
+
+/** Monochrome Antlane brand mark for the dashboard Live Lanes hub. */
+export function AntlaneMarkIcon(props: IconProps) {
+  return <IconBase name="antlane-mark" {...props} />;
+}
+
+/** Window minimize control glyph matching the custom TitleBar. */
+export function ChromeMinimizeIcon(props: IconProps) {
+  return <IconBase name="chrome-minimize" {...props} />;
+}
+
+/** Window maximize control glyph matching the custom TitleBar. */
+export function ChromeMaximizeIcon(props: IconProps) {
+  return <IconBase name="chrome-maximize" {...props} />;
+}
+
+/** Window restore control glyph matching the custom TitleBar. */
+export function ChromeRestoreIcon(props: IconProps) {
+  return <IconBase name="chrome-restore" {...props} />;
+}
+
+/** Window close control glyph matching the custom TitleBar. */
+export function ChromeCloseIcon(props: IconProps) {
+  return <IconBase name="chrome-close" {...props} />;
+}

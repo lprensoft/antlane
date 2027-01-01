@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { isProtectStateLive, type ProtectState } from "../protectState";
-import { LockIcon } from "./Icons";
+import { AntlaneMarkIcon, LockIcon } from "./Icons";
 
 export type LaneKind = "proxy" | "direct" | "block";
 
@@ -69,26 +69,6 @@ function clamp(v: number, min: number, max: number): number {
 function curve(x0: number, y0: number, x1: number, y1: number): string {
   const dx = x1 - x0;
   return `M ${x0} ${y0} C ${x0 + dx * 0.55} ${y0}, ${x1 - dx * 0.45} ${y1}, ${x1} ${y1}`;
-}
-
-function AntlaneHubMark({ className }: { className?: string }) {
-  return (
-    <svg
-      viewBox="6 5 87 87"
-      className={className}
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path
-        fill="currentColor"
-        d="M9 81.25 38 21Q41 14 49 14T60 21L70 42Q63 45 54 46L49 34 29 78Q27.5 81.25 24 81.25ZM64 70Q74 68 81 64L89 81.25H73Q70 81.25 68 78Z"
-      />
-      <path
-        fill="currentColor"
-        d="M35 82C43 45 70 63 90 31C85 70 57 58 35 82Z"
-      />
-    </svg>
-  );
 }
 
 export interface LaneCardPositionInput {
@@ -473,7 +453,7 @@ export function LaneMap({
           {locked ? (
             <LockIcon width={26} height={26} className="lane-hub-lock" />
           ) : (
-            <AntlaneHubMark className="lane-hub-logo" />
+            <AntlaneMarkIcon className="lane-hub-logo" />
           )}
         </div>
         <div className="lane-hub-label">{hubLabel}</div>
