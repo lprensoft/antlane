@@ -2432,6 +2432,37 @@ impl DnsEchCache {
         true
     }
 
+    pub fn lookup_domain_for_ipv6(&self, ip: Ipv6Addr) -> Option<String> {
+        self.lookup_domain_for_ipv6_at(ip, Instant::now())
+    }
+
+    pub(crate) fn lookup_domain_for_ipv6_at(&self, ip: Ipv6Addr, now: Instant) -> Option<String> {
+        let entry = self.ipv6_to_domain.get(&ip)?;
+        let c = entry.value();
+        let has_active_ambiguity = c.ambiguous_until.is_some_and(|u| u > now);
+        if has_active_ambiguity {
+            return None;
+        }
+        let mut live_domain: Option<&str> = None;
+        let mut live_count = 0usize;
+        for (dom, exp) in &c.domains {
+            if *exp > now {
+                live_count += 1;
+                if live_count == 1 {
+                    live_domain = Some(dom.as_str());
+                } else {
+                    return None;
+                }
+            }
+        }
+        if live_count == 0 {
+            drop(entry);
+            self.ipv6_to_domain.remove(&ip);
+            return None;
+        }
+        live_domain.map(str::to_string)
+    }
+
     pub fn match_domain_for_ip(
         &self,
         ip: IpAddr,
@@ -2490,9 +2521,10 @@ impl DnsEchCache {
         match ip {
             IpAddr::V4(v4) => {
                 let entry = self.ip_to_domain.get(&v4)?;
+                let has_active_ambiguity = entry.value().ambiguous_until.is_some_and(|u| u > now);
                 let (live_count, result) =
                     eval_candidates(entry.value(), require_all_unambiguous, predicate, now);
-                if live_count == 0 {
+                if live_count == 0 && !has_active_ambiguity {
                     drop(entry);
                     self.ip_to_domain.remove(&v4);
                     return None;
@@ -2501,9 +2533,10 @@ impl DnsEchCache {
             }
             IpAddr::V6(v6) => {
                 let entry = self.ipv6_to_domain.get(&v6)?;
+                let has_active_ambiguity = entry.value().ambiguous_until.is_some_and(|u| u > now);
                 let (live_count, result) =
                     eval_candidates(entry.value(), require_all_unambiguous, predicate, now);
-                if live_count == 0 {
+                if live_count == 0 && !has_active_ambiguity {
                     drop(entry);
                     self.ipv6_to_domain.remove(&v6);
                     return None;
@@ -9276,6 +9309,51 @@ fn handle_outbound_ipv6_packet(
                     PacketAction::Drop
                 };
             }
+            if resolved.rule.id != SYSTEM_UPDATER_RULE_ID
+                && !is_run_session_id(resolved.rule.id)
+                && !resolved.rule.has_target_scope()
+                && !resolved.rule.split_lanes.is_empty()
+                && *proxy_id == BUILTIN_MIHOMO_PROXY_ID
+            {
+                if let Some((lane_id, lane_name)) = evaluate_ipv6_split_lane_block(
+                    state,
+                    &cfg,
+                    &resolved.rule,
+                    &resolved.exe_name,
+                    resolved.root_process_name.is_some(),
+                    dst_ip,
+                    dst_port,
+                ) {
+                    let mut meta = ConnectionEventMeta::from_resolved(&resolved);
+                    meta.split_lane_id = Some(lane_id);
+                    meta.split_lane_name = Some(lane_name.clone());
+                    state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+                    emit_ipv6_block_event_rate_limited(
+                        state,
+                        pid,
+                        resolved.exe_name,
+                        resolved.exe_path,
+                        resolved.root_process_name,
+                        proto_label,
+                        dst_ip,
+                        dst_port,
+                        "BLOCK",
+                        format!("{} · {}", resolved.rule.name, lane_name),
+                        Some("Blocked by split-lane rule".into()),
+                        meta,
+                    );
+                    return if next_hdr == 6 {
+                        build_ipv6_tcp_rst_action(pkt_slice, transport_offset, addr)
+                    } else {
+                        PacketAction::Drop
+                    };
+                }
+            }
+            let has_enabled_block_split_lane = resolved
+                .rule
+                .split_lanes
+                .iter()
+                .any(|l| l.enabled && matches!(l.target, SplitLaneTarget::Block));
             let direct_reason = if resolved.rule.kill_switch {
                 state.effective_direct_block_reason(resolved.rule.id)
             } else {
@@ -9310,11 +9388,15 @@ fn handle_outbound_ipv6_packet(
                 direct_bypass_match,
             ) {
                 Ipv6ProxyRuleAction::Allow => {
-                    cache_ipv6_direct(false, false);
+                    if !has_enabled_block_split_lane {
+                        cache_ipv6_direct(false, false);
+                    }
                     PacketAction::ReinjectInPlace
                 }
                 Ipv6ProxyRuleAction::DirectBypass(matched) => {
-                    cache_ipv6_direct(false, false);
+                    if !has_enabled_block_split_lane {
+                        cache_ipv6_direct(false, false);
+                    }
                     state.emit_direct_bypass_event_rate_limited(
                         pid,
                         resolved.exe_name,
@@ -9989,50 +10071,21 @@ fn handle_outbound_ipv4_udp(
                     Some(None)
                 };
                 if has_scope && scope_match.is_none() {
-                    state.udp_policies.remove(&policy_key);
-                    if fake_ip_hit {
-                        let split_direct_port = (*state.mihomo_split_direct_port.read().unwrap())
-                            .filter(|&p| p > 0);
-                        is_conditional_direct_fake_ip = split_direct_port.is_some();
-                        is_conditional_fake_ip_fallback = !is_conditional_direct_fake_ip;
-                        UdpBindPolicy {
-                            pid,
-                            process_name: resolved.exe_name,
-                            process_path: resolved.exe_path,
-                            root_process_name: resolved.root_process_name,
-                            rule_id: resolved.rule.id,
-                            rule_name: resolved.rule.name,
-                            mihomo_target: is_conditional_direct_fake_ip
-                                .then(|| "DIRECT".to_string()),
-                            action: RuleAction::Proxy {
-                                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
-                            },
-                            kill_switch: false,
-                            allow_quic: false,
-                            bypass_tailscale: false,
-                            bypass_lan_direct: false,
-                            target_exempt_direct: false,
-                            preset_id: resolved.preset_id,
-                            process_creation_time: resolved.creation_time,
-                            event_logged: false,
-                            roots_epoch,
-                            created_at: Instant::now(),
-                            last_active_ms: now_ms,
-                        }
-                    } else {
-                        let socket_key = UdpSocketKey {
-                            client_ip: src_ip,
-                            client_port: src_port,
-                            pid,
-                        };
-                        prune_udp_relay_for_direct_packet(
+                    let Some((policy, is_direct_fake_ip, is_fallback_fake_ip)) =
+                        handle_unmatched_conditional_udp_direct(
                             state,
-                            &socket_key,
-                            resolved.rule.id,
+                            policy_key,
+                            resolved,
+                            fake_ip_hit,
                             roots_epoch,
-                        );
+                            now_ms,
+                        )
+                    else {
                         return false;
-                    }
+                    };
+                    is_conditional_direct_fake_ip = is_direct_fake_ip;
+                    is_conditional_fake_ip_fallback = is_fallback_fake_ip;
+                    policy
                 } else {
                     if let Some(dom) = scope_match.flatten() {
                         conditional_matched_domain = Some(dom);
@@ -13073,7 +13126,30 @@ async fn handle_relayed_tcp(
     let mut active_split_lane_id: Option<Uuid> = None;
     let mut active_split_lane_name: Option<String> = None;
 
+    let mut routed_conditional_sni_direct = false;
     if flow.rule_id != DEFAULT_POLICY_RULE_ID
+        && flow.rule_id != SYSTEM_UPDATER_RULE_ID
+        && !is_run_session_id(flow.rule_id)
+        && !flow.is_fake_ip_fallback
+        && !flow.is_conditional_direct_fake_ip
+        && !flow.rule_id.is_nil()
+        && flow.proxy_id == BUILTIN_MIHOMO_PROXY_ID
+    {
+        if let Some(direct_port) = resolve_conditional_tcp_post_sniff_direct(
+            &state,
+            flow.rule_id,
+            orig_dst_ip,
+            flow.orig_dst_port,
+            display_domain.as_deref(),
+        ) {
+            proxy.port = direct_port;
+            effective_traffic_target = Some("DIRECT".to_string());
+            routed_conditional_sni_direct = true;
+        }
+    }
+
+    if !routed_conditional_sni_direct
+        && flow.rule_id != DEFAULT_POLICY_RULE_ID
         && flow.rule_id != SYSTEM_UPDATER_RULE_ID
         && !is_run_session_id(flow.rule_id)
         && !flow.is_fake_ip_fallback
@@ -13190,15 +13266,27 @@ async fn handle_relayed_tcp(
 
     let mut policy_rx = state.policy_tx.subscribe();
 
+    let conditional_sni_direct_port = routed_conditional_sni_direct.then_some(proxy.port);
     match connect_via_proxy(&proxy, &target, Duration::from_secs(10)).await {
         Ok(mut upstream) => {
-            if !is_relayed_tcp_flow_still_authorized(
-                &state,
-                &flow,
-                orig_dst_ip,
-                display_domain.as_deref(),
-                active_split_lane.as_ref(),
-            ) {
+            let still_auth = if let Some(direct_port) = conditional_sni_direct_port {
+                is_conditional_sni_direct_flow_still_authorized(
+                    &state,
+                    &flow,
+                    orig_dst_ip,
+                    display_domain.as_deref(),
+                    direct_port,
+                )
+            } else {
+                is_relayed_tcp_flow_still_authorized(
+                    &state,
+                    &flow,
+                    orig_dst_ip,
+                    display_domain.as_deref(),
+                    active_split_lane.as_ref(),
+                )
+            };
+            if !still_auth {
                 return Ok(());
             }
             let event_id = state.emit_event_with_meta(
@@ -13210,7 +13298,7 @@ async fn handle_relayed_tcp(
                 orig_dst_ip.to_string(),
                 flow.orig_dst_port,
                 display_domain.clone(),
-                if flow.is_conditional_direct_fake_ip {
+                if flow.is_conditional_direct_fake_ip || routed_conditional_sni_direct {
                     "DIRECT"
                 } else {
                     "PROXY"
@@ -13262,13 +13350,24 @@ async fn handle_relayed_tcp(
             let mut counted_upstream = CountingStream::new(upstream, traffic_guard.counters());
             let wait_revoked = async {
                 while policy_rx.changed().await.is_ok() {
-                    if !is_relayed_tcp_flow_still_authorized(
-                        &state,
-                        &flow,
-                        orig_dst_ip,
-                        display_domain.as_deref(),
-                        active_split_lane.as_ref(),
-                    ) {
+                    let still_auth = if let Some(direct_port) = conditional_sni_direct_port {
+                        is_conditional_sni_direct_flow_still_authorized(
+                            &state,
+                            &flow,
+                            orig_dst_ip,
+                            display_domain.as_deref(),
+                            direct_port,
+                        )
+                    } else {
+                        is_relayed_tcp_flow_still_authorized(
+                            &state,
+                            &flow,
+                            orig_dst_ip,
+                            display_domain.as_deref(),
+                            active_split_lane.as_ref(),
+                        )
+                    };
+                    if !still_auth {
                         break;
                     }
                 }
@@ -13540,6 +13639,134 @@ pub(crate) fn resolve_split_lane_for_flow(
     SplitLaneResolution::Primary
 }
 
+fn handle_unmatched_conditional_udp_direct(
+    state: &SharedInterceptorState,
+    policy_key: UdpPolicyKey,
+    resolved: ResolvedProcess,
+    fake_ip_hit: bool,
+    roots_epoch: u64,
+    now_ms: u64,
+) -> Option<(UdpBindPolicy, bool, bool)> {
+    state.udp_policies.remove(&policy_key);
+    if !fake_ip_hit {
+        // Do NOT prune existing proxy UDP relays on the same socket: other
+        // destinations on this socket may still match the conditional rule.
+        return None;
+    }
+    let split_direct_port = (*state.mihomo_split_direct_port.read().unwrap()).filter(|&p| p > 0);
+    let is_direct_fake_ip = split_direct_port.is_some();
+    let is_fallback_fake_ip = !is_direct_fake_ip;
+    Some((
+        UdpBindPolicy {
+            pid: resolved.pid,
+            process_name: resolved.exe_name,
+            process_path: resolved.exe_path,
+            root_process_name: resolved.root_process_name,
+            rule_id: resolved.rule.id,
+            rule_name: resolved.rule.name,
+            mihomo_target: is_direct_fake_ip.then(|| "DIRECT".to_string()),
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            kill_switch: false,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            target_exempt_direct: false,
+            preset_id: resolved.preset_id,
+            process_creation_time: resolved.creation_time,
+            event_logged: false,
+            roots_epoch,
+            created_at: Instant::now(),
+            last_active_ms: now_ms,
+        },
+        is_direct_fake_ip,
+        is_fallback_fake_ip,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_ipv6_split_lane_block(
+    state: &SharedInterceptorState,
+    cfg: &AppConfig,
+    rule: &AppRule,
+    process_name: &str,
+    is_child_process: bool,
+    dst_ip: Ipv6Addr,
+    dst_port: u16,
+) -> Option<(Uuid, String)> {
+    let ipv6_domain = state.dns_ech_cache.lookup_domain_for_ipv6(dst_ip);
+    match resolve_split_lane_for_flow(
+        state,
+        cfg,
+        rule,
+        process_name,
+        is_child_process,
+        IpAddr::V6(dst_ip),
+        ipv6_domain.as_deref(),
+        dst_port,
+    ) {
+        SplitLaneResolution::ExplicitBlock { lane_id, lane_name } => Some((lane_id, lane_name)),
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_conditional_tcp_post_sniff_direct(
+    state: &SharedInterceptorState,
+    rule_id: Uuid,
+    orig_dst_ip: Ipv4Addr,
+    orig_dst_port: u16,
+    display_domain: Option<&str>,
+) -> Option<u16> {
+    let cfg = state.config.read().unwrap();
+    let rule = cfg.rules.iter().find(|r| r.id == rule_id && r.enabled)?;
+    if !rule.has_target_scope() {
+        return None;
+    }
+    if matches_rule_target_scope_with_domain(
+        state,
+        rule,
+        IpAddr::V4(orig_dst_ip),
+        orig_dst_port,
+        display_domain,
+    )
+    .is_some()
+    {
+        return None;
+    }
+    (*state.mihomo_split_direct_port.read().unwrap()).filter(|&p| p > 0)
+}
+
+pub(crate) fn is_conditional_sni_direct_flow_still_authorized(
+    state: &SharedInterceptorState,
+    flow: &NatFlowEntry,
+    orig_dst_ip: Ipv4Addr,
+    display_domain: Option<&str>,
+    split_direct_port: u16,
+) -> bool {
+    let cfg = state.config.read().unwrap().clone();
+    if !cfg.engine_enabled {
+        return false;
+    }
+    if (*state.mihomo_split_direct_port.read().unwrap()) != Some(split_direct_port)
+        || split_direct_port == 0
+    {
+        return false;
+    }
+    let Some(rule) = cfg.rules.iter().find(|r| r.id == flow.rule_id && r.enabled) else {
+        return false;
+    };
+    rule.has_target_scope()
+        && matches_rule_target_scope_with_domain(
+            state,
+            rule,
+            IpAddr::V4(orig_dst_ip),
+            flow.orig_dst_port,
+            display_domain,
+        )
+        .is_none()
+}
+
 pub(crate) fn is_relayed_tcp_flow_still_authorized(
     state: &SharedInterceptorState,
     flow: &NatFlowEntry,
@@ -13739,6 +13966,88 @@ fn is_tcp_flow_still_authorized(
     is_tcp_flow_still_authorized_inner(state, flow, orig_dst_ip, true)
 }
 
+fn authorize_tcp53_dns_relay_flow(
+    state: &SharedInterceptorState,
+    cfg: &AppConfig,
+    flow: &NatFlowEntry,
+    orig_dst_ip: Ipv4Addr,
+    resolved_opt: Option<&ResolvedProcess>,
+) -> bool {
+    let dns = state.dns_state.read().unwrap().clone();
+    if !flow.rule_id.is_nil()
+        && flow.rule_id != DEFAULT_POLICY_RULE_ID
+        && (state.effective_direct_block_reason(flow.rule_id).is_some()
+            || state.exit_guard_block_reason(flow.rule_id).is_some())
+    {
+        return false;
+    }
+    if let Some(resolved) = resolved_opt {
+        if flow.rule_id == DEFAULT_POLICY_RULE_ID {
+            return false;
+        }
+        let eff_dns = evaluate_effective_dns_policy_for_target(
+            state,
+            cfg,
+            &dns,
+            flow.pid,
+            Some(resolved),
+            IpAddr::V4(orig_dst_ip),
+            flow.orig_dst_port,
+        );
+        let decision = decide_ipv4_dns_53(
+            &dns,
+            eff_dns.action.as_ref(),
+            eff_dns.kill_switch,
+            eff_dns.rule_direct_blocked,
+        );
+        return matches!(decision, DnsPort53Decision::Proxy(port) if Some(port) == flow.direct_dns_port);
+    } else if flow.rule_id == DEFAULT_POLICY_RULE_ID {
+        if !matches!(cfg.default_app_policy, DefaultAppPolicy::Proxy { .. })
+            || state.process_tree.is_windows_system_process(flow.pid)
+        {
+            return false;
+        }
+    }
+    dns.scope != DnsProxyScope::Off
+        && dns.mihomo_healthy
+        && dns.dns_port == flow.direct_dns_port
+        && (!flow.rule_id.is_nil() || dns.scope == DnsProxyScope::SystemTransparent)
+}
+
+fn authorize_fake_ip_fallback_flow(
+    state: &SharedInterceptorState,
+    cfg: &AppConfig,
+    flow: &NatFlowEntry,
+    orig_dst_ip: Ipv4Addr,
+    resolved_opt: Option<&ResolvedProcess>,
+) -> bool {
+    let is_blocked_now = resolved_opt
+        .map(|r| {
+            let rule_blocks_flow = matches!(r.rule.action, RuleAction::Block)
+                && (!r.rule.has_target_scope()
+                    || evaluate_rule_target_scope(
+                        state,
+                        &r.rule,
+                        IpAddr::V4(orig_dst_ip),
+                        flow.orig_dst_port,
+                    )
+                    .is_some());
+            rule_blocks_flow || state.exit_guard_block_reason(r.rule.id).is_some()
+        })
+        .unwrap_or_else(|| {
+            matches!(cfg.default_app_policy, DefaultAppPolicy::Block)
+                && !state.process_tree.is_windows_system_process(flow.pid)
+        });
+    if is_blocked_now {
+        return false;
+    }
+    let dns = state.dns_state.read().unwrap().clone();
+    dns.scope != DnsProxyScope::Off
+        && dns.enhanced_mode == DnsEnhancedMode::FakeIp
+        && dns.mihomo_healthy
+        && state.resolve_proxy(BUILTIN_MIHOMO_PROXY_ID, cfg).is_some()
+}
+
 fn is_tcp_flow_still_authorized_inner(
     state: &SharedInterceptorState,
     flow: &NatFlowEntry,
@@ -13778,52 +14087,24 @@ fn is_tcp_flow_still_authorized_inner(
             .is_none();
     }
     if flow.direct_dns_port.is_some() {
-        if !flow.rule_id.is_nil()
-            && flow.rule_id != DEFAULT_POLICY_RULE_ID
-            && (state.effective_direct_block_reason(flow.rule_id).is_some()
-                || state.exit_guard_block_reason(flow.rule_id).is_some())
-        {
-            return false;
-        }
-        if let Some(resolved) = state.process_tree.resolve_pid(flow.pid) {
-            if matches!(resolved.rule.action, RuleAction::Block)
-                || flow.rule_id == DEFAULT_POLICY_RULE_ID
-            {
-                return false;
-            }
-        } else if flow.rule_id == DEFAULT_POLICY_RULE_ID {
-            if !matches!(cfg.default_app_policy, DefaultAppPolicy::Proxy { .. })
-                || state.process_tree.is_windows_system_process(flow.pid)
-            {
-                return false;
-            }
-        }
-        let dns = state.dns_state.read().unwrap().clone();
-        return dns.scope != DnsProxyScope::Off
-            && dns.mihomo_healthy
-            && dns.dns_port == flow.direct_dns_port
-            && (!flow.rule_id.is_nil() || dns.scope == DnsProxyScope::SystemTransparent);
+        let resolved_opt = state.process_tree.resolve_pid(flow.pid);
+        return authorize_tcp53_dns_relay_flow(
+            state,
+            &cfg,
+            flow,
+            orig_dst_ip,
+            resolved_opt.as_ref(),
+        );
     }
     if flow.is_fake_ip_fallback {
-        let is_blocked_now = state
-            .process_tree
-            .resolve_pid(flow.pid)
-            .map(|r| {
-                matches!(r.rule.action, RuleAction::Block)
-                    || state.exit_guard_block_reason(r.rule.id).is_some()
-            })
-            .unwrap_or_else(|| {
-                matches!(cfg.default_app_policy, DefaultAppPolicy::Block)
-                    && !state.process_tree.is_windows_system_process(flow.pid)
-            });
-        if is_blocked_now {
-            return false;
-        }
-        let dns = state.dns_state.read().unwrap().clone();
-        return dns.scope != DnsProxyScope::Off
-            && dns.enhanced_mode == DnsEnhancedMode::FakeIp
-            && dns.mihomo_healthy
-            && state.resolve_proxy(BUILTIN_MIHOMO_PROXY_ID, &cfg).is_some();
+        let resolved_opt = state.process_tree.resolve_pid(flow.pid);
+        return authorize_fake_ip_fallback_flow(
+            state,
+            &cfg,
+            flow,
+            orig_dst_ip,
+            resolved_opt.as_ref(),
+        );
     }
     if flow.rule_id == SYSTEM_UPDATER_RULE_ID {
         if state.process_tree.resolve_pid(flow.pid).is_some() {
@@ -28301,6 +28582,593 @@ mod tests {
                 443
             ),
             SplitLaneResolution::Primary
+        );
+    }
+
+    #[test]
+    fn p1_3_tcp53_dns_relay_auth_allows_domain_scoped_block_and_rejects_whole_or_matched_ip_block() {
+        let state = make_forward_test_state();
+        let pid = 4242u32;
+        seed_test_process(&state, pid, r"C:\Apps\app.exe", "app.exe");
+        *state.dns_state.write().unwrap() = RuntimeDnsState {
+            scope: DnsProxyScope::ControlledApps,
+            enhanced_mode: DnsEnhancedMode::FakeIp,
+            block_dot_853: true,
+            fail_closed: false,
+            mihomo_healthy: true,
+            dns_port: Some(1053),
+            bootstrap_ips: Vec::new(),
+        };
+
+        let make_dns_flow = |rule_id: Uuid| NatFlowEntry {
+            flow_id: 1,
+            orig_dst_port: 53,
+            if_idx: 0,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id,
+            rule_name: "CondBlock".into(),
+            mihomo_target: None,
+            upstream_fingerprint: None,
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: "app.exe".into(),
+            pid,
+            process_name: "app.exe".into(),
+            process_path: r"C:\Apps\app.exe".into(),
+            root_process_name: None,
+            direct_dns_port: Some(1053),
+            is_fake_ip_fallback: false,
+            is_conditional_direct_fake_ip: false,
+            preset_id: None,
+            process_creation_time: 1000 + pid as u64,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+
+        let make_rule = |id: Uuid, scope: Option<antlane_common::FlowTargetCriteria>| AppRule {
+            id,
+            name: "CondBlock".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: scope,
+        };
+
+        let dns_ip = Ipv4Addr::new(8, 8, 8, 8);
+        let cfg = AppConfig::default();
+        let make_resolved = |rule: AppRule| ResolvedProcess {
+            pid,
+            exe_path: r"C:\Apps\app.exe".into(),
+            exe_name: "app.exe".into(),
+            rule,
+            preset_id: None,
+            root_process_name: None,
+            root_pid: None,
+            root_process_path: None,
+            shim_name: None,
+            inheritance_source: LineageInheritanceSource::DirectMatch,
+            creation_time: 1000 + pid as u64,
+        };
+
+        // 1. Domain-scoped conditional Block rule with healthy DNS proxy -> authorized (true)
+        let r1 = make_rule(
+            Uuid::new_v4(),
+            Some(antlane_common::FlowTargetCriteria {
+                domains: vec!["+.tracker.example".into()],
+                ..Default::default()
+            }),
+        );
+        assert!(authorize_tcp53_dns_relay_flow(
+            &state,
+            &cfg,
+            &make_dns_flow(r1.id),
+            dns_ip,
+            Some(&make_resolved(r1)),
+        ));
+
+        // 2. Whole-app Block rule -> rejected (false)
+        let r2 = make_rule(Uuid::new_v4(), None);
+        assert!(!authorize_tcp53_dns_relay_flow(
+            &state,
+            &cfg,
+            &make_dns_flow(r2.id),
+            dns_ip,
+            Some(&make_resolved(r2)),
+        ));
+
+        // 3. IP/port-only conditional Block rule matching the DNS destination -> rejected (false)
+        let r3 = make_rule(
+            Uuid::new_v4(),
+            Some(antlane_common::FlowTargetCriteria {
+                ip_targets: vec!["8.8.8.8".into()],
+                ports: vec!["53".into()],
+                ..Default::default()
+            }),
+        );
+        assert!(!authorize_tcp53_dns_relay_flow(
+            &state,
+            &cfg,
+            &make_dns_flow(r3.id),
+            dns_ip,
+            Some(&make_resolved(r3)),
+        ));
+    }
+
+    #[test]
+    fn p1_4_ipv6_split_lane_block_executes_when_block_ipv6_on_proxy_is_false() {
+        let state = make_forward_test_state();
+        let lane_id = Uuid::new_v4();
+        let rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "ProxyV6".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: vec![antlane_common::AppSplitLaneRule {
+                id: lane_id,
+                name: "BlockV6".into(),
+                enabled: true,
+                criteria: antlane_common::SplitLaneMatchCriteria {
+                    child_processes: Vec::new(),
+                    domains: Vec::new(),
+                    domain_presets: Vec::new(),
+                    ip_targets: vec!["2001:db8:bad::/48".into()],
+                    ports: vec!["443".into()],
+                    combine_mode: antlane_common::SplitLaneCombineMode::Any,
+                },
+                target: SplitLaneTarget::Block,
+            }],
+            exit_guard: None,
+            process_filter: None,
+            target_scope: None,
+        };
+        let cfg = AppConfig {
+            block_ipv6_on_proxy: false,
+            rules: vec![rule.clone()],
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            evaluate_ipv6_split_lane_block(
+                &state,
+                &cfg,
+                &rule,
+                "app.exe",
+                false,
+                "2001:db8:bad::1".parse().unwrap(),
+                443,
+            ),
+            Some((lane_id, "BlockV6".to_string()))
+        );
+        assert_eq!(
+            evaluate_ipv6_split_lane_block(
+                &state,
+                &cfg,
+                &rule,
+                "app.exe",
+                false,
+                "2001:db8:cafe::1".parse().unwrap(),
+                443,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn p2_1_unmatched_conditional_udp_preserves_existing_proxy_relay_on_same_socket() {
+        let state = make_forward_test_state();
+        let rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "CondProxy".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                ip_targets: vec!["10.0.0.1".into()],
+                ..Default::default()
+            }),
+        };
+        let socket_key = UdpSocketKey {
+            client_ip: Ipv4Addr::new(192, 168, 1, 10),
+            client_port: 55000,
+            pid: 4242,
+        };
+        let session_key = UdpSessionKey {
+            socket: socket_key,
+            lane: UdpOutboundLaneKey {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_port: 31001,
+            },
+        };
+        let (tx, _rx) = mpsc::channel(4);
+        insert_udp_relay(
+            &state,
+            session_key,
+            UdpRelayChannel::new(
+                99,
+                UdpRelayRouteKey {
+                    pid: 4242,
+                    is_fake_ip: false,
+                    rule_id: rule.id,
+                    roots_epoch: 1,
+                    ks_strict_epoch: 0,
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                    proxy_host: "127.0.0.1".into(),
+                    proxy_port: 31001,
+                    proxy_username: None,
+                    proxy_password: None,
+                },
+                tx,
+            )
+            .0,
+        );
+        let resolved = ResolvedProcess {
+            pid: 4242,
+            exe_path: r"C:\Apps\app.exe".into(),
+            exe_name: "app.exe".into(),
+            rule,
+            preset_id: None,
+            root_process_name: None,
+            root_pid: None,
+            root_process_path: None,
+            shim_name: None,
+            inheritance_source: LineageInheritanceSource::DirectMatch,
+            creation_time: 1,
+        };
+        let policy_key = UdpPolicyKey {
+            local_ip: socket_key.client_ip,
+            local_port: socket_key.client_port,
+            remote_ip: Ipv4Addr::new(8, 8, 4, 4),
+            remote_port: 443,
+        };
+        assert!(
+            handle_unmatched_conditional_udp_direct(&state, policy_key, resolved, false, 1, 100)
+                .is_none()
+        );
+        assert!(state.udp_relays.contains_key(&socket_key));
+    }
+
+    #[test]
+    fn p2_2_fake_ip_fallback_auth_respects_conditional_block_scope() {
+        let state = make_forward_test_state();
+        let pid = 4343u32;
+        seed_test_process(&state, pid, r"C:\Apps\app.exe", "app.exe");
+        *state.dns_state.write().unwrap() = RuntimeDnsState {
+            scope: DnsProxyScope::ControlledApps,
+            enhanced_mode: DnsEnhancedMode::FakeIp,
+            block_dot_853: true,
+            fail_closed: false,
+            mihomo_healthy: true,
+            dns_port: Some(1053),
+            bootstrap_ips: Vec::new(),
+        };
+        *state.mihomo_proxy.write().unwrap() = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 31000,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        });
+        state.health.write().unwrap().insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: true,
+                latency_ms: Some(1),
+                last_checked_ms: 1,
+                last_error: None,
+            },
+        );
+
+        let fake_matched = Ipv4Addr::new(198, 18, 0, 10);
+        let fake_unmatched = Ipv4Addr::new(198, 18, 0, 11);
+        let now = Instant::now();
+        state.dns_ech_cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("ads.example", fake_matched, 60),
+            now,
+        );
+        state.dns_ech_cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("safe.example", fake_unmatched, 60),
+            now,
+        );
+
+        let rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "CondBlock".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                domains: vec!["ads.example".into()],
+                ..Default::default()
+            }),
+        };
+        state.config.write().unwrap().rules = vec![rule.clone()];
+        state.process_tree.update_rules(&[rule.clone()]);
+
+        let flow = NatFlowEntry {
+            flow_id: 2,
+            orig_dst_port: 443,
+            if_idx: 0,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id: rule.id,
+            rule_name: rule.name.clone(),
+            mihomo_target: None,
+            upstream_fingerprint: None,
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: "app.exe".into(),
+            pid,
+            process_name: "app.exe".into(),
+            process_path: r"C:\Apps\app.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: true,
+            is_conditional_direct_fake_ip: false,
+            preset_id: None,
+            process_creation_time: 1000 + pid as u64,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+
+        let cfg = state.config.read().unwrap().clone();
+        let resolved = ResolvedProcess {
+            pid,
+            exe_path: r"C:\Apps\app.exe".into(),
+            exe_name: "app.exe".into(),
+            rule,
+            preset_id: None,
+            root_process_name: None,
+            root_pid: None,
+            root_process_path: None,
+            shim_name: None,
+            inheritance_source: LineageInheritanceSource::DirectMatch,
+            creation_time: 1000 + pid as u64,
+        };
+        assert!(authorize_fake_ip_fallback_flow(
+            &state,
+            &cfg,
+            &flow,
+            fake_unmatched,
+            Some(&resolved),
+        ));
+        assert!(!authorize_fake_ip_fallback_flow(
+            &state,
+            &cfg,
+            &flow,
+            fake_matched,
+            Some(&resolved),
+        ));
+    }
+
+    #[test]
+    fn p2_3_shared_cdn_ip_tcp_post_sniff_reroutes_non_matching_sni_direct_and_revokes_on_edit() {
+        let state = make_forward_test_state();
+        *state.mihomo_split_direct_port.write().unwrap() = Some(31055);
+        let shared_ip = Ipv4Addr::new(104, 18, 1, 2);
+        let now = Instant::now();
+        state.dns_ech_cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("api.openai.com", shared_ip, 60),
+            now,
+        );
+        state.dns_ech_cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("unrelated.com", shared_ip, 60),
+            now,
+        );
+        let rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "OpenAI".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                domains: vec!["+.openai.com".into()],
+                ..Default::default()
+            }),
+        };
+        state.config.write().unwrap().rules = vec![rule.clone()];
+        let flow = NatFlowEntry {
+            flow_id: 3,
+            orig_dst_port: 443,
+            if_idx: 0,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id: rule.id,
+            rule_name: rule.name.clone(),
+            mihomo_target: None,
+            upstream_fingerprint: None,
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: "app.exe".into(),
+            pid: 5000,
+            process_name: "app.exe".into(),
+            process_path: r"C:\Apps\app.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            is_conditional_direct_fake_ip: false,
+            preset_id: None,
+            process_creation_time: 1,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+
+        // Matching SNI stays Proxy (None)
+        assert_eq!(
+            resolve_conditional_tcp_post_sniff_direct(
+                &state,
+                rule.id,
+                shared_ip,
+                443,
+                Some("api.openai.com"),
+            ),
+            None
+        );
+        // Non-matching SNI reroutes to split_direct_port
+        assert_eq!(
+            resolve_conditional_tcp_post_sniff_direct(
+                &state,
+                rule.id,
+                shared_ip,
+                443,
+                Some("unrelated.com"),
+            ),
+            Some(31055)
+        );
+        // Authorized while unrelated.com remains unmatched
+        assert!(is_conditional_sni_direct_flow_still_authorized(
+            &state,
+            &flow,
+            shared_ip,
+            Some("unrelated.com"),
+            31055,
+        ));
+        // Updating rule to include unrelated.com revokes the direct reroute
+        state.config.write().unwrap().rules[0]
+            .target_scope
+            .as_mut()
+            .unwrap()
+            .domains
+            .push("unrelated.com".into());
+        assert!(!is_conditional_sni_direct_flow_still_authorized(
+            &state,
+            &flow,
+            shared_ip,
+            Some("unrelated.com"),
+            31055,
+        ));
+    }
+
+    #[test]
+    fn p2_4_match_domain_for_ip_preserves_active_ambiguous_until_v4_and_v6() {
+        let cache = DnsEchCache::default();
+        let t0 = Instant::now();
+        let v4 = Ipv4Addr::new(93, 184, 216, 34);
+        let v6: Ipv6Addr = "2606:2800:220:1::1".parse().unwrap();
+
+        // IPv4: B[TTL=0] -> match at t0+1s -> A[TTL=60] at t0+2s -> still ambiguous at t0+3s
+        cache.record_dns_response_at(&build_dns_a_response_with_ttl("b.example", v4, 0), t0);
+        assert_eq!(
+            cache.match_domain_for_ip_at(
+                IpAddr::V4(v4),
+                true,
+                |_| true,
+                t0 + Duration::from_secs(1),
+            ),
+            None
+        );
+        cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("a.example", v4, 60),
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(
+            cache.lookup_domain_for_ip_at(v4, t0 + Duration::from_secs(3)),
+            None
+        );
+        assert_eq!(
+            cache.match_domain_for_ip_at(
+                IpAddr::V4(v4),
+                true,
+                |d| d == "a.example",
+                t0 + Duration::from_secs(3),
+            ),
+            None
+        );
+
+        // IPv6: B[TTL=0] -> match at t0+1s -> A[TTL=60] at t0+2s -> still ambiguous at t0+3s
+        cache.record_dns_response_at(&build_dns_aaaa_response("b.example", v6, 0), t0);
+        assert_eq!(
+            cache.match_domain_for_ip_at(
+                IpAddr::V6(v6),
+                true,
+                |_| true,
+                t0 + Duration::from_secs(1),
+            ),
+            None
+        );
+        cache.record_dns_response_at(
+            &build_dns_aaaa_response("a.example", v6, 60),
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(
+            cache.lookup_domain_for_ipv6_at(v6, t0 + Duration::from_secs(3)),
+            None
+        );
+        assert_eq!(
+            cache.match_domain_for_ip_at(
+                IpAddr::V6(v6),
+                true,
+                |d| d == "a.example",
+                t0 + Duration::from_secs(3),
+            ),
+            None
         );
     }
 }

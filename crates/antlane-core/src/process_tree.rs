@@ -6702,6 +6702,7 @@ fn initiate_terminate_untracked_strict_root(root_pid: u32, root_ct: u64) -> Untr
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StrictPersistentRuleIncompatibility {
+    TargetScopedRule,
     DirectAction,
     ProxyWithoutKillSwitch,
     Ipv6BlockDisabled,
@@ -6718,6 +6719,9 @@ pub fn strict_persistent_rule_incompatibility(
     strict_bypass_lan_direct: bool,
     block_ipv6_on_proxy: bool,
 ) -> Option<StrictPersistentRuleIncompatibility> {
+    if persistent_rule.has_target_scope() {
+        return Some(StrictPersistentRuleIncompatibility::TargetScopedRule);
+    }
     match persistent_rule.action {
         antlane_common::RuleAction::Block => None,
         antlane_common::RuleAction::Direct => {
@@ -6813,6 +6817,9 @@ fn synthesize_strict_conflict_block_rule(persistent_rule: &AppRule) -> AppRule {
     blocked.name = format!("{} [strict conflict]", persistent_rule.name);
     blocked.action = antlane_common::RuleAction::Block;
     blocked.kill_switch = true;
+    blocked.target_scope = None;
+    blocked.split_lanes.clear();
+    blocked.exit_guard = None;
     blocked
 }
 
@@ -10997,6 +11004,48 @@ mod tests {
             false,
             true
         ));
+
+        // Conditional (target_scope) rules allow unmatched traffic direct and are incompatible with --strict.
+        let scope = antlane_common::FlowTargetCriteria {
+            domains: vec!["+.example.com".into()],
+            ..Default::default()
+        };
+        let mut cond_block = base_rule.clone();
+        cond_block.action = RuleAction::Block;
+        cond_block.kill_switch = false;
+        cond_block.target_scope = Some(scope.clone());
+        assert_eq!(
+            strict_persistent_rule_incompatibility(&cond_block, false, false, true),
+            Some(StrictPersistentRuleIncompatibility::TargetScopedRule)
+        );
+        assert!(!is_persistent_rule_compatible_with_strict_policy(
+            &cond_block,
+            false,
+            false,
+            true
+        ));
+
+        let mut cond_proxy = base_rule.clone();
+        cond_proxy.action = RuleAction::Proxy {
+            proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID,
+        };
+        cond_proxy.kill_switch = true;
+        cond_proxy.target_scope = Some(scope);
+        cond_proxy.split_lanes = vec![make_lane(true, SplitLaneTarget::Block)];
+        cond_proxy.exit_guard = Some(antlane_common::RuleExitGuardConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            strict_persistent_rule_incompatibility(&cond_proxy, false, false, true),
+            Some(StrictPersistentRuleIncompatibility::TargetScopedRule)
+        );
+        let synthesized = synthesize_strict_conflict_block_rule(&cond_proxy);
+        assert_eq!(synthesized.action, RuleAction::Block);
+        assert!(synthesized.kill_switch);
+        assert!(synthesized.target_scope.is_none());
+        assert!(synthesized.split_lanes.is_empty());
+        assert!(synthesized.exit_guard.is_none());
 
         // Runtime strict session resolution converts an incompatible split-lane rule into Block.
         let tracker = ProcessTreeTracker::new();

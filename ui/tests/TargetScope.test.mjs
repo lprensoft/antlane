@@ -14,11 +14,13 @@ const esbuild = require("esbuild");
 
 let tmpDir;
 let helpers;
+let ruleFormHelpers;
 let types;
 
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-target-scope-test-"));
   const helpersOut = path.join(tmpDir, "splitLaneHelpers.cjs");
+  const ruleFormHelpersOut = path.join(tmpDir, "ruleFormHelpers.cjs");
   const typesOut = path.join(tmpDir, "types.cjs");
   await esbuild.build({
     entryPoints: [path.join(uiRoot, "src/splitLaneHelpers.ts")],
@@ -28,6 +30,13 @@ before(async () => {
     outfile: helpersOut,
   });
   await esbuild.build({
+    entryPoints: [path.join(uiRoot, "src/ruleFormHelpers.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile: ruleFormHelpersOut,
+  });
+  await esbuild.build({
     entryPoints: [path.join(uiRoot, "src/types.ts")],
     bundle: true,
     platform: "node",
@@ -35,6 +44,7 @@ before(async () => {
     outfile: typesOut,
   });
   helpers = require(helpersOut);
+  ruleFormHelpers = require(ruleFormHelpersOut);
   types = require(typesOut);
 });
 
@@ -245,5 +255,81 @@ describe("conditional target scope & split-lane IP/port/block helpers", () => {
     const css = fs.readFileSync(path.join(uiRoot, "src/styles.css"), "utf8");
     const added = css.slice(css.indexOf(".rule-target-scope-panel"));
     assert.doesNotMatch(added, /999px|9999px/, "must use rounded-rectangle radii only");
+  });
+
+  it("deep-clones split-lane ip_targets/ports/block and target_scope in batch rule helpers", () => {
+    let seq = 0;
+    const nextId = () => `id-${++seq}`;
+    const templateLanes = [
+      {
+        id: "orig-mixed",
+        name: "Mixed",
+        enabled: true,
+        criteria: {
+          domains: ["+.example.com"],
+          ip_targets: ["192.168.1.0/24"],
+          ports: ["443", "8000-8080"],
+          combine_mode: "any",
+        },
+        target: { type: "direct" },
+      },
+      {
+        id: "orig-block",
+        name: "BlockIpPort",
+        enabled: true,
+        criteria: {
+          ip_targets: ["10.20.0.0/16"],
+          ports: ["8443"],
+          combine_mode: "all",
+        },
+        target: { type: "block" },
+      },
+    ];
+
+    const cloned = ruleFormHelpers.cloneSplitLanesWithFreshIds(templateLanes, nextId);
+    assert.notEqual(cloned[0].id, "orig-mixed");
+    assert.notEqual(cloned[1].id, "orig-block");
+    assert.deepEqual(cloned[0].criteria, templateLanes[0].criteria);
+    assert.deepEqual(cloned[1].criteria, templateLanes[1].criteria);
+    assert.deepEqual(cloned[1].target, { type: "block" });
+    cloned[0].criteria.ip_targets.push("1.1.1.1");
+    cloned[0].criteria.ports.push("80");
+    assert.deepEqual(templateLanes[0].criteria.ip_targets, ["192.168.1.0/24"]);
+    assert.deepEqual(templateLanes[0].criteria.ports, ["443", "8000-8080"]);
+
+    const templateScope = {
+      domains: ["+.openai.com"],
+      domain_presets: ["dev_packages"],
+      ip_targets: ["10.0.0.0/8"],
+      ports: ["443"],
+    };
+    const batch = ruleFormHelpers.buildBatchRulesFromDraft({
+      targets: [
+        { name: "App1", matchMode: "process_name", pattern: "a.exe" },
+        { name: "App2", matchMode: "process_name", pattern: "b.exe" },
+      ],
+      templateRule: {
+        enabled: true,
+        include_children: true,
+        kill_switch: false,
+        action: { type: "proxy", proxy_id: types.BUILTIN_MIHOMO_PROXY_ID },
+        split_lanes: templateLanes,
+        target_scope: templateScope,
+      },
+      nextId,
+    });
+    assert.equal(batch.length, 2);
+    assert.notEqual(batch[0].split_lanes[0].id, batch[1].split_lanes[0].id);
+    assert.deepEqual(batch[0].split_lanes[1].criteria.ip_targets, ["10.20.0.0/16"]);
+    assert.deepEqual(batch[0].split_lanes[1].criteria.ports, ["8443"]);
+    assert.deepEqual(batch[0].split_lanes[1].target, { type: "block" });
+    assert.deepEqual(batch[0].target_scope, templateScope);
+    assert.deepEqual(batch[1].target_scope, templateScope);
+    batch[0].target_scope.domains.push("mutated.example");
+    batch[0].target_scope.ip_targets.push("2.2.2.2");
+    batch[0].target_scope.ports.push("80");
+    assert.deepEqual(batch[1].target_scope.domains, ["+.openai.com"]);
+    assert.deepEqual(batch[1].target_scope.ip_targets, ["10.0.0.0/8"]);
+    assert.deepEqual(batch[1].target_scope.ports, ["443"]);
   });
 });

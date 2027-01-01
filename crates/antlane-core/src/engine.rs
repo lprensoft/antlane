@@ -709,7 +709,7 @@ pub fn has_split_direct_rules(rules: &[AppRule]) -> bool {
         if !r.enabled {
             return false;
         }
-        if r.has_domain_target_scope() {
+        if r.has_target_scope() {
             return true;
         }
         matches!(
@@ -7339,6 +7339,10 @@ fn check_strict_run_persistent_rule_conflict(
         block_ipv6_on_proxy,
     ) {
         None => Ok(()),
+        Some(StrictPersistentRuleIncompatibility::TargetScopedRule) => Err(anyhow!(
+            "无法以 --fail-closed / --strict 模式启动：目标程序已匹配「仅指定目标」条件规则{}，未命中目标的流量将直接放行，无法兑现严格防泄漏保护",
+            rule_label
+        )),
         Some(StrictPersistentRuleIncompatibility::DirectAction) => Err(anyhow!(
             "无法以 --fail-closed / --strict 模式启动：目标程序已被管理员持久化直连（DIRECT）规则{}覆盖，无法兑现严格防泄漏保护",
             rule_label
@@ -38601,7 +38605,7 @@ rules:
         assert!(has_split_direct_rules(&rules));
         assert!(has_split_direct_rules(&[rules[1].clone()]));
 
-        // IP-only conditional rule does not require split-direct listener
+        // IP-only conditional rule also requires split-direct listener under SystemTransparent + Fake-IP
         let ip_only_rule = make_rule(
             "IpOnly",
             "ssh.exe",
@@ -38615,7 +38619,7 @@ rules:
                 ..Default::default()
             }),
         );
-        assert!(!has_split_direct_rules(&[ip_only_rule]));
+        assert!(has_split_direct_rules(&[ip_only_rule]));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

@@ -397,6 +397,10 @@ export function cloneSplitLanesWithFreshIds(
       ...(lane.criteria.domain_presets
         ? { domain_presets: [...lane.criteria.domain_presets] }
         : {}),
+      ...(lane.criteria.ip_targets
+        ? { ip_targets: [...lane.criteria.ip_targets] }
+        : {}),
+      ...(lane.criteria.ports ? { ports: [...lane.criteria.ports] } : {}),
       combine_mode: lane.criteria.combine_mode,
     },
     target: { ...lane.target },
@@ -438,6 +442,22 @@ export function buildBatchRulesFromDraft(params: {
           pinned_country_code: null,
         }
       : undefined;
+    const clonedTargetScope = templateRule.target_scope
+      ? {
+          ...(templateRule.target_scope.domains
+            ? { domains: [...templateRule.target_scope.domains] }
+            : {}),
+          ...(templateRule.target_scope.domain_presets
+            ? { domain_presets: [...templateRule.target_scope.domain_presets] }
+            : {}),
+          ...(templateRule.target_scope.ip_targets
+            ? { ip_targets: [...templateRule.target_scope.ip_targets] }
+            : {}),
+          ...(templateRule.target_scope.ports
+            ? { ports: [...templateRule.target_scope.ports] }
+            : {}),
+        }
+      : undefined;
     const rule: AppRule = {
       ...templateRule,
       id: nextId(),
@@ -457,6 +477,11 @@ export function buildBatchRulesFromDraft(params: {
       rule.exit_guard = clonedExitGuard;
     } else {
       delete rule.exit_guard;
+    }
+    if (clonedTargetScope) {
+      rule.target_scope = clonedTargetScope;
+    } else {
+      delete rule.target_scope;
     }
     if (target.matchMode === "package_family") {
       delete rule.process_filter;
