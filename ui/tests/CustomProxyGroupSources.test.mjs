@@ -534,7 +534,26 @@ describe("custom proxy group dynamic sources helpers", () => {
     });
     assert.equal(capPreview.totalProviderCount, helpers.MAX_CUSTOM_GROUP_PROVIDERS);
     assert.equal(capPreview.truncated, true);
+    assert.equal(capPreview.providersTruncated, true);
+    assert.equal(capPreview.membersTruncated, false);
     assert.equal(capPreview.perSource[0].providerCount, 20);
     assert.equal(capPreview.perSource[1].providerCount, 12);
+
+    // >256 static members sets membersTruncated only
+    const bigNodes = Array.from({ length: 260 }, (_, i) => ({
+      name: `HK-${i}`,
+      proxy_type: "ss",
+    }));
+    const memCapPreview = helpers.previewDynamicSources({
+      sources: [{ profile_id: subA, include_providers: false }],
+      staticMembers: [],
+      activeProfileLabel: "Active",
+      profileBindableNodes: [
+        { profile_id: subA, profile_name: "SubA", provider_count: 0, nodes: bigNodes },
+      ],
+    });
+    assert.equal(memCapPreview.truncated, true);
+    assert.equal(memCapPreview.membersTruncated, true);
+    assert.equal(memCapPreview.providersTruncated, false);
   });
 });

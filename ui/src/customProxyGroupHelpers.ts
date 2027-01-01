@@ -193,6 +193,8 @@ export interface DynamicSourcesPreview {
   /** Effective newly added dynamic members only (excludes manual members and truncated overflow). */
   combinedDisplayNodes: string[];
   truncated: boolean;
+  membersTruncated: boolean;
+  providersTruncated: boolean;
   hasErrors: boolean;
 }
 
@@ -267,7 +269,8 @@ export function previewDynamicSources({
   );
   const seenRawDynamic = new Set<string>();
   const effectiveDynamicNodes: string[] = [];
-  let truncated = false;
+  let membersTruncated = false;
+  let providersTruncated = false;
   let hasErrors = false;
   let totalProviderCount = 0;
 
@@ -314,7 +317,7 @@ export function previewDynamicSources({
         MAX_CUSTOM_GROUP_PROVIDERS - totalProviderCount,
       );
       if (providerCount > remainingProviderSlots) {
-        truncated = true;
+        providersTruncated = true;
         providerCount = remainingProviderSlots;
       }
       totalProviderCount += providerCount;
@@ -345,7 +348,7 @@ export function previewDynamicSources({
         seenRawDynamic.add(encodedKey);
         if (!seenCombined.has(encodedKey)) {
           if (seenCombined.size >= MAX_CUSTOM_GROUP_EXPANDED_MEMBERS) {
-            truncated = true;
+            membersTruncated = true;
           } else {
             seenCombined.add(encodedKey);
             effectiveDynamicNodes.push(display);
@@ -381,7 +384,9 @@ export function previewDynamicSources({
     totalProviderCount,
     totalProviderPreviewCount: 0,
     combinedDisplayNodes: effectiveDynamicNodes,
-    truncated,
+    truncated: membersTruncated || providersTruncated,
+    membersTruncated,
+    providersTruncated,
     hasErrors,
   };
 }

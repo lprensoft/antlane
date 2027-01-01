@@ -729,6 +729,10 @@ pub struct CustomProxyGroupSourcesPreview {
     #[serde(default)]
     pub total_provider_preview_count: usize,
     pub truncated: bool,
+    #[serde(default)]
+    pub members_truncated: bool,
+    #[serde(default)]
+    pub providers_truncated: bool,
     pub has_errors: bool,
     #[serde(default)]
     pub all_dynamic_nodes: Vec<String>,

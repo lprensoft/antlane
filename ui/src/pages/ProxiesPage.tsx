@@ -723,6 +723,11 @@ export function ProxiesPage({
           activeBackendSourcesPreview.total_provider_preview_count ?? 0,
         combinedDisplayNodes: activeBackendSourcesPreview.all_dynamic_nodes,
         truncated: activeBackendSourcesPreview.truncated,
+        membersTruncated:
+          activeBackendSourcesPreview.members_truncated ??
+          activeBackendSourcesPreview.truncated,
+        providersTruncated:
+          activeBackendSourcesPreview.providers_truncated ?? false,
         hasErrors: activeBackendSourcesPreview.has_errors,
       };
     }
@@ -2538,9 +2543,14 @@ export function ProxiesPage({
                             </button>
                           )}
                         </div>
-                        {sourcesPreview.truncated && (
+                        {sourcesPreview.membersTruncated && (
                           <span className="custom-group-source-error">
                             {t("customGroups.sourcePreviewTruncated")}
+                          </span>
+                        )}
+                        {sourcesPreview.providersTruncated && (
+                          <span className="custom-group-source-error">
+                            {t("customGroups.sourcePreviewProvidersTruncated")}
                           </span>
                         )}
                         {showSourcePreviewNodes &&

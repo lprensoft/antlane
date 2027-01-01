@@ -3267,6 +3267,8 @@ mod tests {
                                 total_provider_count: 0,
                                 total_provider_preview_count: 0,
                                 truncated: false,
+                                members_truncated: false,
+                                providers_truncated: false,
                                 has_errors: false,
                                 all_dynamic_nodes: vec![],
                             },

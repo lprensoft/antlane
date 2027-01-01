@@ -6609,8 +6609,11 @@ impl AntlaneEngine {
                                 crate::mihomo::MAX_CUSTOM_GROUP_FILTER_CHARS
                             ));
                         }
-                        crate::mihomo::compile_custom_group_filter_regex(trimmed)
-                            .map_err(|e| anyhow!("{label}无效: {e}"))?;
+                        crate::mihomo::compile_custom_group_filter_regex_for_source(
+                            trimmed,
+                            src.include_providers,
+                        )
+                        .map_err(|e| anyhow!("{label}无效: {e}"))?;
                         *field = Some(trimmed.to_string());
                     }
                 }

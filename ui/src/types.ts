@@ -662,6 +662,8 @@ export interface CustomProxyGroupSourcesPreview {
   total_provider_count?: number;
   total_provider_preview_count?: number;
   truncated: boolean;
+  members_truncated?: boolean;
+  providers_truncated?: boolean;
   has_errors: boolean;
   all_dynamic_nodes: string[];
 }
