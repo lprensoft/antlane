@@ -8174,9 +8174,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 .lane-hub-logo {
-  width: 34px;
-  height: 34px;
-  display: block;
+  font-size: 34px;
   color: var(--text);
   transition: color 0.3s ease, opacity 0.3s ease;
 }

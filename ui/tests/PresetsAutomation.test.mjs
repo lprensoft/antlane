@@ -636,6 +636,10 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(html.includes('aria-label="最小化"'));
     assert.ok(html.includes('aria-label="最大化"'));
     assert.ok(html.includes('aria-label="关闭"'));
+    assert.ok(html.includes('data-icon="chrome-minimize"'));
+    assert.ok(html.includes('data-icon="chrome-maximize"'));
+    assert.ok(html.includes('data-icon="chrome-close"'));
+    assert.ok(!html.includes("<svg"));
 
     const maxHtml = renderToStaticMarkup(
       React.createElement(mod.TitleBar, {
@@ -649,6 +653,8 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       }),
     );
     assert.ok(maxHtml.includes('aria-label="还原"'));
+    assert.ok(maxHtml.includes('data-icon="chrome-restore"'));
+    assert.ok(!maxHtml.includes("<svg"));
   });
 
   it("DashboardPage renders state hero, lane map, metrics strip and divider-row cards", () => {

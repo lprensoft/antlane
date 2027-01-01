@@ -60,10 +60,11 @@ const UAC_SHIELD_OUTLINE =
   "M12 2.5L4 5.5V11.5C4 16.5 7.5 20 12 21.5C16.5 20 20 16.5 20 11.5V5.5L12 2.5Z";
 
 /**
- * Exact icon geometry matching ui/src/components/Icons.tsx (56 icons total).
- * Strokes use width=1.8, round caps, round joins.
+ * Exact icon geometry matching ui/src/components/Icons.tsx (61 icons, 63 glyphs total).
+ * Default icons use viewBox [0, 0, 24, 24] with stroke width=1.8, round caps/joins.
  * Solid dot circles use explicit filled geometry instead of M...h.01 strokes.
  * uac-shield uses Option 1A: monochrome diagonal 4-quadrant shield.
+ * Icons may specify a square viewBox tuple [x, y, size, size] and strokeWidth.
  */
 const UI_ICONS = [
   {
@@ -498,6 +499,46 @@ const UI_ICONS = [
     strokeWidth: 2.4,
     strokes: [linePath(6, 6, 18, 18), linePath(18, 6, 6, 18)],
   },
+  {
+    name: "antlane-mark",
+    codepoint: 0xe93b,
+    viewBox: [6, 5, 87, 87],
+    fills: [
+      "M9 81.25 38 21Q41 14 49 14T60 21L70 42Q63 45 54 46L49 34 29 78Q27.5 81.25 24 81.25ZM64 70Q74 68 81 64L89 81.25H73Q70 81.25 68 78Z",
+      "M35 82C43 45 70 63 90 31C85 70 57 58 35 82Z",
+    ],
+  },
+  {
+    name: "chrome-minimize",
+    codepoint: 0xe93c,
+    viewBox: [0, 0, 10, 10],
+    strokeWidth: 1,
+    strokes: [linePath(0.5, 5, 9.5, 5)],
+  },
+  {
+    name: "chrome-maximize",
+    codepoint: 0xe93d,
+    viewBox: [0, 0, 10, 10],
+    strokeWidth: 1,
+    strokes: [rectPath(0.5, 0.5, 9, 9, 1.6)],
+  },
+  {
+    name: "chrome-restore",
+    codepoint: 0xe93e,
+    viewBox: [0, 0, 10, 10],
+    strokeWidth: 1,
+    strokes: [
+      rectPath(0.5, 2.5, 7, 7, 1.4),
+      "M2.5 2.5V1.9A1.4 1.4 0 0 1 3.9 0.5H8.1A1.4 1.4 0 0 1 9.5 1.9V6.1A1.4 1.4 0 0 1 8.1 7.5H7.5",
+    ],
+  },
+  {
+    name: "chrome-close",
+    codepoint: 0xe93f,
+    viewBox: [0, 0, 10, 10],
+    strokeWidth: 1,
+    strokes: [linePath(0.75, 0.75, 9.25, 9.25), linePath(9.25, 0.75, 0.75, 9.25)],
+  },
 ];
 
 function parseWriteTtfArg(argv) {
@@ -858,8 +899,17 @@ function buildGlyphPath(PathKit, icon) {
       throw new Error(`simplify() failed for icon "${icon.name}"`);
     }
 
-    // Map SVG viewBox [0, 24] (Y-down) into SVG font space [0, 1024] (Y-up).
-    combined.transform(SCALE, 0, 0, 0, -SCALE, EM_SIZE, 0, 0, 1);
+    const [vbX, vbY, vbW, vbH] = icon.viewBox ?? [0, 0, VIEWBOX, VIEWBOX];
+    if (!(vbW > 0 && vbH > 0 && vbW === vbH)) {
+      throw new Error(
+        `Icon "${icon.name}" viewBox must be a positive square [x, y, size, size], got [${vbX}, ${vbY}, ${vbW}, ${vbH}]`,
+      );
+    }
+    const scale = EM_SIZE / vbW;
+    const ty = vbY === 0 ? EM_SIZE : (vbH + vbY) * scale;
+
+    // Map SVG viewBox [vbX, vbY, vbW, vbH] (Y-down) into SVG font space [0, 1024] (Y-up).
+    combined.transform(scale, 0, -vbX * scale, 0, -scale, ty, 0, 0, 1);
 
     return normalizeNonZeroWinding(combined.toSVGString());
   } finally {

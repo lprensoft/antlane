@@ -65,7 +65,17 @@ describe("icon font artifacts and consistency", () => {
     assert.equal(buf.subarray(0, 4).toString("ascii"), "wOF2");
 
     const entries = Object.entries(mod.UI_ICON_GLYPHS);
-    assert.equal(entries.length, 58);
+    assert.equal(entries.length, 63);
+
+    for (const name of [
+      "antlane-mark",
+      "chrome-minimize",
+      "chrome-maximize",
+      "chrome-restore",
+      "chrome-close",
+    ]) {
+      assert.ok(name in mod.UI_ICON_GLYPHS, `missing expected glyph "${name}"`);
+    }
 
     const seen = new Set();
     for (const [name, glyph] of entries) {
@@ -86,7 +96,7 @@ describe("icon rendering safety and styling", () => {
     const iconEntries = Object.entries(mod.Icons).filter(
       ([exportName, value]) => exportName.endsWith("Icon") && typeof value === "function",
     );
-    assert.equal(iconEntries.length, 56);
+    assert.equal(iconEntries.length, 61);
 
     for (const [exportName, Component] of iconEntries) {
       const html = renderToStaticMarkup(React.createElement(Component));

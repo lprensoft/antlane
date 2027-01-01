@@ -58,6 +58,11 @@ export const UI_ICON_GLYPHS = {
   "palette": "\ue938",
   "check-bold": "\ue939",
   "x-bold": "\ue93a",
+  "antlane-mark": "\ue93b",
+  "chrome-minimize": "\ue93c",
+  "chrome-maximize": "\ue93d",
+  "chrome-restore": "\ue93e",
+  "chrome-close": "\ue93f",
 } as const;
 
 export type UiIconName = keyof typeof UI_ICON_GLYPHS;

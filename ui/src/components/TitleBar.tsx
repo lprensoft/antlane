@@ -1,6 +1,12 @@
 import type { MouseEvent } from "react";
 import type { TranslationKey } from "../i18n";
-import { PanelLeftIcon } from "./Icons";
+import {
+  ChromeCloseIcon,
+  ChromeMaximizeIcon,
+  ChromeMinimizeIcon,
+  ChromeRestoreIcon,
+  PanelLeftIcon,
+} from "./Icons";
 
 export interface TitleBarProps {
   appVersion: string;
@@ -80,9 +86,7 @@ export function TitleBar({
           title={t("titlebar.minimize")}
           onClick={onMinimize}
         >
-          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-            <path d="M0.5 5h9" stroke="currentColor" strokeWidth="1" strokeLinecap="round" />
-          </svg>
+          <ChromeMinimizeIcon width={10} height={10} />
         </button>
         <button
           type="button"
@@ -92,19 +96,9 @@ export function TitleBar({
           onClick={onToggleMaximize}
         >
           {isMaximized ? (
-            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
-              <rect x="0.5" y="2.5" width="7" height="7" rx="1.4" stroke="currentColor" strokeWidth="1" />
-              <path
-                d="M2.5 2.5V1.9A1.4 1.4 0 0 1 3.9 0.5H8.1A1.4 1.4 0 0 1 9.5 1.9V6.1A1.4 1.4 0 0 1 8.1 7.5H7.5"
-                stroke="currentColor"
-                strokeWidth="1"
-                strokeLinecap="round"
-              />
-            </svg>
+            <ChromeRestoreIcon width={10} height={10} />
           ) : (
-            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
-              <rect x="0.5" y="0.5" width="9" height="9" rx="1.6" stroke="currentColor" strokeWidth="1" />
-            </svg>
+            <ChromeMaximizeIcon width={10} height={10} />
           )}
         </button>
         <button
@@ -114,9 +108,7 @@ export function TitleBar({
           title={t("titlebar.close")}
           onClick={onClose}
         >
-          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-            <path d="M0.75 0.75l8.5 8.5M9.25 0.75l-8.5 8.5" stroke="currentColor" strokeWidth="1" strokeLinecap="round" />
-          </svg>
+          <ChromeCloseIcon width={10} height={10} />
         </button>
       </div>
     </header>
