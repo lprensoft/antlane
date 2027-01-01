@@ -19,6 +19,10 @@ import {
   toggleSingleGroupCollapse,
 } from "../proxyGroupCollapse";
 import {
+  buildActiveCustomGroupMap,
+  shouldShowLoadBalanceStrategyBadge,
+} from "../customProxyGroupHelpers";
+import {
   formatPresetConflictError,
   isPresetChangedConflict,
 } from "../presetConflict";
@@ -155,13 +159,14 @@ export function MihomoProxiesPanel({
     return map;
   }, [customProxies]);
 
-  const customGroupByName = useMemo(() => {
-    const map = new Map<string, CustomProxyGroupConfig>();
-    for (const g of customProxyGroups ?? []) {
-      map.set(g.name, g);
-    }
-    return map;
-  }, [customProxyGroups]);
+  const customGroupByName = useMemo(
+    () =>
+      buildActiveCustomGroupMap(
+        customProxyGroups,
+        mihomoStatus?.custom_proxy_group_statuses,
+      ),
+    [customProxyGroups, mihomoStatus?.custom_proxy_group_statuses],
+  );
 
   const customGroupNameSet = useMemo(
     () => new Set(customGroupByName.keys()),
@@ -525,8 +530,10 @@ export function MihomoProxiesPanel({
                     <Badge tone="neutral" mono>
                       {group.group_type}
                     </Badge>
-                    {customGroupByName.get(group.name)?.group_type ===
-                      "load_balance" && (
+                    {shouldShowLoadBalanceStrategyBadge(
+                      group.group_type,
+                      customGroupByName.get(group.name),
+                    ) && (
                       <Badge tone="neutral">
                         {formatLoadBalanceStrategy(
                           customGroupByName.get(group.name)?.strategy,

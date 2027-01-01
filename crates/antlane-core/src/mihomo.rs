@@ -5449,9 +5449,11 @@ fn is_effective_proxy_outbound_inner(
             let gname = mapping_get_ci(m, "name").and_then(yaml_mihomo_string)?;
             (gname == name).then_some(m)
         }) {
-            let uses_live_selection = mapping_get_ci(group_map, "type")
+            let group_type_lower = mapping_get_ci(group_map, "type")
                 .and_then(|v| v.as_str())
-                .is_some_and(group_type_reports_live_selection);
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let uses_live_selection = group_type_reports_live_selection(&group_type_lower);
             let members = mapping_get_ci(group_map, "proxies").and_then(|v| v.as_sequence());
             let has_use_providers = mapping_get_ci(group_map, "use")
                 .and_then(|v| v.as_sequence())
@@ -5513,6 +5515,23 @@ fn is_effective_proxy_outbound_inner(
                         return true;
                     }
                 }
+            }
+
+            if group_type_lower == "load-balance" {
+                if let Some(seq) = members {
+                    for member in seq.iter().filter_map(yaml_mihomo_string) {
+                        let mut branch_visited = visited.clone();
+                        if is_effective_proxy_outbound_inner(
+                            root,
+                            &member,
+                            live,
+                            &mut branch_visited,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+                return has_dynamic_proxies || has_dynamic_providers;
             }
 
             if let Some(seq) = members {
@@ -89340,7 +89359,20 @@ rules:
             delay_test_url: "https://www.gstatic.com/generate_204".to_string(),
             ..MihomoConfig::default()
         };
-        let mihomo_exe = std::path::Path::new(r"d:\MyCodes\AgentWall\runtime\mihomo\x64\mihomo.exe");
+        let mihomo_exe = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        let has_mihomo_exe = mihomo_exe.is_file();
+        if !has_mihomo_exe {
+            println!(
+                "SKIP load_balance_custom_proxy_group_yaml_fingerprints_and_mihomo_check: bundled mihomo.exe not found at {}",
+                mihomo_exe.display()
+            );
+        }
         let tmp_check_dir = std::env::temp_dir().join(format!("antlane-lb-check-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_check_dir).unwrap();
 
@@ -89449,10 +89481,10 @@ rules:
                 "load-balance must not emit tolerance"
             );
 
-            if mihomo_exe.exists() {
+            if has_mihomo_exe {
                 let yaml_path = tmp_check_dir.join(format!("{}.yaml", strategy.as_mihomo_str()));
                 std::fs::write(&yaml_path, &built.yaml).unwrap();
-                let output = std::process::Command::new(mihomo_exe)
+                let output = std::process::Command::new(&mihomo_exe)
                     .args([
                         "-d",
                         tmp_check_dir.to_str().unwrap(),
@@ -89618,5 +89650,155 @@ rules:
             "expected reload error from fake mihomo binary path"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_balance_dns_outbound_strategy_checks_all_members_order_independently() {
+        let base_sub = r#"
+proxies:
+  - name: "SubHK"
+    type: ss
+    server: 198.51.100.1
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "Local"
+    type: select
+    proxies:
+      - DIRECT
+      - SubHK
+  - name: "Local2"
+    type: select
+    proxies:
+      - DIRECT
+  - name: "ProxySub"
+    type: select
+    proxies:
+      - DIRECT
+      - SubHK
+rules:
+  - MATCH,DIRECT
+"#;
+        let cfg = MihomoConfig {
+            enabled: true,
+            mode: MihomoMode::Rule,
+            dns: MihomoDnsConfig {
+                scope: DnsProxyScope::ControlledApps,
+                ..MihomoDnsConfig::default()
+            },
+            ..MihomoConfig::default()
+        };
+        let rule_id = Uuid::new_v4();
+        let bindings = vec![RuleTargetBinding {
+            rule_id,
+            target: "LB".to_string(),
+        }];
+        let live = LiveProxySelections::from_selected(HashMap::from([
+            ("Local".to_string(), "DIRECT".to_string()),
+            ("Local2".to_string(), "DIRECT".to_string()),
+            ("ProxySub".to_string(), "SubHK".to_string()),
+        ]));
+
+        let build_with_members_and_live = |members: Vec<&str>, live_sel: &LiveProxySelections| {
+            let group = CustomProxyGroupConfig {
+                id: Uuid::from_u128(0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_1111),
+                name: "LB".to_string(),
+                group_type: CustomProxyGroupType::LoadBalance,
+                members: members.into_iter().map(str::to_string).collect(),
+                sources: Vec::new(),
+                interval_secs: Some(300),
+                tolerance_ms: None,
+                strategy: Some(antlane_common::LoadBalanceStrategy::RoundRobin),
+            };
+            let mut val: Value = serde_yaml::from_str(base_sub).unwrap();
+            let mut used = HashSet::from([41001u16, 41002u16, 41053u16]);
+            let mut next_port = 41100u16;
+            let built = build_runtime_yaml_inner_with_nrpt(
+                val.as_mapping_mut().unwrap(),
+                true,
+                &cfg,
+                true,
+                41001,
+                "pass",
+                41002,
+                "secret",
+                Some(41053),
+                false,
+                None,
+                false,
+                &bindings,
+                &[],
+                false,
+                &[],
+                live_sel,
+                &SystemUpdaterProxyConfig::default(),
+                None,
+                &WslProxyConfig::default(),
+                &[],
+                false,
+                None,
+                None,
+                &[],
+                &HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                &HashMap::new(),
+                false,
+                None,
+                &crate::nrpt::NrptSnapshot::default(),
+                &[],
+                &[group],
+                false,
+                &mut used,
+                |_| {
+                    let p = next_port;
+                    next_port += 1;
+                    Ok(p)
+                },
+            )
+            .expect("build_runtime_yaml_inner_with_nrpt should succeed");
+            let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+            let respect_rules = parsed
+                .get("dns")
+                .and_then(Value::as_mapping)
+                .and_then(|m| mapping_get_ci(m, "respect-rules"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (built.dns_strategy, respect_rules)
+        };
+
+        // Direct group + proxy node, both orders
+        assert_eq!(
+            build_with_members_and_live(vec!["Local", "SubHK"], &live),
+            (Some(DnsOutboundStrategy::PinnedProxy("LB".to_string())), true)
+        );
+        assert_eq!(
+            build_with_members_and_live(vec!["SubHK", "Local"], &live),
+            (Some(DnsOutboundStrategy::PinnedProxy("LB".to_string())), true)
+        );
+
+        // Direct group + proxy subgroup, both orders
+        assert_eq!(
+            build_with_members_and_live(vec!["Local", "ProxySub"], &live),
+            (Some(DnsOutboundStrategy::PinnedProxy("LB".to_string())), true)
+        );
+        assert_eq!(
+            build_with_members_and_live(vec!["ProxySub", "Local"], &live),
+            (Some(DnsOutboundStrategy::PinnedProxy("LB".to_string())), true)
+        );
+
+        // All members resolving to DIRECT (and no other proxy-selecting group) -> DirectOnly / respect-rules: false
+        let live_all_direct = LiveProxySelections::from_selected(HashMap::from([
+            ("Local".to_string(), "DIRECT".to_string()),
+            ("Local2".to_string(), "DIRECT".to_string()),
+            ("ProxySub".to_string(), "DIRECT".to_string()),
+        ]));
+        assert_eq!(
+            build_with_members_and_live(vec!["Local", "Local2"], &live_all_direct),
+            (Some(DnsOutboundStrategy::DirectOnly), false)
+        );
     }
 }

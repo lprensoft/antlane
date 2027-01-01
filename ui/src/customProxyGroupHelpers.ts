@@ -3,6 +3,7 @@ import {
   isCrossProfileMihomoName,
   parseCustomProxyMihomoName,
   type CustomProxyGroupConfig,
+  type CustomProxyGroupRuntimeStatus,
   type CustomProxyGroupSource,
   type CustomProxyGroupSourcesPreview,
   type CustomProxyGroupType,
@@ -465,4 +466,39 @@ export function buildCustomProxyGroupOptions(
     });
   }
   return { options, nameSet };
+}
+
+export function isLiveLoadBalanceGroupType(
+  groupType: string | null | undefined,
+): boolean {
+  return (groupType ?? "").trim().toLowerCase().replace(/[-_\s]/g, "") === "loadbalance";
+}
+
+export function buildActiveCustomGroupMap(
+  customProxyGroups: readonly CustomProxyGroupConfig[] | undefined,
+  statuses: readonly CustomProxyGroupRuntimeStatus[] | undefined,
+): Map<string, CustomProxyGroupConfig> {
+  const brokenIds = new Set<string>();
+  for (const st of statuses ?? []) {
+    if (st.state === "broken") {
+      brokenIds.add(st.id.toLowerCase());
+    }
+  }
+  const map = new Map<string, CustomProxyGroupConfig>();
+  for (const g of customProxyGroups ?? []) {
+    if (brokenIds.has(g.id.toLowerCase())) continue;
+    map.set(g.name, g);
+  }
+  return map;
+}
+
+export function shouldShowLoadBalanceStrategyBadge(
+  liveGroupType: string | null | undefined,
+  customGroup: CustomProxyGroupConfig | undefined,
+): boolean {
+  return Boolean(
+    customGroup &&
+      customGroup.group_type === "load_balance" &&
+      isLiveLoadBalanceGroupType(liveGroupType),
+  );
 }

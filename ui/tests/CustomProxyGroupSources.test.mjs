@@ -382,4 +382,36 @@ describe("custom proxy group dynamic sources helpers", () => {
       );
     }
   });
+
+  it("excludes broken custom groups and checks live group type before showing load-balance strategy badge", () => {
+    const collidingBroken = {
+      id: "AAAA-1111",
+      name: "Same",
+      group_type: "load_balance",
+      members: ["SubHK"],
+      strategy: "round_robin",
+    };
+    const activeLb = {
+      id: "BBBB-2222",
+      name: "ActiveLB",
+      group_type: "load_balance",
+      members: ["SubHK", "SubJP"],
+      strategy: "sticky_sessions",
+    };
+    const statuses = [
+      { id: "aaaa-1111", name: "Same", state: "broken", missing_members: [] },
+      { id: "bbbb-2222", name: "ActiveLB", state: "degraded", missing_members: ["Old"] },
+    ];
+
+    const map = helpers.buildActiveCustomGroupMap([collidingBroken, activeLb], statuses);
+    assert.equal(map.has("Same"), false);
+    assert.equal(map.has("ActiveLB"), true);
+
+    assert.equal(helpers.shouldShowLoadBalanceStrategyBadge("Selector", map.get("Same")), false);
+    assert.equal(helpers.shouldShowLoadBalanceStrategyBadge("Selector", collidingBroken), false);
+    assert.equal(helpers.shouldShowLoadBalanceStrategyBadge("LoadBalance", map.get("ActiveLB")), true);
+    assert.equal(helpers.shouldShowLoadBalanceStrategyBadge("load-balance", map.get("ActiveLB")), true);
+    assert.equal(helpers.shouldShowLoadBalanceStrategyBadge("Selector", map.get("ActiveLB")), false);
+    assert.equal(helpers.shouldShowLoadBalanceStrategyBadge("URLTest", map.get("ActiveLB")), false);
+  });
 });
