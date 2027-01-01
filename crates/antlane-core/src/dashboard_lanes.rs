@@ -1,5 +1,9 @@
-//! Supplement the administrator's dashboard with observed TCP clients.
-//! PIDs, socket endpoints and paths used for matching stay in the service.
+//! Supplement the administrator's dashboard with observed loopback TCP clients
+//! of Mihomo's Mixed and enabled custom listeners.
+//! Operates in Antlane's machine-wide administrator scope (consistent with `GetStatus`),
+//! without per-session filtering. PIDs, socket endpoints, and full paths used for
+//! matching stay inside the service.
+use crate::mihomo::LoopbackIpFamily;
 use crate::process_tree::ProcessTreeTracker;
 use crate::traffic_stats::LocalFlow;
 use antlane_common::{EngineStatus, LiveAppLane, LiveLaneOutboundKind as Kind};
@@ -197,7 +201,7 @@ pub(crate) fn sample(
         let name = processes
             .get_cached_exe_info(pid)
             .map(|(_, name, _)| name)
-            .or_else(|| crate::process_tree::query_live_process(pid).map(|p| p.exe_name))?;
+            .or_else(|| crate::process_tree::query_live_process_exe_name(pid))?;
         let file = Path::new(&name).file_name()?.to_str()?;
         (!file.eq_ignore_ascii_case("antlane.exe")).then(|| file.to_owned())
     })
@@ -216,7 +220,7 @@ fn collect(
         if let Some(port) = flow.listener.or(mixed) {
             let route = (flow.kind, flow.outbound.as_deref());
             routes
-                .entry((flow.source, port))
+                .entry((flow.family, flow.source, port))
                 .and_modify(|previous| {
                     if *previous != route {
                         *previous = (Kind::Unknown, None);
@@ -245,8 +249,14 @@ fn collect(
         if !accepted.contains(&(a, b)) {
             continue;
         }
+        let Some(family) = LoopbackIpFamily::from_canonical_ip(a.ip()) else {
+            continue;
+        };
+        if LoopbackIpFamily::from_canonical_ip(b.ip()) != Some(family) {
+            continue;
+        }
         let (kind, outbound) = routes
-            .get(&(a.port(), b.port()))
+            .get(&(family, a.port(), b.port()))
             .copied()
             .unwrap_or((Kind::Unknown, None));
         let Some(name) = names.entry(pid).or_insert_with(|| resolve(pid)).as_deref() else {
@@ -285,12 +295,14 @@ mod tests {
         };
         let mut flows = vec![
             LocalFlow {
+                family: LoopbackIpFamily::V4,
                 source: 50001,
                 listener: None,
                 kind: Kind::Direct,
                 outbound: None,
             },
             LocalFlow {
+                family: LoopbackIpFamily::V4,
                 source: 50001,
                 listener: Some(18001),
                 kind: Kind::Proxy,
@@ -308,6 +320,7 @@ mod tests {
         assert_eq!(lane.outbound.as_deref(), Some("Node A"));
         assert_eq!(lane.direct_connections, Some(1));
         flows.push(LocalFlow {
+            family: LoopbackIpFamily::V4,
             source: 50001,
             listener: Some(18001),
             kind: Kind::Direct,
@@ -373,6 +386,39 @@ mod tests {
         assert_eq!(status.live_apps[0].outbound, None);
         assert!(status.live_apps[0].exe_path.is_empty());
         assert_eq!(status.live_apps[1].id, "sample");
+    }
+
+    #[test]
+    fn separates_ipv4_and_ipv6_clients_sharing_source_port() {
+        let local6 = |port: u16| SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port);
+        let rows = [
+            (local(50001), local(7890), 33),
+            (local(7890), local(50001), 90),
+            (local6(50001), local6(7890), 44),
+            (local6(7890), local6(50001), 90),
+        ];
+        let flows = [LocalFlow {
+            family: LoopbackIpFamily::V4,
+            source: 50001,
+            listener: Some(7890),
+            kind: Kind::Proxy,
+            outbound: Some("Node A".into()),
+        }];
+        let result = collect(90, Some(7890), &HashSet::from([7890]), &flows, &rows, |pid| {
+            match pid {
+                33 => Some("a.exe".into()),
+                44 => Some("b.exe".into()),
+                _ => None,
+            }
+        });
+        let a = &result.apps["a.exe"];
+        assert_eq!(a.outbound_kind, Some(Kind::Proxy));
+        assert_eq!(a.outbound.as_deref(), Some("Node A"));
+        assert_eq!(a.proxied_connections, Some(1));
+        let b = &result.apps["b.exe"];
+        assert_eq!(b.outbound_kind, Some(Kind::Unknown));
+        assert_eq!(b.outbound, None);
+        assert_eq!(b.proxied_connections, Some(0));
     }
 
     #[test]
