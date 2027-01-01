@@ -1308,7 +1308,8 @@ textarea,
 }
 
 .btn.is-danger {
-  background: var(--danger-soft);
+  /* Layer over --input-bg so patterned/ornamented surfaces never bleed through. */
+  background: linear-gradient(var(--danger-soft), var(--danger-soft)), var(--input-bg);
   border-color: var(--danger-border);
   color: var(--danger);
 }
@@ -1328,7 +1329,7 @@ textarea,
 }
 
 .btn.is-warn:hover:not(:disabled) {
-  background: var(--danger-soft);
+  background: linear-gradient(var(--danger-soft), var(--danger-soft)), var(--input-bg);
   border-color: var(--danger-border);
   color: var(--danger);
 }

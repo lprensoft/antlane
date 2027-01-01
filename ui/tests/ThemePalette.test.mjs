@@ -1416,4 +1416,18 @@ describe("theme manager review follow-ups", () => {
       assert.match(tag, /title=\{item\.name\}/);
     }
   });
+
+  it("composites danger-soft button backgrounds over --input-bg so corner ornaments never bleed through", () => {
+    const css = read("src/styles.css");
+    const expectedBg =
+      /background:\s*linear-gradient\(var\(--danger-soft\),\s*var\(--danger-soft\)\),\s*var\(--input-bg\);/;
+    for (const selector of [
+      /\.btn\.is-danger\s*\{([^}]*)\}/,
+      /\.btn\.is-warn:hover:not\(:disabled\)\s*\{([^}]*)\}/,
+    ]) {
+      const match = css.match(selector);
+      assert.ok(match, `expected rule matching ${selector}`);
+      assert.match(match[1], expectedBg);
+    }
+  });
 });
