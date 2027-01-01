@@ -95,6 +95,7 @@ html[data-palette="spring"] {
   --info-soft: color-mix(in srgb, var(--info) 10%, transparent);
   --info-border: color-mix(in srgb, var(--info) 34%, transparent);
   --danger-soft: color-mix(in srgb, var(--danger) 10%, transparent);
+  --danger-soft-pct: 10%;
   --danger-border: color-mix(in srgb, var(--danger) 36%, transparent);
   --warn-soft: color-mix(in srgb, var(--warn) 10%, transparent);
   --warn-border: color-mix(in srgb, var(--warn) 34%, transparent);

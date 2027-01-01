@@ -194,7 +194,10 @@ describe("connectionLogHelpers", () => {
     const hoverMatch = css.match(/\.btn\.is-warn:hover:not\(:disabled\)\s*\{([^}]*)\}/);
     assert.ok(hoverMatch, "Expected .btn.is-warn:hover:not(:disabled) CSS rule in styles.css");
     const hoverBlock = hoverMatch[1];
-    assert.match(hoverBlock, /background:\s*var\(--danger-soft\);/);
+    assert.match(
+      hoverBlock,
+      /background:\s*color-mix\(in srgb,\s*var\(--danger\)\s*var\(--danger-soft-pct,\s*10%\),\s*var\(--input-bg\)\);/,
+    );
     assert.match(hoverBlock, /border-color:\s*var\(--danger-border\);/);
     assert.match(hoverBlock, /color:\s*var\(--danger\);/);
   });

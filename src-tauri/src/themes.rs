@@ -1153,6 +1153,7 @@ fn append_variant_css(css: &mut String, variant: &ThemeVariantManifest, is_light
     }
     if variant.colors.contains_key("danger") {
         css.push_str("  --danger-soft: color-mix(in srgb, var(--danger) 10%, transparent);\n");
+        css.push_str("  --danger-soft-pct: 10%;\n");
         css.push_str("  --danger-border: color-mix(in srgb, var(--danger) 36%, transparent);\n");
         css.push_str(&format!("  --danger-fg: {};\n", danger_button_fg(variant, is_light)));
         if !variant.colors.contains_key("lane_block") {
@@ -2468,6 +2469,13 @@ mod tests {
                 let ratio = contrast_ratio_over(parse_color_strict(&fg).unwrap(), danger, card);
                 assert!(ratio >= 4.5, "{base} {mode} danger hover label {fg} is {ratio:.2}:1");
                 assert_eq!(fg, danger_button_fg(variant, is_light));
+                let mode_marker = format!("[data-theme=\"{mode}\"] {{");
+                let start = css.find(&mode_marker).unwrap();
+                let block = &css[start..start + css[start..].find('}').unwrap()];
+                assert!(
+                    block.contains("--danger-soft-pct: 10%;"),
+                    "{base} {mode} must emit --danger-soft-pct: 10%;"
+                );
             }
         }
         // Light danger tones flip to dark ink; deep ones keep the white default.
@@ -2491,6 +2499,7 @@ mod tests {
         )
         .unwrap();
         assert!(!validated.css.contains("--danger-fg"));
+        assert!(!validated.css.contains("--danger-soft-pct"));
     }
 
     fn danger_variant(colors: &[(&str, &str)]) -> ThemeVariantManifest {
