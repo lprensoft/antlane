@@ -5520,13 +5520,7 @@ fn is_effective_proxy_outbound_inner(
             if group_type_lower == "load-balance" {
                 if let Some(seq) = members {
                     for member in seq.iter().filter_map(yaml_mihomo_string) {
-                        let mut branch_visited = visited.clone();
-                        if is_effective_proxy_outbound_inner(
-                            root,
-                            &member,
-                            live,
-                            &mut branch_visited,
-                        ) {
+                        if is_effective_proxy_outbound_inner(root, &member, live, visited) {
                             return true;
                         }
                     }
@@ -13036,13 +13030,13 @@ async fn resolve_target_live_selections(
     completed_queries: &mut usize,
 ) -> Result<()> {
     let mut visited = HashSet::new();
-    let mut current = target.to_string();
-    loop {
+    let mut queue = VecDeque::from([target.to_string()]);
+    while let Some(current) = queue.pop_front() {
         if current.is_empty() || is_builtin_non_proxy(&current) {
-            return Ok(());
+            continue;
         }
         if !visited.insert(current.clone()) {
-            return Ok(());
+            continue;
         }
         if current == "GLOBAL" {
             if queried.insert("GLOBAL".to_string()) {
@@ -13057,42 +13051,48 @@ async fn resolve_target_live_selections(
                         live.members.insert("GLOBAL".to_string(), state.all);
                     }
                     if let Some(now) = state.now {
-                        live.selected.insert("GLOBAL".to_string(), now.clone());
-                        let root_providers = all_root_provider_names(root);
-                        if is_named_static_group(root, &now) {
-                            current = now;
-                            continue;
-                        }
-                        if root_providers.is_empty()
-                            && !is_builtin_non_proxy(&now)
-                            && !is_named_static_proxy(root, &now)
-                            && !live.node_types.contains_key(&now)
-                            && queried.insert(now.clone())
-                        {
-                            if let Some(node_state) =
-                                fetch_controller_proxy_group_state(port, secret, &now).await?
-                            {
-                                *completed_queries += 1;
-                                if let Some(ty) = node_state.proxy_type {
-                                    live.node_types.insert(now, ty);
-                                }
-                            }
+                        live.selected.insert("GLOBAL".to_string(), now);
+                    }
+                }
+            }
+            if let Some(now) = live.selected.get("GLOBAL").cloned() {
+                let root_providers = all_root_provider_names(root);
+                if is_named_static_group(root, &now) {
+                    if !visited.contains(&now) {
+                        queue.push_back(now);
+                    }
+                    continue;
+                }
+                if root_providers.is_empty()
+                    && !is_builtin_non_proxy(&now)
+                    && !is_named_static_proxy(root, &now)
+                    && !live.node_types.contains_key(&now)
+                    && queried.insert(now.clone())
+                {
+                    if let Some(node_state) =
+                        fetch_controller_proxy_group_state(port, secret, &now).await?
+                    {
+                        *completed_queries += 1;
+                        if let Some(ty) = node_state.proxy_type {
+                            live.node_types.insert(now, ty);
                         }
                     }
                 }
             }
-            return Ok(());
+            continue;
         }
         if is_named_static_proxy(root, &current) {
-            return Ok(());
+            continue;
         }
         let Some(group_map) = find_group_mapping(root, &current) else {
-            return Ok(());
+            continue;
         };
 
-        let uses_live_selection = mapping_get_ci(group_map, "type")
+        let group_type_lower = mapping_get_ci(group_map, "type")
             .and_then(|v| v.as_str())
-            .is_some_and(group_type_reports_live_selection);
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let uses_live_selection = group_type_reports_live_selection(&group_type_lower);
         let members = mapping_get_ci(group_map, "proxies").and_then(|v| v.as_sequence());
         let (include_all_proxies, _, _) = group_has_dynamic_sources(root, group_map);
         let providers = group_provider_names(root, group_map);
@@ -13138,7 +13138,9 @@ async fn resolve_target_live_selections(
                     || has_dynamic_providers
                 {
                     if is_named_static_group(root, &selected) {
-                        current = selected;
+                        if !visited.contains(&selected) {
+                            queue.push_back(selected);
+                        }
                         continue;
                     }
                     if !is_builtin_non_proxy(&selected)
@@ -13156,17 +13158,30 @@ async fn resolve_target_live_selections(
                             }
                         }
                     }
-                    return Ok(());
+                    continue;
                 }
             }
         }
 
-        if let Some(first_member) = members.and_then(|seq| seq.iter().find_map(yaml_mihomo_string)) {
-            current = first_member;
+        if group_type_lower == "load-balance" {
+            if let Some(seq) = members {
+                for member in seq.iter().filter_map(yaml_mihomo_string) {
+                    if !visited.contains(&member) {
+                        queue.push_back(member);
+                    }
+                }
+            }
             continue;
         }
-        return Ok(());
+
+        if let Some(first_member) = members.and_then(|seq| seq.iter().find_map(yaml_mihomo_string)) {
+            if !visited.contains(&first_member) {
+                queue.push_back(first_member);
+            }
+            continue;
+        }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -89800,5 +89815,274 @@ rules:
             build_with_members_and_live(vec!["Local", "Local2"], &live_all_direct),
             (Some(DnsOutboundStrategy::DirectOnly), false)
         );
+    }
+
+    #[tokio::test]
+    async fn load_balance_per_group_query_fallback_queries_all_members_in_global_and_rule_modes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_mock_lb_controller(
+            oversize_full: bool,
+            proxy_sub_now: &'static str,
+        ) -> (u16, Arc<std::sync::Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let queried = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let queried_bg = Arc::clone(&queried);
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let queried_req = Arc::clone(&queried_bg);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if path == "/proxies" {
+                            if oversize_full {
+                                // Trigger size-limit fallback (> 8 MiB response)
+                                let mut body = String::with_capacity(8 * 1024 * 1024 + 64);
+                                body.push_str(r#"{"proxies":{"pad":""#);
+                                body.push_str(&"x".repeat(8 * 1024 * 1024 + 16));
+                                body.push_str(r#""}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else {
+                                // Stall past test timeout to trigger timeout fallback
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
+                            return;
+                        }
+                        let name = path.strip_prefix("/proxies/").unwrap_or("");
+                        queried_req.lock().unwrap().push(name.to_string());
+                        let body = match name {
+                            "GLOBAL" => serde_json::json!({
+                                "name": "GLOBAL",
+                                "type": "Selector",
+                                "now": "LB",
+                                "all": ["DIRECT", "LB", "Local", "ProxySub"]
+                            })
+                            .to_string(),
+                            "Local" => serde_json::json!({
+                                "name": "Local",
+                                "type": "Selector",
+                                "now": "DIRECT",
+                                "all": ["DIRECT", "SubHK"]
+                            })
+                            .to_string(),
+                            "ProxySub" => serde_json::json!({
+                                "name": "ProxySub",
+                                "type": "Selector",
+                                "now": proxy_sub_now,
+                                "all": ["DIRECT", "SubHK"]
+                            })
+                            .to_string(),
+                            _ => serde_json::json!({
+                                "name": name,
+                                "type": "Shadowsocks"
+                            })
+                            .to_string(),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (port, queried, handle)
+        }
+
+        let make_root = |first: &str, second: &str| -> Mapping {
+            let yaml = format!(
+                r#"
+proxies:
+  - name: "SubHK"
+    type: ss
+    server: 198.51.100.1
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "LB"
+    type: load-balance
+    strategy: round-robin
+    proxies:
+      - "{first}"
+      - "{second}"
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    lazy: true
+  - name: "Local"
+    type: select
+    proxies:
+      - DIRECT
+      - SubHK
+  - name: "ProxySub"
+    type: select
+    proxies:
+      - DIRECT
+      - SubHK
+rules:
+  - MATCH,DIRECT
+"#
+            );
+            let val: Value = serde_yaml::from_str(&yaml).unwrap();
+            val.as_mapping().unwrap().clone()
+        };
+
+        let bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: "LB".to_string(),
+        }];
+
+        for (mode, oversize_full, proxy_sub_now, members, expected) in [
+            (
+                MihomoMode::Global,
+                true,
+                "SubHK",
+                ("Local", "ProxySub"),
+                DnsOutboundStrategy::RespectRules,
+            ),
+            (
+                MihomoMode::Global,
+                false,
+                "SubHK",
+                ("ProxySub", "Local"),
+                DnsOutboundStrategy::RespectRules,
+            ),
+            (
+                MihomoMode::Global,
+                true,
+                "DIRECT",
+                ("Local", "ProxySub"),
+                DnsOutboundStrategy::DirectOnly,
+            ),
+            (
+                MihomoMode::Rule,
+                true,
+                "SubHK",
+                ("Local", "ProxySub"),
+                DnsOutboundStrategy::PinnedProxy("LB".to_string()),
+            ),
+            (
+                MihomoMode::Rule,
+                false,
+                "SubHK",
+                ("ProxySub", "Local"),
+                DnsOutboundStrategy::PinnedProxy("LB".to_string()),
+            ),
+            (
+                MihomoMode::Rule,
+                true,
+                "DIRECT",
+                ("Local", "ProxySub"),
+                DnsOutboundStrategy::DirectOnly,
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!("antlane-lb-fb-{}", Uuid::new_v4()));
+            let _ = std::fs::create_dir_all(&dir);
+            let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+            let (port, queried, handle) =
+                spawn_mock_lb_controller(oversize_full, proxy_sub_now).await;
+            let cfg = MihomoConfig {
+                enabled: true,
+                mode,
+                ..MihomoConfig::default()
+            };
+            let root = make_root(members.0, members.1);
+            let timeout = if oversize_full {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_millis(200)
+            };
+            let live = mgr
+                .fetch_live_proxy_selections_for_dns(
+                    port,
+                    "secret",
+                    &cfg,
+                    &root,
+                    &bindings,
+                    &[],
+                    &[],
+                    timeout,
+                )
+                .await
+                .expect("per-group fallback should succeed");
+            handle.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+
+            let seen_list = queried.lock().unwrap().clone();
+            let seen_set: HashSet<String> = seen_list.iter().cloned().collect();
+            assert!(
+                seen_set.contains("Local") && seen_set.contains("ProxySub"),
+                "mode={mode:?} members={members:?}: expected both Local and ProxySub queried, got {seen_list:?}"
+            );
+            assert_eq!(
+                seen_list.len(),
+                seen_set.len(),
+                "mode={mode:?} members={members:?}: duplicate per-group queries detected: {seen_list:?}"
+            );
+            assert_eq!(
+                determine_dns_outbound_strategy(&root, &cfg, &bindings, &[], &live),
+                expected,
+                "mode={mode:?} members={members:?} proxy_sub_now={proxy_sub_now}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_balance_nested_diamond_dag_terminates_linearly() {
+        let build_diamond = |leaf: &str| -> Mapping {
+            let mut yaml = String::from(
+                "proxies:\n  - name: \"SubHK\"\n    type: ss\n    server: 198.51.100.1\n    port: 443\n    cipher: aes-128-gcm\n    password: secret\nproxy-groups:\n",
+            );
+            for i in 0..24 {
+                let next_a = if i == 23 {
+                    leaf.to_string()
+                } else {
+                    format!("LB_{}", i + 1)
+                };
+                let next_b = if i == 23 {
+                    leaf.to_string()
+                } else {
+                    format!("LB_{}_b", i + 1)
+                };
+                yaml.push_str(&format!(
+                    "  - name: \"LB_{i}\"\n    type: load-balance\n    proxies:\n      - \"{next_a}\"\n      - \"{next_b}\"\n"
+                ));
+                if i < 23 {
+                    yaml.push_str(&format!(
+                        "  - name: \"LB_{}_b\"\n    type: load-balance\n    proxies:\n      - \"LB_{}\"\n",
+                        i + 1,
+                        i + 1
+                    ));
+                }
+            }
+            let val: Value = serde_yaml::from_str(&yaml).unwrap();
+            val.as_mapping().unwrap().clone()
+        };
+
+        let live = LiveProxySelections::default();
+        let direct_root = build_diamond("DIRECT");
+        assert!(!is_effective_proxy_outbound(&direct_root, "LB_0", &live));
+
+        let proxy_root = build_diamond("SubHK");
+        assert!(is_effective_proxy_outbound(&proxy_root, "LB_0", &live));
     }
 }
