@@ -5242,9 +5242,14 @@ pub(crate) struct LiveProxySelections {
     node_types: HashMap<String, String>,
     provider_node_types: HashMap<String, HashMap<String, Option<String>>>,
     provider_enrichment_incomplete: bool,
+    group_selections_incomplete: bool,
 }
 
 impl LiveProxySelections {
+    fn is_incomplete(&self) -> bool {
+        self.provider_enrichment_incomplete || self.group_selections_incomplete
+    }
+
     #[cfg(test)]
     fn from_selected(selected: HashMap<String, String>) -> Self {
         Self {
@@ -5253,6 +5258,7 @@ impl LiveProxySelections {
             node_types: HashMap::new(),
             provider_node_types: HashMap::new(),
             provider_enrichment_incomplete: false,
+            group_selections_incomplete: false,
         }
     }
 
@@ -5541,6 +5547,23 @@ fn is_effective_proxy_outbound_inner(
     }
 
     false
+}
+
+fn resolve_dns_strategy_with_incomplete_guard(
+    current_strategy: Option<&DnsOutboundStrategy>,
+    computed_strategy: Option<DnsOutboundStrategy>,
+    group_selections_incomplete: bool,
+) -> (Option<DnsOutboundStrategy>, bool) {
+    if group_selections_incomplete
+        && matches!(computed_strategy, Some(DnsOutboundStrategy::DirectOnly))
+        && matches!(
+            current_strategy,
+            Some(DnsOutboundStrategy::RespectRules | DnsOutboundStrategy::PinnedProxy(_))
+        )
+    {
+        return (current_strategy.cloned(), true);
+    }
+    (computed_strategy, false)
 }
 
 #[cfg(test)]
@@ -12703,6 +12726,7 @@ fn extract_live_proxy_selections(snap: &MihomoProxiesSnapshot) -> LiveProxySelec
         node_types,
         provider_node_types: HashMap::new(),
         provider_enrichment_incomplete: false,
+        group_selections_incomplete: false,
     }
 }
 
@@ -13029,156 +13053,267 @@ async fn resolve_target_live_selections(
     queried: &mut HashSet<String>,
     completed_queries: &mut usize,
 ) -> Result<()> {
+    #[derive(Clone, Copy)]
+    enum FetchKind {
+        Global,
+        Group,
+        NodeType,
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(PROVIDER_QUERY_CONCURRENCY));
     let mut visited = HashSet::new();
     let mut queue = VecDeque::from([target.to_string()]);
-    while let Some(current) = queue.pop_front() {
-        if current.is_empty() || is_builtin_non_proxy(&current) {
-            continue;
-        }
-        if !visited.insert(current.clone()) {
-            continue;
-        }
-        if current == "GLOBAL" {
-            if queried.insert("GLOBAL".to_string()) {
-                if let Some(state) =
-                    fetch_controller_proxy_group_state(port, secret, "GLOBAL").await?
-                {
-                    *completed_queries += 1;
-                    if let Some(ty) = state.proxy_type {
-                        live.node_types.insert("GLOBAL".to_string(), ty);
-                    }
-                    if !state.all.is_empty() {
-                        live.members.insert("GLOBAL".to_string(), state.all);
-                    }
-                    if let Some(now) = state.now {
-                        live.selected.insert("GLOBAL".to_string(), now);
-                    }
-                }
-            }
-            if let Some(now) = live.selected.get("GLOBAL").cloned() {
-                let root_providers = all_root_provider_names(root);
-                if is_named_static_group(root, &now) {
-                    if !visited.contains(&now) {
-                        queue.push_back(now);
-                    }
-                    continue;
-                }
-                if root_providers.is_empty()
-                    && !is_builtin_non_proxy(&now)
-                    && !is_named_static_proxy(root, &now)
-                    && !live.node_types.contains_key(&now)
-                    && queried.insert(now.clone())
-                {
-                    if let Some(node_state) =
-                        fetch_controller_proxy_group_state(port, secret, &now).await?
-                    {
-                        *completed_queries += 1;
-                        if let Some(ty) = node_state.proxy_type {
-                            live.node_types.insert(now, ty);
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-        if is_named_static_proxy(root, &current) {
-            continue;
-        }
-        let Some(group_map) = find_group_mapping(root, &current) else {
-            continue;
-        };
+    let mut join_set: tokio::task::JoinSet<(
+        String,
+        FetchKind,
+        Result<Option<SingleProxyGroupLiveState>>,
+    )> = tokio::task::JoinSet::new();
+    let mut first_error: Option<anyhow::Error> = None;
 
-        let group_type_lower = mapping_get_ci(group_map, "type")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        let uses_live_selection = group_type_reports_live_selection(&group_type_lower);
+    let spawn_fetch = |join_set: &mut tokio::task::JoinSet<(
+        String,
+        FetchKind,
+        Result<Option<SingleProxyGroupLiveState>>,
+    )>,
+                       sem: &Arc<tokio::sync::Semaphore>,
+                       name: String,
+                       kind: FetchKind| {
+        let sem_c = Arc::clone(sem);
+        let sec = secret.to_string();
+        join_set.spawn(async move {
+            let _permit = sem_c.acquire().await;
+            let res = fetch_controller_proxy_group_state(port, &sec, &name).await;
+            (name, kind, res)
+        });
+    };
+
+    let handle_global_selected = |queue: &mut VecDeque<String>,
+                                  visited: &HashSet<String>,
+                                  queried: &mut HashSet<String>,
+                                  live: &LiveProxySelections,
+                                  join_set: &mut tokio::task::JoinSet<(
+        String,
+        FetchKind,
+        Result<Option<SingleProxyGroupLiveState>>,
+    )>,
+                                  sem: &Arc<tokio::sync::Semaphore>| {
+        if let Some(now) = live.selected.get("GLOBAL").cloned() {
+            let root_providers = all_root_provider_names(root);
+            if is_named_static_group(root, &now) {
+                if !visited.contains(&now) {
+                    queue.push_back(now);
+                }
+            } else if root_providers.is_empty()
+                && !is_builtin_non_proxy(&now)
+                && !is_named_static_proxy(root, &now)
+                && !live.node_types.contains_key(&now)
+                && queried.insert(now.clone())
+            {
+                spawn_fetch(join_set, sem, now, FetchKind::NodeType);
+            }
+        }
+    };
+
+    let handle_group_selected = |group_name: &str,
+                                 group_map: &Mapping,
+                                 queue: &mut VecDeque<String>,
+                                 visited: &HashSet<String>,
+                                 queried: &mut HashSet<String>,
+                                 live: &LiveProxySelections,
+                                 join_set: &mut tokio::task::JoinSet<(
+        String,
+        FetchKind,
+        Result<Option<SingleProxyGroupLiveState>>,
+    )>,
+                                 sem: &Arc<tokio::sync::Semaphore>| {
         let members = mapping_get_ci(group_map, "proxies").and_then(|v| v.as_sequence());
         let (include_all_proxies, _, _) = group_has_dynamic_sources(root, group_map);
         let providers = group_provider_names(root, group_map);
         let has_dynamic_providers = !providers.is_empty();
 
-        if uses_live_selection {
-            if queried.insert(current.clone()) {
-                if let Some(state) =
-                    fetch_controller_proxy_group_state(port, secret, &current).await?
-                {
-                    *completed_queries += 1;
-                    if let Some(ty) = state.proxy_type {
-                        live.node_types.insert(current.clone(), ty);
-                    }
-                    if let Some(now) = state.now {
-                        live.selected.insert(current.clone(), now);
-                    }
-                    if !state.all.is_empty() {
-                        live.members.insert(current.clone(), state.all);
-                    }
-                }
-            }
-            if let Some(selected) = live
-                .selected
-                .get(&current)
-                .filter(|s| !s.is_empty())
-                .cloned()
+        if let Some(selected) = live
+            .selected
+            .get(group_name)
+            .filter(|s| !s.is_empty())
+            .cloned()
+        {
+            let in_live_members = live
+                .members
+                .get(group_name)
+                .is_some_and(|set| set.contains(&selected));
+            let in_static_members = members.is_some_and(|seq| {
+                seq.iter()
+                    .any(|v| yaml_mihomo_string(v).as_deref() == Some(selected.as_str()))
+            });
+            let in_included_proxies =
+                include_all_proxies && is_named_static_proxy(root, &selected);
+
+            if in_live_members
+                || in_static_members
+                || in_included_proxies
+                || has_dynamic_providers
             {
-                let in_live_members = live
-                    .members
-                    .get(&current)
-                    .is_some_and(|set| set.contains(&selected));
-                let in_static_members = members.is_some_and(|seq| {
-                    seq.iter()
-                        .any(|v| yaml_mihomo_string(v).as_deref() == Some(selected.as_str()))
-                });
-                let in_included_proxies =
-                    include_all_proxies && is_named_static_proxy(root, &selected);
-
-                if in_live_members
-                    || in_static_members
-                    || in_included_proxies
-                    || has_dynamic_providers
+                if is_named_static_group(root, &selected) {
+                    if !visited.contains(&selected) {
+                        queue.push_back(selected);
+                    }
+                    return;
+                }
+                if !is_builtin_non_proxy(&selected)
+                    && !is_named_static_proxy(root, &selected)
+                    && !has_dynamic_providers
+                    && !live.node_types.contains_key(&selected)
+                    && queried.insert(selected.clone())
                 {
-                    if is_named_static_group(root, &selected) {
-                        if !visited.contains(&selected) {
-                            queue.push_back(selected);
-                        }
-                        continue;
-                    }
-                    if !is_builtin_non_proxy(&selected)
-                        && !is_named_static_proxy(root, &selected)
-                        && !has_dynamic_providers
-                        && !live.node_types.contains_key(&selected)
-                        && queried.insert(selected.clone())
-                    {
-                        if let Some(node_state) =
-                            fetch_controller_proxy_group_state(port, secret, &selected).await?
-                        {
-                            *completed_queries += 1;
-                            if let Some(ty) = node_state.proxy_type {
-                                live.node_types.insert(selected, ty);
-                            }
-                        }
-                    }
-                    continue;
+                    spawn_fetch(join_set, sem, selected, FetchKind::NodeType);
                 }
+                return;
             }
-        }
-
-        if group_type_lower == "load-balance" {
-            if let Some(seq) = members {
-                for member in seq.iter().filter_map(yaml_mihomo_string) {
-                    if !visited.contains(&member) {
-                        queue.push_back(member);
-                    }
-                }
-            }
-            continue;
         }
 
         if let Some(first_member) = members.and_then(|seq| seq.iter().find_map(yaml_mihomo_string)) {
             if !visited.contains(&first_member) {
                 queue.push_back(first_member);
             }
-            continue;
+        }
+    };
+
+    while !queue.is_empty() || !join_set.is_empty() {
+        while let Some(current) = queue.pop_front() {
+            if current.is_empty() || is_builtin_non_proxy(&current) {
+                continue;
+            }
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            if current == "GLOBAL" {
+                if queried.insert("GLOBAL".to_string()) {
+                    spawn_fetch(&mut join_set, &sem, "GLOBAL".to_string(), FetchKind::Global);
+                } else {
+                    handle_global_selected(
+                        &mut queue,
+                        &visited,
+                        queried,
+                        live,
+                        &mut join_set,
+                        &sem,
+                    );
+                }
+                continue;
+            }
+            if is_named_static_proxy(root, &current) {
+                continue;
+            }
+            let Some(group_map) = find_group_mapping(root, &current) else {
+                continue;
+            };
+
+            let group_type_lower = mapping_get_ci(group_map, "type")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let uses_live_selection = group_type_reports_live_selection(&group_type_lower);
+            let members = mapping_get_ci(group_map, "proxies").and_then(|v| v.as_sequence());
+
+            if uses_live_selection {
+                if queried.insert(current.clone()) {
+                    spawn_fetch(&mut join_set, &sem, current, FetchKind::Group);
+                } else {
+                    handle_group_selected(
+                        &current,
+                        group_map,
+                        &mut queue,
+                        &visited,
+                        queried,
+                        live,
+                        &mut join_set,
+                        &sem,
+                    );
+                }
+                continue;
+            }
+
+            if group_type_lower == "load-balance" {
+                if let Some(seq) = members {
+                    for member in seq.iter().filter_map(yaml_mihomo_string) {
+                        if !visited.contains(&member) {
+                            queue.push_back(member);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if let Some(first_member) =
+                members.and_then(|seq| seq.iter().find_map(yaml_mihomo_string))
+            {
+                if !visited.contains(&first_member) {
+                    queue.push_back(first_member);
+                }
+            }
+        }
+
+        if let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((name, kind, Ok(state_opt))) => {
+                    if let Some(state) = state_opt {
+                        *completed_queries += 1;
+                        if let Some(ty) = state.proxy_type {
+                            live.node_types.insert(name.clone(), ty);
+                        }
+                        if matches!(kind, FetchKind::Global | FetchKind::Group) {
+                            if let Some(now) = state.now {
+                                live.selected.insert(name.clone(), now);
+                            }
+                            if !state.all.is_empty() {
+                                live.members.insert(name.clone(), state.all);
+                            }
+                        }
+                    }
+                    match kind {
+                        FetchKind::Global => {
+                            handle_global_selected(
+                                &mut queue,
+                                &visited,
+                                queried,
+                                live,
+                                &mut join_set,
+                                &sem,
+                            );
+                        }
+                        FetchKind::Group => {
+                            if let Some(group_map) = find_group_mapping(root, &name) {
+                                handle_group_selected(
+                                    &name,
+                                    group_map,
+                                    &mut queue,
+                                    &visited,
+                                    queried,
+                                    live,
+                                    &mut join_set,
+                                    &sem,
+                                );
+                            }
+                        }
+                        FetchKind::NodeType => {}
+                    }
+                }
+                Ok((_, _, Err(e))) => {
+                    live.group_selections_incomplete = true;
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+                Err(_) => {
+                    live.group_selections_incomplete = true;
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_error {
+        if *completed_queries == 0 {
+            return Err(err);
         }
     }
     Ok(())
@@ -13900,7 +14035,7 @@ async fn fetch_live_proxy_selections_by_groups_concurrent(
                 live.provider_enrichment_incomplete = true;
             }
             PerGroupLiveUpdate::GroupError(err) => {
-                live.provider_enrichment_incomplete = true;
+                live.group_selections_incomplete = true;
                 if first_error.is_none() {
                     first_error = Some(err);
                 }
@@ -13910,7 +14045,7 @@ async fn fetch_live_proxy_selections_by_groups_concurrent(
 
     while let Some(res) = join_set.join_next().await {
         if res.is_err() {
-            live.provider_enrichment_incomplete = true;
+            live.group_selections_incomplete = true;
         }
     }
 
@@ -13935,9 +14070,10 @@ async fn fetch_live_proxy_selections_by_groups(
     queried: &mut HashSet<String>,
     completed_queries: &mut usize,
     newly_fetched: &mut Vec<(String, String, Option<String>)>,
+    group_queries_finished: &mut bool,
 ) -> Result<()> {
     if !kill_switch_rules.is_empty() && matches!(cfg.mode, MihomoMode::Rule | MihomoMode::Global) {
-        return fetch_live_proxy_selections_by_groups_concurrent(
+        let res = fetch_live_proxy_selections_by_groups_concurrent(
             port,
             secret,
             root,
@@ -13950,6 +14086,10 @@ async fn fetch_live_proxy_selections_by_groups(
             newly_fetched,
         )
         .await;
+        if res.is_ok() {
+            *group_queries_finished = true;
+        }
+        return res;
     }
 
     collect_live_proxy_group_states(
@@ -13965,6 +14105,7 @@ async fn fetch_live_proxy_selections_by_groups(
         completed_queries,
     )
     .await?;
+    *group_queries_finished = true;
     enrich_live_provider_node_types(port, secret, root, live, newly_fetched).await;
     Ok(())
 }
@@ -18788,6 +18929,7 @@ impl MihomoManager {
         let mut queried = HashSet::new();
         let mut completed_queries = 0usize;
         let mut newly_fetched = Vec::new();
+        let mut group_queries_finished = false;
         let per_group_res = tokio::time::timeout(
             timeout,
             fetch_live_proxy_selections_by_groups(
@@ -18802,6 +18944,7 @@ impl MihomoManager {
                 &mut queried,
                 &mut completed_queries,
                 &mut newly_fetched,
+                &mut group_queries_finished,
             ),
         )
         .await;
@@ -18823,6 +18966,9 @@ impl MihomoManager {
             Err(_) => {
                 if completed_queries > 0 || !newly_fetched.is_empty() {
                     live.provider_enrichment_incomplete = true;
+                    if !group_queries_finished {
+                        live.group_selections_incomplete = true;
+                    }
                     if fell_back_from_timeout.is_some() {
                         self.prefer_per_group_dns_query
                             .store(true, Ordering::Release);
@@ -20085,8 +20231,7 @@ impl MihomoManager {
             }
         };
 
-        *self.group_selections.write().unwrap() = live_selections.clone();
-        let live_strategy = if cfg.dns.scope != DnsProxyScope::Off {
+        let raw_live_strategy = if cfg.dns.scope != DnsProxyScope::Off {
             Some(determine_dns_outbound_strategy_with_broken_groups(
                 &root,
                 cfg,
@@ -20098,12 +20243,45 @@ impl MihomoManager {
         } else {
             None
         };
+        let (live_strategy, downgrade_suppressed) = resolve_dns_strategy_with_incomplete_guard(
+            current_strategy.as_ref(),
+            raw_live_strategy,
+            live_selections.group_selections_incomplete,
+        );
+        let effective_live = if downgrade_suppressed {
+            let prev = self.group_selections.read().unwrap().clone();
+            let mut merged = prev;
+            for (k, v) in &live_selections.selected {
+                merged.selected.insert(k.clone(), v.clone());
+            }
+            for (k, v) in &live_selections.members {
+                merged.members.insert(k.clone(), v.clone());
+            }
+            for (k, v) in &live_selections.node_types {
+                merged.node_types.insert(k.clone(), v.clone());
+            }
+            for (prov, nodes) in &live_selections.provider_node_types {
+                let entry = merged.provider_node_types.entry(prov.clone()).or_default();
+                for (n, ty) in nodes {
+                    entry.insert(n.clone(), ty.clone());
+                }
+            }
+            merged.provider_enrichment_incomplete =
+                merged.provider_enrichment_incomplete || live_selections.provider_enrichment_incomplete;
+            merged.group_selections_incomplete = true;
+            merged
+        } else {
+            *self.group_selections.write().unwrap() = live_selections.clone();
+            live_selections.clone()
+        };
         let dns_config_drifted = self.dns_config_drifted_from_applied(&cfg.dns, block_ipv6_on_proxy);
         let dns_needs_reload = cfg.dns.scope != DnsProxyScope::Off
-            && (dns_port_missing || dns_config_drifted || live_strategy != *current_strategy);
+            && (dns_port_missing
+                || dns_config_drifted
+                || (!downgrade_suppressed && live_strategy != *current_strategy));
 
         let strict_eval = if has_ks_rules {
-            self.evaluate_strict_state_for_live(cfg, &live_selections)
+            self.evaluate_strict_state_for_live(cfg, &effective_live)
         } else {
             None
         };
@@ -20130,7 +20308,7 @@ impl MihomoManager {
             }
             *self.last_applied_mode.write().unwrap() = Some(cfg.mode);
             self.dns_alignment_pending
-                .store(live_selections.provider_enrichment_incomplete, Ordering::Release);
+                .store(live_selections.is_incomplete(), Ordering::Release);
             self.reset_watchdog_reload_backoff();
             return epoch_bumped;
         }
@@ -20146,7 +20324,7 @@ impl MihomoManager {
                 existing_ks_rules_port,
                 existing_ks_quic_rules_port,
                 existing_ks_target_ports,
-                Some(&live_selections),
+                Some(&effective_live),
             )
             .await
         {
@@ -20177,7 +20355,7 @@ impl MihomoManager {
                     )
                     .await;
                     self.dns_alignment_pending
-                        .store(live_selections.provider_enrichment_incomplete, Ordering::Release);
+                        .store(live_selections.is_incomplete(), Ordering::Release);
                     self.reset_watchdog_reload_backoff();
                     true
                 }
@@ -20875,16 +21053,17 @@ impl MihomoManager {
         if !profile_changed {
             if let Some(live) = live_override {
                 *self.group_selections.write().unwrap() = live.clone();
-                if live.provider_enrichment_incomplete {
+                if live.is_incomplete() {
                     self.dns_alignment_pending.store(true, Ordering::Release);
                 }
             } else if let Ok((root, rule_bindings, custom_proxies, _broken_groups_ci)) =
                 self.load_effective_dns_root_mapping()
             {
-                self.group_selections
-                    .write()
-                    .unwrap()
-                    .provider_enrichment_incomplete = false;
+                {
+                    let mut guard = self.group_selections.write().unwrap();
+                    guard.provider_enrichment_incomplete = false;
+                    guard.group_selections_incomplete = false;
+                }
                 self.provider_node_type_cache.write().unwrap().clear();
                 let ks_rules = self.kill_switch_rules.read().unwrap().clone();
                 if let Ok(live) = self
@@ -26071,7 +26250,7 @@ impl MihomoManager {
             }
         }
         *self.group_selections.write().unwrap() = live.clone();
-        if live.provider_enrichment_incomplete {
+        if live.is_incomplete() {
             self.dns_alignment_pending.store(true, Ordering::Release);
         }
 
@@ -26138,7 +26317,7 @@ impl MihomoManager {
                                     }
                                     Err(rb_err) => {
                                         *self.group_selections.write().unwrap() = live.clone();
-        if live.provider_enrichment_incomplete {
+        if live.is_incomplete() {
             self.dns_alignment_pending.store(true, Ordering::Release);
         }
                                         warn!(
@@ -31968,7 +32147,7 @@ impl MihomoManager {
                                             Some(e.strict_yaml_signature) != cur_strict
                                         });
                                     if !dns_changed && !strict_changed {
-                                        if live_selections.provider_enrichment_incomplete {
+                                        if live_selections.is_incomplete() {
                                             self.dns_alignment_pending
                                                 .store(true, Ordering::Release);
                                         } else {
@@ -33119,7 +33298,7 @@ impl MihomoManager {
             self.proxies_cache_epoch.load(Ordering::Acquire),
             filter_proxies_snapshot_for_ui(verified_snap, plan.target_mode),
         );
-        let enrichment_incomplete = live_selections.provider_enrichment_incomplete;
+        let enrichment_incomplete = live_selections.is_incomplete();
         *self.group_selections.write().unwrap() = live_selections;
         if enrichment_incomplete
             && (target_cfg_now.dns.scope != DnsProxyScope::Off || !plan.target_ks_rules.is_empty())
@@ -33522,7 +33701,7 @@ impl MihomoManager {
             final_strict_eval = None;
         }
 
-        let enrichment_incomplete = projected_live.provider_enrichment_incomplete;
+        let enrichment_incomplete = projected_live.is_incomplete();
         *self.group_selections.write().unwrap() = projected_live;
         if enrichment_incomplete
             && (next_cfg.dns.scope != DnsProxyScope::Off || !plan.target_ks_rules.is_empty())
@@ -33793,7 +33972,7 @@ impl MihomoManager {
             self.proxies_cache_epoch.load(Ordering::Acquire),
             filter_proxies_snapshot_for_ui(verified_snap, preset.mihomo_mode),
         );
-        let enrichment_incomplete = live_selections.provider_enrichment_incomplete;
+        let enrichment_incomplete = live_selections.is_incomplete();
         *self.group_selections.write().unwrap() = live_selections;
         if enrichment_incomplete && (cfg_now.dns.scope != DnsProxyScope::Off || !ks_rules.is_empty())
         {
@@ -34310,7 +34489,7 @@ impl MihomoManager {
                                 .as_ref()
                                 .is_some_and(|e| Some(e.strict_yaml_signature) != cur_strict);
                         if !dns_changed && !strict_changed {
-                            if live_selections.provider_enrichment_incomplete
+                            if live_selections.is_incomplete()
                                 && (cfg.dns.scope != DnsProxyScope::Off || !ks_rules.is_empty())
                             {
                                 self.dns_alignment_pending.store(true, Ordering::Release);
@@ -34321,7 +34500,7 @@ impl MihomoManager {
                         if attempt == 2 {
                             post_apply_failed = true;
                             if (dns_changed && cfg.dns.scope != DnsProxyScope::Off)
-                                || (live_selections.provider_enrichment_incomplete
+                                || (live_selections.is_incomplete()
                                     && (cfg.dns.scope != DnsProxyScope::Off || !ks_rules.is_empty()))
                             {
                                 self.dns_alignment_pending.store(true, Ordering::Release);
@@ -39608,6 +39787,7 @@ rules:
                 node_types: HashMap::new(),
                 provider_node_types: HashMap::new(),
                 provider_enrichment_incomplete: false,
+                group_selections_incomplete: false,
             },
             false,
         )
@@ -90084,5 +90264,242 @@ rules:
 
         let proxy_root = build_diamond("SubHK");
         assert!(is_effective_proxy_outbound(&proxy_root, "LB_0", &live));
+    }
+
+    #[tokio::test]
+    async fn load_balance_slow_member_timeout_preserves_proxy_dns_strategy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_slow_lb_controller(
+            slow_group: &'static str,
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if path == "/proxies" {
+                            // Trigger oversized response fallback to per-group queries
+                            let mut body = String::with_capacity(8 * 1024 * 1024 + 64);
+                            body.push_str(r#"{"proxies":{"pad":""#);
+                            body.push_str(&"x".repeat(8 * 1024 * 1024 + 16));
+                            body.push_str(r#""}}"#);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                        let name = path.strip_prefix("/proxies/").unwrap_or("");
+                        if name == slow_group {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            return;
+                        }
+                        let body = match name {
+                            "GLOBAL" => serde_json::json!({
+                                "name": "GLOBAL",
+                                "type": "Selector",
+                                "now": "LB",
+                                "all": ["DIRECT", "LB", "Wrapper", "Local", "ProxySub"]
+                            })
+                            .to_string(),
+                            "Wrapper" => serde_json::json!({
+                                "name": "Wrapper",
+                                "type": "Selector",
+                                "now": "ProxySub",
+                                "all": ["ProxySub"]
+                            })
+                            .to_string(),
+                            "ProxySub" => serde_json::json!({
+                                "name": "ProxySub",
+                                "type": "Selector",
+                                "now": "SubHK",
+                                "all": ["DIRECT", "SubHK"]
+                            })
+                            .to_string(),
+                            "Local" => serde_json::json!({
+                                "name": "Local",
+                                "type": "Selector",
+                                "now": "DIRECT",
+                                "all": ["DIRECT", "SubHK"]
+                            })
+                            .to_string(),
+                            _ => serde_json::json!({
+                                "name": name,
+                                "type": "Shadowsocks"
+                            })
+                            .to_string(),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (port, handle)
+        }
+
+        let yaml = r#"
+proxies:
+  - name: "SubHK"
+    type: ss
+    server: 198.51.100.1
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "LB"
+    type: load-balance
+    strategy: round-robin
+    proxies:
+      - "Wrapper"
+      - "Local"
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    lazy: true
+  - name: "Wrapper"
+    type: select
+    proxies:
+      - "ProxySub"
+  - name: "ProxySub"
+    type: select
+    proxies:
+      - "DIRECT"
+      - "SubHK"
+  - name: "Local"
+    type: select
+    proxies:
+      - "DIRECT"
+      - "SubHK"
+rules:
+  - MATCH,DIRECT
+"#;
+        let root = serde_yaml::from_str::<Value>(yaml)
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .clone();
+        let bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: "LB".to_string(),
+        }];
+
+        // Case 1: Slow Local sibling must NOT block fast Wrapper -> ProxySub -> SubHK branch
+        for (mode, expected) in [
+            (MihomoMode::Global, DnsOutboundStrategy::RespectRules),
+            (
+                MihomoMode::Rule,
+                DnsOutboundStrategy::PinnedProxy("LB".to_string()),
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!("antlane-lb-slow-{}", Uuid::new_v4()));
+            let _ = std::fs::create_dir_all(&dir);
+            let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+            let (port, handle) = spawn_slow_lb_controller("Local").await;
+            let cfg = MihomoConfig {
+                enabled: true,
+                mode,
+                ..MihomoConfig::default()
+            };
+            let live = mgr
+                .fetch_live_proxy_selections_for_dns(
+                    port,
+                    "secret",
+                    &cfg,
+                    &root,
+                    &bindings,
+                    &[],
+                    &[],
+                    Duration::from_millis(350),
+                )
+                .await
+                .expect("partial per-group query should succeed when fast branch completes");
+            handle.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+
+            assert!(
+                live.group_selections_incomplete,
+                "timed-out slow member must mark group_selections_incomplete"
+            );
+            assert!(live.is_incomplete());
+            assert_eq!(live.selected.get("Wrapper").map(String::as_str), Some("ProxySub"));
+            assert_eq!(live.selected.get("ProxySub").map(String::as_str), Some("SubHK"));
+            assert_eq!(
+                determine_dns_outbound_strategy(&root, &cfg, &bindings, &[], &live),
+                expected
+            );
+        }
+
+        // Case 2: When ProxySub itself stalls, guard preserves existing proxy DNS strategy
+        let dir = std::env::temp_dir().join(format!("antlane-lb-slow-p-{}", Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let (port, handle) = spawn_slow_lb_controller("ProxySub").await;
+        let cfg = MihomoConfig {
+            enabled: true,
+            mode: MihomoMode::Global,
+            ..MihomoConfig::default()
+        };
+        let live = mgr
+            .fetch_live_proxy_selections_for_dns(
+                port,
+                "secret",
+                &cfg,
+                &root,
+                &bindings,
+                &[],
+                &[],
+                Duration::from_millis(350),
+            )
+            .await
+            .expect("partial per-group query should return incomplete selections");
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(live.group_selections_incomplete);
+        assert_eq!(
+            resolve_dns_strategy_with_incomplete_guard(
+                Some(&DnsOutboundStrategy::RespectRules),
+                Some(DnsOutboundStrategy::DirectOnly),
+                live.group_selections_incomplete,
+            ),
+            (Some(DnsOutboundStrategy::RespectRules), true)
+        );
+        assert_eq!(
+            resolve_dns_strategy_with_incomplete_guard(
+                Some(&DnsOutboundStrategy::PinnedProxy("LB".to_string())),
+                Some(DnsOutboundStrategy::DirectOnly),
+                live.group_selections_incomplete,
+            ),
+            (Some(DnsOutboundStrategy::PinnedProxy("LB".to_string())), true)
+        );
+        // Complete query IS allowed to transition to DirectOnly
+        assert_eq!(
+            resolve_dns_strategy_with_incomplete_guard(
+                Some(&DnsOutboundStrategy::RespectRules),
+                Some(DnsOutboundStrategy::DirectOnly),
+                false,
+            ),
+            (Some(DnsOutboundStrategy::DirectOnly), false)
+        );
     }
 }
