@@ -29,6 +29,7 @@ let buildBatchRulesFromDraft;
 let countActiveAdvancedRuleOptions;
 let resolveRuleFormTargets;
 let canAddMorePickerTargets;
+let insertMultilineProcessPaste;
 let MAX_BATCH_RULES;
 let PASSWORD_MASK;
 let translate;
@@ -56,6 +57,7 @@ before(async () => {
           countActiveAdvancedRuleOptions,
           resolveRuleFormTargets,
           canAddMorePickerTargets,
+          insertMultilineProcessPaste,
         } from "./src/ruleFormHelpers.ts";
         export { MAX_BATCH_RULES, PASSWORD_MASK } from "./src/types.ts";
         export { translate } from "./src/i18n.ts";
@@ -101,6 +103,7 @@ before(async () => {
   countActiveAdvancedRuleOptions = mod.countActiveAdvancedRuleOptions;
   resolveRuleFormTargets = mod.resolveRuleFormTargets;
   canAddMorePickerTargets = mod.canAddMorePickerTargets;
+  insertMultilineProcessPaste = mod.insertMultilineProcessPaste;
   MAX_BATCH_RULES = mod.MAX_BATCH_RULES;
   PASSWORD_MASK = mod.PASSWORD_MASK;
   translate = mod.translate;
@@ -1006,5 +1009,36 @@ describe("batch rule target helpers & advanced option counter", () => {
     assert.match(rulesSrc, /handleOpenAppPicker\("multi"\)/);
     assert.match(rulesSrc, /className="rule-editor-error-bar"/);
     assert.match(rulesSrc, /batchProcessFilterConflictErr/);
+    assert.doesNotMatch(rulesSrc, /resolvedFormTargets\.targets\.slice\(0, MAX_BATCH_RULES\)/);
+    assert.match(rulesSrc, /useMulti && resolvedFormTargets\.exceedsMaxBatch/);
+    assert.match(rulesSrc, /customRuleName: effectiveCustomRuleName/);
+  });
+
+  it("inserts multiline process pastes at cursor/selection without clobbering existing input", () => {
+    assert.equal(insertMultilineProcessPaste("a.exe;", "b.exe", 6, 6), null);
+    assert.equal(
+      insertMultilineProcessPaste("a.exe;", "b.exe\nc.exe", 6, 6),
+      "a.exe; b.exe; c.exe",
+    );
+    assert.equal(
+      insertMultilineProcessPaste("a.exe; ", "b.exe\r\nc.exe", 7, 7),
+      "a.exe; b.exe; c.exe",
+    );
+    assert.equal(
+      insertMultilineProcessPaste("a.exe", "b.exe\nc.exe", 5, 5),
+      "a.exe; b.exe; c.exe",
+    );
+    assert.equal(
+      insertMultilineProcessPaste("a.exe; old.exe; d.exe", "b.exe\nc.exe", 7, 14),
+      "a.exe; b.exe; c.exe; d.exe",
+    );
+    assert.equal(
+      insertMultilineProcessPaste("a.exe; d.exe", "b.exe\nc.exe", 7, 7),
+      "a.exe; b.exe; c.exe; d.exe",
+    );
+    assert.equal(
+      insertMultilineProcessPaste("a.exe; old.exe", "  \n  ", 5, 14),
+      "a.exe",
+    );
   });
 });

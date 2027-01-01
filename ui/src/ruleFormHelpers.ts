@@ -599,3 +599,48 @@ export function canAddMorePickerTargets(
 ): boolean {
   return isAlreadySelected || selectedCount < MAX_BATCH_RULES;
 }
+
+/**
+ * Replaces the active input selection with a multiline `process_name` paste
+ * normalized to `; `-delimited tokens, preserving surrounding text and delimiters.
+ * Returns `null` when `pastedText` contains no line breaks.
+ */
+export function insertMultilineProcessPaste(
+  currentValue: string,
+  pastedText: string,
+  selectionStart: number | null,
+  selectionEnd: number | null,
+): string | null {
+  if (!/[\r\n]/.test(pastedText)) {
+    return null;
+  }
+  const start = selectionStart ?? currentValue.length;
+  const end = selectionEnd ?? start;
+  const before = currentValue.slice(0, start);
+  const after = currentValue.slice(end);
+  const normalized = pastedText
+    .split(/[\r\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join("; ");
+  if (!normalized) {
+    return before + after;
+  }
+  let leftSep = "";
+  if (before.trim().length > 0) {
+    if (/[;；,，]$/.test(before.trimEnd())) {
+      leftSep = /\s$/.test(before) ? "" : " ";
+    } else {
+      leftSep = "; ";
+    }
+  }
+  let rightSep = "";
+  if (after.trim().length > 0) {
+    if (/^[;；,，]/.test(after.trimStart())) {
+      rightSep = "";
+    } else {
+      rightSep = "; ";
+    }
+  }
+  return `${before}${leftSep}${normalized}${rightSep}${after}`;
+}

@@ -22,6 +22,7 @@ import {
   createTargetPickTracker,
   deriveTargetDisplayName,
   detectCliTargetHint,
+  insertMultilineProcessPaste,
   normalizeTargetKey,
   parseBatchManualTargets,
   resolveInboundAuthPayload,
@@ -1987,23 +1988,26 @@ export function RulesPage({
 
   const handleTargetInputPaste = (e: ClipboardEvent<HTMLInputElement>) => {
     const pasted = e.clipboardData.getData("text");
-    if (!editingRule && matchMode === "process_name" && /[\r\n]/.test(pasted)) {
-      e.preventDefault();
-      const normalized = pasted
-        .split(/[\r\n]+/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .join("; ");
-      targetPickTracker.invalidate();
-      setPattern(normalized);
-      setBatchTargets([]);
-      setRuleFormError(null);
-      if (normalized) {
-        setTargetMissingError(false);
+    if (!editingRule && matchMode === "process_name") {
+      const next = insertMultilineProcessPaste(
+        e.currentTarget.value,
+        pasted,
+        e.currentTarget.selectionStart,
+        e.currentTarget.selectionEnd,
+      );
+      if (next !== null) {
+        e.preventDefault();
+        targetPickTracker.invalidate();
+        setPattern(next);
+        setBatchTargets([]);
+        setRuleFormError(null);
+        if (next.trim()) {
+          setTargetMissingError(false);
+        }
+        setInspectedTargetState(null);
+        setResolvedFileNotice(null);
+        return;
       }
-      setInspectedTargetState(null);
-      setResolvedFileNotice(null);
-      return;
     }
     const unquoted = stripOuterQuotesIfLocalFilePath(pasted);
     if (!unquoted) return;
@@ -2061,6 +2065,12 @@ export function RulesPage({
   };
 
   const handleOpenAppPicker = (mode: "multi" | "replace" = "multi") => {
+    const useMulti = !editingRule && mode === "multi";
+    if (useMulti && resolvedFormTargets.exceedsMaxBatch) {
+      setRuleFormTab("basic");
+      setRuleFormError(t("rules.batchMaxExceededErr", { max: MAX_BATCH_RULES }));
+      return;
+    }
     setInstalledSearch("");
     setProcessSearch("");
     setShowHiddenMsix(false);
@@ -2073,10 +2083,9 @@ export function RulesPage({
     setPickerForFilterOnly(false);
     setExpandedPickerExes({});
     setInstalledKindFilter(matchMode === "package_family" ? "msix" : "all");
-    const useMulti = !editingRule && mode === "multi";
     setPickerSelectionMode(useMulti ? "multi" : "single");
     if (useMulti) {
-      setPickerDraftTargets(resolvedFormTargets.targets.slice(0, MAX_BATCH_RULES));
+      setPickerDraftTargets(resolvedFormTargets.targets);
     } else {
       setPickerDraftTargets([]);
     }
@@ -2634,16 +2643,15 @@ export function RulesPage({
       return;
     }
 
-    const resolvedSingleName =
+    const effectiveCustomRuleName =
       ruleName.trim() ||
       (resolvedFormTargets.normalizedSingleFromDelimited
-        ? singleResolvedTarget?.name
-        : undefined) ||
-      effectiveSinglePattern;
+        ? (singleResolvedTarget?.name ?? "")
+        : "");
 
     const draftRule: AppRule = {
       id: ruleId,
-      name: resolvedSingleName,
+      name: effectiveCustomRuleName || effectiveSinglePattern,
       enabled: editingRule ? ruleEnabled : true,
       match_mode: effectiveSingleMatchMode,
       pattern: effectiveSinglePattern,
@@ -2663,7 +2671,7 @@ export function RulesPage({
     try {
       const outcome = await ruleCoordinator.saveFormRule({
         rule: draftRule,
-        customRuleName: resolvedSingleName,
+        customRuleName: effectiveCustomRuleName,
         presetToken: formPresetTokenRef.current ?? getStatusPresetToken(status),
         shouldCommit: () => mountedRef.current,
         shouldUpdateUi: () =>
