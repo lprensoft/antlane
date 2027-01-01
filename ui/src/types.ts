@@ -1557,6 +1557,7 @@ export interface ReleaseNoteEntry {
   notes_zh?: string | null;
   notes_en?: string | null;
   notes_raw: string;
+  notes_unavailable?: boolean;
 }
 
 export interface UpdateCheckResult {
@@ -1568,6 +1569,7 @@ export interface UpdateCheckResult {
   asset_name?: string | null;
   asset_size?: number | null;
   releases: ReleaseNoteEntry[];
+  current_release?: ReleaseNoteEntry | null;
   used_proxy_name?: string | null;
 }
 
