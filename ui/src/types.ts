@@ -521,7 +521,16 @@ export interface BrokenCustomProxyInfo {
   reason: string;
 }
 
-export type CustomProxyGroupType = "select" | "fallback" | "url_test";
+export type CustomProxyGroupType =
+  | "select"
+  | "fallback"
+  | "url_test"
+  | "load_balance";
+
+export type LoadBalanceStrategy =
+  | "consistent_hashing"
+  | "round_robin"
+  | "sticky_sessions";
 
 export interface CustomProxyGroupSource {
   profile_id?: string | null;
@@ -537,6 +546,7 @@ export interface CustomProxyGroupConfig {
   sources?: CustomProxyGroupSource[];
   interval_secs?: number | null;
   tolerance_ms?: number | null;
+  strategy?: LoadBalanceStrategy | null;
 }
 
 export type CustomProxyGroupRuntimeState = "healthy" | "degraded" | "broken";
@@ -579,6 +589,7 @@ export interface UserCustomProxyGroupInfo {
   sources?: CustomProxyGroupSource[];
   interval_secs?: number | null;
   tolerance_ms?: number | null;
+  strategy?: LoadBalanceStrategy | null;
   privileged_bound: boolean;
 }
 

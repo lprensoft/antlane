@@ -3870,6 +3870,7 @@ fn inject_custom_proxies_and_groups_with_expanded(
             CustomProxyGroupType::Select => "select",
             CustomProxyGroupType::Fallback => "fallback",
             CustomProxyGroupType::UrlTest => "url-test",
+            CustomProxyGroupType::LoadBalance => "load-balance",
         };
         gmap.insert(
             Value::String("type".into()),
@@ -3885,7 +3886,9 @@ fn inject_custom_proxies_and_groups_with_expanded(
         );
         if matches!(
             group.group_type,
-            CustomProxyGroupType::Fallback | CustomProxyGroupType::UrlTest
+            CustomProxyGroupType::Fallback
+                | CustomProxyGroupType::UrlTest
+                | CustomProxyGroupType::LoadBalance
         ) {
             gmap.insert(
                 Value::String("url".into()),
@@ -3901,6 +3904,12 @@ fn inject_custom_proxies_and_groups_with_expanded(
             gmap.insert(
                 Value::String("tolerance".into()),
                 Value::Number(u64::from(group.tolerance_ms.unwrap_or(50).min(1000)).into()),
+            );
+        }
+        if group.group_type == CustomProxyGroupType::LoadBalance {
+            gmap.insert(
+                Value::String("strategy".into()),
+                Value::String(group.strategy.unwrap_or_default().as_mihomo_str().into()),
             );
         }
         injected_groups.push(Value::Mapping(gmap));
@@ -14545,6 +14554,7 @@ fn hash_custom_proxy_group_params(hasher: &mut Sha256, group: &CustomProxyGroupC
         CustomProxyGroupType::Select => 0u8,
         CustomProxyGroupType::Fallback => 1u8,
         CustomProxyGroupType::UrlTest => 2u8,
+        CustomProxyGroupType::LoadBalance => 3u8,
     };
     hasher.update([ty]);
     hasher.update((group.members.len() as u64).to_le_bytes());
@@ -14591,6 +14601,16 @@ fn hash_custom_proxy_group_params(hasher: &mut Sha256, group: &CustomProxyGroupC
             hasher.update(v.to_le_bytes());
         }
         None => hasher.update([0u8]),
+    }
+    if group.group_type == CustomProxyGroupType::LoadBalance {
+        let strategy_tag = match group.strategy.unwrap_or_default() {
+            antlane_common::LoadBalanceStrategy::ConsistentHashing => 0u8,
+            antlane_common::LoadBalanceStrategy::RoundRobin => 1u8,
+            antlane_common::LoadBalanceStrategy::StickySessions => 2u8,
+        };
+        hasher.update([1u8, strategy_tag]);
+    } else {
+        hasher.update([0u8]);
     }
 }
 
@@ -15050,7 +15070,9 @@ fn compute_system_updater_runtime_route_with_binary_kind_and_sources(
                     }
                     if matches!(
                         group.group_type,
-                        CustomProxyGroupType::Fallback | CustomProxyGroupType::UrlTest
+                        CustomProxyGroupType::Fallback
+                            | CustomProxyGroupType::UrlTest
+                            | CustomProxyGroupType::LoadBalance
                     ) {
                         needs_delay_url = true;
                     }
@@ -15369,7 +15391,9 @@ fn compute_profile_fingerprint_from_yaml_hash(
         hash_custom_proxy_group_params(&mut hasher, group);
         if matches!(
             group.group_type,
-            CustomProxyGroupType::Fallback | CustomProxyGroupType::UrlTest
+            CustomProxyGroupType::Fallback
+                | CustomProxyGroupType::UrlTest
+                | CustomProxyGroupType::LoadBalance
         ) {
             has_probe_group = true;
         }
@@ -21762,7 +21786,9 @@ impl MihomoManager {
         let has_probe_custom_groups = self.custom_proxy_groups.read().unwrap().iter().any(|g| {
             matches!(
                 g.group_type,
-                CustomProxyGroupType::Fallback | CustomProxyGroupType::UrlTest
+                CustomProxyGroupType::Fallback
+                    | CustomProxyGroupType::UrlTest
+                    | CustomProxyGroupType::LoadBalance
             )
         });
         let delay_url_affects_runtime =
@@ -86830,6 +86856,7 @@ rules:
             sources: Vec::new(),
             interval_secs: Some(180),
             tolerance_ms: None,
+            strategy: None,
         };
         let g_url = CustomProxyGroupConfig {
             id: g_url_id,
@@ -86839,6 +86866,7 @@ rules:
             sources: Vec::new(),
             interval_secs: Some(120),
             tolerance_ms: Some(75),
+            strategy: None,
         };
         let g_sel = CustomProxyGroupConfig {
             id: g_sel_id,
@@ -86848,6 +86876,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
 
         let sub_yaml = r#"
@@ -86960,6 +86989,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         let mut val_col: Value = serde_yaml::from_str(sub_yaml).unwrap();
         let root_col = val_col.as_mapping_mut().unwrap();
@@ -86981,6 +87011,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         let gb = CustomProxyGroupConfig {
             id: Uuid::new_v4(),
@@ -86990,6 +87021,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         let mut val_cyc: Value = serde_yaml::from_str(sub_yaml).unwrap();
         let (_, st_cyc) = inject_custom_proxies_and_groups(
@@ -87011,6 +87043,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         let cyc_proxy = p1_test_socks_proxy(us_res_id, "CycProxy", 1082, Some("CycGroup"));
         let mut val_pg: Value = serde_yaml::from_str(sub_yaml).unwrap();
@@ -87102,6 +87135,7 @@ rules:
             sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
+            strategy: None,
         };
         mgr.set_initial_custom_proxies(vec![self_hk, us_res]);
         mgr.set_initial_custom_proxy_groups(vec![g_relay]);
@@ -87191,6 +87225,7 @@ rules:
                 sources: Vec::new(),
                 interval_secs: (gtype != CustomProxyGroupType::Select).then_some(300),
                 tolerance_ms: (gtype == CustomProxyGroupType::UrlTest).then_some(50),
+                strategy: None,
             };
             let mut val: Value = serde_yaml::from_str(sub_yaml).unwrap();
             let mut used = HashSet::from([39001u16, 39002u16]);
@@ -87270,6 +87305,7 @@ rules:
             sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
+            strategy: None,
         };
         let mut val_deg: Value = serde_yaml::from_str(sub_yaml).unwrap();
         let mut used = HashSet::from([39001u16, 39002u16]);
@@ -87342,6 +87378,7 @@ rules:
             sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
+            strategy: None,
         };
         let mut val_brk: Value = serde_yaml::from_str(sub_yaml).unwrap();
         let mut used = HashSet::from([39001u16, 39002u16]);
@@ -87439,6 +87476,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         let mut val: Value = serde_yaml::from_str(sub_yaml).unwrap();
         let root = val.as_mapping_mut().unwrap();
@@ -87473,6 +87511,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         let mut val_ci: Value = serde_yaml::from_str(sub_yaml).unwrap();
         let (broken_ci, st_ci) = inject_custom_proxies_and_groups(
@@ -87493,6 +87532,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         let inner = CustomProxyGroupConfig {
             id: Uuid::new_v4(),
@@ -87502,6 +87542,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         let mut val_outer: Value = serde_yaml::from_str(sub_yaml).unwrap();
         let (_, st_outer) = inject_custom_proxies_and_groups(
@@ -87543,6 +87584,7 @@ rules:
             sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
+            strategy: None,
         };
         let mut val1: Value = serde_yaml::from_str(sub_yaml).unwrap();
         let root1 = val1.as_mapping_mut().unwrap();
@@ -87578,6 +87620,7 @@ rules:
             sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
+            strategy: None,
         };
         let mut val2: Value = serde_yaml::from_str(sub_yaml).unwrap();
         let root2 = val2.as_mapping_mut().unwrap();
@@ -87602,6 +87645,7 @@ rules:
             sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
+            strategy: None,
         };
         let mut val3: Value = serde_yaml::from_str(sub_yaml).unwrap();
         let (broken3, st3) = inject_custom_proxies_and_groups(
@@ -87623,6 +87667,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         let mut val4: Value = serde_yaml::from_str(sub_yaml).unwrap();
         let (broken4, st4) = inject_custom_proxies_and_groups(
@@ -87650,6 +87695,7 @@ rules:
             sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
+            strategy: None,
         };
         let new_group = CustomProxyGroupConfig {
             id: Uuid::new_v4(),
@@ -87659,6 +87705,7 @@ rules:
             sources: Vec::new(),
             interval_secs: Some(120),
             tolerance_ms: Some(50),
+            strategy: None,
         };
         mgr.set_initial_custom_proxy_groups(vec![prev_group.clone()]);
         let mut existing_cfg = MihomoConfig::default();
@@ -87732,6 +87779,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         let app_rule_id = Uuid::new_v4();
         let ks_rule_id = Uuid::new_v4();
@@ -87893,6 +87941,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         let outer = CustomProxyGroupConfig {
             id: Uuid::new_v4(),
@@ -87902,6 +87951,7 @@ rules:
             sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
+            strategy: None,
         };
 
         for groups in [
@@ -87938,6 +87988,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         let outer3 = CustomProxyGroupConfig {
             id: Uuid::new_v4(),
@@ -87947,6 +87998,7 @@ rules:
             sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
+            strategy: None,
         };
         let mut val3: Value = serde_yaml::from_str(sub_yaml).unwrap();
         let root3 = val3.as_mapping_mut().unwrap();
@@ -88020,6 +88072,7 @@ rules:
             sources: Vec::new(),
             interval_secs: Some(300),
             tolerance_ms: None,
+            strategy: None,
         };
         let mut reg = MihomoProfileRegistry::default();
         reg.active_profile_id = Some(prof_a_id);
@@ -88172,6 +88225,7 @@ rules:
                 sources: Vec::new(),
                 interval_secs: None,
                 tolerance_ms: None,
+                strategy: None,
             },
             CustomProxyGroupConfig {
                 id: Uuid::new_v4(),
@@ -88181,6 +88235,7 @@ rules:
                 sources: Vec::new(),
                 interval_secs: None,
                 tolerance_ms: None,
+                strategy: None,
             },
             CustomProxyGroupConfig {
                 id: Uuid::new_v4(),
@@ -88190,6 +88245,7 @@ rules:
                 sources: Vec::new(),
                 interval_secs: None,
                 tolerance_ms: None,
+                strategy: None,
             },
         ];
         let broken_set = HashSet::from([
@@ -88432,6 +88488,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         let colliding_group = CustomProxyGroupConfig {
             id: Uuid::new_v4(),
@@ -88441,6 +88498,7 @@ rules:
             sources: Vec::new(),
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         mgr.set_initial_custom_proxy_groups(vec![good_group, colliding_group]);
 
@@ -88648,6 +88706,7 @@ proxies:
             ],
             interval_secs: Some(300),
             tolerance_ms: Some(50),
+            strategy: None,
         };
         mgr.set_initial_custom_proxy_groups(vec![hk_group.clone()]);
 
@@ -88679,6 +88738,7 @@ proxies:
             }],
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         };
         mgr.set_initial_custom_proxy_groups(vec![hk_group.clone(), zero_match_group.clone()]);
         assert!(mgr.is_profile_referenced_by_cross_profile_targets(sub_empty_id));
@@ -88827,6 +88887,7 @@ proxies:
             }],
             interval_secs: Some(300),
             tolerance_ms: Some(50),
+            strategy: None,
         };
         let (big_expanded, _) = expand_custom_proxy_group_sources(
             Some(big_root),
@@ -88946,6 +89007,7 @@ proxies:
             }],
             interval_secs: Some(300),
             tolerance_ms: Some(50),
+            strategy: None,
         };
         let compute_route = |sub_b_yaml: String| {
             let mut names = HashMap::new();
@@ -89001,6 +89063,7 @@ proxies:
             }],
             interval_secs: Some(300),
             tolerance_ms: None,
+            strategy: None,
         };
         let compute_fb_route = |first: (&str, &str), second: (&str, &str)| {
             let (first_name, first_server) = first;
@@ -89098,6 +89161,7 @@ proxies:
             }],
             interval_secs: None,
             tolerance_ms: None,
+            strategy: None,
         }]);
 
         // Direct deletion of referenced non-active profile triggers reload_locked (which fails on
@@ -89242,6 +89306,317 @@ proxies:
             "already-present manual member must not be repeated in effective all_dynamic_nodes"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_balance_custom_proxy_group_yaml_fingerprints_and_mihomo_check() {
+        use antlane_common::LoadBalanceStrategy;
+
+        let sub_yaml = "\
+proxies:
+  - name: SubHK
+    type: ss
+    server: 198.51.100.1
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+  - name: SubJP
+    type: ss
+    server: 198.51.100.2
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - SubHK
+      - SubJP
+rules:
+  - MATCH,Proxy
+";
+        let cfg = MihomoConfig {
+            delay_test_url: "https://www.gstatic.com/generate_204".to_string(),
+            ..MihomoConfig::default()
+        };
+        let mihomo_exe = std::path::Path::new(r"d:\MyCodes\AgentWall\runtime\mihomo\x64\mihomo.exe");
+        let tmp_check_dir = std::env::temp_dir().join(format!("antlane-lb-check-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_check_dir).unwrap();
+
+        let mut prev_group_hash: Option<[u8; 32]> = None;
+        let mut prev_profile_fp: Option<[u8; 32]> = None;
+        let mut prev_upd_route: Option<SystemUpdaterRuntimeRoute> = None;
+
+        for strategy in [
+            LoadBalanceStrategy::ConsistentHashing,
+            LoadBalanceStrategy::RoundRobin,
+            LoadBalanceStrategy::StickySessions,
+        ] {
+            let group = CustomProxyGroupConfig {
+                id: Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888),
+                name: "LBGroup".to_string(),
+                group_type: CustomProxyGroupType::LoadBalance,
+                members: vec!["SubHK".to_string(), "SubJP".to_string()],
+                sources: Vec::new(),
+                interval_secs: Some(240),
+                tolerance_ms: None,
+                strategy: Some(strategy),
+            };
+
+            let mut val: Value = serde_yaml::from_str(sub_yaml).unwrap();
+            let mut used = HashSet::from([39001u16, 39002u16]);
+            let mut next_port = 39100u16;
+            let built = build_runtime_yaml_inner_with_nrpt(
+                val.as_mapping_mut().unwrap(),
+                true,
+                &cfg,
+                true,
+                39001,
+                "pass",
+                39002,
+                "secret",
+                None,
+                false,
+                None,
+                false,
+                &[],
+                &[],
+                false,
+                &[],
+                &LiveProxySelections::default(),
+                &SystemUpdaterProxyConfig::default(),
+                None,
+                &WslProxyConfig::default(),
+                &[],
+                false,
+                None,
+                None,
+                &[],
+                &HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                &HashMap::new(),
+                false,
+                None,
+                &crate::nrpt::NrptSnapshot::default(),
+                &[],
+                &[group.clone()],
+                false,
+                &mut used,
+                |_| {
+                    let p = next_port;
+                    next_port += 1;
+                    Ok(p)
+                },
+            )
+            .expect("build_runtime_yaml_inner_with_nrpt should succeed for load-balance");
+
+            assert_eq!(built.custom_proxy_group_statuses.len(), 1);
+            assert_eq!(
+                built.custom_proxy_group_statuses[0].state,
+                CustomProxyGroupRuntimeState::Healthy
+            );
+
+            let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+            let groups = parsed
+                .get("proxy-groups")
+                .and_then(Value::as_sequence)
+                .unwrap();
+            let lb = groups
+                .iter()
+                .find(|g| g.get("name").and_then(Value::as_str) == Some("LBGroup"))
+                .expect("LBGroup must exist in generated YAML");
+            assert_eq!(lb.get("type").and_then(Value::as_str), Some("load-balance"));
+            assert_eq!(
+                lb.get("strategy").and_then(Value::as_str),
+                Some(strategy.as_mihomo_str())
+            );
+            assert_eq!(
+                lb.get("url").and_then(Value::as_str),
+                Some("https://www.gstatic.com/generate_204")
+            );
+            assert_eq!(lb.get("interval").and_then(Value::as_u64), Some(240));
+            assert_eq!(lb.get("lazy").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                lb.get("empty-fallback").and_then(Value::as_str),
+                Some("REJECT")
+            );
+            assert!(
+                lb.get("tolerance").is_none(),
+                "load-balance must not emit tolerance"
+            );
+
+            if mihomo_exe.exists() {
+                let yaml_path = tmp_check_dir.join(format!("{}.yaml", strategy.as_mihomo_str()));
+                std::fs::write(&yaml_path, &built.yaml).unwrap();
+                let output = std::process::Command::new(mihomo_exe)
+                    .args([
+                        "-d",
+                        tmp_check_dir.to_str().unwrap(),
+                        "-f",
+                        yaml_path.to_str().unwrap(),
+                        "-t",
+                    ])
+                    .output()
+                    .expect("failed to invoke mihomo.exe -t");
+                assert!(
+                    output.status.success(),
+                    "mihomo.exe -t failed for {}: stdout={} stderr={}",
+                    strategy.as_mihomo_str(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+
+            let mut hasher = Sha256::new();
+            hash_custom_proxy_group_params(&mut hasher, &group);
+            let group_hash: [u8; 32] = hasher.finalize().into();
+            if let Some(prev) = prev_group_hash {
+                assert_ne!(prev, group_hash, "group hash must change with strategy");
+            }
+            prev_group_hash = Some(group_hash);
+
+            let profile_fp = compute_profile_fingerprint_from_yaml_hash(
+                None,
+                Some(hash_profile_yaml_bytes(sub_yaml)),
+                &[],
+                std::slice::from_ref(&group),
+                "https://www.gstatic.com/generate_204",
+            );
+            let profile_fp_new_url = compute_profile_fingerprint_from_yaml_hash(
+                None,
+                Some(hash_profile_yaml_bytes(sub_yaml)),
+                &[],
+                std::slice::from_ref(&group),
+                "https://cp.cloudflare.com/generate_204",
+            );
+            assert_ne!(
+                profile_fp, profile_fp_new_url,
+                "profile fingerprint must react to delay_test_url for load-balance"
+            );
+            if let Some(prev) = prev_profile_fp {
+                assert_ne!(prev, profile_fp, "profile fingerprint must react to strategy");
+            }
+            prev_profile_fp = Some(profile_fp);
+
+            let routing = SystemUpdaterRoutingMode::PinnedTarget("LBGroup".to_string());
+            let upd_route = compute_system_updater_runtime_route_with_binary_kind_and_sources(
+                MihomoMode::Rule,
+                &routing,
+                None,
+                Some(sub_yaml),
+                &[],
+                &[],
+                std::slice::from_ref(&group),
+                &[],
+                "https://www.gstatic.com/generate_204",
+                false,
+                Some(&HashMap::new()),
+            );
+            let upd_route_new_url = compute_system_updater_runtime_route_with_binary_kind_and_sources(
+                MihomoMode::Rule,
+                &routing,
+                None,
+                Some(sub_yaml),
+                &[],
+                &[],
+                std::slice::from_ref(&group),
+                &[],
+                "https://cp.cloudflare.com/generate_204",
+                false,
+                Some(&HashMap::new()),
+            );
+            assert_ne!(
+                upd_route, upd_route_new_url,
+                "system updater runtime route must react to delay_test_url for load-balance"
+            );
+            if let Some(prev) = prev_upd_route.as_ref() {
+                assert_ne!(
+                    Some(prev),
+                    upd_route.as_ref(),
+                    "system updater runtime route must react to load-balance strategy"
+                );
+            }
+            prev_upd_route = upd_route;
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_check_dir);
+    }
+
+    #[tokio::test]
+    async fn load_balance_delay_test_url_change_triggers_save_config_reload() {
+        use antlane_common::LoadBalanceStrategy;
+        let dir = std::env::temp_dir().join(format!("antlane-lb-savecfg-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let profile_id = Uuid::new_v4();
+        let yaml = "\
+proxies:
+  - name: SubHK
+    type: ss
+    server: 198.51.100.1
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - SubHK
+rules:
+  - MATCH,Proxy
+";
+        write_profile_yaml(&mgr.home_dir, profile_id, yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles.push(MihomoProfile {
+                id: profile_id,
+                name: "Test".to_string(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 0,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            });
+            save_registry(&mgr.home_dir, &reg).unwrap();
+        }
+        {
+            let mut cfg = mgr.config.write().unwrap();
+            cfg.enabled = true;
+            cfg.active_profile_id = Some(profile_id);
+            cfg.custom_binary_path = Some("C:\\nonexistent\\mihomo-fake.exe".to_string());
+            cfg.delay_test_url = "https://www.gstatic.com/generate_204".to_string();
+        }
+        mgr.set_initial_custom_proxy_groups(vec![CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "LBGroup".to_string(),
+            group_type: CustomProxyGroupType::LoadBalance,
+            members: vec!["SubHK".to_string()],
+            sources: Vec::new(),
+            interval_secs: Some(300),
+            tolerance_ms: None,
+            strategy: Some(LoadBalanceStrategy::RoundRobin),
+        }]);
+
+        let mut next = mgr.config.read().unwrap().clone();
+        next.delay_test_url = "https://cp.cloudflare.com/generate_204".to_string();
+        // Because a LoadBalance custom group exists, changing delay_test_url must NOT take
+        // the non-runtime fast path; it must attempt reload (and fail on the fake binary path).
+        let err = mgr
+            .save_config(next, true, false)
+            .await
+            .expect_err("changing delay_test_url with a LoadBalance group must trigger reload");
+        assert!(
+            !err.to_string().is_empty(),
+            "expected reload error from fake mihomo binary path"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

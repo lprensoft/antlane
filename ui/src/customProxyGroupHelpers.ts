@@ -5,6 +5,7 @@ import {
   type CustomProxyGroupConfig,
   type CustomProxyGroupSource,
   type CustomProxyGroupSourcesPreview,
+  type CustomProxyGroupType,
   type MihomoProxiesSnapshot,
   type ProfileBindableNodesEntry,
 } from "./types";
@@ -421,6 +422,21 @@ export interface TargetSelectOption {
   group?: string;
 }
 
+export function formatCustomProxyGroupTypeFallback(
+  groupType: CustomProxyGroupType,
+): string {
+  switch (groupType) {
+    case "select":
+      return "select";
+    case "fallback":
+      return "fallback";
+    case "url_test":
+      return "url-test";
+    case "load_balance":
+      return "load-balance";
+  }
+}
+
 export function buildCustomProxyGroupOptions(
   customProxyGroups: CustomProxyGroupConfig[] | undefined,
   groupLabel: string,
@@ -441,7 +457,7 @@ export function buildCustomProxyGroupOptions(
     if (!trimmed || nameSet.has(trimmed)) continue;
     nameSet.add(trimmed);
     const live = liveByName.get(trimmed);
-    const suffix = live?.now || g.group_type;
+    const suffix = live?.now || formatCustomProxyGroupTypeFallback(g.group_type);
     options.push({
       value: trimmed,
       group: groupLabel,

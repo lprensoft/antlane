@@ -2,6 +2,7 @@ use crate::config::{
     AppConfig, AppRule, AutomationConfig, AutomationRuntimeStatus, AutomationRuntimeSummary,
     CustomListenerConfig, CustomListenerRuntimeStatus, CustomProxyGroupConfig,
     CustomProxyGroupSource, CustomProxyGroupType, DefaultAppPolicy, DirectBypassConfig,
+    LoadBalanceStrategy,
     DnsEnhancedMode, DnsNameserverPolicyEntry, DnsProxyScope, GroupSelectionsState,
     InboundListenScope, InboundListenerProtocol, LanGuardReason, MihomoConfig, MihomoDnsConfig,
     MihomoLogLevel, MihomoMode,
@@ -1037,6 +1038,8 @@ pub struct UserCustomProxyGroupInfo {
     pub interval_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerance_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<LoadBalanceStrategy>,
     #[serde(default)]
     pub privileged_bound: bool,
 }
@@ -1299,6 +1302,7 @@ impl EngineStatus {
                     sources: g.sources,
                     interval_secs: g.interval_secs,
                     tolerance_ms: g.tolerance_ms,
+                    strategy: g.strategy,
                 }
             })
             .collect();

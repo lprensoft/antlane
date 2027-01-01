@@ -28,6 +28,7 @@ import {
   isCrossProfileMihomoName,
   parseCrossProfileNodeMihomoName,
   type CustomProxyGroupConfig,
+  type LoadBalanceStrategy,
   type MihomoConfig,
   type MihomoMode,
   type MihomoProxiesSnapshot,
@@ -154,13 +155,31 @@ export function MihomoProxiesPanel({
     return map;
   }, [customProxies]);
 
-  const customGroupNameSet = useMemo(() => {
-    const set = new Set<string>();
+  const customGroupByName = useMemo(() => {
+    const map = new Map<string, CustomProxyGroupConfig>();
     for (const g of customProxyGroups ?? []) {
-      set.add(g.name);
+      map.set(g.name, g);
     }
-    return set;
+    return map;
   }, [customProxyGroups]);
+
+  const customGroupNameSet = useMemo(
+    () => new Set(customGroupByName.keys()),
+    [customGroupByName],
+  );
+
+  const formatLoadBalanceStrategy = (
+    strategy: LoadBalanceStrategy | null | undefined,
+  ): string => {
+    switch (strategy ?? "consistent_hashing") {
+      case "round_robin":
+        return t("customGroups.strategyRoundRobin");
+      case "sticky_sessions":
+        return t("customGroups.strategyStickySessions");
+      default:
+        return t("customGroups.strategyConsistentHashing");
+    }
+  };
 
   const resolveDisplayNodeName = (memberName: string): string => {
     const custom = customProxyByMihomoName.get(memberName);
@@ -506,6 +525,14 @@ export function MihomoProxiesPanel({
                     <Badge tone="neutral" mono>
                       {group.group_type}
                     </Badge>
+                    {customGroupByName.get(group.name)?.group_type ===
+                      "load_balance" && (
+                      <Badge tone="neutral">
+                        {formatLoadBalanceStrategy(
+                          customGroupByName.get(group.name)?.strategy,
+                        )}
+                      </Badge>
+                    )}
                     <span className="proxy-group-count">
                       {t("mihomoProxies.nodeCount", { count: members.length })}
                     </span>

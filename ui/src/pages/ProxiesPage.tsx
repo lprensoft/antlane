@@ -49,6 +49,7 @@ import {
   type CustomProxyGroupSourcesPreview,
   type CustomProxyGroupType,
   type EngineStatus,
+  type LoadBalanceStrategy,
   type Locale,
   type MihomoConfig,
   type MihomoMode,
@@ -230,7 +231,37 @@ export function ProxiesPage({
   const previewReqSeqRef = useRef(0);
   const [groupInterval, setGroupInterval] = useState("300");
   const [groupTolerance, setGroupTolerance] = useState("50");
+  const [groupStrategy, setGroupStrategy] =
+    useState<LoadBalanceStrategy>("consistent_hashing");
   const [savingGroup, setSavingGroup] = useState(false);
+
+  const loadBalanceStrategyLabel = useCallback(
+    (strategy: LoadBalanceStrategy | null | undefined): string => {
+      switch (strategy ?? "consistent_hashing") {
+        case "round_robin":
+          return t("customGroups.strategyRoundRobin");
+        case "sticky_sessions":
+          return t("customGroups.strategyStickySessions");
+        default:
+          return t("customGroups.strategyConsistentHashing");
+      }
+    },
+    [t],
+  );
+
+  const loadBalanceStrategyDesc = useCallback(
+    (strategy: LoadBalanceStrategy): string => {
+      switch (strategy) {
+        case "round_robin":
+          return t("customGroups.strategyDescRoundRobin");
+        case "sticky_sessions":
+          return t("customGroups.strategyDescStickySessions");
+        default:
+          return t("customGroups.strategyDescConsistentHashing");
+      }
+    },
+    [t],
+  );
 
   const proxies = status?.config.proxies ?? [];
   const customProxyGroups = status?.config.custom_proxy_groups ?? [];
@@ -390,7 +421,9 @@ export function ProxiesPage({
           ? t("customGroups.typeFallback")
           : g.group_type === "url_test"
             ? t("customGroups.typeUrlTest")
-            : t("customGroups.typeSelect");
+            : g.group_type === "load_balance"
+              ? t("customGroups.typeLoadBalance")
+              : t("customGroups.typeSelect");
       options.push({
         value: g.name,
         group: t("proxies.dialerProxyCustomGroupsGroup"),
@@ -741,6 +774,7 @@ export function ProxiesPage({
     setBackendSourcesPreview(null);
     setGroupInterval("300");
     setGroupTolerance("50");
+    setGroupStrategy("consistent_hashing");
   };
 
   const handleEditGroup = (g: CustomProxyGroupConfig) => {
@@ -767,6 +801,7 @@ export function ProxiesPage({
     setBackendSourcesPreview(null);
     setGroupInterval(String(g.interval_secs ?? 300));
     setGroupTolerance(String(g.tolerance_ms ?? 50));
+    setGroupStrategy(g.strategy ?? "consistent_hashing");
     onError(null);
   };
 
@@ -811,7 +846,11 @@ export function ProxiesPage({
     }
     let intervalSecs: number | null = null;
     let toleranceMs: number | null = null;
-    if (groupType === "fallback" || groupType === "url_test") {
+    if (
+      groupType === "fallback" ||
+      groupType === "url_test" ||
+      groupType === "load_balance"
+    ) {
       const iv = Number(groupInterval.trim());
       if (!Number.isInteger(iv) || iv < 60 || iv > 3600) {
         onError(t("customGroups.intervalRangeErr"));
@@ -842,6 +881,7 @@ export function ProxiesPage({
         sources: normalizedSources,
         interval_secs: intervalSecs,
         tolerance_ms: toleranceMs,
+        strategy: groupType === "load_balance" ? groupStrategy : null,
       });
       onProxyMutated?.();
       resetGroupForm();
@@ -2029,6 +2069,7 @@ export function ProxiesPage({
                         { value: "select", label: t("customGroups.typeSelect") },
                         { value: "fallback", label: t("customGroups.typeFallback") },
                         { value: "url_test", label: t("customGroups.typeUrlTest") },
+                        { value: "load_balance", label: t("customGroups.typeLoadBalance") },
                       ]}
                     />
                   </div>
@@ -2620,7 +2661,9 @@ export function ProxiesPage({
                     </div>
                   )}
                 </div>
-                {(groupType === "fallback" || groupType === "url_test") && (
+                {(groupType === "fallback" ||
+                  groupType === "url_test" ||
+                  groupType === "load_balance") && (
                   <div className="custom-group-form-grid">
                     <div className="field">
                       <label htmlFor="custom-group-interval">
@@ -2652,6 +2695,32 @@ export function ProxiesPage({
                           onChange={(e) => setGroupTolerance(e.target.value)}
                         />
                         <span className="inline-hint">{t("customGroups.toleranceDesc")}</span>
+                      </div>
+                    )}
+                    {groupType === "load_balance" && (
+                      <div className="field">
+                        <label>{t("customGroups.strategyLabel")}</label>
+                        <CustomSelect<LoadBalanceStrategy>
+                          value={groupStrategy}
+                          onChange={setGroupStrategy}
+                          options={[
+                            {
+                              value: "consistent_hashing",
+                              label: t("customGroups.strategyConsistentHashing"),
+                            },
+                            {
+                              value: "round_robin",
+                              label: t("customGroups.strategyRoundRobin"),
+                            },
+                            {
+                              value: "sticky_sessions",
+                              label: t("customGroups.strategyStickySessions"),
+                            },
+                          ]}
+                        />
+                        <span className="inline-hint">
+                          {loadBalanceStrategyDesc(groupStrategy)}
+                        </span>
                       </div>
                     )}
                   </div>
@@ -2702,7 +2771,9 @@ export function ProxiesPage({
                     ? t("customGroups.typeFallback")
                     : g.group_type === "url_test"
                       ? t("customGroups.typeUrlTest")
-                      : t("customGroups.typeSelect");
+                      : g.group_type === "load_balance"
+                        ? t("customGroups.typeLoadBalance")
+                        : t("customGroups.typeSelect");
                 const degradedTips: string[] = [];
                 if (rt?.state === "degraded" && rt.missing_members.length > 0) {
                   degradedTips.push(
@@ -2781,6 +2852,9 @@ export function ProxiesPage({
                           : ""}
                         {g.group_type === "url_test"
                           ? ` / ${g.tolerance_ms ?? 50}ms`
+                          : ""}
+                        {g.group_type === "load_balance"
+                          ? ` / ${loadBalanceStrategyLabel(g.strategy)}`
                           : ""}
                         {rt?.source_warnings && rt.source_warnings.length > 0 && (
                           <span className="custom-group-card-warnings">
