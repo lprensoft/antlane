@@ -17,6 +17,7 @@ export { formatCrossProfileProviderDisplay };
 export const MAX_CUSTOM_GROUP_EXPANDED_MEMBERS = 256;
 export const MAX_CUSTOM_GROUP_SOURCES = 16;
 export const MAX_CUSTOM_GROUP_MANUAL_MEMBERS = 64;
+export const MAX_CUSTOM_GROUP_PROVIDERS = 32;
 
 export const DEFAULT_EXCLUDE_INFO_FILTER =
   "官网|套餐|流量|到期|重置|剩余|过期|有效|网址|订阅";
@@ -308,6 +309,14 @@ export function previewDynamicSources({
       }
     }
     if (!includeCompiled.error && !excludeCompiled.error && !missingProfile) {
+      const remainingProviderSlots = Math.max(
+        0,
+        MAX_CUSTOM_GROUP_PROVIDERS - totalProviderCount,
+      );
+      if (providerCount > remainingProviderSlots) {
+        truncated = true;
+        providerCount = remainingProviderSlots;
+      }
       totalProviderCount += providerCount;
     }
 

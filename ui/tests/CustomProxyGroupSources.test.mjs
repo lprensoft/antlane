@@ -516,5 +516,25 @@ describe("custom proxy group dynamic sources helpers", () => {
     assert.equal(previewOff.totalProviderCount, 0);
     assert.equal(previewOff.perSource[0].providerCount, 0);
     assert.equal(previewOff.perSource[0].includeProviders, false);
+
+    // Group-wide MAX_CUSTOM_GROUP_PROVIDERS (32) cap across multiple sources
+    const subA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const subB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const capPreview = helpers.previewDynamicSources({
+      sources: [
+        { profile_id: subA, include_providers: true },
+        { profile_id: subB, include_providers: true },
+      ],
+      staticMembers: [],
+      activeProfileLabel: "Active",
+      profileBindableNodes: [
+        { profile_id: subA, profile_name: "SubA", provider_count: 20, nodes: [] },
+        { profile_id: subB, profile_name: "SubB", provider_count: 20, nodes: [] },
+      ],
+    });
+    assert.equal(capPreview.totalProviderCount, helpers.MAX_CUSTOM_GROUP_PROVIDERS);
+    assert.equal(capPreview.truncated, true);
+    assert.equal(capPreview.perSource[0].providerCount, 20);
+    assert.equal(capPreview.perSource[1].providerCount, 12);
   });
 });
