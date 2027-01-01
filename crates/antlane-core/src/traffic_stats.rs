@@ -808,8 +808,9 @@ impl TrafficStatsCollector {
         now: Instant,
     ) -> Vec<LocalFlow> {
         let mut state = self.mixed_live_state.lock().unwrap();
+        let was_active = Self::is_dashboard_local_lease_active(&state, now);
         state.dashboard_local_until = Some(now + DASHBOARD_LOCAL_LEASE_DURATION);
-        if state.failing_since.is_some() || Self::is_mixed_state_stale(&state, now) {
+        if !was_active || state.failing_since.is_some() || Self::is_mixed_state_stale(&state, now) {
             state.local.clear();
             return Vec::new();
         }
@@ -7371,5 +7372,50 @@ mod tests {
         let state = collector.mixed_live_state.lock().unwrap();
         assert!(state.local.is_empty());
         assert!(state.dashboard_local_until.is_none());
+    }
+
+    #[test]
+    fn local_outbounds_clears_cached_routes_when_renewing_expired_lease() {
+        use crate::mihomo::{LoopbackIpFamily, MihomoConnectionItem, MihomoConnectionMetadata};
+
+        let collector = TrafficStatsCollector::new_in_memory();
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![MihomoConnectionItem {
+                id: "mixed-1".into(),
+                upload: 0,
+                download: 0,
+                chains: vec!["Node A".into(), "Proxy".into()],
+                rule: String::new(),
+                rule_payload: String::new(),
+                metadata: MihomoConnectionMetadata {
+                    network: "tcp".into(),
+                    local_source_family: Some(LoopbackIpFamily::V4),
+                    source_port: Some(50001),
+                    inbound_name: MIXED_PORT_LISTENER_NAME.into(),
+                    inbound_port: Some(7890),
+                    ..Default::default()
+                },
+            }],
+        };
+        let t0 = Instant::now();
+        collector.touch_dashboard_local_lease_at(t0);
+        // Reconcile succeeds at +9s, so snapshot is still fresh (< 5s) at +10.1s.
+        collector.reconcile_at_hour_with_now(&snap, &[], 0, t0 + Duration::from_secs(9));
+        let renew_at = t0 + Duration::from_millis(10_100);
+        assert!(!TrafficStatsCollector::is_dashboard_local_lease_active(
+            &collector.mixed_live_state.lock().unwrap(),
+            renew_at,
+        ));
+        assert!(collector.local_outbounds_at(&[], renew_at).is_empty());
+        assert!(collector.mixed_live_state.lock().unwrap().local.is_empty());
+
+        // Renewed lease allows the next reconcile to populate routes again.
+        collector.reconcile_at_hour_with_now(&snap, &[], 0, t0 + Duration::from_secs(11));
+        assert_eq!(
+            collector
+                .local_outbounds_at(&[], t0 + Duration::from_secs(12))
+                .len(),
+            1
+        );
     }
 }

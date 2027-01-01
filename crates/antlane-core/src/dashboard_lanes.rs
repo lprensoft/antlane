@@ -199,8 +199,7 @@ pub(crate) fn sample(
     rows.extend(tcp_rows(AF_INET6, &ports));
     collect(core, mixed, &ports, &flows, &rows, |pid| {
         let name = processes
-            .get_cached_exe_info(pid)
-            .map(|(_, name, _)| name)
+            .get_cached_exe_name(pid)
             .or_else(|| crate::process_tree::query_live_process_exe_name(pid))?;
         let file = Path::new(&name).file_name()?.to_str()?;
         (!file.eq_ignore_ascii_case("antlane.exe")).then(|| file.to_owned())
@@ -240,6 +239,29 @@ fn collect(
         .map(|(a, b, _)| (*b, *a))
         .collect();
 
+    let mut seen_key_endpoints: HashMap<(LoopbackIpFamily, u16, u16), (SocketAddr, SocketAddr)> =
+        HashMap::new();
+    let mut ambiguous_keys: HashSet<(LoopbackIpFamily, u16, u16)> = HashSet::new();
+    for &(client, listener) in &accepted {
+        let Some(family) = LoopbackIpFamily::from_canonical_ip(client.ip()) else {
+            continue;
+        };
+        if LoopbackIpFamily::from_canonical_ip(listener.ip()) != Some(family) {
+            continue;
+        }
+        let key = (family, client.port(), listener.port());
+        match seen_key_endpoints.entry(key) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((client, listener));
+            }
+            std::collections::hash_map::Entry::Occupied(o) => {
+                if *o.get() != (client, listener) {
+                    ambiguous_keys.insert(key);
+                }
+            }
+        }
+    }
+
     let mut result = Observations::default();
     let mut names = HashMap::new();
     for &(a, b, pid) in rows {
@@ -255,10 +277,12 @@ fn collect(
         if LoopbackIpFamily::from_canonical_ip(b.ip()) != Some(family) {
             continue;
         }
-        let (kind, outbound) = routes
-            .get(&(family, a.port(), b.port()))
-            .copied()
-            .unwrap_or((Kind::Unknown, None));
+        let key = (family, a.port(), b.port());
+        let (kind, outbound) = if ambiguous_keys.contains(&key) {
+            (Kind::Unknown, None)
+        } else {
+            routes.get(&key).copied().unwrap_or((Kind::Unknown, None))
+        };
         let Some(name) = names.entry(pid).or_insert_with(|| resolve(pid)).as_deref() else {
             continue;
         };
@@ -419,6 +443,51 @@ mod tests {
         assert_eq!(b.outbound_kind, Some(Kind::Unknown));
         assert_eq!(b.outbound, None);
         assert_eq!(b.proxied_connections, Some(0));
+    }
+
+    #[test]
+    fn degrades_ambiguous_same_family_loopback_endpoints_to_unknown() {
+        let local_alt = |port: u16| SocketAddr::new(Ipv4Addr::new(127, 0, 0, 2).into(), port);
+        let local6 = |port: u16| SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port);
+        let rows = [
+            (local(50001), local(7890), 33),
+            (local(7890), local(50001), 90),
+            (local_alt(50001), local(7890), 44),
+            (local(7890), local_alt(50001), 90),
+            (local6(50001), local6(7890), 55),
+            (local6(7890), local6(50001), 90),
+        ];
+        let flows = [
+            LocalFlow {
+                family: LoopbackIpFamily::V4,
+                source: 50001,
+                listener: Some(7890),
+                kind: Kind::Proxy,
+                outbound: Some("Node A".into()),
+            },
+            LocalFlow {
+                family: LoopbackIpFamily::V6,
+                source: 50001,
+                listener: Some(7890),
+                kind: Kind::Direct,
+                outbound: None,
+            },
+        ];
+        let result = collect(90, Some(7890), &HashSet::from([7890]), &flows, &rows, |pid| {
+            match pid {
+                33 => Some("a.exe".into()),
+                44 => Some("b.exe".into()),
+                55 => Some("c.exe".into()),
+                _ => None,
+            }
+        });
+        for name in ["a.exe", "b.exe"] {
+            let lane = &result.apps[name];
+            assert_eq!(lane.outbound_kind, Some(Kind::Unknown));
+            assert_eq!(lane.outbound, None);
+            assert_eq!(lane.proxied_connections, Some(0));
+        }
+        assert_eq!(result.apps["c.exe"].outbound_kind, Some(Kind::Direct));
     }
 
     #[test]

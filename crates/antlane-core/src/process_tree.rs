@@ -2549,6 +2549,10 @@ impl ProcessTreeTracker {
         self.insert_record(rec);
     }
 
+    pub(crate) fn get_cached_exe_name(&self, pid: u32) -> Option<String> {
+        self.records.get(&pid).map(|r| r.exe_name.clone())
+    }
+
     pub fn get_cached_exe_info(&self, pid: u32) -> Option<(String, String, Option<String>)> {
         self.records.get(&pid).map(|r| {
             let kernel_pfn = if r.kernel_package_family {
