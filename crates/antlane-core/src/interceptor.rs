@@ -7811,7 +7811,9 @@ fn handle_ipv4_tcp_packet(
                         direct_dns_port: None,
                         is_fake_ip_fallback: true,
                         is_conditional_direct_fake_ip: false,
-            matched_scope_domain: None,
+                        matched_scope_domain: state
+                            .dns_ech_cache
+                            .lookup_domain_for_ip(dst_ip),
                         preset_id: match &resolved_opt {
                             Some(r) => r.preset_id,
                             None => state.current_active_preset_id(),
@@ -14029,7 +14031,13 @@ pub(crate) fn is_relayed_tcp_flow_still_authorized(
             )
             .is_none();
     }
-    if !is_tcp_flow_still_authorized_inner(state, flow, orig_dst_ip, active_split.is_none()) {
+    if !is_tcp_flow_still_authorized_inner(
+        state,
+        flow,
+        orig_dst_ip,
+        active_split.is_none(),
+        authoritative_domain,
+    ) {
         return false;
     }
     if flow.direct_dns_port.is_some()
@@ -14185,7 +14193,7 @@ fn is_tcp_flow_still_authorized(
     flow: &NatFlowEntry,
     orig_dst_ip: Ipv4Addr,
 ) -> bool {
-    is_tcp_flow_still_authorized_inner(state, flow, orig_dst_ip, true)
+    is_tcp_flow_still_authorized_inner(state, flow, orig_dst_ip, true, None)
 }
 
 fn authorize_tcp53_dns_relay_flow(
@@ -14242,16 +14250,19 @@ fn authorize_fake_ip_fallback_flow(
     flow: &NatFlowEntry,
     orig_dst_ip: Ipv4Addr,
     resolved_opt: Option<&ResolvedProcess>,
+    known_domain: Option<&str>,
 ) -> bool {
+    let effective_domain = known_domain.or(flow.matched_scope_domain.as_deref());
     let is_blocked_now = resolved_opt
         .map(|r| {
             let rule_blocks_flow = matches!(r.rule.action, RuleAction::Block)
                 && (!r.rule.has_target_scope()
-                    || evaluate_rule_target_scope(
+                    || matches_rule_target_scope_with_domain(
                         state,
                         &r.rule,
                         IpAddr::V4(orig_dst_ip),
                         flow.orig_dst_port,
+                        effective_domain,
                     )
                     .is_some());
             rule_blocks_flow || state.exit_guard_block_reason(r.rule.id).is_some()
@@ -14275,6 +14286,7 @@ fn is_tcp_flow_still_authorized_inner(
     flow: &NatFlowEntry,
     orig_dst_ip: Ipv4Addr,
     check_primary_target: bool,
+    authoritative_domain: Option<&str>,
 ) -> bool {
     let cfg = state.config.read().unwrap().clone();
     if !cfg.engine_enabled {
@@ -14327,6 +14339,7 @@ fn is_tcp_flow_still_authorized_inner(
             flow,
             orig_dst_ip,
             resolved_opt.as_ref(),
+            authoritative_domain,
         );
     }
     if flow.rule_id == SYSTEM_UPDATER_RULE_ID {
@@ -29226,6 +29239,7 @@ mod tests {
             &flow,
             fake_unmatched,
             Some(&resolved),
+            None,
         ));
         assert!(!authorize_fake_ip_fallback_flow(
             &state,
@@ -29233,6 +29247,158 @@ mod tests {
             &flow,
             fake_matched,
             Some(&resolved),
+            None,
+        ));
+    }
+
+    #[test]
+    fn fake_ip_fallback_revokes_after_cache_clear_when_conditional_block_adds_domain() {
+        let state = make_forward_test_state();
+        let pid = std::process::id();
+        let exe_path = std::env::current_exe().unwrap();
+        let exe_str = exe_path.to_string_lossy().into_owned();
+        let exe_name = exe_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .to_string();
+
+        *state.dns_state.write().unwrap() = RuntimeDnsState {
+            scope: DnsProxyScope::ControlledApps,
+            enhanced_mode: DnsEnhancedMode::FakeIp,
+            block_dot_853: true,
+            fail_closed: false,
+            mihomo_healthy: true,
+            dns_port: Some(1053),
+            bootstrap_ips: Vec::new(),
+        };
+        *state.mihomo_proxy.write().unwrap() = Some(ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "mihomo".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 31000,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        });
+        state.health.write().unwrap().insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: true,
+                latency_ms: Some(1),
+                last_checked_ms: 1,
+                last_error: None,
+            },
+        );
+
+        let fake_safe = Ipv4Addr::new(198, 18, 0, 77);
+        state.dns_ech_cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("safe.example", fake_safe, 60),
+            Instant::now(),
+        );
+        let initial_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "CondBlock".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: exe_str.clone(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                domains: vec!["ads.example".into()],
+                ..Default::default()
+            }),
+        };
+        state.config.write().unwrap().rules = vec![initial_rule.clone()];
+        state.process_tree.update_rules(&[initial_rule.clone()]);
+
+        let flow = NatFlowEntry {
+            flow_id: 21,
+            orig_dst_port: 443,
+            if_idx: 0,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id: initial_rule.id,
+            rule_name: initial_rule.name.clone(),
+            mihomo_target: None,
+            upstream_fingerprint: None,
+            rule_match_mode: MatchMode::ExecutablePath,
+            rule_pattern: AppConfig::normalize_pattern(MatchMode::ExecutablePath, &exe_str),
+            pid,
+            process_name: exe_name,
+            process_path: exe_str,
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: true,
+            is_conditional_direct_fake_ip: false,
+            matched_scope_domain: state.dns_ech_cache.lookup_domain_for_ip(fake_safe),
+            preset_id: None,
+            process_creation_time: 0,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+        assert_eq!(flow.matched_scope_domain.as_deref(), Some("safe.example"));
+
+        // Initially authorized (safe.example is not in Block rule)
+        assert!(is_relayed_tcp_flow_still_authorized(&state, &flow, fake_safe, None, None));
+
+        // User adds safe.example to Block rule and clears DnsEchCache
+        let mut updated_rule = initial_rule;
+        updated_rule.target_scope = Some(antlane_common::FlowTargetCriteria {
+            domains: vec!["ads.example".into(), "safe.example".into()],
+            ..Default::default()
+        });
+        state.config.write().unwrap().rules = vec![updated_rule.clone()];
+        state.process_tree.update_rules(&[updated_rule.clone()]);
+        state.clear_caches();
+        assert_eq!(state.dns_ech_cache.lookup_domain_for_ip(fake_safe), None);
+
+        // Immediately revoked both with authoritative_domain = None (via matched_scope_domain)
+        // AND with authoritative_domain = Some("safe.example")
+        assert!(!is_relayed_tcp_flow_still_authorized(&state, &flow, fake_safe, None, None));
+        assert!(!is_relayed_tcp_flow_still_authorized(
+            &state,
+            &flow,
+            fake_safe,
+            Some("safe.example"),
+            None,
+        ));
+        let cfg = state.config.read().unwrap().clone();
+        let resolved = state.process_tree.resolve_pid(pid).expect("live pid resolves");
+        assert!(!authorize_fake_ip_fallback_flow(
+            &state,
+            &cfg,
+            &flow,
+            fake_safe,
+            Some(&resolved),
+            None,
+        ));
+        assert!(!authorize_fake_ip_fallback_flow(
+            &state,
+            &cfg,
+            &flow,
+            fake_safe,
+            Some(&resolved),
+            Some("safe.example"),
         ));
     }
 
