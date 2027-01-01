@@ -7,21 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
-## [Unreleased]
+## [1.10.0] - 2027-01-01
 
 ### 中文说明
 
+> 2027 年新年快乐！在崭新一年的第一天，Antlane 为大家带来这份值得纪念的新年版本，并附带「新春 · 朱金」与「守岁 · 跨年夜」两套节日主题。感谢每一位用户与贡献者的陪伴与支持，祝大家新的一年网络畅通、万事顺遂！
+
 #### 新增
 
-- **新年内置主题「新春 · 朱金」与「守岁 · 跨年夜」**：在「设置 → 外观主题」与「管理主题」中新增两套节日内置主题，均提供深色与浅色两种模式。「新春 · 朱金」深色为黑红漆器底配鎏金，浅色为暖白宣纸底配赤金，搭配洒金纹理、窗花角饰、标题栏朱红细线、朱红侧栏选中条与「春」字印章；「守岁 · 跨年夜」深色为午夜深蓝配香槟金，浅色为初雪晨曦配午夜蓝，搭配星点纹理、烟花角饰、金色侧栏选中条与「岁」字印章。两套主题均以金色或午夜蓝作为主色，朱红等装饰色不用于任何状态提示，拦截、危险与警告的配色保持清晰可辨；所有装饰均为静态背景，不遮挡文字或图标，并适配 Windows 11 Mica 窗口着色、启动防闪屏与加密备份还原。也可在「管理主题」中点击主题右侧的「导出」，将其配色另存为可编辑的自定义主题模板。
+- **新年内置主题「新春 · 朱金」与「守岁 · 跨年夜」**：在「设置 → 外观主题」与「管理主题」中新增两套深浅双模式节日主题，分别呈现黑红漆器/宣纸配鎏金与午夜蓝/初雪配香槟金视觉风格，搭配静态背景纹理、窗花/烟花角饰与印章点缀；状态语义色保持清晰可辨，完整适配 Mica 着色、防闪屏启动与模板导出。
+- **外观主题系统、内置「Atelier」主题与自定义主题包**（[#14](https://github.com/lprensoft/antlane/issues/14)）：新增主题风格切换与「管理主题」弹窗，内置由 [@VABorgia](https://github.com/VABorgia) 贡献的「Atelier」深浅色主题，并支持导入/导出声明式自定义主题包（`.antlane-theme.json`），提供实时预览、WCAG 对比度检测、防闪屏启动与加密备份还原兼容。
+- **自定义代理组按订阅动态筛选与多组应用绑定**：自定义代理组现支持按当前激活订阅或指定订阅配置包含/排除正则动态聚合节点，内置快捷地区与常见无效节点排除预设、实时节点预览与批量勾选，并随订阅刷新自动同步；可将多个自定义代理组直接配置到不同应用规则中，按应用并行启用多组独立代理。
+- **自定义代理组新增负载均衡（`load-balance`）类型**：新增负载均衡策略组，支持一致性哈希、轮询与粘性会话三种均衡策略及可配探测间隔，完整支持应用规则绑定、内置内核测速、透明 DNS 策略对齐与备份还原。
+- **仪表盘实时通道自动识别活跃应用与实际出口**：管理员模式下，仪表盘「实时通道」可自动识别经本地 Mihomo 入口通信的活跃 TCP 应用（无需预先配置规则），实时展示各应用的实际出口去向并按活跃度排序，支持多应用分页浏览且保持中心徽标与出口列稳定（主体由 [@VABorgia](https://github.com/VABorgia) 在 [#16](https://github.com/lprensoft/antlane/pull/16) 贡献）。
+
+#### 变更
+
+- **实时通道中心徽标切换为单色矢量图标**（[#17](https://github.com/lprensoft/antlane/issues/17)）：将仪表盘「实时通道」中央的应用位图图标替换为 Antlane 单色矢量标志，自动适配深浅色及自定义主题配色。
+- **全界面图标迁移至内置图标字体与单色 UAC 提权盾牌**：将全界面图标统一迁移至内置自定义 WOFF2 图标字体，提升渲染清晰度并换用适配各主题的单色 UAC 盾牌；非默认内置主题的侧边栏激活指示条同步采用对应主题强调色。
+
+#### 修复
+
+- **仪表盘实时指标栏排布、菜单换行与中文标点规范化**：优化仪表盘指标栏响应式布局，确保默认窗口宽度下单行显示且速率折线图自适应拉伸不溢出；修复应用规则下拉菜单中文选项折行问题，并统一规范简繁体中文界面的全角标点。
+- **危险与警示按钮悬停背景透底**：改用 `color-mix` 将半透明危险/警示按钮底色合成到不透明输入框背景上，避免带纹理或装饰图案的主题出现透底，同时保持平滑悬停过渡。
 
 ---
 
 ### English
 
+> Happy New Year 2027! To mark the very first day of the new year, this memorable release brings two festive New Year themes ("Spring Festival" and "New Year's Eve") alongside custom theme packs and proxy enhancements. Thank you to every user and contributor for your continued support—wishing you smooth connections and a wonderful year ahead!
+
 #### Added
 
-- **New Year Built-in Themes: "Spring Festival" & "New Year's Eve"**: Adds two festive built-in themes under **Settings → Theme Style** and **Manage Themes**, each with dark and light variants. **Spring Festival** pairs black-red lacquer with gilded gold (dark) and warm rice paper with red-gold ink (light), finished with a gold-leaf texture, a paper-cut corner ornament, a vermilion titlebar rule and sidebar indicator, and a "春" seal. **New Year's Eve** pairs midnight blue with champagne gold (dark) and first-snow dawn with midnight-blue ink (light), finished with a starlight texture, a firework corner ornament, a gold sidebar indicator, and a "岁" seal. Both themes use gold or midnight blue as the accent and never use the decorative vermilion for status, so blocked, danger, and warning states stay unambiguous. All ornaments are static backgrounds that never cover text or icons, and the themes support Windows 11 Mica tinting, flash-free startup, and encrypted backup restore. Use **Export** next to a theme in **Manage Themes** to save its colors as an editable custom theme template.
+- **New Year Built-in Themes: "Spring Festival" & "New Year's Eve"**: Adds two festive dark/light built-in themes under **Settings → Theme Style** and **Manage Themes**, featuring lacquer/rice-paper gold and midnight-blue/champagne-gold palettes with static textures, corner ornaments, and seal stamps. Keeps status colors unambiguous, supports Mica tinting and flash-free startup, and lets you export their colors as editable templates.
+- **Theme System, Built-in "Atelier" Palette & Custom Theme Packs** ([#14](https://github.com/lprensoft/antlane/issues/14)): Adds theme selection and the **Manage Themes** modal, introduces the built-in **Atelier** dark/light palette (contributed by [@VABorgia](https://github.com/VABorgia)), and supports declarative custom theme packs (`.antlane-theme.json`) with import/export, live WCAG contrast preview, zero-flash startup, and encrypted backup compatibility.
+- **Dynamic Subscription Sources & Multi-Group App Routing for Custom Proxy Groups**: Custom proxy groups can now dynamically collect nodes from the active or pinned subscriptions via include/exclude regexes, quick region/exclusion presets, live node previews, and batch selection, staying in sync on subscription refreshes. Multiple custom proxy groups can be bound directly to different App Rules to run independent proxy groups in parallel per app.
+- **Load-Balance (`load-balance`) Custom Proxy Group Type**: Adds `load-balance` custom proxy groups with Consistent Hashing, Round Robin, and Sticky Sessions strategies and configurable probe intervals, fully integrated with App Rule bindings, live delay testing, transparent DNS alignment, and encrypted backups.
+- **Auto-Detected Active Apps & Actual Outbounds in Dashboard Live Lanes**: In administrator mode, Dashboard **Live Lanes** now automatically detects active TCP apps routing through local Mihomo inbounds even without configured rules, displays each app's resolved outbound ranked by activity, and adds overflow pagination while keeping the hub and output lanes stationary (originally contributed by [@VABorgia](https://github.com/VABorgia) in [#16](https://github.com/lprensoft/antlane/pull/16)).
+
+#### Changed
+
+- **Monochrome Vector Antlane Mark in Live Lanes Hub** ([#17](https://github.com/lprensoft/antlane/issues/17)): Replaces the raster app icon in the Dashboard **Live Lanes** center hub with a monochrome vector Antlane mark that adapts cleanly to light, dark, and custom themes.
+- **Unified Bundled Icon Font & Monochrome UAC Shield**: Migrates UI icons across the app to a custom bundled WOFF2 icon font for crisper rendering with a theme-adaptive monochrome UAC shield; non-default built-in themes now also style the active sidebar indicator with each palette's accent color.
+
+#### Fixed
+
+- **Dashboard Live Metrics Layout, Rule Menu Wrapping & Chinese Punctuation**: Improves Dashboard metrics responsiveness so the strip stays single-row at the default window width with a smoothly stretching, non-overflowing sparkline; prevents wrapping in the App Rules split menu and normalizes Simplified/Traditional Chinese prose punctuation.
+- **Danger-Soft Button Surface Compositing**: Composites translucent danger and warning-hover button backgrounds onto the opaque input surface via `color-mix` so textured or ornamented themes never bleed through while preserving smooth hover transitions.
 
 ## [1.9.0] - 2026-12-31
 
