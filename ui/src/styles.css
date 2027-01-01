@@ -10259,7 +10259,8 @@ body.is-resizing-sidebar * {
 
 .custom-group-type-segmented .seg-btn {
   flex: 1 1 0;
-  min-width: 0;
+  min-width: max-content;
+  padding-inline: 4px;
   justify-content: center;
 }
 
