@@ -22,11 +22,11 @@ const DOT_RADIUS = STROKE_WIDTH / 2;
 
 const OUTPUT_WOFF2 = path.join(
   uiRoot,
-  "src/assets/fonts/antlane-sidebar-icons.woff2",
+  "src/assets/fonts/antlane-icons.woff2",
 );
 const OUTPUT_GLYPHS_TS = path.join(
   uiRoot,
-  "src/components/sidebarIconGlyphs.ts",
+  "src/components/iconGlyphs.ts",
 );
 
 function rectPath(x, y, width, height, rx = 0) {
@@ -56,20 +56,38 @@ function linePath(x1, y1, x2, y2) {
   return `M${x1} ${y1}L${x2} ${y2}`;
 }
 
+const UAC_SHIELD_OUTLINE =
+  "M12 2.5L4 5.5V11.5C4 16.5 7.5 20 12 21.5C16.5 20 20 16.5 20 11.5V5.5L12 2.5Z";
+
 /**
- * Exact icon geometry matching ui/src/components/Icons.tsx.
+ * Exact icon geometry matching ui/src/components/Icons.tsx (56 icons total).
  * Strokes use width=1.8, round caps, round joins.
  * Solid dot circles use explicit filled geometry instead of M...h.01 strokes.
+ * uac-shield uses Option 1A: monochrome diagonal 4-quadrant shield.
  */
-const SIDEBAR_ICONS = [
+const UI_ICONS = [
   {
-    name: "dashboard",
+    name: "shield",
     codepoint: 0xe901,
-    strokes: ["m12 14 4-4", "M3.34 19a10 10 0 1 1 17.32 0"],
+    strokes: [
+      "M12 3l7 3v5c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6l7-3z",
+      "M9.5 12l2 2 3.5-3.5",
+    ],
+  },
+  {
+    name: "rules",
+    codepoint: 0xe902,
+    strokes: [
+      rectPath(3, 3, 7, 7, 1.2),
+      rectPath(14, 3, 7, 7, 1.2),
+      rectPath(3, 14, 7, 7, 1.2),
+      linePath(14, 17.5, 21, 17.5),
+      linePath(17.5, 14, 17.5, 21),
+    ],
   },
   {
     name: "server",
-    codepoint: 0xe902,
+    codepoint: 0xe903,
     strokes: [
       rectPath(3, 4, 18, 6, 1.5),
       rectPath(3, 14, 18, 6, 1.5),
@@ -82,19 +100,259 @@ const SIDEBAR_ICONS = [
     ],
   },
   {
-    name: "rules",
-    codepoint: 0xe903,
+    name: "activity",
+    codepoint: 0xe904,
+    strokes: ["M3 12h4l3-7 4 14 3-7h4"],
+  },
+  {
+    name: "settings",
+    codepoint: 0xe905,
     strokes: [
-      rectPath(3, 3, 7, 7, 1.2),
-      rectPath(14, 3, 7, 7, 1.2),
-      rectPath(3, 14, 7, 7, 1.2),
-      linePath(14, 17.5, 21, 17.5),
-      linePath(17.5, 14, 17.5, 21),
+      circlePath(12, 12, 3),
+      "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z",
+    ],
+  },
+  {
+    name: "sun",
+    codepoint: 0xe906,
+    strokes: [
+      circlePath(12, 12, 4),
+      linePath(12, 2, 12, 4),
+      linePath(12, 20, 12, 22),
+      linePath(4.93, 4.93, 6.34, 6.34),
+      linePath(17.66, 17.66, 19.07, 19.07),
+      linePath(2, 12, 4, 12),
+      linePath(20, 12, 22, 12),
+      linePath(4.93, 19.07, 6.34, 17.66),
+      linePath(17.66, 6.34, 19.07, 4.93),
+    ],
+  },
+  {
+    name: "moon",
+    codepoint: 0xe907,
+    strokes: ["M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a7 7 0 0 0 11 11z"],
+  },
+  {
+    name: "monitor",
+    codepoint: 0xe908,
+    strokes: [
+      rectPath(3, 4, 18, 12, 2),
+      linePath(8, 20, 16, 20),
+      linePath(12, 16, 12, 20),
+    ],
+  },
+  {
+    name: "plus",
+    codepoint: 0xe909,
+    strokes: [linePath(12, 5, 12, 19), linePath(5, 12, 19, 12)],
+  },
+  {
+    name: "edit",
+    codepoint: 0xe90a,
+    strokes: [
+      "M12 20h9",
+      "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z",
+    ],
+  },
+  {
+    name: "trash",
+    codepoint: 0xe90b,
+    strokes: [
+      "M3 6h18",
+      "M8 6V4h8v2",
+      "M6 6l1 14h10l1-14",
+    ],
+  },
+  {
+    name: "lock",
+    codepoint: 0xe90c,
+    strokes: [rectPath(4, 11, 16, 9, 2), "M8 11V7a4 4 0 0 1 8 0v4"],
+  },
+  {
+    name: "unlock",
+    codepoint: 0xe90d,
+    strokes: [rectPath(4, 11, 16, 9, 2), "M8 11V7a4 4 0 0 1 7.6-1.7"],
+  },
+  {
+    name: "folder",
+    codepoint: 0xe90e,
+    strokes: [
+      "M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z",
+    ],
+  },
+  {
+    name: "file",
+    codepoint: 0xe90f,
+    strokes: [
+      "M6 3h8l5 5v12a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20V4.5A1.5 1.5 0 0 1 6 3z",
+      "M14 3v5h5",
+    ],
+  },
+  {
+    name: "search",
+    codepoint: 0xe910,
+    strokes: [circlePath(11, 11, 7), "M20 20l-3.5-3.5"],
+  },
+  {
+    name: "power",
+    codepoint: 0xe911,
+    strokes: [linePath(12, 2, 12, 12), "M18.4 6.6a9 9 0 1 1-12.8 0"],
+  },
+  {
+    name: "alert",
+    codepoint: 0xe912,
+    strokes: [
+      "M10.3 3.9L1.8 18.1A2 2 0 0 0 3.5 21h17a2 2 0 0 0 1.7-2.9L13.7 3.9a2 2 0 0 0-3.4 0z",
+      linePath(12, 9, 12, 13),
+    ],
+    fills: [circlePath(12, 17, DOT_RADIUS)],
+  },
+  {
+    name: "check-circle",
+    codepoint: 0xe913,
+    strokes: [circlePath(12, 12, 9), "M9 12l2 2 4-4"],
+  },
+  {
+    name: "cpu",
+    codepoint: 0xe914,
+    strokes: [
+      rectPath(6, 6, 12, 12, 2),
+      linePath(9, 2, 9, 6),
+      linePath(15, 2, 15, 6),
+      linePath(9, 18, 9, 22),
+      linePath(15, 18, 15, 22),
+      linePath(2, 9, 6, 9),
+      linePath(2, 15, 6, 15),
+      linePath(18, 9, 22, 9),
+      linePath(18, 15, 22, 15),
+    ],
+  },
+  {
+    name: "refresh",
+    codepoint: 0xe915,
+    strokes: ["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"],
+  },
+  {
+    name: "chevron-down",
+    codepoint: 0xe916,
+    strokes: ["M6 9l6 6 6-6"],
+  },
+  {
+    name: "globe",
+    codepoint: 0xe917,
+    strokes: [
+      circlePath(12, 12, 9),
+      "M3 12h18",
+      "M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18z",
+    ],
+  },
+  {
+    name: "download",
+    codepoint: 0xe918,
+    strokes: [
+      "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4",
+      "M7 10l5 5 5-5",
+      "M12 15V3",
+    ],
+  },
+  {
+    name: "upload",
+    codepoint: 0xe919,
+    strokes: [
+      "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4",
+      "M17 8l-5-5-5 5",
+      "M12 3v12",
+    ],
+  },
+  {
+    name: "info",
+    codepoint: 0xe91a,
+    strokes: [circlePath(12, 12, 9), linePath(12, 16, 12, 12)],
+    fills: [circlePath(12, 8, DOT_RADIUS)],
+  },
+  {
+    name: "dashboard",
+    codepoint: 0xe91b,
+    strokes: ["m12 14 4-4", "M3.34 19a10 10 0 1 1 17.32 0"],
+  },
+  {
+    name: "layers",
+    codepoint: 0xe91c,
+    strokes: [
+      "M12 3l9 4.5-9 4.5-9-4.5L12 3z",
+      "M3 12l9 4.5 9-4.5",
+      "M3 16.5l9 4.5 9-4.5",
+    ],
+  },
+  {
+    name: "zap",
+    codepoint: 0xe91d,
+    strokes: ["M13 2L4 14h7l-1 8 9-12h-7l1-8z"],
+  },
+  {
+    name: "link",
+    codepoint: 0xe91e,
+    strokes: [
+      "M10 13a5 5 0 0 0 7.07 0l2.83-2.83a5 5 0 0 0-7.07-7.07L11 4.93",
+      "M14 11a5 5 0 0 0-7.07 0L4.1 13.83a5 5 0 0 0 7.07 7.07L13 19.07",
+    ],
+  },
+  {
+    name: "clock",
+    codepoint: 0xe91f,
+    strokes: [circlePath(12, 12, 9), "M12 7v5l3 2"],
+  },
+  {
+    name: "external-link",
+    codepoint: 0xe920,
+    strokes: [
+      "M15 3h6v6",
+      "M10 14L21 3",
+      "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
+    ],
+  },
+  {
+    name: "play",
+    codepoint: 0xe921,
+    strokes: ["M7 5L19 12L7 19Z"],
+  },
+  {
+    name: "stop",
+    codepoint: 0xe922,
+    strokes: [rectPath(5, 5, 14, 14, 2.5)],
+  },
+  {
+    name: "check",
+    codepoint: 0xe923,
+    strokes: ["M5 12.5l4.5 4.5L19 7.5"],
+  },
+  {
+    name: "x",
+    codepoint: 0xe924,
+    strokes: [linePath(6, 6, 18, 18), linePath(18, 6, 6, 18)],
+  },
+  {
+    name: "alert-circle",
+    codepoint: 0xe925,
+    strokes: [circlePath(12, 12, 9), linePath(12, 8, 12, 12.5)],
+    fills: [circlePath(12, 16, DOT_RADIUS)],
+  },
+  {
+    name: "terminal",
+    codepoint: 0xe926,
+    strokes: ["m4 17 6-6-6-6", "M12 19h8"],
+  },
+  {
+    name: "copy",
+    codepoint: 0xe927,
+    strokes: [
+      rectPath(9, 9, 12, 12, 2),
+      "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1",
     ],
   },
   {
     name: "route",
-    codepoint: 0xe904,
+    codepoint: 0xe928,
     strokes: [
       "M16 3h5v5",
       "M8 3H3v5",
@@ -103,17 +361,85 @@ const SIDEBAR_ICONS = [
     ],
   },
   {
-    name: "layers",
-    codepoint: 0xe905,
+    name: "arrow-up",
+    codepoint: 0xe929,
+    strokes: ["M12 19V5", "M5 12l7-7 7 7"],
+  },
+  {
+    name: "arrow-down",
+    codepoint: 0xe92a,
+    strokes: ["M12 5v14", "M19 12l-7 7-7-7"],
+  },
+  {
+    name: "arrow-left-right",
+    codepoint: 0xe92b,
+    strokes: ["M8 7H20", "M17 4l3 3-3 3", "M16 17H4", "M7 14l-3 3 3 3"],
+  },
+  {
+    name: "help-circle",
+    codepoint: 0xe92c,
     strokes: [
-      "M12 3l9 4.5-9 4.5-9-4.5L12 3z",
-      "M3 12l9 4.5 9-4.5",
-      "M3 16.5l9 4.5 9-4.5",
+      circlePath(12, 12, 9),
+      "M9.5 9.25a2.6 2.6 0 0 1 5.05.85c0 1.7-2.55 2.1-2.55 3.4",
+    ],
+    fills: [circlePath(12, 17, DOT_RADIUS)],
+  },
+  {
+    name: "bar-chart",
+    codepoint: 0xe92d,
+    strokes: [
+      "M3 3v18h18",
+      linePath(8, 17, 8, 9),
+      linePath(13, 17, 13, 5),
+      linePath(18, 17, 18, 11),
     ],
   },
   {
+    name: "chevron-right",
+    codepoint: 0xe92e,
+    strokes: ["M9 6l6 6-6 6"],
+  },
+  {
+    name: "eye",
+    codepoint: 0xe92f,
+    strokes: [
+      "M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z",
+      circlePath(12, 12, 2.8),
+    ],
+  },
+  {
+    name: "eye-off",
+    codepoint: 0xe930,
+    strokes: [
+      "M17.94 17.94A10.94 10.94 0 0 1 12 18.5C5.8 18.5 2 12 2 12a18.5 18.5 0 0 1 4.22-5.12",
+      "M9.88 5.7A10.6 10.6 0 0 1 12 5.5c6.2 0 10 6.5 10 6.5a18.6 18.6 0 0 1-2.55 3.45",
+      "M14.12 14.12a3 3 0 0 1-4.24-4.24",
+      "M3 3l18 18",
+    ],
+  },
+  {
+    name: "chevrons-down-up",
+    codepoint: 0xe931,
+    strokes: ["M7 20l5-5 5 5", "M7 4l5 5 5-5"],
+  },
+  {
+    name: "chevrons-up-down",
+    codepoint: 0xe932,
+    strokes: ["M7 15l5 5 5-5", "M7 9l5-5 5 5"],
+  },
+  {
+    name: "wifi",
+    codepoint: 0xe933,
+    strokes: [
+      "M5 12.55a11 11 0 0 1 14.08 0",
+      "M1.42 9a16 16 0 0 1 21.16 0",
+      "M8.53 16.11a6 6 0 0 1 6.95 0",
+    ],
+    fills: [circlePath(12, 20, DOT_RADIUS)],
+  },
+  {
     name: "sliders",
-    codepoint: 0xe906,
+    codepoint: 0xe934,
     strokes: [
       linePath(4, 21, 4, 14),
       linePath(4, 10, 4, 3),
@@ -127,50 +453,38 @@ const SIDEBAR_ICONS = [
     ],
   },
   {
-    name: "zap",
-    codepoint: 0xe907,
-    strokes: ["M13 2L4 14h7l-1 8 9-12h-7l1-8z"],
+    name: "uac-shield",
+    codepoint: 0xe935,
+    kind: "uac-shield",
   },
   {
-    name: "activity",
-    codepoint: 0xe908,
-    strokes: ["M3 12h4l3-7 4 14 3-7h4"],
+    name: "panel-left",
+    codepoint: 0xe936,
+    strokes: [rectPath(3, 4, 18, 16, 2.5), linePath(9, 4, 9, 20)],
   },
   {
-    name: "bar-chart",
-    codepoint: 0xe909,
-    strokes: ["M3 3v18h18", "M8 17V9", "M13 17V5", "M18 17v-6"],
-  },
-  {
-    name: "terminal",
-    codepoint: 0xe90a,
-    strokes: ["m4 17 6-6-6-6", "M12 19h8"],
-  },
-  {
-    name: "settings",
-    codepoint: 0xe90b,
+    name: "content-width",
+    codepoint: 0xe937,
     strokes: [
-      circlePath(12, 12, 3),
-      "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z",
+      linePath(3, 5, 3, 19),
+      linePath(21, 5, 21, 19),
+      "M7 12h10",
+      "M10 9l-3 3 3 3",
+      "M14 9l3 3-3 3",
     ],
   },
   {
-    name: "shield",
-    codepoint: 0xe90c,
+    name: "palette",
+    codepoint: 0xe938,
     strokes: [
-      "M12 3l7 3v5c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6l7-3z",
-      "M9.5 12l2 2 3.5-3.5",
+      "M12 3a9 9 0 1 0 0 18 2.2 2.2 0 0 0 1.6-3.7 1.8 1.8 0 0 1 1.3-3h1.6A4.5 4.5 0 0 0 21 9.8 7.5 7.5 0 0 0 12 3z",
     ],
-  },
-  {
-    name: "lock",
-    codepoint: 0xe90d,
-    strokes: [rectPath(4, 11, 16, 9, 2), "M8 11V7a4 4 0 0 1 8 0v4"],
-  },
-  {
-    name: "arrow-left-right",
-    codepoint: 0xe90e,
-    strokes: ["M8 7H20", "M17 4l3 3-3 3", "M16 17H4", "M7 14l-3 3 3 3"],
+    fills: [
+      circlePath(8, 10, 1),
+      circlePath(11.5, 7.5, 1),
+      circlePath(15.5, 9, 1),
+      circlePath(8.5, 14, 1),
+    ],
   },
 ];
 
@@ -435,7 +749,57 @@ function normalizeNonZeroWinding(svgPath) {
     .join("");
 }
 
+function buildUacShieldPath(PathKit) {
+  const body = PathKit.FromSVGString(UAC_SHIELD_OUTLINE);
+  body.setFillType(PathKit.FillType.WINDING);
+  const outlineStroke = body.copy();
+  const topLeft = PathKit.FromSVGString("M0 0H12V12.5H0Z");
+  const bottomRight = PathKit.FromSVGString("M12 12.5H24V24H12Z");
+
+  try {
+    const stroked = outlineStroke.stroke({
+      width: STROKE_WIDTH,
+      cap: PathKit.StrokeCap.ROUND,
+      join: PathKit.StrokeJoin.ROUND,
+      miter_limit: 4,
+    });
+    if (!stroked) {
+      throw new Error("Failed to stroke uac-shield outline");
+    }
+    stroked.setFillType(PathKit.FillType.WINDING);
+
+    if (!topLeft.op(body, PathKit.PathOp.INTERSECT)) {
+      throw new Error("Failed to intersect uac-shield top-left quadrant");
+    }
+    if (!bottomRight.op(body, PathKit.PathOp.INTERSECT)) {
+      throw new Error("Failed to intersect uac-shield bottom-right quadrant");
+    }
+
+    if (!stroked.op(topLeft, PathKit.PathOp.UNION)) {
+      throw new Error("Failed to union uac-shield top-left quadrant");
+    }
+    if (!stroked.op(bottomRight, PathKit.PathOp.UNION)) {
+      throw new Error("Failed to union uac-shield bottom-right quadrant");
+    }
+    if (!stroked.simplify()) {
+      throw new Error("Failed to simplify uac-shield");
+    }
+
+    stroked.transform(SCALE, 0, 0, 0, -SCALE, EM_SIZE, 0, 0, 1);
+    return normalizeNonZeroWinding(stroked.toSVGString());
+  } finally {
+    body.delete();
+    outlineStroke.delete();
+    topLeft.delete();
+    bottomRight.delete();
+  }
+}
+
 function buildGlyphPath(PathKit, icon) {
+  if (icon.kind === "uac-shield") {
+    return buildUacShieldPath(PathKit);
+  }
+
   const pieces = [];
   let combined = null;
 
@@ -455,8 +819,6 @@ function buildGlyphPath(PathKit, icon) {
       if (stroked !== raw) {
         raw.delete();
       }
-      // Keep stroked contour's native nonzero winding (opposite outer/hole signs)
-      // when unioning multiple primitives.
       stroked.setFillType(PathKit.FillType.WINDING);
       pieces.push(stroked);
     }
@@ -506,8 +868,8 @@ function buildSvgFontXml(glyphs) {
     '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">',
     '<svg xmlns="http://www.w3.org/2000/svg">',
     "  <defs>",
-    `    <font id="antlane-sidebar-icons" horiz-adv-x="${EM_SIZE}">`,
-    `      <font-face font-family="Antlane Sidebar Icons" font-weight="400" font-stretch="normal" units-per-em="${EM_SIZE}" ascent="${EM_SIZE}" descent="0" />`,
+    `    <font id="antlane-icons" horiz-adv-x="${EM_SIZE}">`,
+    `      <font-face font-family="Antlane Icons" font-weight="400" font-stretch="normal" units-per-em="${EM_SIZE}" ascent="${EM_SIZE}" descent="0" />`,
     `      <missing-glyph horiz-adv-x="${EM_SIZE}" />`,
     ...glyphLines,
     "    </font>",
@@ -518,18 +880,18 @@ function buildSvgFontXml(glyphs) {
 }
 
 function buildGlyphsTs() {
-  const entries = SIDEBAR_ICONS.map(({ name, codepoint }) => {
+  const entries = UI_ICONS.map(({ name, codepoint }) => {
     const hex = codepoint.toString(16).padStart(4, "0");
     return `  "${name}": "\\u${hex}",`;
   });
 
   return [
-    "// Generated by ui/scripts/build-sidebar-icon-font.mjs. Do not edit manually.",
-    "export const SIDEBAR_ICON_GLYPHS = {",
+    "// Generated by ui/scripts/build-icon-font.mjs. Do not edit manually.",
+    "export const UI_ICON_GLYPHS = {",
     ...entries,
     "} as const;",
     "",
-    "export type SidebarIconName = keyof typeof SIDEBAR_ICON_GLYPHS;",
+    "export type UiIconName = keyof typeof UI_ICON_GLYPHS;",
     "",
   ].join("\n");
 }
@@ -539,7 +901,7 @@ async function main() {
   const wasmBinary = fs.readFileSync(pathkitWasmPath);
   const PathKit = await PathKitInit({ wasmBinary });
 
-  const glyphs = SIDEBAR_ICONS.map((icon) => ({
+  const glyphs = UI_ICONS.map((icon) => ({
     name: icon.name,
     codepoint: icon.codepoint,
     d: buildGlyphPath(PathKit, icon),
