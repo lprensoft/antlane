@@ -52,24 +52,58 @@ test("ProxiesPage includes saved custom proxy groups in dialerProxyOptions even 
   );
 });
 
-test("ProxiesPage renders custom proxy groups management under external sub-tab with status badges", () => {
+test("ProxiesPage renders custom proxy groups in dedicated groups sub-tab with count badge, header action, and status badges", () => {
   const src = fs.readFileSync(pagePath, "utf8");
-  assert.ok(src.includes('t("customGroups.title")'));
-  assert.ok(src.includes('t("customGroups.degradedBadge")'));
-  assert.ok(src.includes('t("customGroups.brokenBadge")'));
-  assert.ok(src.includes('t("customGroups.privilegedBadge")'));
+  assert.match(
+    src,
+    /export type ProxySubTab\s*=\s*"mihomo"\s*\|\s*"groups"\s*\|\s*"providers"\s*\|\s*"external";/,
+    "ProxySubTab must include dedicated groups sub-tab",
+  );
+  assert.match(
+    src,
+    /value:\s*"groups",\s*label:\s*t\("proxies\.tabCustomGroups"\),\s*count:\s*customProxyGroups\.length/,
+    "SubTabBar must expose groups tab with customProxyGroups.length badge",
+  );
+
+  const headerStart = src.indexOf('proxySubTab === "groups" ?');
+  const headerEnd = src.indexOf(': proxySubTab === "external" ?', headerStart);
+  assert.ok(headerStart > -1 && headerEnd > headerStart, "expected groups header action branch");
+  const headerBlock = src.slice(headerStart, headerEnd);
+  assert.ok(
+    headerBlock.includes("!editingGroup ?"),
+    "groups header action must be hidden while editing an existing group",
+  );
+  assert.ok(
+    !headerBlock.includes("resetGroupForm("),
+    "collapsing/reopening groups form from header must preserve unsaved draft",
+  );
+
+  const extStart = src.indexOf('{proxySubTab === "external" && (');
+  const grpStart = src.indexOf('{proxySubTab === "groups" && (');
+  assert.ok(extStart > -1 && grpStart > extStart, "expected external and groups sections");
+  const extBlock = src.slice(extStart, grpStart);
+  const grpBlock = src.slice(grpStart);
+  assert.ok(
+    !extBlock.includes('t("customGroups.title")'),
+    "custom proxy groups must no longer be nested under external sub-tab",
+  );
+  assert.ok(grpBlock.includes('renderCoreStoppedBanner(t("customGroups.coreStoppedHint"))'));
+  assert.ok(grpBlock.includes('t("customGroups.title")'));
+  assert.ok(grpBlock.includes('t("customGroups.degradedBadge")'));
+  assert.ok(grpBlock.includes('t("customGroups.brokenBadge")'));
+  assert.ok(grpBlock.includes('t("customGroups.privilegedBadge")'));
   assert.ok(src.includes("customProxyGroups={customProxyGroups}"));
   assert.ok(src.includes("api.saveCustomProxyGroup("));
   assert.ok(src.includes("api.deleteCustomProxyGroup("));
-  // Ensure no new sub-tab was added
-  assert.ok(!src.includes('"custom-groups"'));
 });
 
 test("i18n defines all customGroups keys symmetrically across all 4 locales", () => {
   const i18nSrc = fs.readFileSync(path.resolve(__dirname, "../src/i18n.ts"), "utf8");
   const keys = [
+    "proxies.tabCustomGroups",
     "proxies.dialerProxyCustomGroupsGroup",
     "customGroups.title",
+    "customGroups.coreStoppedHint",
     "customGroups.typeSelect",
     "customGroups.typeFallback",
     "customGroups.typeUrlTest",

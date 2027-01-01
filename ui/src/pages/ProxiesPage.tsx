@@ -96,7 +96,7 @@ import {
   type SelectOption,
 } from "../components/ui";
 
-export type ProxySubTab = "mihomo" | "providers" | "external";
+export type ProxySubTab = "mihomo" | "groups" | "providers" | "external";
 
 function isLoopbackHost(host: string): boolean {
   const cleaned = host.trim().replace(/^\[|\]$/g, "").toLowerCase();
@@ -842,6 +842,7 @@ export function ProxiesPage({
     setGroupTolerance(String(g.tolerance_ms ?? 50));
     setGroupStrategy(g.strategy ?? "consistent_hashing");
     onError(null);
+    onScrollTop();
   };
 
   const handleApplyRegionPresetGlobal = (pattern: string) => {
@@ -1225,12 +1226,59 @@ export function ProxiesPage({
     }
   };
 
+  const renderCoreStoppedBanner = (description: string) =>
+    !serviceOffline && status?.mihomo && !status.mihomo.running ? (
+      <Banner
+        tone="warn"
+        icon={<AlertIcon />}
+        title={t("proxies.coreStoppedTitle")}
+        description={description}
+        actions={
+          !status.mihomo.enabled ? (
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={adminBtnDisabled}
+              uacLocked={adminUac}
+              onUacElevate={onRelaunchAsAdmin}
+              title={adminTip}
+              onClick={() => void onSaveMihomoPatch({ enabled: true })}
+            >
+              {t("mihomoProxies.enableCoreBtn")}
+            </Button>
+          ) : undefined
+        }
+      />
+    ) : null;
+
   return (
     <>
       <PageHeader
         title={t("proxies.title")}
         actions={
-          proxySubTab === "external" ? (
+          proxySubTab === "groups" ? (
+            !editingGroup ? (
+              <Button
+                variant="primary"
+                disabled={serviceOffline}
+                onClick={() => {
+                  if (groupEditorOpen) {
+                    setShowGroupForm(false);
+                  } else {
+                    setShowGroupForm(true);
+                    onScrollTop();
+                  }
+                }}
+              >
+                <PlusIcon />
+                <span>
+                  {groupEditorOpen
+                    ? t("proxies.collapseForm")
+                    : t("customGroups.addBtn")}
+                </span>
+              </Button>
+            ) : undefined
+          ) : proxySubTab === "external" ? (
             <Button
               variant="primary"
               disabled={serviceOffline}
@@ -1260,6 +1308,11 @@ export function ProxiesPage({
         onChange={onSubTabChange}
         tabs={[
           { value: "mihomo", label: t("proxies.tabMihomo") },
+          {
+            value: "groups",
+            label: t("proxies.tabCustomGroups"),
+            count: customProxyGroups.length,
+          },
           {
             value: "providers",
             label: t("proxies.tabProviders"),
@@ -1495,29 +1548,7 @@ export function ProxiesPage({
 
       {proxySubTab === "external" && (
         <>
-          {!serviceOffline && status?.mihomo && !status.mihomo.running && (
-            <Banner
-              tone="warn"
-              icon={<AlertIcon />}
-              title={t("proxies.coreStoppedTitle")}
-              description={t("proxies.coreStoppedHint")}
-              actions={
-                !status.mihomo.enabled ? (
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={adminBtnDisabled}
-                    uacLocked={adminUac}
-                    onUacElevate={onRelaunchAsAdmin}
-                    title={adminTip}
-                    onClick={() => void onSaveMihomoPatch({ enabled: true })}
-                  >
-                    {t("mihomoProxies.enableCoreBtn")}
-                  </Button>
-                ) : undefined
-              }
-            />
-          )}
+          {renderCoreStoppedBanner(t("proxies.coreStoppedHint"))}
 
           {proxyEditorOpen && (
             <form className="form-card" onSubmit={(e) => void handleSaveProxy(e)}>
@@ -2060,25 +2091,13 @@ export function ProxiesPage({
               })
             )}
           </SettingGroup>
+        </>
+      )}
 
-          <SettingGroup
-            title={t("customGroups.title")}
-            action={
-              !groupEditorOpen ? (
-                <Button
-                  size="sm"
-                  disabled={serviceOffline}
-                  onClick={() => {
-                    resetGroupForm();
-                    setShowGroupForm(true);
-                  }}
-                >
-                  <PlusIcon />
-                  <span>{t("customGroups.addBtn")}</span>
-                </Button>
-              ) : undefined
-            }
-          >
+      {proxySubTab === "groups" && (
+        <>
+          {renderCoreStoppedBanner(t("customGroups.coreStoppedHint"))}
+          <SettingGroup title={t("customGroups.title")}>
             <div className="custom-group-subtitle">{t("customGroups.subtitle")}</div>
             {groupEditorOpen && (
               <form className="custom-group-form" onSubmit={handleSaveGroup}>
@@ -2113,6 +2132,7 @@ export function ProxiesPage({
                   <div className="field">
                     <label>{t("customGroups.typeLabel")}</label>
                     <SegmentedControl<CustomProxyGroupType>
+                      className="custom-group-type-segmented"
                       value={groupType}
                       onChange={setGroupType}
                       options={[
@@ -2126,10 +2146,22 @@ export function ProxiesPage({
                 </div>
                 <div className="custom-group-sources-section">
                   <div className="custom-group-section-head">
-                    <div>
+                    <div className="custom-group-section-title-group">
                       <label>{t("customGroups.sourcesLabel")}</label>
-                      <span className="inline-hint" style={{ display: "block" }}>
-                        {t("customGroups.sourcesHint")}
+                      <span className="custom-group-section-quota">
+                        {pendingSourceIds.length > 0
+                          ? t("customGroups.sourcesRemainingHintWithPending", {
+                              remaining: Math.max(
+                                0,
+                                remainingSourceSlots - pendingSourceIds.length,
+                              ),
+                              pending: pendingSourceIds.length,
+                              max: MAX_CUSTOM_GROUP_SOURCES,
+                            })
+                          : t("customGroups.sourcesRemainingHint", {
+                              remaining: remainingSourceSlots,
+                              max: MAX_CUSTOM_GROUP_SOURCES,
+                            })}
                       </span>
                     </div>
                     <div className="custom-group-section-actions">
@@ -2152,21 +2184,9 @@ export function ProxiesPage({
                       </Button>
                     </div>
                   </div>
-                  <span className="inline-hint">
-                    {pendingSourceIds.length > 0
-                      ? t("customGroups.sourcesRemainingHintWithPending", {
-                          remaining: Math.max(
-                            0,
-                            remainingSourceSlots - pendingSourceIds.length,
-                          ),
-                          pending: pendingSourceIds.length,
-                          max: MAX_CUSTOM_GROUP_SOURCES,
-                        })
-                      : t("customGroups.sourcesRemainingHint", {
-                          remaining: remainingSourceSlots,
-                          max: MAX_CUSTOM_GROUP_SOURCES,
-                        })}
-                  </span>
+                  <p className="custom-group-section-desc">
+                    {t("customGroups.sourcesHint")}
+                  </p>
 
                   <div className="custom-group-preset-bar">
                     <span className="custom-group-preset-label">
@@ -2601,7 +2621,26 @@ export function ProxiesPage({
 
                 <div className="field">
                   <div className="custom-group-section-head">
-                    <label>{t("customGroups.manualMembersLabel")}</label>
+                    <div className="custom-group-section-title-group">
+                      <label>{t("customGroups.manualMembersLabel")}</label>
+                      <span className="custom-group-section-quota">
+                        {batchSelectedMembers.length > 0
+                          ? t("customGroups.membersRemainingHintWithPending", {
+                              remaining: Math.max(
+                                0,
+                                MAX_CUSTOM_GROUP_MANUAL_MEMBERS -
+                                  groupMembers.length -
+                                  batchSelectedMembers.length,
+                              ),
+                              pending: batchSelectedMembers.length,
+                              max: MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
+                            })
+                          : t("customGroups.membersRemainingHint", {
+                              remaining: remainingMemberSlots,
+                              max: MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
+                            })}
+                      </span>
+                    </div>
                     <button
                       type="button"
                       className="custom-group-inline-link-btn"
@@ -2621,23 +2660,6 @@ export function ProxiesPage({
                           : t("customGroups.batchAddBtn")}
                     </button>
                   </div>
-                  <span className="inline-hint">
-                    {batchSelectedMembers.length > 0
-                      ? t("customGroups.membersRemainingHintWithPending", {
-                          remaining: Math.max(
-                            0,
-                            MAX_CUSTOM_GROUP_MANUAL_MEMBERS -
-                              groupMembers.length -
-                              batchSelectedMembers.length,
-                          ),
-                          pending: batchSelectedMembers.length,
-                          max: MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
-                        })
-                      : t("customGroups.membersRemainingHint", {
-                          remaining: remainingMemberSlots,
-                          max: MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
-                        })}
-                  </span>
                   <div className="custom-group-member-picker">
                     <CustomSelect<string>
                       fullWidth

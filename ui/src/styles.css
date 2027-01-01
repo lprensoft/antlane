@@ -10252,6 +10252,18 @@ body.is-resizing-sidebar * {
   gap: 10px;
 }
 
+.custom-group-type-segmented {
+  display: flex;
+  width: 100%;
+}
+
+.custom-group-type-segmented .seg-btn {
+  flex: 1 1 0;
+  min-width: max-content;
+  padding-inline: 4px;
+  justify-content: center;
+}
+
 .custom-group-member-picker {
   display: flex;
   align-items: center;
@@ -10336,6 +10348,31 @@ body.is-resizing-sidebar * {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.custom-group-section-head label {
+  margin: 0;
+}
+
+.custom-group-section-title-group {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.custom-group-section-quota {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.custom-group-section-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
 }
 
 .custom-group-section-actions {

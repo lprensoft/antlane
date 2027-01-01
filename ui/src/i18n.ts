@@ -156,6 +156,7 @@ const zhCN = {
   "proxies.brokenBadge": "已失效（Fail-Closed）",
   "customGroups.title": "自定义代理组（中转组）",
   "customGroups.subtitle": "将多个独立代理、订阅节点或策略组组合为手动选择、故障转移或自动测速入口。",
+  "customGroups.coreStoppedHint": "自定义代理组需要通过内置内核注入并调度，启用并运行内置内核后即可在应用规则中使用。",
   "customGroups.addBtn": "新建代理组",
   "customGroups.editTitle": "编辑自定义代理组",
   "customGroups.createTitle": "新建自定义代理组",
@@ -1702,6 +1703,7 @@ const zhCN = {
   "dash.uptimeLabel": "运行时间",
 
   "proxies.tabMihomo": "内置内核策略组",
+  "proxies.tabCustomGroups": "自定义代理组",
   "proxies.tabProviders": "代理集合",
   "proxies.tabExternal": "独立代理服务器",
   "mihomoProxies.searchPlaceholder": "搜索策略组或节点名称…",
@@ -2386,6 +2388,7 @@ const zhTW: Record<TranslationKey, string> = {
   "proxies.brokenBadge": "已失效（Fail-Closed）",
   "customGroups.title": "自訂代理組（中轉組）",
   "customGroups.subtitle": "將多個獨立代理、訂閱節點或策略組組合為手動選擇、故障轉移或自動測速入口。",
+  "customGroups.coreStoppedHint": "自訂代理群組需要透過內建核心注入與排程，啟用並執行內建核心後即可於應用規則中使用。",
   "customGroups.addBtn": "新增代理組",
   "customGroups.editTitle": "編輯自訂代理組",
   "customGroups.createTitle": "新增自訂代理組",
@@ -3932,6 +3935,7 @@ const zhTW: Record<TranslationKey, string> = {
   "dash.uptimeLabel": "執行時間",
 
   "proxies.tabMihomo": "內建核心策略群組",
+  "proxies.tabCustomGroups": "自訂代理群組",
   "proxies.tabProviders": "代理集合",
   "proxies.tabExternal": "獨立代理伺服器",
   "mihomoProxies.searchPlaceholder": "搜尋策略群組或節點名稱…",
@@ -4614,6 +4618,7 @@ const en: Record<TranslationKey, string> = {
   "proxies.brokenBadge": "Broken (Fail-Closed)",
   "customGroups.title": "Custom Proxy Groups (Relay Groups)",
   "customGroups.subtitle": "Combine standalone proxies, subscription nodes, or groups into a select, fallback, or url-test entry.",
+  "customGroups.coreStoppedHint": "Custom proxy groups are injected and routed by the built-in core. Enable and start the built-in core to use them in app rules.",
   "customGroups.addBtn": "New Group",
   "customGroups.editTitle": "Edit Custom Proxy Group",
   "customGroups.createTitle": "New Custom Proxy Group",
@@ -6160,6 +6165,7 @@ const en: Record<TranslationKey, string> = {
   "dash.uptimeLabel": "Uptime",
 
   "proxies.tabMihomo": "Built-in Core Nodes",
+  "proxies.tabCustomGroups": "Custom Groups",
   "proxies.tabProviders": "Proxy Providers",
   "proxies.tabExternal": "Custom Servers",
   "mihomoProxies.searchPlaceholder": "Search groups or nodes...",
@@ -6842,6 +6848,7 @@ const ru: Record<TranslationKey, string> = {
   "proxies.brokenBadge": "Ошибка (Fail-Closed)",
   "customGroups.title": "Пользовательские группы прокси (реле)",
   "customGroups.subtitle": "Объедините отдельные прокси, узлы подписки или группы в select, fallback или url-test.",
+  "customGroups.coreStoppedHint": "Свои группы прокси внедряются и маршрутизируются встроенным ядром. Включите и запустите встроенное ядро, чтобы использовать их в правилах приложений.",
   "customGroups.addBtn": "Новая группа",
   "customGroups.editTitle": "Редактировать группу прокси",
   "customGroups.createTitle": "Новая группа прокси",
@@ -8388,6 +8395,7 @@ const ru: Record<TranslationKey, string> = {
   "dash.uptimeLabel": "Время работы",
 
   "proxies.tabMihomo": "Узлы встроенного ядра",
+  "proxies.tabCustomGroups": "Свои группы",
   "proxies.tabProviders": "Провайдеры прокси",
   "proxies.tabExternal": "Свои серверы",
   "mihomoProxies.searchPlaceholder": "Поиск групп или узлов...",
