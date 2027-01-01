@@ -3417,7 +3417,23 @@ fn validate_mihomo_regex_ast(pattern: &str, ast: &regex_syntax::ast::Ast) -> Res
             }
             ClassSet::Item(item) => validate_mihomo_regex_class_set_item(pattern, item),
         },
-        Ast::Repetition(rep) => validate_mihomo_regex_ast(pattern, &rep.ast),
+        Ast::Repetition(rep) => {
+            if matches!(&*rep.ast, Ast::Repetition(_)) {
+                bail!("不支持直接嵌套量词（如 a++、a+*、a{{1,2}}+），请使用懒惰量词或分组 (?:...)");
+            }
+            if matches!(&*rep.ast, Ast::Assertion(_) | Ast::Flags(_) | Ast::Empty(_)) {
+                bail!("不支持对零宽断言、内联标志或空表达式使用量词（如 ^*、(?i)+）");
+            }
+            let op_raw = pattern
+                .get(rep.op.span.start.offset..rep.op.span.end.offset)
+                .unwrap_or("");
+            if op_raw.chars().any(char::is_whitespace) {
+                bail!(
+                    "重复量词 '{op_raw}' 不允许包含空白字符（Mihomo regexp2 会将其按字面量处理），请改为紧凑写法如 {{1,2}}"
+                );
+            }
+            validate_mihomo_regex_ast(pattern, &rep.ast)
+        }
         Ast::Group(g) => {
             match &g.kind {
                 GroupKind::CaptureIndex(_) => {}
@@ -94645,6 +94661,18 @@ rules:
 
         // Incompatible constructs rejected when include_providers == true
         for bad in [
+            r"JP-\d++",
+            r"JP-\d+*",
+            r"JP-\d{1,2}+",
+            r"JP-\d{1, 2}",
+            r"JP-\d{ 1,2}",
+            r"JP-\d{1 ,2}",
+            r"JP-\d{1,2 }",
+            r"JP-\d{ 1 }",
+            "a?+",
+            "a{1}{2}",
+            "^*JP",
+            "(?i)+JP",
             r"\U0001F1ED\U0001F1F0",
             "(?<region.name>JP)",
             "(?<a-b>JP)",
@@ -94676,6 +94704,8 @@ rules:
 
         // Static-only (include_providers == false) keeps accepting valid Rust regex syntax
         for static_ok in [
+            r"JP-\d++",
+            r"JP-\d{1, 2}",
             r"\U0001F1ED\U0001F1F0",
             "(?<region.name>JP)",
             "[A-Z[0-9]]+",
@@ -94693,6 +94723,12 @@ rules:
 
         // Valid compatible constructs accepted for both static and provider sources
         let valid_patterns = [
+            r"JP-\d{1,2}",
+            r"JP-\d{2}",
+            r"JP-\d{1,}",
+            r"JP-\d+?",
+            r"(?:JP-)+\d{1,2}",
+            r"(?:JP-\d)+",
             "(?<region_1>JP)",
             r"\u4e2d",
             r"\x41",
@@ -94782,6 +94818,10 @@ rules:
                 ("G_Named", "(?<region>JP)", vec!["JP-01"], vec!["HK-Anchor", "中文"]),
                 ("G_Anchor", "^HK", vec!["HK", "HK-Anchor"], vec!["Sub-HK-Mid", "JP-01"]),
                 ("G_Backtick", "BT`Tick", vec!["BT`Tick"], vec!["HK", "JP-01"]),
+                ("G_RepRange", r"JP-\d{1,2}", vec!["JP-01"], vec!["HK", "HK-Anchor"]),
+                ("G_RepLazy", r"JP-\d+?", vec!["JP-01"], vec!["HK", "HK-Anchor"]),
+                ("G_RepGrouped1", r"(?:JP-)+\d{1,2}", vec!["JP-01"], vec!["HK", "HK-Anchor"]),
+                ("G_RepGrouped2", r"(?:JP-\d)+", vec!["JP-01"], vec!["HK", "HK-Anchor"]),
                 (
                     "G_PresetHK",
                     "(?i)🇭🇰|香港|港|hong ?kong|(^|[^a-z])hkg?([^a-z]|$)",
