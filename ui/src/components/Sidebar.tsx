@@ -27,22 +27,7 @@ import {
   type MihomoProxiesSnapshot,
 } from "../types";
 import { countRealMihomoNodes } from "../pages/DashboardPage";
-import {
-  ActivityIcon,
-  ArrowLeftRightIcon,
-  BarChartIcon,
-  DashboardIcon,
-  LayersIcon,
-  LockIcon,
-  RouteIcon,
-  RulesIcon,
-  ServerIcon,
-  SettingsIcon,
-  ShieldIcon,
-  SlidersIcon,
-  TerminalIcon,
-  ZapIcon,
-} from "./Icons";
+import { SidebarFontIcon } from "./FontIcon";
 
 export type NavPage =
   | "dashboard"
@@ -401,7 +386,7 @@ export function Sidebar({
               onClick={() => onSelectPage("dashboard")}
             >
               <span className="nav-item-icon">
-                <DashboardIcon />
+                <SidebarFontIcon name="dashboard" />
               </span>
               <span className="nav-item-label">{t("sidebar.navDashboard")}</span>
             </button>
@@ -422,7 +407,7 @@ export function Sidebar({
               onClick={() => onSelectPage("proxies")}
             >
               <span className="nav-item-icon">
-                <ServerIcon />
+                <SidebarFontIcon name="server" />
               </span>
               <span className="nav-item-label">{t("sidebar.navProxies")}</span>
               {proxiesCountValue !== null && (
@@ -440,7 +425,7 @@ export function Sidebar({
               onClick={() => onSelectPage("rules")}
             >
               <span className="nav-item-icon">
-                <RulesIcon />
+                <SidebarFontIcon name="rules" />
               </span>
               <span className="nav-item-label">{t("sidebar.navRules")}</span>
               <span className="nav-count">{rulesCount}</span>
@@ -456,7 +441,7 @@ export function Sidebar({
               onClick={() => onSelectPage("routing")}
             >
               <span className="nav-item-icon">
-                <RouteIcon />
+                <SidebarFontIcon name="route" />
               </span>
               <span className="nav-item-label">{t("sidebar.navRouting")}</span>
               {routingCountValue !== null && (
@@ -474,7 +459,7 @@ export function Sidebar({
               onClick={() => onSelectPage("profiles")}
             >
               <span className="nav-item-icon">
-                <LayersIcon />
+                <SidebarFontIcon name="layers" />
               </span>
               <span className="nav-item-label">{t("sidebar.navProfiles")}</span>
               <span className="nav-count">{profilesCount}</span>
@@ -490,7 +475,7 @@ export function Sidebar({
               onClick={() => onSelectPage("presets")}
             >
               <span className="nav-item-icon">
-                <SlidersIcon />
+                <SidebarFontIcon name="sliders" />
               </span>
               <span className="nav-item-label">{t("sidebar.navPresets")}</span>
               <span className="nav-count">{presetsCount}</span>
@@ -516,7 +501,7 @@ export function Sidebar({
               }
             >
               <span className="nav-item-icon">
-                <ZapIcon />
+                <SidebarFontIcon name="zap" />
               </span>
               <span className="nav-item-label">{t("sidebar.navAutomation")}</span>
               {automationState !== "off" && (
@@ -543,7 +528,7 @@ export function Sidebar({
               onClick={() => onSelectPage("connections")}
             >
               <span className="nav-item-icon">
-                <ActivityIcon />
+                <SidebarFontIcon name="activity" />
               </span>
               <span className="nav-item-label">{t("sidebar.navConnections")}</span>
             </button>
@@ -556,7 +541,7 @@ export function Sidebar({
               onClick={() => onSelectPage("traffic")}
             >
               <span className="nav-item-icon">
-                <BarChartIcon />
+                <SidebarFontIcon name="bar-chart" />
               </span>
               <span className="nav-item-label">{t("sidebar.navTraffic")}</span>
             </button>
@@ -569,7 +554,7 @@ export function Sidebar({
               onClick={() => onSelectPage("logs")}
             >
               <span className="nav-item-icon">
-                <TerminalIcon />
+                <SidebarFontIcon name="terminal" />
               </span>
               <span className="nav-item-label">{t("sidebar.navSystemLogs")}</span>
             </button>
@@ -588,7 +573,7 @@ export function Sidebar({
               onClick={() => onSelectPage("settings")}
             >
               <span className="nav-item-icon">
-                <SettingsIcon />
+                <SidebarFontIcon name="settings" />
               </span>
               <span className="nav-item-label">{t("sidebar.navSettings")}</span>
               {hasUpdate && (
@@ -634,9 +619,9 @@ export function Sidebar({
           >
             <span className="sidebar-priv-badge" aria-hidden="true">
               {isElevated ? (
-                <ShieldIcon width={14} height={14} />
+                <SidebarFontIcon name="shield" size={14} />
               ) : (
-                <LockIcon width={14} height={14} />
+                <SidebarFontIcon name="lock" size={14} />
               )}
             </span>
             <span className="sidebar-priv-text">
@@ -646,7 +631,7 @@ export function Sidebar({
               </span>
             </span>
             <span className="sidebar-priv-switch" aria-hidden="true">
-              <ArrowLeftRightIcon width={12} height={12} />
+              <SidebarFontIcon name="arrow-left-right" size={12} />
             </span>
           </button>
         )}

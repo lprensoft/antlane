@@ -551,8 +551,9 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(!autoBtnMatch[0].includes("nav-update-dot"));
     assert.ok(!autoBtnMatch[0].includes("nav-status-dot"));
     assert.ok(!autoBtnMatch[0].includes("title="));
-    // Automation nav uses ZapIcon rather than WifiIcon
-    assert.ok(autoBtnMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
+    // Automation nav uses the zap icon rather than WifiIcon
+    assert.ok(autoBtnMatch[0].includes('data-sidebar-icon="zap"'));
+    assert.ok(!autoBtnMatch[0].includes('data-sidebar-icon="wifi"'));
     assert.ok(!autoBtnMatch[0].includes("M5 12.55a11 11 0 0 1 14.08 0"));
 
     const autoActiveHtml = renderToStaticMarkup(
