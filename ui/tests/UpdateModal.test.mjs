@@ -17,6 +17,7 @@ let resolveUpdateModalView;
 let canShowCurrentChangelogButton;
 let pickReleaseNotes;
 let resolveSafeReleaseHtmlUrl;
+let getEmptyReleaseNotesKey;
 let translate;
 
 before(async () => {
@@ -30,6 +31,7 @@ before(async () => {
           canShowCurrentChangelogButton,
           pickReleaseNotes,
           resolveSafeReleaseHtmlUrl,
+          getEmptyReleaseNotesKey,
         } from "./src/updateModalHelpers.ts";
         export { translate } from "./src/i18n.ts";
       `,
@@ -63,6 +65,7 @@ before(async () => {
   canShowCurrentChangelogButton = mod.canShowCurrentChangelogButton;
   pickReleaseNotes = mod.pickReleaseNotes;
   resolveSafeReleaseHtmlUrl = mod.resolveSafeReleaseHtmlUrl;
+  getEmptyReleaseNotesKey = mod.getEmptyReleaseNotesKey;
   translate = mod.translate;
 });
 
@@ -233,6 +236,21 @@ describe("updateModalHelpers", () => {
     assert.equal(resolveSafeReleaseHtmlUrl(null), null);
   });
 
+  it("getEmptyReleaseNotesKey distinguishes unavailable notes from omitted notes", () => {
+    assert.equal(
+      getEmptyReleaseNotesKey(makeReleaseEntry({ notes_unavailable: true })),
+      "update.notesUnavailable",
+    );
+    assert.equal(
+      getEmptyReleaseNotesKey(makeReleaseEntry({ notes_unavailable: false })),
+      "update.noNotes",
+    );
+    assert.equal(
+      getEmptyReleaseNotesKey(makeReleaseEntry({ notes_unavailable: undefined })),
+      "update.noNotes",
+    );
+  });
+
   it("provides localized strings for all new changelog keys in all 4 locales", () => {
     const keys = [
       "settings.versionChangelogBtn",
@@ -240,6 +258,7 @@ describe("updateModalHelpers", () => {
       "update.currentModalSubtitle",
       "update.currentVersionBadge",
       "update.viewOnGithubBtn",
+      "update.notesUnavailable",
     ];
     for (const locale of ["zh-CN", "zh-TW", "en", "ru"]) {
       for (const key of keys) {
@@ -248,6 +267,11 @@ describe("updateModalHelpers", () => {
         assert.ok(value.trim().length > 0, `${locale}:${key} should be non-empty`);
         assert.notEqual(value, key, `${locale}:${key} should be translated`);
       }
+      const subtitle = translate(locale, "update.currentModalSubtitle");
+      assert.ok(
+        !/已是最新|latest version|последняя версия/i.test(subtitle),
+        `${locale}:currentModalSubtitle should not assert up-to-date status: ${subtitle}`,
+      );
     }
   });
 });

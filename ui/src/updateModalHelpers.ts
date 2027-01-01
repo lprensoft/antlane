@@ -62,3 +62,9 @@ export function resolveSafeReleaseHtmlUrl(
 ): string | null {
   return parseAllowedChangelogUrl(release?.html_url ?? "");
 }
+
+export function getEmptyReleaseNotesKey(
+  entry: ReleaseNoteEntry,
+): "update.notesUnavailable" | "update.noNotes" {
+  return entry.notes_unavailable ? "update.notesUnavailable" : "update.noNotes";
+}

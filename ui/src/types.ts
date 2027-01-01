@@ -1557,6 +1557,7 @@ export interface ReleaseNoteEntry {
   notes_zh?: string | null;
   notes_en?: string | null;
   notes_raw: string;
+  notes_unavailable?: boolean;
 }
 
 export interface UpdateCheckResult {

@@ -6,6 +6,7 @@ import type {
   UpdateProgressEvent,
 } from "../types";
 import {
+  getEmptyReleaseNotesKey,
   pickReleaseNotes,
   resolveSafeReleaseHtmlUrl,
   resolveUpdateModalView,
@@ -56,7 +57,7 @@ export function UpdateModal({
     ? t("update.currentModalTitle", { version: view.version })
     : t("update.modalTitle", { version: view.version });
   const modalSubtitle = isCurrentChangelog
-    ? t("update.currentModalSubtitle", { version: view.version })
+    ? t("update.currentModalSubtitle")
     : t("update.modalSubtitle", {
         current: appVersion || updateInfo.current_version,
         count: view.releases.length,
@@ -116,7 +117,7 @@ export function UpdateModal({
                 <ChangelogMarkdown markdown={notes} />
               ) : (
                 <div className="muted" style={{ fontSize: 12 }}>
-                  {t("update.noNotes")}
+                  {t(getEmptyReleaseNotesKey(rel))}
                 </div>
               )}
             </div>
