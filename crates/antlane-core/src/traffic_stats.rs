@@ -47,6 +47,7 @@ const MAX_DOMAIN_LEN: usize = 128;
 
 const VIRTUAL_OUTBOUNDS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
 const MIXED_LIVE_SNAPSHOT_STALE_AFTER: Duration = Duration::from_secs(5);
+const DASHBOARD_LOCAL_LEASE_DURATION: Duration = Duration::from_secs(10);
 
 pub fn traffic_stats_path(config_path: &Path) -> PathBuf {
     config_path
@@ -449,6 +450,7 @@ struct MixedConnTracker {
 /// Ephemeral loopback metadata, kept inside the service and never serialized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LocalFlow {
+    pub family: crate::mihomo::LoopbackIpFamily,
     pub source: u16,
     pub listener: Option<u16>,
     pub kind: LiveLaneOutboundKind,
@@ -458,6 +460,7 @@ pub(crate) struct LocalFlow {
 #[derive(Debug, Default)]
 struct MixedLiveSnapshotState {
     local: Vec<(Option<Uuid>, LocalFlow)>,
+    dashboard_local_until: Option<Instant>,
     /// Count of ALL currently open Mixed Port / WSL Mixed Port connections from the latest
     /// successful Mihomo `/connections` poll (including `DIRECT`, independent of proxy-only
     /// `active_mixed_conns` byte accounting).
@@ -780,12 +783,35 @@ impl TrafficStatsCollector {
         self.live_app_lanes_at(Instant::now())
     }
 
+    #[cfg(test)]
+    pub(crate) fn touch_dashboard_local_lease_at(&self, now: Instant) {
+        let mut state = self.mixed_live_state.lock().unwrap();
+        state.dashboard_local_until = Some(now + DASHBOARD_LOCAL_LEASE_DURATION);
+    }
+
+    fn is_dashboard_local_lease_active(state: &MixedLiveSnapshotState, now: Instant) -> bool {
+        state
+            .dashboard_local_until
+            .is_some_and(|until| now < until)
+    }
+
     pub(crate) fn local_outbounds(
         &self,
         listeners: &[antlane_common::CustomListenerConfig],
     ) -> Vec<LocalFlow> {
-        let state = self.mixed_live_state.lock().unwrap();
-        if state.failing_since.is_some() || Self::is_mixed_state_stale(&state, Instant::now()) {
+        self.local_outbounds_at(listeners, Instant::now())
+    }
+
+    pub(crate) fn local_outbounds_at(
+        &self,
+        listeners: &[antlane_common::CustomListenerConfig],
+        now: Instant,
+    ) -> Vec<LocalFlow> {
+        let mut state = self.mixed_live_state.lock().unwrap();
+        let was_active = Self::is_dashboard_local_lease_active(&state, now);
+        state.dashboard_local_until = Some(now + DASHBOARD_LOCAL_LEASE_DURATION);
+        if !was_active || state.failing_since.is_some() || Self::is_mixed_state_stale(&state, now) {
+            state.local.clear();
             return Vec::new();
         }
         // Some controller responses identify a custom listener by its UUID only.
@@ -1059,6 +1085,7 @@ impl TrafficStatsCollector {
 
     pub(crate) fn record_mihomo_poll_failure_at(&self, mixed_listener_active: bool, now: Instant) {
         let mut state = self.mixed_live_state.lock().unwrap();
+        state.local.clear();
         if mixed_listener_active || state.count > 0 {
             state.failing_since.get_or_insert(now);
         } else {
@@ -1120,6 +1147,10 @@ impl TrafficStatsCollector {
         let mut wsl_blocked_count = 0usize;
         let mut wsl_up = 0u64;
         let mut wsl_down = 0u64;
+        let collect_dashboard_local = {
+            let state = self.mixed_live_state.lock().unwrap();
+            Self::is_dashboard_local_lease_active(&state, now)
+        };
         let mut local = Vec::new();
         let mut wsl_live_best: Option<(u64, FlowLiveOutbound)> = None;
         let mut wsl_best_proxy: Option<(u64, String)> = None;
@@ -1149,8 +1180,11 @@ impl TrafficStatsCollector {
                 || custom_listener_id.is_some()
             {
                 seen_mixed_ids.insert(conn.id.clone());
-                if !is_wsl && conn.metadata.network == "tcp" && conn.metadata.local_source {
-                    if let Some(source) = conn.metadata.source_port.filter(|p| *p != 0) {
+                if collect_dashboard_local && !is_wsl && conn.metadata.network == "tcp" {
+                    if let (Some(family), Some(source)) = (
+                        conn.metadata.local_source_family,
+                        conn.metadata.source_port.filter(|p| *p != 0),
+                    ) {
                         let route = classify_mihomo_chain_live_outbound_with_profiles(
                             &conn.chains,
                             proxies_snap.as_deref(),
@@ -1161,6 +1195,7 @@ impl TrafficStatsCollector {
                         local.push((
                             custom_listener_id,
                             LocalFlow {
+                                family,
                                 source,
                                 listener,
                                 kind: route.kind(),
@@ -1462,7 +1497,12 @@ impl TrafficStatsCollector {
         {
             let mut live_mixed = self.mixed_live_state.lock().unwrap();
             live_mixed.count = seen_mixed_ids.len();
-            live_mixed.local = local;
+            if Self::is_dashboard_local_lease_active(&live_mixed, now) {
+                live_mixed.local = local;
+            } else {
+                live_mixed.local.clear();
+                live_mixed.dashboard_local_until = None;
+            }
             live_mixed.wsl_count = wsl_seen_count;
             live_mixed.wsl_proxied_count = wsl_proxied_count;
             live_mixed.wsl_direct_count = wsl_direct_count;
@@ -7277,5 +7317,105 @@ mod tests {
         assert_eq!(reloaded_epochs, surviving_epochs);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_outbounds_lease_gates_collection_and_clears_on_expiry_failure_or_staleness() {
+        use crate::mihomo::{LoopbackIpFamily, MihomoConnectionItem, MihomoConnectionMetadata};
+
+        let collector = TrafficStatsCollector::new_in_memory();
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![MihomoConnectionItem {
+                id: "mixed-1".into(),
+                upload: 0,
+                download: 0,
+                chains: vec!["Node A".into(), "Proxy".into()],
+                rule: String::new(),
+                rule_payload: String::new(),
+                metadata: MihomoConnectionMetadata {
+                    network: "tcp".into(),
+                    local_source_family: Some(LoopbackIpFamily::V4),
+                    source_port: Some(50001),
+                    inbound_name: MIXED_PORT_LISTENER_NAME.into(),
+                    inbound_port: Some(7890),
+                    ..Default::default()
+                },
+            }],
+        };
+        let t0 = Instant::now();
+
+        // 1. Without an active lease, reconcile stores nothing in `local`.
+        collector.reconcile_at_hour_with_now(&snap, &[], 0, t0);
+        assert!(collector.mixed_live_state.lock().unwrap().local.is_empty());
+
+        // 2. With an active lease, reconcile populates `local` and local_outbounds_at returns it.
+        collector.touch_dashboard_local_lease_at(t0);
+        collector.reconcile_at_hour_with_now(&snap, &[], 0, t0 + Duration::from_secs(1));
+        assert_eq!(collector.local_outbounds_at(&[], t0 + Duration::from_secs(2)).len(), 1);
+
+        // 3. Poll failure clears `local` immediately.
+        collector.record_mihomo_poll_failure_at(true, t0 + Duration::from_secs(3));
+        assert!(collector.mixed_live_state.lock().unwrap().local.is_empty());
+
+        // 4. Stale snapshot clears `local` immediately on read.
+        collector.reconcile_at_hour_with_now(&snap, &[], 0, t0 + Duration::from_secs(4));
+        assert_eq!(collector.mixed_live_state.lock().unwrap().local.len(), 1);
+        let stale_at = t0 + Duration::from_secs(4) + MIXED_LIVE_SNAPSHOT_STALE_AFTER;
+        assert!(collector.local_outbounds_at(&[], stale_at).is_empty());
+        assert!(collector.mixed_live_state.lock().unwrap().local.is_empty());
+
+        // 5. Once past DASHBOARD_LOCAL_LEASE_DURATION, reconcile clears `local` and lease.
+        collector.reconcile_at_hour_with_now(&snap, &[], 0, stale_at + Duration::from_secs(1));
+        assert_eq!(collector.mixed_live_state.lock().unwrap().local.len(), 1);
+        let expired_at = stale_at + DASHBOARD_LOCAL_LEASE_DURATION;
+        collector.reconcile_at_hour_with_now(&snap, &[], 0, expired_at);
+        let state = collector.mixed_live_state.lock().unwrap();
+        assert!(state.local.is_empty());
+        assert!(state.dashboard_local_until.is_none());
+    }
+
+    #[test]
+    fn local_outbounds_clears_cached_routes_when_renewing_expired_lease() {
+        use crate::mihomo::{LoopbackIpFamily, MihomoConnectionItem, MihomoConnectionMetadata};
+
+        let collector = TrafficStatsCollector::new_in_memory();
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![MihomoConnectionItem {
+                id: "mixed-1".into(),
+                upload: 0,
+                download: 0,
+                chains: vec!["Node A".into(), "Proxy".into()],
+                rule: String::new(),
+                rule_payload: String::new(),
+                metadata: MihomoConnectionMetadata {
+                    network: "tcp".into(),
+                    local_source_family: Some(LoopbackIpFamily::V4),
+                    source_port: Some(50001),
+                    inbound_name: MIXED_PORT_LISTENER_NAME.into(),
+                    inbound_port: Some(7890),
+                    ..Default::default()
+                },
+            }],
+        };
+        let t0 = Instant::now();
+        collector.touch_dashboard_local_lease_at(t0);
+        // Reconcile succeeds at +9s, so snapshot is still fresh (< 5s) at +10.1s.
+        collector.reconcile_at_hour_with_now(&snap, &[], 0, t0 + Duration::from_secs(9));
+        let renew_at = t0 + Duration::from_millis(10_100);
+        assert!(!TrafficStatsCollector::is_dashboard_local_lease_active(
+            &collector.mixed_live_state.lock().unwrap(),
+            renew_at,
+        ));
+        assert!(collector.local_outbounds_at(&[], renew_at).is_empty());
+        assert!(collector.mixed_live_state.lock().unwrap().local.is_empty());
+
+        // Renewed lease allows the next reconcile to populate routes again.
+        collector.reconcile_at_hour_with_now(&snap, &[], 0, t0 + Duration::from_secs(11));
+        assert_eq!(
+            collector
+                .local_outbounds_at(&[], t0 + Duration::from_secs(12))
+                .len(),
+            1
+        );
     }
 }

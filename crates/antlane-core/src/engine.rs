@@ -33843,7 +33843,7 @@ rules:
                     rule: "DomainKeyword".into(),
                     rule_payload: "hybgzs".into(),
                     metadata: MihomoConnectionMetadata {
-                        local_source: false,
+                        local_source_family: None,
                         network: "tcp".into(),
                         source_port: Some(51001),
                         inbound_name: "antlane-internal-socks".into(),
@@ -33861,7 +33861,7 @@ rules:
                     rule: "Match".into(),
                     rule_payload: String::new(),
                     metadata: MihomoConnectionMetadata {
-                        local_source: false,
+                        local_source_family: None,
                         network: "tcp".into(),
                         source_port: Some(51002),
                         inbound_name: "antlane-internal-socks".into(),
@@ -33879,7 +33879,7 @@ rules:
                     rule: "RuleSet".into(),
                     rule_payload: "Anti-AD".into(),
                     metadata: MihomoConnectionMetadata {
-                        local_source: false,
+                        local_source_family: None,
                         network: "tcp".into(),
                         source_port: Some(51003),
                         inbound_name: "antlane-internal-socks".into(),
@@ -33963,7 +33963,7 @@ rules:
                     rule: "Match".into(),
                     rule_payload: String::new(),
                     metadata: MihomoConnectionMetadata {
-                        local_source: false,
+                        local_source_family: None,
                         network: "tcp".into(),
                         source_port: Some(51001),
                         inbound_name: MIXED_PORT_LISTENER_NAME.into(),
@@ -33981,7 +33981,7 @@ rules:
                     rule: "Match".into(),
                     rule_payload: String::new(),
                     metadata: MihomoConnectionMetadata {
-                        local_source: false,
+                        local_source_family: None,
                         network: "tcp".into(),
                         source_port: Some(51001),
                         inbound_name: "antlane-wsl-mixed-lo".into(),
@@ -33999,7 +33999,7 @@ rules:
                     rule: "Match".into(),
                     rule_payload: String::new(),
                     metadata: MihomoConnectionMetadata {
-                        local_source: false,
+                        local_source_family: None,
                         network: "tcp".into(),
                         source_port: Some(51001),
                         inbound_name: antlane_common::custom_listener_mihomo_name(custom_id),
@@ -34017,7 +34017,7 @@ rules:
                     rule: "Match".into(),
                     rule_payload: String::new(),
                     metadata: MihomoConnectionMetadata {
-                        local_source: false,
+                        local_source_family: None,
                         network: "tcp".into(),
                         source_port: Some(51001),
                         inbound_name: "antlane-t-other".into(),
@@ -34035,7 +34035,7 @@ rules:
                     rule: "DomainKeyword".into(),
                     rule_payload: "hybgzs".into(),
                     metadata: MihomoConnectionMetadata {
-                        local_source: false,
+                        local_source_family: None,
                         network: "tcp".into(),
                         source_port: Some(51001),
                         inbound_name: "antlane-internal-socks".into(),
@@ -34124,7 +34124,7 @@ rules:
                 rule: "Match".into(),
                 rule_payload: String::new(),
                 metadata: MihomoConnectionMetadata {
-                    local_source: false,
+                    local_source_family: None,
                     network: "tcp".into(),
                     source_port: Some(52000),
                     inbound_name: "antlane-internal-socks".into(),

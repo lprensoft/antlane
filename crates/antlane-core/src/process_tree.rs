@@ -2549,6 +2549,10 @@ impl ProcessTreeTracker {
         self.insert_record(rec);
     }
 
+    pub(crate) fn get_cached_exe_name(&self, pid: u32) -> Option<String> {
+        self.records.get(&pid).map(|r| r.exe_name.clone())
+    }
+
     pub fn get_cached_exe_info(&self, pid: u32) -> Option<(String, String, Option<String>)> {
         self.records.get(&pid).map(|r| {
             let kernel_pfn = if r.kernel_package_family {
@@ -7419,6 +7423,26 @@ fn query_full_image_name(handle: HANDLE) -> Option<String> {
         }
     }
     None
+}
+
+/// Lightweight executable filename lookup for dashboard display.
+/// Reads only the image name and immediately discards the directory path;
+/// does not query creation time, parent PID, command line, CWD, or package family.
+pub(crate) fn query_live_process_exe_name(pid: u32) -> Option<String> {
+    if pid <= 4 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let full_path = query_full_image_name(handle);
+        CloseHandle(handle);
+        let full_path = full_path?;
+        let file = Path::new(&full_path).file_name()?.to_str()?;
+        (!file.is_empty()).then(|| file.to_owned())
+    }
 }
 
 pub fn list_running_processes() -> Vec<RunningProcessInfo> {
@@ -15418,5 +15442,16 @@ mod tests {
             })
             .expect("should match filtered sibling 250");
         assert_eq!(hit.1.rule.id, expected_match_id);
+    }
+
+    #[test]
+    fn query_live_process_exe_name_returns_basename_only_and_rejects_system_pids() {
+        assert_eq!(query_live_process_exe_name(0), None);
+        assert_eq!(query_live_process_exe_name(4), None);
+        let name = query_live_process_exe_name(std::process::id())
+            .expect("current process image name should resolve");
+        assert!(!name.is_empty());
+        assert!(!name.contains('\\'));
+        assert!(!name.contains('/'));
     }
 }

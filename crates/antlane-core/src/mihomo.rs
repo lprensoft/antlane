@@ -11444,11 +11444,29 @@ fn parse_version_response(status: u16, body: &[u8]) -> Result<String> {
     Ok(ver)
 }
 
+/// Address family of a verified loopback client (`V4` includes IPv4-mapped IPv6 `::ffff:127.0.0.0/104`).
+/// Never stores the source IP address itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LoopbackIpFamily {
+    V4,
+    V6,
+}
+
+impl LoopbackIpFamily {
+    pub(crate) fn from_canonical_ip(ip: std::net::IpAddr) -> Option<Self> {
+        match ip.to_canonical() {
+            std::net::IpAddr::V4(v4) if v4.is_loopback() => Some(Self::V4),
+            std::net::IpAddr::V6(v6) if v6.is_loopback() => Some(Self::V6),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MihomoConnectionMetadata {
     pub network: String,
-    /// True only for loopback clients. Do not retain the source address.
-    pub local_source: bool,
+    /// Address family for loopback clients only. Do not retain the source address.
+    pub(crate) local_source_family: Option<LoopbackIpFamily>,
     pub source_port: Option<u16>,
     pub inbound_name: String,
     pub inbound_port: Option<u16>,
@@ -11628,17 +11646,14 @@ fn is_lan_guard_target_inbound(inbound_name: &str) -> bool {
     lower == MIXED_PORT_LISTENER_NAME || lower.starts_with(CUSTOM_LISTENER_PREFIX)
 }
 
-fn is_loopback_source_ip(raw: &str) -> bool {
+pub(crate) fn loopback_source_family(raw: &str) -> Option<LoopbackIpFamily> {
     let trimmed = raw.trim().trim_matches(|c| c == '[' || c == ']');
-    let Ok(ip) = trimmed.parse::<std::net::IpAddr>() else {
-        return false;
-    };
-    match ip {
-        std::net::IpAddr::V4(v4) => v4.is_loopback(),
-        std::net::IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    }
+    let ip = trimmed.parse::<std::net::IpAddr>().ok()?;
+    LoopbackIpFamily::from_canonical_ip(ip)
+}
+
+fn is_loopback_source_ip(raw: &str) -> bool {
+    loopback_source_family(raw).is_some()
 }
 
 fn is_loopback_listen_addr(addr: &str) -> bool {
@@ -11977,12 +11992,7 @@ fn parse_connections_response(status: u16, body: &[u8]) -> Result<MihomoConnecti
             rule_payload: item.rule_payload.trim().to_string(),
             metadata: MihomoConnectionMetadata {
                 network: item.metadata.network.trim().to_ascii_lowercase(),
-                local_source: item
-                    .metadata
-                    .source_ip
-                    .trim()
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.to_canonical().is_loopback()),
+                local_source_family: loopback_source_family(&item.metadata.source_ip),
                 source_port: item.metadata.source_port,
                 inbound_name: item.metadata.inbound_name.trim().to_string(),
                 inbound_port: item.metadata.inbound_port,
@@ -56372,6 +56382,20 @@ rules:
     #[test]
     fn dashboard_matches_local_egress_and_discards_stale_routes() {
         use antlane_common::{CustomListenerConfig, LiveLaneOutboundKind as Kind};
+        assert_eq!(loopback_source_family("127.0.0.1"), Some(LoopbackIpFamily::V4));
+        assert_eq!(loopback_source_family("::1"), Some(LoopbackIpFamily::V6));
+        assert_eq!(loopback_source_family("[::1]"), Some(LoopbackIpFamily::V6));
+        assert_eq!(
+            loopback_source_family("::ffff:127.0.0.1"),
+            Some(LoopbackIpFamily::V4)
+        );
+        assert_eq!(
+            loopback_source_family("[::ffff:127.0.0.1]"),
+            Some(LoopbackIpFamily::V4)
+        );
+        assert_eq!(loopback_source_family("192.0.2.1"), None);
+        assert_eq!(loopback_source_family(""), None);
+
         let listener: CustomListenerConfig = serde_json::from_value(serde_json::json!({
             "id":"12345678-1234-1234-1234-123456789abc","port":18001,"name":"fixture"
         }))
@@ -56400,23 +56424,27 @@ rules:
         let snapshot =
             parse_connections_response(200, &serde_json::to_vec(&data).unwrap()).unwrap();
         let stats = crate::traffic_stats::TrafficStatsCollector::new_in_memory();
-        stats.reconcile_mihomo_connections(&snapshot, &[]);
         let listeners = [listener];
+        // Without an active dashboard lease, reconcile does not retain local routes.
+        stats.reconcile_mihomo_connections(&snapshot, &[]);
+        assert!(stats.local_outbounds(&listeners).is_empty());
+        // Calling local_outbounds activates the lease; subsequent reconciles populate it.
+        stats.reconcile_mihomo_connections(&snapshot, &[]);
         let routes = stats.local_outbounds(&listeners);
         assert_eq!(routes.len(), 3);
         assert_eq!(routes[0].outbound.as_deref(), Some("Node A"));
         assert_eq!(routes[1].outbound, None);
         assert_eq!(
-            (routes[0].source, routes[0].listener, routes[0].kind),
-            (50001, Some(7890), Kind::Proxy)
+            (routes[0].family, routes[0].source, routes[0].listener, routes[0].kind),
+            (LoopbackIpFamily::V4, 50001, Some(7890), Kind::Proxy)
         );
         assert_eq!(
-            (routes[1].source, routes[1].listener, routes[1].kind),
-            (50002, Some(18001), Kind::Direct)
+            (routes[1].family, routes[1].source, routes[1].listener, routes[1].kind),
+            (LoopbackIpFamily::V6, 50002, Some(18001), Kind::Direct)
         );
         assert_eq!(
-            (routes[2].source, routes[2].listener, routes[2].kind),
-            (50003, Some(18001), Kind::Block)
+            (routes[2].family, routes[2].source, routes[2].listener, routes[2].kind),
+            (LoopbackIpFamily::V4, 50003, Some(18001), Kind::Block)
         );
         assert_eq!(stats.local_outbounds(&[]).len(), 1);
         stats.record_mihomo_poll_failure(true);
