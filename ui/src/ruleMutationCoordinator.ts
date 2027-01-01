@@ -391,20 +391,19 @@ export function createRuleMutationCoordinator(
           throw new Error(applyError || "Batch rule save was not persisted");
         }
         savedRules = res?.rules ?? resolvedRules;
-      } else {
-        const errors: string[] = [];
-        for (const r of resolvedRules) {
-          const res = await deps.api.saveRule(r, token);
-          const persisted = res ? res.persisted : true;
-          if (!persisted) {
-            throw new Error(res?.apply_error || "Rule save was not persisted");
-          }
-          if (res?.apply_error) {
-            errors.push(res.apply_error);
-          }
-          savedRules.push(res?.rule ?? r);
+      } else if (resolvedRules.length === 1) {
+        const r = resolvedRules[0];
+        const res = await deps.api.saveRule(r, token);
+        const persisted = res ? res.persisted : true;
+        if (!persisted) {
+          throw new Error(res?.apply_error || "Rule save was not persisted");
         }
-        applyError = errors.length > 0 ? errors.join("；") : null;
+        applyError = res?.apply_error ?? null;
+        savedRules = [res?.rule ?? r];
+      } else {
+        throw new Error(
+          "当前后台服务不支持原子批量保存规则，请重启或更新 Antlane 服务后重试",
+        );
       }
 
       for (const saved of savedRules) {

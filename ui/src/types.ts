@@ -18,6 +18,7 @@ export const CROSS_PROFILE_PROVIDER_NODE_PREFIX = "antlane-xp-m-";
 export const CUSTOM_LISTENER_PREFIX = "antlane-in-";
 export const MAX_CUSTOM_LISTENERS = 16;
 export const SPLIT_DIRECT_LISTENER_NAME = "antlane-split-direct";
+export const MAX_BATCH_RULES = 64;
 export const MAX_SPLIT_LANES_PER_RULE = 16;
 export const MAX_SPLIT_LANE_PATTERNS = 64;
 export const PASSWORD_MASK = "********";

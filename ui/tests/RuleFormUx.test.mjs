@@ -27,6 +27,9 @@ let parseBatchManualTargets;
 let cloneSplitLanesWithFreshIds;
 let buildBatchRulesFromDraft;
 let countActiveAdvancedRuleOptions;
+let resolveRuleFormTargets;
+let canAddMorePickerTargets;
+let MAX_BATCH_RULES;
 let PASSWORD_MASK;
 let translate;
 
@@ -51,8 +54,10 @@ before(async () => {
           cloneSplitLanesWithFreshIds,
           buildBatchRulesFromDraft,
           countActiveAdvancedRuleOptions,
+          resolveRuleFormTargets,
+          canAddMorePickerTargets,
         } from "./src/ruleFormHelpers.ts";
-        export { PASSWORD_MASK } from "./src/types.ts";
+        export { MAX_BATCH_RULES, PASSWORD_MASK } from "./src/types.ts";
         export { translate } from "./src/i18n.ts";
       `,
       resolveDir: uiRoot,
@@ -94,6 +99,9 @@ before(async () => {
   cloneSplitLanesWithFreshIds = mod.cloneSplitLanesWithFreshIds;
   buildBatchRulesFromDraft = mod.buildBatchRulesFromDraft;
   countActiveAdvancedRuleOptions = mod.countActiveAdvancedRuleOptions;
+  resolveRuleFormTargets = mod.resolveRuleFormTargets;
+  canAddMorePickerTargets = mod.canAddMorePickerTargets;
+  MAX_BATCH_RULES = mod.MAX_BATCH_RULES;
   PASSWORD_MASK = mod.PASSWORD_MASK;
   translate = mod.translate;
 });
@@ -894,6 +902,11 @@ describe("batch rule target helpers & advanced option counter", () => {
       "rules.batchSaveAndCreate",
       "rules.batchAlreadyExistsBadge",
       "rules.batchManualMultiHint",
+      "rules.batchProcessFilterConflictWarn",
+      "rules.batchClearProcessFilterBtn",
+      "rules.batchProcessFilterConflictErr",
+      "rules.batchMaxExceededErr",
+      "rules.pickerMaxReachedTip",
       "rules.pickerSelectedCount",
       "rules.pickerMultiHint",
       "rules.pickerClearSelection",
@@ -903,10 +916,95 @@ describe("batch rule target helpers & advanced option counter", () => {
     ];
     for (const locale of locales) {
       for (const key of keys) {
-        const val = translate(locale, key, { count: 3 });
+        const val = translate(locale, key, { count: 3, max: 64 });
         assert.equal(typeof val, "string", `${locale}:${key} must be a string`);
         assert.ok(val.trim().length > 0, `${locale}:${key} must be non-empty`);
       }
     }
+  });
+
+  it("resolves rule form targets consistently across deduped single, delimited batch, edit mode, and max batch limit", () => {
+    const dedupedSingle = resolveRuleFormTargets({
+      editingRule: false,
+      batchTargets: [],
+      matchMode: "process_name",
+      pattern: "foo.exe;FOO.EXE",
+      ruleName: "",
+    });
+    assert.equal(dedupedSingle.isBatch, false);
+    assert.equal(dedupedSingle.normalizedSingleFromDelimited, true);
+    assert.equal(dedupedSingle.targets.length, 1);
+    assert.equal(dedupedSingle.targets[0].pattern, "foo.exe");
+
+    const manualBatch = resolveRuleFormTargets({
+      editingRule: false,
+      batchTargets: [],
+      matchMode: "process_name",
+      pattern: "node.exe;python.exe",
+      ruleName: "",
+    });
+    assert.equal(manualBatch.isBatch, true);
+    assert.equal(manualBatch.targets.length, 2);
+    assert.equal(manualBatch.exceedsMaxBatch, false);
+
+    const tooMany = Array.from({ length: MAX_BATCH_RULES + 1 }, (_, i) => ({
+      key: `process_name:app${i}.exe`,
+      name: `app${i}`,
+      matchMode: "process_name",
+      pattern: `app${i}.exe`,
+    }));
+    const overflow = resolveRuleFormTargets({
+      editingRule: false,
+      batchTargets: tooMany,
+      matchMode: "process_name",
+      pattern: "",
+      ruleName: "",
+    });
+    assert.equal(overflow.isBatch, true);
+    assert.equal(overflow.exceedsMaxBatch, true);
+
+    const editMode = resolveRuleFormTargets({
+      editingRule: true,
+      batchTargets: tooMany,
+      matchMode: "process_name",
+      pattern: "single.exe;other.exe",
+      ruleName: "My Rule",
+    });
+    assert.equal(editMode.isBatch, false);
+    assert.equal(editMode.targets.length, 1);
+    assert.equal(editMode.targets[0].pattern, "single.exe;other.exe");
+
+    assert.equal(canAddMorePickerTargets(MAX_BATCH_RULES - 1, false), true);
+    assert.equal(canAddMorePickerTargets(MAX_BATCH_RULES, false), false);
+    assert.equal(canAddMorePickerTargets(MAX_BATCH_RULES, true), true);
+    const helpersSrc = fs.readFileSync(
+      path.join(uiRoot, "src", "ruleFormHelpers.ts"),
+      "utf8",
+    );
+    assert.match(helpersSrc, /export const MAX_BATCH_RULES = 64;/);
+  });
+
+  it("guards Modal Escape handling with defaultPrevented and separates replace vs multi picker flows in RulesPage", () => {
+    const modalSrc = fs.readFileSync(
+      path.join(uiRoot, "src", "components", "ui", "Modal.tsx"),
+      "utf8",
+    );
+    assert.match(modalSrc, /ev\.key === "Escape" && !ev\.defaultPrevented && !preventClose/);
+
+    const tooltipSrc = fs.readFileSync(
+      path.join(uiRoot, "src", "components", "ui", "HelpTooltip.tsx"),
+      "utf8",
+    );
+    assert.match(tooltipSrc, /document\.addEventListener\("keydown", onKeyDown\)/);
+    assert.match(tooltipSrc, /e\.preventDefault\(\)/);
+
+    const rulesSrc = fs.readFileSync(
+      path.join(uiRoot, "src", "pages", "RulesPage.tsx"),
+      "utf8",
+    );
+    assert.match(rulesSrc, /handleOpenAppPicker\("replace"\)/);
+    assert.match(rulesSrc, /handleOpenAppPicker\("multi"\)/);
+    assert.match(rulesSrc, /className="rule-editor-error-bar"/);
+    assert.match(rulesSrc, /batchProcessFilterConflictErr/);
   });
 });

@@ -915,24 +915,7 @@ async fn save_rules_batch(
     {
         IpcResponse::RulesBatchSaved { result } => Ok(*result),
         IpcResponse::Error { message } if is_unknown_ipc_variant(&message, "save_rules_batch") => {
-            let mut saved_rules = Vec::with_capacity(rules.len());
-            let mut apply_errors = Vec::new();
-            for rule in rules {
-                let res = save_rule(rule, expected_preset_id, expected_revision).await?;
-                if let Some(err) = res.apply_error {
-                    apply_errors.push(err);
-                }
-                saved_rules.push(res.rule);
-            }
-            Ok(RulesBatchSaveResult {
-                persisted: true,
-                rules: saved_rules,
-                apply_error: if apply_errors.is_empty() {
-                    None
-                } else {
-                    Some(apply_errors.join("；"))
-                },
-            })
+            Err("当前后台服务版本不支持原子批量保存规则，请重启或更新 Antlane 服务后重试".into())
         }
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected IPC response".into()),

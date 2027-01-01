@@ -84,6 +84,7 @@ pub const KS_QUIC_SUBRULE_PREFIX: &str = "antlane-ks-quic-sub-";
 pub const MAX_LAN_DIRECT_TARGETS: usize = 32;
 
 pub const SPLIT_DIRECT_LISTENER_NAME: &str = "antlane-split-direct";
+pub const MAX_BATCH_RULES: usize = 64;
 pub const MAX_SPLIT_LANES_PER_RULE: usize = 16;
 pub const MAX_SPLIT_LANE_PATTERNS: usize = 64;
 

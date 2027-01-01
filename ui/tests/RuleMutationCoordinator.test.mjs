@@ -1001,9 +1001,10 @@ describe("saveBatchFormRules", () => {
     assert.deepEqual(pendingEvents[1], {});
   });
 
-  it("falls back to sequential saveRule when saveRulesBatch is unavailable", async () => {
+  it("refuses non-atomic sequential fallback for multi-rule batches when saveRulesBatch is unavailable", async () => {
     const singleCalls = [];
     const savedLocalIds = [];
+    const errors = [];
     const coord = createRuleMutationCoordinator({
       api: {
         resolveRuleTargetFile: async () => {
@@ -1019,16 +1020,28 @@ describe("saveBatchFormRules", () => {
       onRefreshStatus: async () => {},
       onOptimisticRulePatch: () => {},
       onRuleSavedLocal: (saved) => savedLocalIds.push(saved.id),
+      onError: (err) => errors.push(String(err)),
     });
 
-    const outcome = await coord.saveBatchFormRules({
+    const multiOutcome = await coord.saveBatchFormRules({
       rules: [
         makeRule({ id: "s1", match_mode: "process_name", pattern: "a.exe" }),
         makeRule({ id: "s2", match_mode: "process_name", pattern: "b.exe" }),
       ],
     });
-    assert.equal(outcome.status, "ok");
-    assert.deepEqual(singleCalls, ["s1", "s2"]);
-    assert.deepEqual(savedLocalIds, ["s1", "s2"]);
+    assert.equal(multiOutcome.status, "error");
+    assert.deepEqual(singleCalls, []);
+    assert.deepEqual(savedLocalIds, []);
+    assert.equal(errors.length, 1);
+    assert.equal(coord.isPending("s1"), false);
+    assert.equal(coord.isPending("s2"), false);
+
+    // Single-rule invocation still works via saveRule when saveRulesBatch is omitted.
+    const singleOutcome = await coord.saveBatchFormRules({
+      rules: [makeRule({ id: "s3", match_mode: "process_name", pattern: "c.exe" })],
+    });
+    assert.equal(singleOutcome.status, "ok");
+    assert.deepEqual(singleCalls, ["s3"]);
+    assert.deepEqual(savedLocalIds, ["s3"]);
   });
 });

@@ -1,5 +1,7 @@
 import type { AppRule, AppSplitLaneRule, MatchMode } from "./types";
 
+export const MAX_BATCH_RULES = 64;
+
 export interface FilterableSelectOption<T extends string = string> {
   value: T;
   label: string;
@@ -494,4 +496,106 @@ export function countActiveAdvancedRuleOptions(params: {
     count += 1;
   }
   return count;
+}
+
+export interface ResolvedRuleFormTargets {
+  targets: BatchRuleTarget[];
+  isBatch: boolean;
+  normalizedSingleFromDelimited: boolean;
+  exceedsMaxBatch: boolean;
+}
+
+/**
+ * Single source of truth resolving the effective target list for both UI state
+ * and form submission (handles edit mode, multi-pick batch cards, and delimited
+ * manual `process_name` input including deduplicating e.g. `foo.exe;FOO.EXE`).
+ */
+export function resolveRuleFormTargets(params: {
+  editingRule: boolean;
+  batchTargets: readonly BatchRuleTarget[];
+  matchMode: MatchMode;
+  pattern: string;
+  ruleName: string;
+}): ResolvedRuleFormTargets {
+  const { editingRule, batchTargets, matchMode, pattern, ruleName } = params;
+  const trimmed = pattern.trim();
+
+  if (editingRule) {
+    if (!trimmed) {
+      return {
+        targets: [],
+        isBatch: false,
+        normalizedSingleFromDelimited: false,
+        exceedsMaxBatch: false,
+      };
+    }
+    return {
+      targets: [
+        {
+          key: normalizeTargetKey(matchMode, trimmed),
+          name: deriveTargetDisplayName(ruleName, matchMode, trimmed) || trimmed,
+          matchMode,
+          pattern: trimmed,
+          fallbackPackageFamily: matchMode === "package_family" ? trimmed : null,
+        },
+      ],
+      isBatch: false,
+      normalizedSingleFromDelimited: false,
+      exceedsMaxBatch: false,
+    };
+  }
+
+  if (batchTargets.length > 1) {
+    return {
+      targets: [...batchTargets],
+      isBatch: true,
+      normalizedSingleFromDelimited: false,
+      exceedsMaxBatch: batchTargets.length > MAX_BATCH_RULES,
+    };
+  }
+
+  if (matchMode === "process_name" && /[\r\n;；,，]/.test(pattern)) {
+    const parsed = parseBatchManualTargets(pattern, "process_name");
+    return {
+      targets: parsed,
+      isBatch: parsed.length > 1,
+      normalizedSingleFromDelimited: parsed.length === 1,
+      exceedsMaxBatch: parsed.length > MAX_BATCH_RULES,
+    };
+  }
+
+  if (trimmed.length > 0) {
+    return {
+      targets: [
+        {
+          key: normalizeTargetKey(matchMode, trimmed),
+          name: deriveTargetDisplayName(ruleName, matchMode, trimmed) || trimmed,
+          matchMode,
+          pattern: trimmed,
+          fallbackPackageFamily: matchMode === "package_family" ? trimmed : null,
+        },
+      ],
+      isBatch: false,
+      normalizedSingleFromDelimited: false,
+      exceedsMaxBatch: false,
+    };
+  }
+
+  return {
+    targets: [],
+    isBatch: false,
+    normalizedSingleFromDelimited: false,
+    exceedsMaxBatch: false,
+  };
+}
+
+/**
+ * Returns whether an item in the multi-select picker may be toggled on without
+ * exceeding `MAX_BATCH_RULES`.
+ */
+export function canAddMorePickerTargets(
+  selectedCount: number,
+  isAlreadySelected: boolean,
+): boolean {
+  return isAlreadySelected || selectedCount < MAX_BATCH_RULES;
 }

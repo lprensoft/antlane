@@ -4518,6 +4518,40 @@ rules:
             other => panic!("expected RulesBatchSaved response, got {other:?}"),
         }
         assert_eq!(engine.get_status().await.config.rules.len(), 3);
+
+        // 4. Exceeding MAX_BATCH_RULES (65 rules) fails atomically without adding any rule.
+        let too_many: Vec<_> = (0..=antlane_common::MAX_BATCH_RULES)
+            .map(|i| make_rule(&format!("TooMany{i}"), &format!("toomany{i}.exe")))
+            .collect();
+        let max_err = engine
+            .handle(
+                IpcRequest::SaveRulesBatch {
+                    rules: too_many,
+                    expected_preset_id: None,
+                    expected_revision: None,
+                },
+                std::process::id(),
+                true,
+            )
+            .await;
+        assert!(matches!(max_err, IpcResponse::Error { .. }));
+        assert_eq!(engine.get_status().await.config.rules.len(), 3);
+
+        // 5. Stale expected_revision fails atomically without adding any rule.
+        let stale_err = engine
+            .handle(
+                IpcRequest::SaveRulesBatch {
+                    rules: vec![make_rule("StaleA", "stale-a.exe"), make_rule("StaleB", "stale-b.exe")],
+                    expected_preset_id: None,
+                    expected_revision: Some(u64::MAX),
+                },
+                std::process::id(),
+                true,
+            )
+            .await;
+        assert!(matches!(stale_err, IpcResponse::Error { .. }));
+        assert_eq!(engine.get_status().await.config.rules.len(), 3);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

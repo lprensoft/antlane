@@ -10901,6 +10901,32 @@ html[data-palette-texture="on"] :where(
   margin-right: auto;
 }
 
+.rule-editor-error-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 20px 12px;
+  padding: 8px 10px 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.rule-editor-error-bar > span {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.rule-editor-error-bar svg,
+.rule-editor-error-bar .ui-icon {
+  flex-shrink: 0;
+}
+
 .rule-outbound-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);

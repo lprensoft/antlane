@@ -39,7 +39,7 @@ export function Modal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape" && !preventClose) {
+      if (ev.key === "Escape" && !ev.defaultPrevented && !preventClose) {
         onCloseRef.current();
       }
     };

@@ -17,6 +17,7 @@ import {
 import {
   buildBatchRulesFromDraft,
   buildExistingRuleTargetKeySet,
+  canAddMorePickerTargets,
   countActiveAdvancedRuleOptions,
   createTargetPickTracker,
   deriveTargetDisplayName,
@@ -24,6 +25,7 @@ import {
   normalizeTargetKey,
   parseBatchManualTargets,
   resolveInboundAuthPayload,
+  resolveRuleFormTargets,
   shouldAutofillRuleName,
   type BatchRuleTarget,
   type TargetPickTracker,
@@ -40,6 +42,7 @@ import {
 } from "../presetConflict";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
+  MAX_BATCH_RULES,
   MAX_CUSTOM_LISTENERS,
   MAX_SPLIT_LANES_PER_RULE,
   PASSWORD_MASK,
@@ -378,8 +381,10 @@ export function RulesPage({
 
   const [showRuleForm, setShowRuleForm] = useState(false);
   const [ruleFormTab, setRuleFormTab] = useState<"basic" | "advanced">("basic");
+  const [ruleFormError, setRuleFormError] = useState<string | null>(null);
   const [batchTargets, setBatchTargets] = useState<BatchRuleTarget[]>([]);
   const [pickerDraftTargets, setPickerDraftTargets] = useState<BatchRuleTarget[]>([]);
+  const [pickerSelectionMode, setPickerSelectionMode] = useState<"multi" | "single">("multi");
   const [ruleId, setRuleId] = useState<string>(() => crypto.randomUUID());
   const [editingRule, setEditingRule] = useState(false);
   const [ruleEnabled, setRuleEnabled] = useState(true);
@@ -559,8 +564,21 @@ export function RulesPage({
   const proxies = status?.config.proxies ?? [];
   const hasActiveProfile = Boolean(status?.mihomo?.has_profile);
   const ruleEditorOpen = showRuleForm || editingRule;
-  const isBatchMode = !editingRule && batchTargets.length > 1;
-  const pickerMultiSelect = !editingRule && !pickerForFilterOnly;
+  const resolvedFormTargets = useMemo(
+    () =>
+      resolveRuleFormTargets({
+        editingRule,
+        batchTargets,
+        matchMode,
+        pattern,
+        ruleName,
+      }),
+    [editingRule, batchTargets, matchMode, pattern, ruleName],
+  );
+  const isBatchMode = resolvedFormTargets.isBatch;
+  const hasBatchCard = !editingRule && batchTargets.length > 1;
+  const pickerMultiSelect =
+    !editingRule && !pickerForFilterOnly && pickerSelectionMode === "multi";
   const existingRuleTargetKeySet = useMemo(
     () => buildExistingRuleTargetKeySet(rules),
     [rules],
@@ -1368,8 +1386,10 @@ export function RulesPage({
     ruleFormEpochRef.current += 1;
     formPresetTokenRef.current = getStatusPresetToken(status);
     setRuleFormTab("basic");
+    setRuleFormError(null);
     setBatchTargets([]);
     setPickerDraftTargets([]);
+    setPickerSelectionMode("multi");
     setRuleId(crypto.randomUUID());
     setEditingRule(false);
     setRuleEnabled(true);
@@ -1446,6 +1466,7 @@ export function RulesPage({
     const handleKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         setShowTargetMenu(false);
       }
     };
@@ -1966,6 +1987,24 @@ export function RulesPage({
 
   const handleTargetInputPaste = (e: ClipboardEvent<HTMLInputElement>) => {
     const pasted = e.clipboardData.getData("text");
+    if (!editingRule && matchMode === "process_name" && /[\r\n]/.test(pasted)) {
+      e.preventDefault();
+      const normalized = pasted
+        .split(/[\r\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .join("; ");
+      targetPickTracker.invalidate();
+      setPattern(normalized);
+      setBatchTargets([]);
+      setRuleFormError(null);
+      if (normalized) {
+        setTargetMissingError(false);
+      }
+      setInspectedTargetState(null);
+      setResolvedFileNotice(null);
+      return;
+    }
     const unquoted = stripOuterQuotesIfLocalFilePath(pasted);
     if (!unquoted) return;
     const input = e.currentTarget;
@@ -2021,7 +2060,7 @@ export function RulesPage({
     }
   };
 
-  const handleOpenAppPicker = () => {
+  const handleOpenAppPicker = (mode: "multi" | "replace" = "multi") => {
     setInstalledSearch("");
     setProcessSearch("");
     setShowHiddenMsix(false);
@@ -2034,21 +2073,10 @@ export function RulesPage({
     setPickerForFilterOnly(false);
     setExpandedPickerExes({});
     setInstalledKindFilter(matchMode === "package_family" ? "msix" : "all");
-    if (!editingRule) {
-      if (batchTargets.length > 0) {
-        setPickerDraftTargets(batchTargets);
-      } else if (pattern.trim()) {
-        const single: BatchRuleTarget = {
-          key: normalizeTargetKey(matchMode, pattern.trim()),
-          name: deriveTargetDisplayName(ruleName, matchMode, pattern.trim()) || pattern.trim(),
-          matchMode,
-          pattern: pattern.trim(),
-          fallbackPackageFamily: matchMode === "package_family" ? pattern.trim() : null,
-        };
-        setPickerDraftTargets([single]);
-      } else {
-        setPickerDraftTargets([]);
-      }
+    const useMulti = !editingRule && mode === "multi";
+    setPickerSelectionMode(useMulti ? "multi" : "single");
+    if (useMulti) {
+      setPickerDraftTargets(resolvedFormTargets.targets.slice(0, MAX_BATCH_RULES));
     } else {
       setPickerDraftTargets([]);
     }
@@ -2207,11 +2235,16 @@ export function RulesPage({
     if (existingRuleTargetKeySet.has(target.key)) {
       return;
     }
-    setPickerDraftTargets((prev) =>
-      prev.some((t) => t.key === target.key)
-        ? prev.filter((t) => t.key !== target.key)
-        : [...prev, target],
-    );
+    setPickerDraftTargets((prev) => {
+      const already = prev.some((t) => t.key === target.key);
+      if (already) {
+        return prev.filter((t) => t.key !== target.key);
+      }
+      if (!canAddMorePickerTargets(prev.length, false)) {
+        return prev;
+      }
+      return [...prev, target];
+    });
   };
 
   const handleConfirmMultiPick = () => {
@@ -2305,8 +2338,10 @@ export function RulesPage({
       handleTogglePickerDraftTarget(target);
       return;
     }
+    setBatchTargets(!editingRule ? [target] : []);
     setMatchMode(target.matchMode);
     setPattern(target.pattern);
+    setRuleFormError(null);
     targetPickTracker.invalidate();
     setTargetMissingError(false);
     setShowTargetMenu(false);
@@ -2322,8 +2357,10 @@ export function RulesPage({
       handleTogglePickerDraftTarget(target);
       return;
     }
+    setBatchTargets(!editingRule ? [target] : []);
     setMatchMode(target.matchMode);
     setPattern(target.pattern);
+    setRuleFormError(null);
     targetPickTracker.invalidate();
     setTargetMissingError(false);
     setShowTargetMenu(false);
@@ -2389,30 +2426,33 @@ export function RulesPage({
       return;
     }
     onError(null);
-    const manualBatchFromPattern =
-      !editingRule &&
-      batchTargets.length <= 1 &&
-      matchMode === "process_name" &&
-      /[\r\n;；,，]/.test(pattern)
-        ? parseBatchManualTargets(pattern, matchMode)
-        : [];
-    const effectiveBatchTargets: BatchRuleTarget[] =
-      !editingRule && batchTargets.length > 1
-        ? batchTargets
-        : manualBatchFromPattern.length > 1
-          ? manualBatchFromPattern
-          : [];
-    const savingBatch = effectiveBatchTargets.length > 1;
+    setRuleFormError(null);
+    const effectiveBatchTargets = resolvedFormTargets.targets;
+    const savingBatch = resolvedFormTargets.isBatch;
 
-    if (!savingBatch && !pattern.trim()) {
+    if (resolvedFormTargets.exceedsMaxBatch) {
+      const msg = t("rules.batchMaxExceededErr", { max: MAX_BATCH_RULES });
+      setRuleFormTab("basic");
+      setRuleFormError(msg);
+      return;
+    }
+
+    if (effectiveBatchTargets.length === 0) {
       setRuleFormTab("basic");
       setTargetMissingError(true);
-      onError(t("rules.errMissingTarget"));
+      setRuleFormError(t("rules.errMissingTarget"));
       if (showManualTargetEditor) {
         targetPatternInputRef.current?.focus();
       }
       return;
     }
+    const singleResolvedTarget = !savingBatch ? effectiveBatchTargets[0] : null;
+    const effectiveSinglePattern = singleResolvedTarget
+      ? singleResolvedTarget.pattern
+      : pattern.trim();
+    const effectiveSingleMatchMode = singleResolvedTarget
+      ? singleResolvedTarget.matchMode
+      : matchMode;
     let action: RuleAction;
     if (actionType === "proxy") {
       action = { type: "proxy", proxy_id: BUILTIN_MIHOMO_PROXY_ID };
@@ -2428,7 +2468,7 @@ export function RulesPage({
         : null;
     if (action.type === "proxy" && ruleTargetSource && !mihomoTarget) {
       setRuleFormTab("basic");
-      onError(t("rules.errSelectCrossProfileNode"));
+      setRuleFormError(t("rules.errSelectCrossProfileNode"));
       return;
     }
     const finalKillSwitch =
@@ -2440,7 +2480,7 @@ export function RulesPage({
       ["DIRECT", "PASS", "COMPATIBLE"].includes(mihomoTarget.trim().toUpperCase())
     ) {
       setRuleFormTab("basic");
-      onError(t("rules.errKillSwitchDirectTarget"));
+      setRuleFormError(t("rules.errKillSwitchDirectTarget"));
       return;
     }
 
@@ -2475,7 +2515,7 @@ export function RulesPage({
         setRuleFormTab("advanced");
         setShowSplitLanes(true);
         setSplitLaneFormError(errMsg);
-        onError(errMsg);
+        setRuleFormError(errMsg);
         return;
       }
       finalSplitLanes = splitRes.lanes;
@@ -2508,15 +2548,23 @@ export function RulesPage({
         setRuleFormTab("advanced");
         setShowExitGuard(true);
         setExitGuardFormError(msg);
-        onError(msg);
+        setRuleFormError(msg);
         return;
       }
       setExitGuardFormError(null);
       finalExitGuard = egRes.config ?? undefined;
     }
 
+    if (savingBatch && effectiveProcessFilter.activeCount > 0) {
+      const msg = t("rules.batchProcessFilterConflictErr");
+      setRuleFormTab("advanced");
+      setPfOpen(true);
+      setRuleFormError(msg);
+      return;
+    }
+
     let finalProcessFilter: AppRule["process_filter"] = undefined;
-    if (!savingBatch && matchMode !== "package_family") {
+    if (!savingBatch && effectiveSingleMatchMode !== "package_family") {
       const pfRes = buildAndValidateProcessFilter({
         cmdlinePatterns: effectiveProcessFilter.cmdlinePatterns,
         cwdPrefixes: effectiveProcessFilter.cwdPrefixes,
@@ -2527,7 +2575,7 @@ export function RulesPage({
         setRuleFormTab("advanced");
         setPfOpen(true);
         setPfFormError(msg);
-        onError(msg);
+        setRuleFormError(msg);
         return;
       }
       setPfFormError(null);
@@ -2566,8 +2614,12 @@ export function RulesPage({
             setShowRuleForm(false);
           },
           onError: (err) => {
-            if (isPresetChangedConflict(err)) {
-              onError(formatPresetConflictError(err, t));
+            if (mountedRef.current && ruleFormEpochRef.current === saveEpoch) {
+              setRuleFormError(
+                isPresetChangedConflict(err)
+                  ? formatPresetConflictError(err, t)
+                  : String(err),
+              );
             }
           },
         });
@@ -2582,12 +2634,19 @@ export function RulesPage({
       return;
     }
 
+    const resolvedSingleName =
+      ruleName.trim() ||
+      (resolvedFormTargets.normalizedSingleFromDelimited
+        ? singleResolvedTarget?.name
+        : undefined) ||
+      effectiveSinglePattern;
+
     const draftRule: AppRule = {
       id: ruleId,
-      name: ruleName.trim() || pattern.trim(),
+      name: resolvedSingleName,
       enabled: editingRule ? ruleEnabled : true,
-      match_mode: matchMode,
-      pattern: pattern.trim(),
+      match_mode: effectiveSingleMatchMode,
+      pattern: effectiveSinglePattern,
       include_children: includeChildren,
       kill_switch: finalKillSwitch,
       action,
@@ -2604,7 +2663,7 @@ export function RulesPage({
     try {
       const outcome = await ruleCoordinator.saveFormRule({
         rule: draftRule,
-        customRuleName: ruleName,
+        customRuleName: resolvedSingleName,
         presetToken: formPresetTokenRef.current ?? getStatusPresetToken(status),
         shouldCommit: () => mountedRef.current,
         shouldUpdateUi: () =>
@@ -2622,8 +2681,12 @@ export function RulesPage({
           setShowRuleForm(false);
         },
         onError: (err) => {
-          if (isPresetChangedConflict(err)) {
-            onError(formatPresetConflictError(err, t));
+          if (mountedRef.current && ruleFormEpochRef.current === saveEpoch) {
+            setRuleFormError(
+              isPresetChangedConflict(err)
+                ? formatPresetConflictError(err, t)
+                : String(err),
+            );
           }
         },
       });
@@ -2643,8 +2706,10 @@ export function RulesPage({
     formPresetTokenRef.current = getStatusPresetToken(status);
     targetPickTracker.invalidate();
     setRuleFormTab("basic");
+    setRuleFormError(null);
     setBatchTargets([]);
     setPickerDraftTargets([]);
+    setPickerSelectionMode("multi");
     setInspectedTargetState(null);
     setResolvedFileNotice(null);
     setShowManualTargetEditor(false);
@@ -3349,18 +3414,25 @@ export function RulesPage({
           batchTargets.length <= 1 &&
           matchMode === "process_name" &&
           /[\r\n;；,，]/.test(pattern)
-            ? parseBatchManualTargets(pattern, matchMode)
+            ? resolvedFormTargets.targets
             : [];
-        const effectiveBatchCount =
-          !editingRule && batchTargets.length > 1
-            ? batchTargets.length
-            : manualBatchPreview.length > 1
-              ? manualBatchPreview.length
-              : 0;
-        const submitIsBatch = effectiveBatchCount > 1;
+        const effectiveBatchCount = resolvedFormTargets.isBatch
+          ? resolvedFormTargets.targets.length
+          : 0;
+        const submitIsBatch = resolvedFormTargets.isBatch;
+        const hasBatchIgnoredProcessFilter =
+          isBatchMode && effectiveProcessFilter.activeCount > 0;
+        const handleClearProcessFilterForBatch = () => {
+          setPfCmdPatterns([]);
+          setPfCmdInput("");
+          setPfCwdPrefixes([]);
+          setPfCwdInput("");
+          setPfFormError(null);
+          setRuleFormError(null);
+        };
         const batchHasProcessName =
           !editingRule &&
-          batchTargets.some((item) => item.matchMode === "process_name");
+          resolvedFormTargets.targets.some((item) => item.matchMode === "process_name");
         const closeRuleEditor = () => {
           resetRuleForm();
           setShowRuleForm(false);
@@ -3614,7 +3686,7 @@ export function RulesPage({
                   <section className="rule-form-section">
                     <div className="rule-form-section-title">{t("rules.stepTargetTitle")}</div>
 
-                    {isBatchMode && (
+                    {hasBatchCard && (
                       <div className="rule-batch-card">
                         <div className="rule-batch-head">
                           <span className="rule-batch-title">
@@ -3631,7 +3703,7 @@ export function RulesPage({
                                 disabled={formDisabled}
                                 onClick={() => {
                                   setShowTargetMenu(false);
-                                  handleOpenAppPicker();
+                                  handleOpenAppPicker("multi");
                                 }}
                               >
                                 <PlusIcon width={13} height={13} />
@@ -3713,7 +3785,7 @@ export function RulesPage({
                       </div>
                     )}
 
-                    {!isBatchMode && !hasTarget && !showManualTargetEditor && (
+                    {!hasBatchCard && !hasTarget && !showManualTargetEditor && (
                       <div
                         className={`rule-target-empty-box${targetMissingError ? " is-error" : ""}`}
                       >
@@ -3727,7 +3799,7 @@ export function RulesPage({
                             disabled={formDisabled}
                             onClick={() => {
                               setShowTargetMenu(false);
-                              handleOpenAppPicker();
+                              handleOpenAppPicker("multi");
                             }}
                           >
                             <CpuIcon />
@@ -3755,7 +3827,7 @@ export function RulesPage({
                       </div>
                     )}
 
-                    {!isBatchMode && hasTarget && (
+                    {!hasBatchCard && hasTarget && (
                       <div className="rule-target-preview-card">
                         <RuleAppIcon
                           matchMode={matchMode}
@@ -3786,7 +3858,7 @@ export function RulesPage({
                             <Button
                               size="sm"
                               disabled={formDisabled}
-                              onClick={handleOpenAppPicker}
+                              onClick={() => handleOpenAppPicker("multi")}
                             >
                               <PlusIcon width={13} height={13} />
                               <span>{t("rules.batchAddMoreBtn")}</span>
@@ -3802,7 +3874,7 @@ export function RulesPage({
                               disabled={formDisabled}
                               onClick={() => {
                                 setShowTargetMenu(false);
-                                handleOpenAppPicker();
+                                handleOpenAppPicker("replace");
                               }}
                             >
                               <span>{t("rules.changeAppBtn")}</span>
@@ -3834,7 +3906,7 @@ export function RulesPage({
                       </div>
                     )}
 
-                    {!isBatchMode && showManualTargetEditor && (
+                    {!hasBatchCard && showManualTargetEditor && (
                       <div
                         className={`rule-target-advanced-panel${
                           targetMissingError && !hasTarget ? " is-error" : ""
@@ -4016,6 +4088,26 @@ export function RulesPage({
                             {t("rules.cliSharedRuntimeFilterBtn")}
                           </Button>
                         )}
+                      </div>
+                    )}
+
+                    {hasBatchIgnoredProcessFilter && (
+                      <div className="inline-hint warn wsl-inline-callout">
+                        <span className="wsl-inline-callout-text">
+                          <AlertIcon width={14} height={14} />
+                          <span>
+                            {t("rules.batchProcessFilterConflictWarn", {
+                              count: effectiveProcessFilter.activeCount,
+                            })}
+                          </span>
+                        </span>
+                        <Button
+                          size="sm"
+                          disabled={formDisabled}
+                          onClick={handleClearProcessFilterForBatch}
+                        >
+                          {t("rules.batchClearProcessFilterBtn")}
+                        </Button>
                       </div>
                     )}
 
@@ -5572,7 +5664,27 @@ export function RulesPage({
 
                   {renderProcessFilterPanel()}
 
-                  {isBatchMode && (
+                  {hasBatchIgnoredProcessFilter && (
+                    <div className="inline-hint warn wsl-inline-callout">
+                      <span className="wsl-inline-callout-text">
+                        <AlertIcon width={14} height={14} />
+                        <span>
+                          {t("rules.batchProcessFilterConflictWarn", {
+                            count: effectiveProcessFilter.activeCount,
+                          })}
+                        </span>
+                      </span>
+                      <Button
+                        size="sm"
+                        disabled={formDisabled}
+                        onClick={handleClearProcessFilterForBatch}
+                      >
+                        {t("rules.batchClearProcessFilterBtn")}
+                      </Button>
+                    </div>
+                  )}
+
+                  {isBatchMode && !hasBatchIgnoredProcessFilter && (
                     <div className="inline-hint">
                       <InfoIcon
                         width={14}
@@ -5585,6 +5697,21 @@ export function RulesPage({
                 </section>
               )}
             </form>
+
+            {ruleFormError && (
+              <div className="rule-editor-error-bar" role="alert">
+                <AlertIcon width={14} height={14} />
+                <span className="selectable">{ruleFormError}</span>
+                <button
+                  type="button"
+                  className="rule-batch-remove"
+                  aria-label={t("common.close")}
+                  onClick={() => setRuleFormError(null)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
           </Modal>
         );
       })()}
@@ -7661,6 +7788,11 @@ export function RulesPage({
                       })
                     : t("rules.pickerMultiHint")}
                 </span>
+                {pickerDraftTargets.length >= MAX_BATCH_RULES && (
+                  <Badge tone="warn">
+                    {t("rules.pickerMaxReachedTip", { max: MAX_BATCH_RULES })}
+                  </Badge>
+                )}
                 {pickerDraftTargets.length > 0 && (
                   <Button
                     size="sm"
@@ -7807,16 +7939,28 @@ export function RulesPage({
                         batchTarget &&
                           pickerDraftTargets.some((t) => t.key === batchTarget.key),
                       );
+                    const maxReached =
+                      pickerMultiSelect &&
+                      !canAddMorePickerTargets(pickerDraftTargets.length, isSelected);
+                    const itemDisabled = alreadyExists || maxReached;
                     return (
                       <button
                         key={app.id}
                         type="button"
-                        disabled={alreadyExists}
+                        disabled={itemDisabled}
                         aria-pressed={pickerMultiSelect ? isSelected : undefined}
-                        title={alreadyExists ? t("rules.pickerAlreadyExistsTip") : undefined}
+                        title={
+                          alreadyExists
+                            ? t("rules.pickerAlreadyExistsTip")
+                            : maxReached
+                              ? t("rules.pickerMaxReachedTip", { max: MAX_BATCH_RULES })
+                              : undefined
+                        }
                         className={`process-picker-item${
                           isSelected ? " is-selected" : ""
-                        }${alreadyExists ? " is-existing is-disabled" : ""}`}
+                        }${alreadyExists ? " is-existing" : ""}${
+                          itemDisabled ? " is-disabled" : ""
+                        }`}
                         onClick={() => handleSelectInstalledApp(app)}
                       >
                         {pickerMultiSelect && (
@@ -7926,8 +8070,11 @@ export function RulesPage({
                   const isSelected =
                     pickerMultiSelect &&
                     pickerDraftTargets.some((t) => t.key === procBatchTarget.key);
+                  const maxReached =
+                    pickerMultiSelect &&
+                    !canAddMorePickerTargets(pickerDraftTargets.length, isSelected);
                   const rowDisabled =
-                    rowAction === "disabled_no_instances" || alreadyExists;
+                    rowAction === "disabled_no_instances" || alreadyExists || maxReached;
                   return (
                     <div key={proc.exe_path} className="process-picker-group">
                       <div className="process-picker-row">
@@ -7943,9 +8090,11 @@ export function RulesPage({
                           title={
                             alreadyExists
                               ? t("rules.pickerAlreadyExistsTip")
-                              : rowAction === "disabled_no_instances"
-                                ? t("rules.procPickerNoInstancesHint")
-                                : undefined
+                              : maxReached
+                                ? t("rules.pickerMaxReachedTip", { max: MAX_BATCH_RULES })
+                                : rowAction === "disabled_no_instances"
+                                  ? t("rules.procPickerNoInstancesHint")
+                                  : undefined
                           }
                           onClick={() => {
                             if (rowDisabled) {
