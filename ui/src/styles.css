@@ -10452,6 +10452,35 @@ body.is-resizing-sidebar * {
   min-width: 0;
 }
 
+.custom-group-source-provider-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+  width: fit-content;
+}
+
+.custom-group-source-provider-toggle input[type="checkbox"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.custom-group-preview-provider-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.custom-group-preview-provider-heading {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .custom-group-filter-label-row {
   display: flex;
   align-items: center;

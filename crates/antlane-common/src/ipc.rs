@@ -36,6 +36,8 @@ pub struct ProfileBindableNodesEntry {
     pub profile_name: String,
     #[serde(default)]
     pub nodes: Vec<ProfileBindableNode>,
+    #[serde(default)]
+    pub provider_count: usize,
 }
 
 pub fn format_preset_changed_conflict(
@@ -679,6 +681,8 @@ pub struct CustomProxyGroupRuntimeStatus {
     pub missing_members: Vec<String>,
     #[serde(default)]
     pub expanded_member_count: usize,
+    #[serde(default)]
+    pub expanded_provider_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -698,6 +702,18 @@ pub struct CustomProxyGroupSourcePreviewEntry {
     pub include_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_error: Option<String>,
+    #[serde(default)]
+    pub include_providers: bool,
+    #[serde(default)]
+    pub provider_count: usize,
+    #[serde(default)]
+    pub provider_names: Vec<String>,
+    #[serde(default)]
+    pub provider_preview_matched_count: usize,
+    #[serde(default)]
+    pub provider_preview_nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -708,6 +724,10 @@ pub struct CustomProxyGroupSourcesPreview {
     #[serde(default)]
     pub raw_dynamic_match_count: usize,
     pub total_combined_count: usize,
+    #[serde(default)]
+    pub total_provider_count: usize,
+    #[serde(default)]
+    pub total_provider_preview_count: usize,
     pub truncated: bool,
     pub has_errors: bool,
     #[serde(default)]

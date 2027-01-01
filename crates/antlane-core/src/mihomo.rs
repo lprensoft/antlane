@@ -20,10 +20,12 @@ use crate::mihomo_templates::{
     MAX_ROUTING_TEMPLATES,
 };
 use antlane_common::{
-    cross_profile_node_mihomo_name, custom_listener_mihomo_name, custom_proxy_mihomo_name,
+    cross_profile_node_mihomo_name, cross_profile_provider_mihomo_name,
+    cross_profile_provider_node_prefix, custom_listener_mihomo_name, custom_proxy_mihomo_name,
     default_dns_default_nameservers,
     default_dns_fake_ip_filter, default_dns_fallback, default_dns_nameservers,
     is_cross_profile_mihomo_name, parse_cross_profile_node_mihomo_name,
+    parse_cross_profile_provider_mihomo_name, parse_cross_profile_provider_node_mihomo_name,
     parse_custom_proxy_mihomo_name, BackupWarning, BrokenCustomProxyInfo, ConfigPreset,
     CustomListenerConfig,
     CustomListenerRuntimeStatus, CustomProxyGroupConfig, CustomProxyGroupRuntimeState,
@@ -2969,12 +2971,7 @@ fn validate_joint_dialer_or_group_chain_hops(
                     crossed_custom_group,
                 ));
             }
-            let Some(members) = group_effective_members.get(&gid) else {
-                return Err((
-                    format!("前置中转自定义代理组「{target}」无可用成员"),
-                    crossed_custom_group,
-                ));
-            };
+        if let Some(members) = group_effective_members.get(&gid) {
             let mut max_child_hops = 0usize;
             for mname in members {
                 if mname.trim().is_empty()
@@ -3001,6 +2998,10 @@ fn validate_joint_dialer_or_group_chain_hops(
                 max_child_hops = max_child_hops.max(h);
             }
             return Ok(max_child_hops);
+        }
+        // A surviving custom group backed purely by `proxy-providers` (no static members)
+        // has no static hops to traverse and is valid.
+        return Ok(0);
         }
 
         // Fail-closed ownership: never allow a target matching ANY declared custom group
@@ -3277,6 +3278,7 @@ pub const MAX_CUSTOM_GROUP_SOURCES: usize = 16;
 pub const MAX_CUSTOM_GROUP_MANUAL_MEMBERS: usize = 64;
 pub const MAX_CUSTOM_GROUP_PREVIEW_NODES_PER_SOURCE: usize = 64;
 pub const MAX_CUSTOM_GROUP_FILTER_CHARS: usize = 512;
+pub const MAX_CUSTOM_GROUP_PROVIDERS: usize = 32;
 
 pub(crate) fn compile_custom_group_filter_regex(pattern: &str) -> Result<regex::Regex> {
     regex::RegexBuilder::new(pattern)
@@ -3289,7 +3291,468 @@ pub(crate) fn compile_custom_group_filter_regex(pattern: &str) -> Result<regex::
 #[derive(Debug, Clone, Default)]
 struct ExpandedCustomGroupSources {
     dynamic_members: Vec<String>,
+    provider_uses: Vec<String>,
+    provider_filter: Option<String>,
     warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ResolvedCrossProfileBundle {
+    proxies: Vec<Mapping>,
+    proxy_providers: Vec<(String, Mapping)>,
+    expanded_sources: HashMap<Uuid, ExpandedCustomGroupSources>,
+}
+
+fn is_valid_raw_provider_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || name.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+        && !lower.starts_with("antlane-xp-")
+        && !lower.starts_with("antlane-ks-")
+}
+
+fn extract_valid_active_provider_names(root: &Mapping) -> Vec<String> {
+    let Some(providers) = mapping_get_ci(root, "proxy-providers").and_then(Value::as_mapping)
+    else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for key in providers.keys() {
+        if let Some(name) = yaml_mihomo_string(key) {
+            if is_valid_raw_provider_name(&name) && seen.insert(name.clone()) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn extract_yaml_valid_provider_count(yaml: &str) -> usize {
+    let Ok(mut val) = serde_yaml::from_str::<Value>(yaml) else {
+        return 0;
+    };
+    if apply_yaml_merge_recursive(&mut val).is_err() {
+        return 0;
+    }
+    let Some(root) = val.as_mapping() else {
+        return 0;
+    };
+    extract_valid_active_provider_names(root).len()
+}
+
+fn escape_mihomo_filter_backticks(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len());
+    let mut chars = pat.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some('`') => {
+                    chars.next();
+                    out.push_str("\\x60");
+                }
+                Some(next) => {
+                    chars.next();
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            }
+        } else if ch == '`' {
+            out.push_str("\\x60");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn rewrite_start_anchors_after_prefix(pat: &str, prefix: &str) -> String {
+    let anchor = format!("(?<=^{prefix})");
+    let mut out = String::with_capacity(pat.len());
+    let mut in_char_class = false;
+    let mut char_class_start = false;
+    let mut char_class_negated = false;
+    let mut chars = pat.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some('A') if !in_char_class => {
+                    chars.next();
+                    out.push_str(&anchor);
+                }
+                Some(next) => {
+                    chars.next();
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            }
+            if in_char_class {
+                char_class_start = false;
+                char_class_negated = false;
+            }
+            continue;
+        }
+        if !in_char_class {
+            if ch == '[' {
+                in_char_class = true;
+                char_class_start = true;
+                char_class_negated = false;
+                out.push(ch);
+            } else if ch == '^' {
+                out.push_str(&anchor);
+            } else {
+                out.push(ch);
+            }
+        } else {
+            if char_class_start && ch == '^' {
+                char_class_start = false;
+                char_class_negated = true;
+                out.push(ch);
+            } else if ch == ']' && !char_class_start && !char_class_negated {
+                in_char_class = false;
+                out.push(ch);
+            } else {
+                char_class_start = false;
+                char_class_negated = false;
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+fn compile_custom_group_provider_filter(
+    branches: &[(Option<Uuid>, Option<String>, Option<String>)],
+) -> Option<String> {
+    if branches.is_empty() {
+        return None;
+    }
+    let mut compiled: Vec<String> = Vec::with_capacity(branches.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for (profile_id, include_filter, exclude_filter) in branches {
+        let mut branch = match profile_id {
+            None => "^(?!antlane-(?:xp|custom|ks)-)".to_string(),
+            Some(pid) => {
+                let prefix = cross_profile_provider_node_prefix(*pid);
+                format!("^{prefix}")
+            }
+        };
+        if let Some(inc) = include_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let escaped = escape_mihomo_filter_backticks(inc);
+            let body = match profile_id {
+                None => escaped,
+                Some(pid) => {
+                    let prefix = cross_profile_provider_node_prefix(*pid);
+                    rewrite_start_anchors_after_prefix(&escaped, &prefix)
+                }
+            };
+            let _ = write!(branch, "(?=.*?(?:{body}))");
+        }
+        if let Some(exc) = exclude_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let escaped = escape_mihomo_filter_backticks(exc);
+            let body = match profile_id {
+                None => escaped,
+                Some(pid) => {
+                    let prefix = cross_profile_provider_node_prefix(*pid);
+                    rewrite_start_anchors_after_prefix(&escaped, &prefix)
+                }
+            };
+            let _ = write!(branch, "(?!.*?(?:{body}))");
+        }
+        if seen.insert(branch.clone()) {
+            compiled.push(branch);
+        }
+    }
+    (!compiled.is_empty()).then(|| compiled.join("`"))
+}
+
+fn sanitize_cross_profile_provider_entry(
+    pid: Uuid,
+    orig_name: &str,
+    entry_val: &Value,
+    profile_root: &Mapping,
+) -> std::result::Result<(String, Mapping, BTreeSet<String>), String> {
+    let Some(injected_name) = cross_profile_provider_mihomo_name(pid, orig_name) else {
+        return Err(format!("集合名称「{orig_name}」无效或使用保留前缀，已跳过"));
+    };
+    let Some(entry_map) = entry_val.as_mapping() else {
+        return Err(format!("集合「{orig_name}」配置不是 YAML Mapping，已跳过"));
+    };
+
+    let mut canonical_map = Mapping::with_capacity(entry_map.len());
+    let mut seen_ci: HashSet<String> = HashSet::with_capacity(entry_map.len());
+    for (ek, ev) in entry_map.iter() {
+        let Some(trimmed) = ek.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(format!("集合「{orig_name}」包含无效字段名，已跳过"));
+        };
+        let lower = trimmed.to_ascii_lowercase();
+        if !seen_ci.insert(lower.clone()) {
+            return Err(format!(
+                "集合「{orig_name}」存在重复或同名异写字段 \"{trimmed}\"，已跳过"
+            ));
+        }
+        let out_key = if matches!(
+            lower.as_str(),
+            "type" | "url" | "path" | "format" | "proxy" | "override" | "payload"
+        ) {
+            Value::String(lower)
+        } else {
+            ek.clone()
+        };
+        canonical_map.insert(out_key, ev.clone());
+    }
+
+    for field in ["type", "url", "path", "format"] {
+        if let Some(val) = canonical_map.get(field).filter(|x| !x.is_null()) {
+            if val.as_str().is_none() {
+                return Err(format!("集合「{orig_name}」的 {field} 字段必须是字符串，已跳过"));
+            }
+        }
+    }
+
+    let mut extra_xp_targets: BTreeSet<String> = BTreeSet::new();
+    let ptype = canonical_map
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    match ptype.as_str() {
+        "http" => {
+            let Some(raw_url) = canonical_map.get("url").and_then(Value::as_str) else {
+                return Err(format!("集合「{orig_name}」(type: http) 缺少有效 url，已跳过"));
+            };
+            if let Err(e) = validate_http_url(raw_url) {
+                return Err(format!("集合「{orig_name}」的 url 不安全 ({e})，已跳过"));
+            }
+            let pformat = canonical_map.get("format").and_then(Value::as_str);
+            let safe_path =
+                safe_http_provider_cache_path("proxy-providers", &injected_name, Some(raw_url), pformat);
+            canonical_map.remove("path");
+            canonical_map.insert(Value::String("path".into()), Value::String(safe_path));
+            // Strip any non-DIRECT `proxy:` fetch proxy so it never references a missing Profile B
+            // group or hijacks an active-profile group.
+            if let Some(proxy_val) = canonical_map.get("proxy") {
+                let keep_direct = yaml_mihomo_string(proxy_val)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("DIRECT"));
+                if !keep_direct {
+                    canonical_map.remove("proxy");
+                }
+            }
+        }
+        "file" => {
+            let Some(raw_path) = canonical_map.get("path").and_then(Value::as_str) else {
+                return Err(format!("集合「{orig_name}」(type: file) 缺少 path 字段，已跳过"));
+            };
+            if !is_safe_relative_provider_path(raw_path) {
+                return Err(format!(
+                    "集合「{orig_name}」的本地 path 不安全（禁止 '..'、盘符或绝对路径），已跳过"
+                ));
+            }
+        }
+        "inline" => {
+            let Some(payload_val) = canonical_map.get_mut("payload") else {
+                return Err(format!("集合「{orig_name}」(type: inline) 缺少 payload，已跳过"));
+            };
+            let Some(seq) = payload_val.as_sequence_mut() else {
+                return Err(format!(
+                    "集合「{orig_name}」(type: inline) 的 payload 必须是列表，已跳过"
+                ));
+            };
+            for item in seq.iter_mut() {
+                let Some(node_map) = item.as_mapping_mut() else {
+                    return Err(format!(
+                        "集合「{orig_name}」(type: inline) 的 payload 项必须是 YAML Mapping，已跳过"
+                    ));
+                };
+                match checked_yaml_dialer_proxy(node_map) {
+                    Ok(Some(dp)) => {
+                        if find_static_proxy_mapping(profile_root, &dp).is_none() {
+                            return Err(format!(
+                                "集合「{orig_name}」内联节点的 dialer-proxy「{dp}」在源订阅静态节点中不存在，已跳过"
+                            ));
+                        }
+                        let Some(rewritten) = cross_profile_node_mihomo_name(pid, &dp) else {
+                            return Err(format!(
+                                "集合「{orig_name}」内联节点的 dialer-proxy「{dp}」名称无效，已跳过"
+                            ));
+                        };
+                        let dp_keys: Vec<Value> = node_map
+                            .keys()
+                            .filter(|k| {
+                                k.as_str()
+                                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("dialer-proxy"))
+                            })
+                            .cloned()
+                            .collect();
+                        for k in dp_keys {
+                            node_map.remove(&k);
+                        }
+                        node_map.insert(
+                            Value::String("dialer-proxy".into()),
+                            Value::String(rewritten.clone()),
+                        );
+                        extra_xp_targets.insert(rewritten);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        return Err(format!(
+                            "集合「{orig_name}」内联节点的 dialer-proxy 配置异常，已跳过"
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some(path_val) = canonical_map.get("path").and_then(Value::as_str) {
+                if !is_safe_relative_provider_path(path_val) {
+                    return Err(format!(
+                        "集合「{orig_name}」的 path 不安全（禁止 '..'、盘符或绝对路径），已跳过"
+                    ));
+                }
+            }
+        }
+    }
+
+    // Rewrite top-level dialer-proxy if present
+    match checked_yaml_dialer_proxy(&canonical_map) {
+        Ok(Some(dp)) => {
+            if find_static_proxy_mapping(profile_root, &dp).is_none() {
+                return Err(format!(
+                    "集合「{orig_name}」的 dialer-proxy「{dp}」在源订阅静态节点中不存在，已跳过"
+                ));
+            }
+            let Some(rewritten) = cross_profile_node_mihomo_name(pid, &dp) else {
+                return Err(format!(
+                    "集合「{orig_name}」的 dialer-proxy「{dp}」名称无效，已跳过"
+                ));
+            };
+            let dp_keys: Vec<Value> = canonical_map
+                .keys()
+                .filter(|k| {
+                    k.as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("dialer-proxy"))
+                })
+                .cloned()
+                .collect();
+            for k in dp_keys {
+                canonical_map.remove(&k);
+            }
+            canonical_map.insert(
+                Value::String("dialer-proxy".into()),
+                Value::String(rewritten.clone()),
+            );
+            extra_xp_targets.insert(rewritten);
+        }
+        Ok(None) => {}
+        Err(_) => {
+            return Err(format!("集合「{orig_name}」的 dialer-proxy 配置异常，已跳过"));
+        }
+    }
+
+    // Sanitize & rewrite override mapping, then inject override.additional-prefix
+    let mut override_map = match canonical_map.remove("override") {
+        None | Some(Value::Null) => Mapping::new(),
+        Some(Value::Mapping(m)) => m,
+        Some(_) => {
+            return Err(format!("集合「{orig_name}」的 override 必须是 YAML Mapping，已跳过"));
+        }
+    };
+    match checked_yaml_dialer_proxy(&override_map) {
+        Ok(Some(dp)) => {
+            if find_static_proxy_mapping(profile_root, &dp).is_none() {
+                return Err(format!(
+                    "集合「{orig_name}」的 override.dialer-proxy「{dp}」在源订阅静态节点中不存在，已跳过"
+                ));
+            }
+            let Some(rewritten) = cross_profile_node_mihomo_name(pid, &dp) else {
+                return Err(format!(
+                    "集合「{orig_name}」的 override.dialer-proxy「{dp}」名称无效，已跳过"
+                ));
+            };
+            let dp_keys: Vec<Value> = override_map
+                .keys()
+                .filter(|k| {
+                    k.as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("dialer-proxy"))
+                })
+                .cloned()
+                .collect();
+            for k in dp_keys {
+                override_map.remove(&k);
+            }
+            override_map.insert(
+                Value::String("dialer-proxy".into()),
+                Value::String(rewritten.clone()),
+            );
+            extra_xp_targets.insert(rewritten);
+        }
+        Ok(None) => {}
+        Err(_) => {
+            return Err(format!(
+                "集合「{orig_name}」的 override.dialer-proxy 配置异常，已跳过"
+            ));
+        }
+    }
+
+    let prefix_keys: Vec<Value> = override_map
+        .keys()
+        .filter(|k| {
+            k.as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("additional-prefix"))
+        })
+        .cloned()
+        .collect();
+    if prefix_keys.len() > 1 {
+        return Err(format!(
+            "集合「{orig_name}」的 override 存在重复 additional-prefix 字段，已跳过"
+        ));
+    }
+    let mut existing_prefix = String::new();
+    for k in prefix_keys {
+        if let Some(v) = override_map.remove(&k) {
+            if !v.is_null() {
+                let Some(s) = v.as_str() else {
+                    return Err(format!(
+                        "集合「{orig_name}」的 override.additional-prefix 必须是字符串，已跳过"
+                    ));
+                };
+                if s.chars().any(|c| c.is_control()) {
+                    return Err(format!(
+                        "集合「{orig_name}」的 override.additional-prefix 包含非法控制字符，已跳过"
+                    ));
+                }
+                existing_prefix = s.to_string();
+            }
+        }
+    }
+    override_map.insert(
+        Value::String("additional-prefix".into()),
+        Value::String(format!(
+            "{}{existing_prefix}",
+            cross_profile_provider_node_prefix(pid)
+        )),
+    );
+    canonical_map.insert(
+        Value::String("override".into()),
+        Value::Mapping(override_map),
+    );
+
+    Ok((injected_name, canonical_map, extra_xp_targets))
 }
 
 fn expand_custom_proxy_group_sources<F>(
@@ -3298,15 +3761,21 @@ fn expand_custom_proxy_group_sources<F>(
     custom_proxy_groups: &[CustomProxyGroupConfig],
     profile_names: &HashMap<Uuid, String>,
     load_profile_yaml: F,
-) -> (HashMap<Uuid, ExpandedCustomGroupSources>, BTreeSet<String>)
+) -> (
+    HashMap<Uuid, ExpandedCustomGroupSources>,
+    BTreeSet<String>,
+    Vec<(String, Mapping)>,
+)
 where
     F: Fn(Uuid) -> Option<String>,
 {
     let mut expanded_map: HashMap<Uuid, ExpandedCustomGroupSources> = HashMap::new();
     let mut extra_xp_targets: BTreeSet<String> = BTreeSet::new();
+    let mut injected_providers_map: HashMap<String, Mapping> = HashMap::new();
+    let mut injected_providers_order: Vec<String> = Vec::new();
     let any_sources = custom_proxy_groups.iter().any(|g| !g.sources.is_empty());
     if !any_sources {
-        return (expanded_map, extra_xp_targets);
+        return (expanded_map, extra_xp_targets, Vec::new());
     }
 
     let active_nodes_cache: Option<Vec<String>> = if has_active_profile {
@@ -3319,7 +3788,15 @@ where
     } else {
         None
     };
+    let active_providers_cache: Option<Vec<String>> = if has_active_profile {
+        active_root.map(extract_valid_active_provider_names)
+    } else {
+        None
+    };
     let mut profile_nodes_cache: HashMap<Uuid, Option<Vec<String>>> = HashMap::new();
+    let mut profile_root_cache: HashMap<Uuid, Option<Mapping>> = HashMap::new();
+    let mut profile_providers_cache: HashMap<Uuid, (Vec<(String, Mapping, BTreeSet<String>)>, Vec<String>)> =
+        HashMap::new();
 
     for group in custom_proxy_groups {
         if group.sources.is_empty() {
@@ -3332,8 +3809,11 @@ where
             .filter(|m| !m.trim().is_empty())
             .cloned()
             .collect();
+        let mut seen_providers: HashSet<String> = HashSet::new();
+        let mut provider_branches: Vec<(Option<Uuid>, Option<String>, Option<String>)> = Vec::new();
         let mut total_count = seen.len();
         let mut truncated = false;
+        let mut provider_truncated = false;
 
         for source in &group.sources {
             let include_re = match source
@@ -3440,17 +3920,159 @@ where
                 entry.dynamic_members.push(member_name);
             }
 
-            if matched_in_source == 0 {
+            let mut providers_in_source = 0usize;
+            if source.include_providers {
+                match pin_profile_id {
+                    None => {
+                        if let Some(active_provs) = active_providers_cache.as_deref() {
+                            for pname in active_provs {
+                                providers_in_source += 1;
+                                if seen_providers.contains(pname) {
+                                    continue;
+                                }
+                                if entry.provider_uses.len() >= MAX_CUSTOM_GROUP_PROVIDERS {
+                                    if !provider_truncated {
+                                        provider_truncated = true;
+                                        entry.warnings.push(format!(
+                                            "引用节点集合总数超过上限 {MAX_CUSTOM_GROUP_PROVIDERS} 个，已截断超出部分"
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                seen_providers.insert(pname.clone());
+                                entry.provider_uses.push(pname.clone());
+                            }
+                        }
+                    }
+                    Some(pid) => {
+                        let (valid_provs, prov_warnings) =
+                            profile_providers_cache.entry(pid).or_insert_with(|| {
+                                let root_opt = profile_root_cache.entry(pid).or_insert_with(|| {
+                                    let raw = load_profile_yaml(pid)?;
+                                    let mut val = serde_yaml::from_str::<Value>(&raw).ok()?;
+                                    if apply_yaml_merge_recursive(&mut val).is_err() {
+                                        return None;
+                                    }
+                                    match val {
+                                        Value::Mapping(m) => Some(m),
+                                        _ => None,
+                                    }
+                                });
+                                let Some(profile_root) = root_opt.as_ref() else {
+                                    return (Vec::new(), Vec::new());
+                                };
+                                let matching_keys: Vec<&Value> = profile_root
+                                    .keys()
+                                    .filter(|k| {
+                                        k.as_str().is_some_and(|s| {
+                                            s.trim().eq_ignore_ascii_case("proxy-providers")
+                                        })
+                                    })
+                                    .collect();
+                                if matching_keys.len() > 1 {
+                                    return (
+                                        Vec::new(),
+                                        vec!["源订阅存在重复 proxy-providers 字段，已跳过其节点集合".to_string()],
+                                    );
+                                }
+                                let Some(sec_key) = matching_keys.into_iter().next() else {
+                                    return (Vec::new(), Vec::new());
+                                };
+                                let Some(sec_val) = profile_root.get(sec_key) else {
+                                    return (Vec::new(), Vec::new());
+                                };
+                                if matches!(sec_val, Value::Null) {
+                                    return (Vec::new(), Vec::new());
+                                }
+                                let Some(providers_map) = sec_val.as_mapping() else {
+                                    return (
+                                        Vec::new(),
+                                        vec!["源订阅 proxy-providers 不是 YAML Mapping，已跳过".to_string()],
+                                    );
+                                };
+                                let mut ok_list = Vec::new();
+                                let mut warn_list = Vec::new();
+                                for (pk, pv) in providers_map {
+                                    let Some(orig_name) = yaml_mihomo_string(pk) else {
+                                        warn_list.push("存在非字符串名称的节点集合，已跳过".to_string());
+                                        continue;
+                                    };
+                                    match sanitize_cross_profile_provider_entry(
+                                        pid,
+                                        &orig_name,
+                                        pv,
+                                        profile_root,
+                                    ) {
+                                        Ok(item) => ok_list.push(item),
+                                        Err(msg) => warn_list.push(msg),
+                                    }
+                                }
+                                (ok_list, warn_list)
+                            });
+                        for w in prov_warnings.iter() {
+                            entry.warnings.push(format!("{source_label}: {w}"));
+                        }
+                        for (injected_name, pmap, p_xp_targets) in valid_provs.iter() {
+                            providers_in_source += 1;
+                            if seen_providers.contains(injected_name) {
+                                continue;
+                            }
+                            if entry.provider_uses.len() >= MAX_CUSTOM_GROUP_PROVIDERS {
+                                if !provider_truncated {
+                                    provider_truncated = true;
+                                    entry.warnings.push(format!(
+                                        "引用节点集合总数超过上限 {MAX_CUSTOM_GROUP_PROVIDERS} 个，已截断超出部分"
+                                    ));
+                                }
+                                continue;
+                            }
+                            seen_providers.insert(injected_name.clone());
+                            entry.provider_uses.push(injected_name.clone());
+                            if !injected_providers_map.contains_key(injected_name) {
+                                injected_providers_map.insert(injected_name.clone(), pmap.clone());
+                                injected_providers_order.push(injected_name.clone());
+                            }
+                            extra_xp_targets.extend(p_xp_targets.iter().cloned());
+                        }
+                    }
+                }
+                if providers_in_source > 0 {
+                    provider_branches.push((
+                        pin_profile_id,
+                        source
+                            .include_filter
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        source
+                            .exclude_filter
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    ));
+                }
+            }
+
+            if matched_in_source == 0 && providers_in_source == 0 {
                 entry
                     .warnings
                     .push(format!("动态来源（{source_label}）未匹配到任何可用节点"));
             }
         }
 
+        if !entry.provider_uses.is_empty() {
+            entry.provider_filter = compile_custom_group_provider_filter(&provider_branches);
+        }
         expanded_map.insert(group.id, entry);
     }
 
-    (expanded_map, extra_xp_targets)
+    let injected_providers = injected_providers_order
+        .into_iter()
+        .filter_map(|name| injected_providers_map.remove(&name).map(|m| (name, m)))
+        .collect();
+    (expanded_map, extra_xp_targets, injected_providers)
 }
 
 /// Validates, sanitizes, and jointly injects standalone custom proxies (into `root["proxies"]`)
@@ -3581,7 +4203,9 @@ fn inject_custom_proxies_and_groups_with_expanded(
     let mut broken_groups: HashMap<Uuid, String> = HashMap::new();
     let mut group_missing: HashMap<Uuid, Vec<String>> = HashMap::new();
     let mut group_effective_members: HashMap<Uuid, Vec<String>> = HashMap::new();
+    let mut group_effective_providers: HashMap<Uuid, Vec<String>> = HashMap::new();
     let mut group_meta_names: HashMap<Uuid, String> = HashMap::new();
+    let root_provider_names: HashSet<String> = all_root_provider_names(root).into_iter().collect();
 
     for group in custom_proxy_groups {
         if !group_order.contains(&group.id) {
@@ -3676,14 +4300,28 @@ fn inject_custom_proxies_and_groups_with_expanded(
                         missing.push(raw_member.clone());
                     }
                 }
+                let mut valid_providers: Vec<String> = Vec::new();
+                let mut seen_providers: HashSet<String> = HashSet::new();
+                if let Some(exp) = expanded_sources.get(&gid) {
+                    for pname in &exp.provider_uses {
+                        if root_provider_names.contains(pname)
+                            && valid_providers.len() < MAX_CUSTOM_GROUP_PROVIDERS
+                            && seen_providers.insert(pname.clone())
+                        {
+                            valid_providers.push(pname.clone());
+                        }
+                    }
+                }
                 group_missing.insert(gid, missing);
-                if valid_members.is_empty() {
+                if valid_members.is_empty() && valid_providers.is_empty() {
                     broken_groups.insert(gid, "没有可用的有效成员".to_string());
                     group_effective_members.remove(&gid);
+                    group_effective_providers.remove(&gid);
                     pass_a_changed = true;
                     changed = true;
                 } else {
                     group_effective_members.insert(gid, valid_members);
+                    group_effective_providers.insert(gid, valid_providers);
                 }
             }
             if !pass_a_changed {
@@ -3852,6 +4490,7 @@ fn inject_custom_proxies_and_groups_with_expanded(
                 state: CustomProxyGroupRuntimeState::Broken,
                 missing_members,
                 expanded_member_count: 0,
+                expanded_provider_count: 0,
                 source_warnings,
                 reason: Some(reason),
             });
@@ -3860,10 +4499,13 @@ fn inject_custom_proxies_and_groups_with_expanded(
         let Some(group) = group_candidates.remove(&gid) else {
             continue;
         };
-        let Some(members) = group_effective_members.remove(&gid) else {
+        let members = group_effective_members.remove(&gid).unwrap_or_default();
+        let providers = group_effective_providers.remove(&gid).unwrap_or_default();
+        if members.is_empty() && providers.is_empty() {
             continue;
-        };
+        }
         let expanded_member_count = members.len();
+        let expanded_provider_count = providers.len();
         let mut gmap = Mapping::new();
         gmap.insert(Value::String("name".into()), Value::String(group.name.clone()));
         let type_str = match group.group_type {
@@ -3876,10 +4518,28 @@ fn inject_custom_proxies_and_groups_with_expanded(
             Value::String("type".into()),
             Value::String(type_str.into()),
         );
-        gmap.insert(
-            Value::String("proxies".into()),
-            Value::Sequence(members.into_iter().map(Value::String).collect()),
-        );
+        if !members.is_empty() {
+            gmap.insert(
+                Value::String("proxies".into()),
+                Value::Sequence(members.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !providers.is_empty() {
+            gmap.insert(
+                Value::String("use".into()),
+                Value::Sequence(providers.into_iter().map(Value::String).collect()),
+            );
+            if let Some(filter) = expanded_sources
+                .get(&gid)
+                .and_then(|e| e.provider_filter.as_deref())
+                .filter(|s| !s.is_empty())
+            {
+                gmap.insert(
+                    Value::String("filter".into()),
+                    Value::String(filter.to_string()),
+                );
+            }
+        }
         gmap.insert(
             Value::String("empty-fallback".into()),
             Value::String("REJECT".into()),
@@ -3924,6 +4584,7 @@ fn inject_custom_proxies_and_groups_with_expanded(
             state,
             missing_members,
             expanded_member_count,
+            expanded_provider_count,
             source_warnings,
             reason: None,
         });
@@ -3967,6 +4628,191 @@ enum CrossProfileSource<'a> {
         override_yaml: Option<(Uuid, &'a str)>,
     },
     ExplicitMap(&'a HashMap<Uuid, String>),
+}
+
+fn strip_reserved_cross_profile_providers_from_root(root: &mut Mapping) {
+    let Some(key) = mapping_find_key_ci(root, "proxy-providers") else {
+        return;
+    };
+    let mut remove_section = false;
+    if let Some(Value::Mapping(map)) = root.get_mut(&key) {
+        let reserved_keys: Vec<Value> = map
+            .keys()
+            .filter(|k| {
+                k.as_str()
+                    .is_some_and(is_cross_profile_mihomo_name)
+            })
+            .cloned()
+            .collect();
+        for rk in reserved_keys {
+            map.remove(&rk);
+        }
+        remove_section = map.is_empty();
+    }
+    if remove_section {
+        root.remove(&key);
+    }
+}
+
+fn pin_active_include_all_provider_groups(
+    root: &mut Mapping,
+    injecting_cross_profile_providers: bool,
+) {
+    if !injecting_cross_profile_providers {
+        return;
+    }
+    let original_active_providers = all_root_provider_names(root);
+    let Some(groups_key) = mapping_find_key_ci(root, "proxy-groups") else {
+        return;
+    };
+    let Some(Value::Sequence(groups)) = root.get_mut(&groups_key) else {
+        return;
+    };
+    for item in groups {
+        let Some(gmap) = item.as_mapping_mut() else {
+            continue;
+        };
+        let include_all = mapping_get_ci(gmap, "include-all")
+            .and_then(yaml_mihomo_bool)
+            .unwrap_or(false);
+        let include_all_providers = mapping_get_ci(gmap, "include-all-providers")
+            .and_then(yaml_mihomo_bool)
+            .unwrap_or(false);
+        if !include_all && !include_all_providers {
+            continue;
+        }
+        if include_all {
+            let keys: Vec<Value> = gmap
+                .keys()
+                .filter(|k| {
+                    k.as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("include-all"))
+                })
+                .cloned()
+                .collect();
+            for k in keys {
+                gmap.remove(&k);
+            }
+            let proxy_keys: Vec<Value> = gmap
+                .keys()
+                .filter(|k| {
+                    k.as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("include-all-proxies"))
+                })
+                .cloned()
+                .collect();
+            for k in proxy_keys {
+                gmap.remove(&k);
+            }
+            gmap.insert(
+                Value::String("include-all-proxies".into()),
+                Value::Bool(true),
+            );
+        }
+        if include_all_providers {
+            let keys: Vec<Value> = gmap
+                .keys()
+                .filter(|k| {
+                    k.as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("include-all-providers"))
+                })
+                .cloned()
+                .collect();
+            for k in keys {
+                gmap.remove(&k);
+            }
+        }
+        let use_keys: Vec<Value> = gmap
+            .keys()
+            .filter(|k| {
+                k.as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("use"))
+            })
+            .cloned()
+            .collect();
+        let mut use_list: Vec<String> = Vec::new();
+        let mut seen_use: HashSet<String> = HashSet::new();
+        for k in use_keys {
+            if let Some(Value::Sequence(seq)) = gmap.remove(&k) {
+                for v in seq {
+                    if let Some(s) = yaml_mihomo_string(&v).filter(|s| !s.trim().is_empty()) {
+                        if seen_use.insert(s.clone()) {
+                            use_list.push(s);
+                        }
+                    }
+                }
+            }
+        }
+        for pname in &original_active_providers {
+            if seen_use.insert(pname.clone()) {
+                use_list.push(pname.clone());
+            }
+        }
+        if !use_list.is_empty() {
+            gmap.insert(
+                Value::String("use".into()),
+                Value::Sequence(use_list.into_iter().map(Value::String).collect()),
+            );
+        } else if include_all_providers {
+            let has_proxies = mapping_get_ci(gmap, "proxies")
+                .and_then(Value::as_sequence)
+                .is_some_and(|s| !s.is_empty());
+            let has_iap = mapping_get_ci(gmap, "include-all-proxies")
+                .and_then(yaml_mihomo_bool)
+                .unwrap_or(false);
+            if !has_proxies && !has_iap {
+                gmap.insert(
+                    Value::String("proxies".into()),
+                    Value::Sequence(vec![Value::String("REJECT".into())]),
+                );
+            }
+        }
+    }
+}
+
+fn inject_cross_profile_proxy_providers(
+    root: &mut Mapping,
+    cross_profile_providers: &[(String, Mapping)],
+) {
+    if cross_profile_providers.is_empty() {
+        return;
+    }
+    let key = mapping_find_key_ci(root, "proxy-providers")
+        .unwrap_or_else(|| Value::String("proxy-providers".into()));
+    if !matches!(root.get(&key), Some(Value::Mapping(_))) {
+        root.remove(&key);
+        root.insert(
+            Value::String("proxy-providers".into()),
+            Value::Mapping(Mapping::new()),
+        );
+    }
+    let key = mapping_find_key_ci(root, "proxy-providers")
+        .unwrap_or_else(|| Value::String("proxy-providers".into()));
+    if let Some(Value::Mapping(map)) = root.get_mut(&key) {
+        for (name, pmap) in cross_profile_providers {
+            map.insert(Value::String(name.clone()), Value::Mapping(pmap.clone()));
+        }
+    }
+}
+
+fn inject_cross_profile_bundle_and_custom_groups(
+    root: &mut Mapping,
+    custom_proxies: &[ProxyServerConfig],
+    custom_proxy_groups: &[CustomProxyGroupConfig],
+    delay_test_url: &str,
+    bundle: &ResolvedCrossProfileBundle,
+) -> (Vec<BrokenCustomProxyInfo>, Vec<CustomProxyGroupRuntimeStatus>) {
+    strip_reserved_cross_profile_providers_from_root(root);
+    pin_active_include_all_provider_groups(root, !bundle.proxy_providers.is_empty());
+    inject_cross_profile_proxy_providers(root, &bundle.proxy_providers);
+    inject_cross_profile_proxies(root, &bundle.proxies);
+    inject_custom_proxies_and_groups_with_expanded(
+        root,
+        custom_proxies,
+        custom_proxy_groups,
+        delay_test_url,
+        &bundle.expanded_sources,
+    )
 }
 
 fn inject_cross_profile_proxies(root: &mut Mapping, cross_profile_proxies: &[Mapping]) {
@@ -4013,6 +4859,9 @@ fn exclude_internal_proxies_from_include_all_groups(root: &mut Mapping) {
             .and_then(yaml_mihomo_bool)
             .unwrap_or(false)
             || mapping_get_ci(gmap, "include-all-proxies")
+                .and_then(yaml_mihomo_bool)
+                .unwrap_or(false)
+            || mapping_get_ci(gmap, "include-all-providers")
                 .and_then(yaml_mihomo_bool)
                 .unwrap_or(false);
         if !include_all {
@@ -8056,6 +8905,7 @@ fn collect_reachable_proxy_groups_ci(
     let inspect_matched_groups = |matched_groups: Vec<(String, &Mapping)>,
                                   exact_key: &str,
                                   protected: &mut HashSet<String>,
+                                  protected_cross_profile_ids: &mut HashSet<Uuid>,
                                   queue: &mut Vec<String>,
                                   all_groups_protected: &mut bool,
                                   all_custom_proxies_protected: &mut bool,
@@ -8117,6 +8967,9 @@ fn collect_reachable_proxy_groups_ci(
                 mapping_get_ci(root, "proxy-providers").and_then(Value::as_mapping);
             for provider_name in group_provider_names(root, group_map) {
                 *touched_providers = true;
+                if let Some((pid, _)) = parse_cross_profile_provider_mihomo_name(&provider_name) {
+                    protected_cross_profile_ids.insert(pid);
+                }
                 let matched_providers = providers_map
                     .map(|providers| mapping_get_entries_exact_or_ci(providers, &provider_name))
                     .unwrap_or_default();
@@ -8172,6 +9025,9 @@ fn collect_reachable_proxy_groups_ci(
         if let Some((pid, _)) = parse_cross_profile_node_mihomo_name(&cur) {
             protected_cross_profile_ids.insert(pid);
         }
+        if let Some((pid, _)) = parse_cross_profile_provider_node_mihomo_name(&cur) {
+            protected_cross_profile_ids.insert(pid);
+        }
         if cur.eq_ignore_ascii_case("GLOBAL") {
             all_groups_protected = true;
             all_custom_proxies_protected = true;
@@ -8200,6 +9056,7 @@ fn collect_reachable_proxy_groups_ci(
                     exact_groups,
                     &cur,
                     &mut protected,
+                    &mut protected_cross_profile_ids,
                     &mut queue,
                     &mut all_groups_protected,
                     &mut all_custom_proxies_protected,
@@ -8220,6 +9077,7 @@ fn collect_reachable_proxy_groups_ci(
                     ci_groups,
                     &cur,
                     &mut protected,
+                    &mut protected_cross_profile_ids,
                     &mut queue,
                     &mut all_groups_protected,
                     &mut all_custom_proxies_protected,
@@ -9593,7 +10451,11 @@ fn build_runtime_yaml_inner_with_nrpt(
     used_ports: &mut HashSet<u16>,
     alloc_port: impl FnMut(&HashSet<u16>) -> Result<u16>,
 ) -> Result<BuiltRuntimeYaml> {
-    let empty_expanded = HashMap::new();
+    let empty_bundle = ResolvedCrossProfileBundle {
+        proxies: cross_profile_proxies.to_vec(),
+        proxy_providers: Vec::new(),
+        expanded_sources: HashMap::new(),
+    };
     build_runtime_yaml_inner_with_nrpt_and_sources(
         root,
         has_profile,
@@ -9629,9 +10491,8 @@ fn build_runtime_yaml_inner_with_nrpt(
         split_direct_enabled,
         existing_split_direct_port,
         nrpt_snapshot,
-        cross_profile_proxies,
+        &empty_bundle,
         custom_proxy_groups,
-        &empty_expanded,
         lan_inbound_suppressed,
         used_ports,
         alloc_port,
@@ -9674,9 +10535,8 @@ fn build_runtime_yaml_inner_with_nrpt_and_sources(
     split_direct_enabled: bool,
     existing_split_direct_port: Option<u16>,
     nrpt_snapshot: &crate::nrpt::NrptSnapshot,
-    cross_profile_proxies: &[Mapping],
+    cross_profile_bundle: &ResolvedCrossProfileBundle,
     custom_proxy_groups: &[CustomProxyGroupConfig],
-    expanded_group_sources: &HashMap<Uuid, ExpandedCustomGroupSources>,
     lan_inbound_suppressed: bool,
     used_ports: &mut HashSet<u16>,
     alloc_port: impl FnMut(&HashSet<u16>) -> Result<u16>,
@@ -9717,9 +10577,8 @@ fn build_runtime_yaml_inner_with_nrpt_and_sources(
         split_direct_enabled,
         existing_split_direct_port,
         nrpt_snapshot,
-        cross_profile_proxies,
+        cross_profile_bundle,
         custom_proxy_groups,
-        expanded_group_sources,
         lan_inbound_suppressed,
         used_ports,
         alloc_port,
@@ -9763,21 +10622,19 @@ fn build_runtime_yaml_inner_with_nrpt_sources_and_prev_dns(
     split_direct_enabled: bool,
     existing_split_direct_port: Option<u16>,
     nrpt_snapshot: &crate::nrpt::NrptSnapshot,
-    cross_profile_proxies: &[Mapping],
+    cross_profile_bundle: &ResolvedCrossProfileBundle,
     custom_proxy_groups: &[CustomProxyGroupConfig],
-    expanded_group_sources: &HashMap<Uuid, ExpandedCustomGroupSources>,
     lan_inbound_suppressed: bool,
     used_ports: &mut HashSet<u16>,
     mut alloc_port: impl FnMut(&HashSet<u16>) -> Result<u16>,
 ) -> Result<BuiltRuntimeYaml> {
-    inject_cross_profile_proxies(root, cross_profile_proxies);
     let (broken_custom_proxies, custom_proxy_group_statuses) =
-        inject_custom_proxies_and_groups_with_expanded(
+        inject_cross_profile_bundle_and_custom_groups(
             root,
             custom_proxies,
             custom_proxy_groups,
             effective_delay_test_url(cfg),
-            expanded_group_sources,
+            cross_profile_bundle,
         );
     let broken_custom_group_names_ci =
         broken_custom_group_names_ci_from_statuses(&custom_proxy_group_statuses);
@@ -14927,6 +15784,7 @@ fn hash_custom_proxy_group_params(hasher: &mut Sha256, group: &CustomProxyGroupC
             }
             None => hasher.update([0u8]),
         }
+        hasher.update([u8::from(src.include_providers)]);
     }
     match group.interval_secs {
         Some(v) => {
@@ -15000,6 +15858,7 @@ fn compute_system_updater_runtime_route_with_binary_kind(
         custom_proxies,
         custom_proxy_groups,
         cross_profile_proxies,
+        &[],
         delay_test_url,
         using_custom_binary,
         None,
@@ -15016,6 +15875,7 @@ fn compute_system_updater_runtime_route_with_binary_kind_and_sources(
     custom_proxies: &[ProxyServerConfig],
     custom_proxy_groups: &[CustomProxyGroupConfig],
     cross_profile_proxies: &[Mapping],
+    cross_profile_providers: &[(String, Mapping)],
     delay_test_url: &str,
     using_custom_binary: bool,
     expanded_sources: Option<&HashMap<Uuid, ExpandedCustomGroupSources>>,
@@ -15030,6 +15890,7 @@ fn compute_system_updater_runtime_route_with_binary_kind_and_sources(
     let parsed_profile_root: Option<Mapping> = if !custom_proxies.is_empty()
         || !custom_proxy_groups.is_empty()
         || !cross_profile_proxies.is_empty()
+        || !cross_profile_providers.is_empty()
     {
         let mut base = profile_yaml
             .and_then(|yaml| {
@@ -15041,18 +15902,26 @@ fn compute_system_updater_runtime_route_with_binary_kind_and_sources(
                 }
             })
             .unwrap_or_default();
-        inject_cross_profile_proxies(&mut base, cross_profile_proxies);
-        let _ = inject_custom_proxies_and_groups_with_expanded(
+        let bundle = ResolvedCrossProfileBundle {
+            proxies: cross_profile_proxies.to_vec(),
+            proxy_providers: cross_profile_providers.to_vec(),
+            expanded_sources: effective_expanded.clone(),
+        };
+        let _ = inject_cross_profile_bundle_and_custom_groups(
             &mut base,
             custom_proxies,
             custom_proxy_groups,
             delay_test_url,
-            effective_expanded,
+            &bundle,
         );
         Some(base)
     } else {
         None
     };
+    let xp_provider_by_name: HashMap<&str, &Mapping> = cross_profile_providers
+        .iter()
+        .map(|(n, m)| (n.as_str(), m))
+        .collect();
     let hash_bytes = |kind: u8,
                       target: Option<&str>,
                       include_profile: bool,
@@ -15228,6 +16097,7 @@ fn compute_system_updater_runtime_route_with_binary_kind_and_sources(
                     }
                 }
                 let mut seen_nodes = HashSet::new();
+                let mut reachable_xp_providers: BTreeSet<String> = BTreeSet::new();
                 while let Some(cur) = root_seeds.pop() {
                     if !seen_nodes.insert(cur.clone()) {
                         continue;
@@ -15254,7 +16124,66 @@ fn compute_system_updater_runtime_route_with_binary_kind_and_sources(
                                 }
                             }
                         }
+                        for pname in group_provider_names(root_map, gmap) {
+                            if parse_cross_profile_provider_mihomo_name(&pname).is_some() {
+                                if reachable_xp_providers.insert(pname.clone()) {
+                                    if let Some(pmap) = xp_provider_by_name.get(pname.as_str()) {
+                                        if let Ok(Some(dp)) = checked_yaml_dialer_proxy(pmap) {
+                                            if parse_cross_profile_node_mihomo_name(&dp).is_some() {
+                                                xp_queue.push_back(dp.trim().to_string());
+                                            }
+                                        }
+                                        if let Some(om) = mapping_get_ci(pmap, "override")
+                                            .and_then(Value::as_mapping)
+                                        {
+                                            if let Ok(Some(dp)) = checked_yaml_dialer_proxy(om) {
+                                                if parse_cross_profile_node_mihomo_name(&dp)
+                                                    .is_some()
+                                                {
+                                                    xp_queue.push_back(dp.trim().to_string());
+                                                }
+                                            }
+                                        }
+                                        if let Some(payload) = mapping_get_ci(pmap, "payload")
+                                            .and_then(Value::as_sequence)
+                                        {
+                                            for item in payload {
+                                                if let Some(nm) = item.as_mapping() {
+                                                    if let Ok(Some(dp)) =
+                                                        checked_yaml_dialer_proxy(nm)
+                                                    {
+                                                        if parse_cross_profile_node_mihomo_name(&dp)
+                                                            .is_some()
+                                                        {
+                                                            xp_queue
+                                                                .push_back(dp.trim().to_string());
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
+                }
+                if !reachable_xp_providers.is_empty() {
+                    hasher.update([1u8]);
+                    hasher.update((reachable_xp_providers.len() as u64).to_le_bytes());
+                    for xp_pname in &reachable_xp_providers {
+                        hasher.update((xp_pname.len() as u64).to_le_bytes());
+                        hasher.update(xp_pname.as_bytes());
+                        if let Some(pmap) = xp_provider_by_name.get(xp_pname.as_str()) {
+                            let canonical = serde_yaml::to_string(pmap).unwrap_or_default();
+                            hasher.update((canonical.len() as u64).to_le_bytes());
+                            hasher.update(canonical.as_bytes());
+                        } else {
+                            hasher.update([0xFEu8]);
+                        }
+                    }
+                } else {
+                    hasher.update([0u8]);
                 }
             }
             let mut reachable_xp: BTreeSet<String> = BTreeSet::new();
@@ -15407,6 +16336,39 @@ fn compute_system_updater_runtime_route_with_binary_kind_and_sources(
                         }
                     } else {
                         hasher.update([0u8]);
+                    }
+                    if let Some(gmap) = parsed_profile_root
+                        .as_ref()
+                        .and_then(|r| find_group_mapping(r, &group.name))
+                    {
+                        if let Some(use_seq) =
+                            mapping_get_ci(gmap, "use").and_then(Value::as_sequence)
+                        {
+                            hasher.update([1u8]);
+                            hasher.update((use_seq.len() as u64).to_le_bytes());
+                            for item in use_seq {
+                                if let Some(name) = yaml_mihomo_string(item) {
+                                    hasher.update([1u8]);
+                                    hasher.update((name.len() as u64).to_le_bytes());
+                                    hasher.update(name.as_bytes());
+                                } else {
+                                    hasher.update([0u8]);
+                                }
+                            }
+                        } else {
+                            hasher.update([0u8]);
+                        }
+                        if let Some(filter) =
+                            mapping_get_ci(gmap, "filter").and_then(yaml_mihomo_string)
+                        {
+                            hasher.update([1u8]);
+                            hasher.update((filter.len() as u64).to_le_bytes());
+                            hasher.update(filter.as_bytes());
+                        } else {
+                            hasher.update([0u8]);
+                        }
+                    } else {
+                        hasher.update([0u8, 0u8]);
                     }
                     if matches!(
                         group.group_type,
@@ -15672,7 +16634,8 @@ pub struct MihomoManager {
     cached_proxies_state: RwLock<CachedProxiesState>,
     proxies_fetch_lock: AsyncMutex<()>,
     proxies_cache_epoch: AtomicU64,
-    profile_bindable_nodes_cache: RwLock<HashMap<Uuid, (u64, u128, Vec<ProfileBindableNode>)>>,
+    profile_bindable_nodes_cache:
+        RwLock<HashMap<Uuid, (u64, u128, Vec<ProfileBindableNode>, usize)>>,
     active_profile_bindable_names_cache: RwLock<Option<(Uuid, u64, u128, Vec<String>)>>,
     #[cfg(test)]
     bindable_nodes_parse_count: AtomicU64,
@@ -18898,7 +19861,7 @@ impl MihomoManager {
         let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
         let system_updater = self.system_updater.read().unwrap().clone();
         let has_active_profile = profile_yaml.is_some();
-        let (cross_profile_proxies, expanded_sources) = self
+        let cross_profile_bundle = self
             .resolve_cross_profile_and_group_sources_for_state(
                 Some(&root),
                 has_active_profile,
@@ -18911,14 +19874,13 @@ impl MihomoManager {
                 &custom_proxy_groups,
                 None,
             );
-        inject_cross_profile_proxies(&mut root, &cross_profile_proxies);
         let cfg_delay_url = self.config.read().unwrap().delay_test_url.clone();
-        let (_, group_statuses) = inject_custom_proxies_and_groups_with_expanded(
+        let (_, group_statuses) = inject_cross_profile_bundle_and_custom_groups(
             &mut root,
             &custom_proxies,
             &custom_proxy_groups,
             &cfg_delay_url,
-            &expanded_sources,
+            &cross_profile_bundle,
         );
         let broken_custom_group_names_ci =
             broken_custom_group_names_ci_from_statuses(&group_statuses);
@@ -19178,7 +20140,7 @@ impl MihomoManager {
             None,
         )
         .ok()?;
-        let (cross_profile_proxies, expanded_sources) = self
+        let cross_profile_bundle = self
             .resolve_cross_profile_and_group_sources_for_state(
                 Some(&root),
                 has_profile,
@@ -19226,9 +20188,8 @@ impl MihomoManager {
             split_direct_enabled,
             None,
             &crate::nrpt::NrptSnapshot::default(),
-            &cross_profile_proxies,
+            &cross_profile_bundle,
             &custom_proxy_groups,
-            &expanded_sources,
             self.is_lan_inbound_desired_suppressed(),
             &mut used_ports,
             |used| {
@@ -19347,7 +20308,7 @@ impl MihomoManager {
         let has_geosite_db = geosite_path.is_file();
         let geosite_dat_path = has_geosite_db.then_some(geosite_path.as_path());
         let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
-        let (cross_profile_proxies, expanded_sources) = self
+        let cross_profile_bundle = self
             .resolve_cross_profile_and_group_sources_for_state(
                 Some(&root),
                 has_profile,
@@ -19403,9 +20364,8 @@ impl MihomoManager {
             split_direct_enabled,
             existing_split_direct_port,
             &nrpt_snapshot,
-            &cross_profile_proxies,
+            &cross_profile_bundle,
             &custom_proxy_groups,
-            &expanded_sources,
             lan_suppressed_snapshot,
             &mut used_ports,
             allocate_loopback_tcp_udp_port,
@@ -19448,10 +20408,11 @@ impl MihomoManager {
                 &cfg.custom_rules,
                 &custom_proxies,
                 &custom_proxy_groups,
-                &cross_profile_proxies,
+                &cross_profile_bundle.proxies,
+                &cross_profile_bundle.proxy_providers,
                 effective_delay_test_url(cfg),
                 using_custom_binary,
-                Some(&expanded_sources),
+                Some(&cross_profile_bundle.expanded_sources),
             );
         let wsl_runtime_route =
             compute_system_updater_runtime_route_with_binary_kind_and_sources(
@@ -19462,10 +20423,11 @@ impl MihomoManager {
                 &cfg.custom_rules,
                 &custom_proxies,
                 &custom_proxy_groups,
-                &cross_profile_proxies,
+                &cross_profile_bundle.proxies,
+                &cross_profile_bundle.proxy_providers,
                 effective_delay_test_url(cfg),
                 using_custom_binary,
-                Some(&expanded_sources),
+                Some(&cross_profile_bundle.expanded_sources),
             );
         Ok(GeneratedRuntimeYaml {
             path: final_path,
@@ -22535,7 +23497,7 @@ impl MihomoManager {
         let geosite_path = self.home_dir.join("geosite.dat");
         let has_geosite_db = geosite_path.is_file();
         let geosite_dat_path = has_geosite_db.then_some(geosite_path.as_path());
-        let (cross_profile_proxies, expanded_sources) = self
+        let cross_profile_bundle = self
             .resolve_cross_profile_and_group_sources_with_source(
                 Some(&root),
                 has_profile,
@@ -22583,9 +23545,8 @@ impl MihomoManager {
             split_direct_enabled,
             None,
             &nrpt_snapshot,
-            &cross_profile_proxies,
+            &cross_profile_bundle,
             custom_proxy_groups,
-            &expanded_sources,
             self.is_lan_inbound_desired_suppressed(),
             &mut used_ports,
             |used| {
@@ -23991,28 +24952,34 @@ impl MihomoManager {
         let mut entries = Vec::with_capacity(profiles.len());
         for (profile_id, profile_name) in profiles {
             let stamp = self.profile_file_stamp(profile_id);
-            let nodes = if let Some((file_len, mtime_nanos)) = stamp {
+            let (nodes, provider_count) = if let Some((file_len, mtime_nanos)) = stamp {
                 let cached = self
                     .profile_bindable_nodes_cache
                     .read()
                     .unwrap()
                     .get(&profile_id)
-                    .and_then(|(clen, cmtime, nodes)| {
-                        (*clen == file_len && *cmtime == mtime_nanos).then(|| nodes.clone())
+                    .and_then(|(clen, cmtime, nodes, pcount)| {
+                        (*clen == file_len && *cmtime == mtime_nanos)
+                            .then(|| (nodes.clone(), *pcount))
                     });
-                if let Some(nodes) = cached {
-                    nodes
+                if let Some(pair) = cached {
+                    pair
                 } else {
                     #[cfg(test)]
                     self.bindable_nodes_parse_count
                         .fetch_add(1, Ordering::Relaxed);
                     let parsed = read_profile_yaml_by_id(&self.home_dir, profile_id)
-                        .map(|yaml| extract_yaml_bindable_node_entries(&yaml))
+                        .map(|yaml| {
+                            (
+                                extract_yaml_bindable_node_entries(&yaml),
+                                extract_yaml_valid_provider_count(&yaml),
+                            )
+                        })
                         .unwrap_or_default();
-                    self.profile_bindable_nodes_cache
-                        .write()
-                        .unwrap()
-                        .insert(profile_id, (file_len, mtime_nanos, parsed.clone()));
+                    self.profile_bindable_nodes_cache.write().unwrap().insert(
+                        profile_id,
+                        (file_len, mtime_nanos, parsed.0.clone(), parsed.1),
+                    );
                     parsed
                 }
             } else {
@@ -24020,12 +24987,13 @@ impl MihomoManager {
                     .write()
                     .unwrap()
                     .remove(&profile_id);
-                Vec::new()
+                (Vec::new(), 0)
             };
             entries.push(ProfileBindableNodesEntry {
                 profile_id,
                 profile_name,
                 nodes,
+                provider_count,
             });
         }
         self.profile_bindable_nodes_cache
@@ -24119,6 +25087,159 @@ impl MihomoManager {
             }
         };
 
+        const MAX_PREVIEW_PROVIDER_FILE_BYTES: u64 = 4 * 1024 * 1024;
+        let canonical_home = fs::canonicalize(&self.home_dir).ok();
+        let read_bounded_local_provider_yaml = |rel_path: &str| -> Option<String> {
+            if !is_safe_relative_provider_path(rel_path) {
+                return None;
+            }
+            let home_canon = canonical_home.as_ref()?;
+            let candidate = self.home_dir.join(rel_path);
+            let canon = fs::canonicalize(&candidate).ok()?;
+            if !canon.starts_with(home_canon) {
+                return None;
+            }
+            let meta = fs::metadata(&canon).ok()?;
+            if !meta.is_file() || meta.len() > MAX_PREVIEW_PROVIDER_FILE_BYTES {
+                return None;
+            }
+            fs::read_to_string(&canon).ok()
+        };
+        let extract_provider_preview_names =
+            |provider_map: &Mapping,
+             injected_name: &str,
+             is_pinned: bool,
+             source_pid: Option<Uuid>|
+             -> Vec<String> {
+                let ptype = mapping_get_ci(provider_map, "type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let mut raw_names: Vec<String> = Vec::new();
+                if ptype == "inline" {
+                    if let Some(seq) =
+                        mapping_get_ci(provider_map, "payload").and_then(Value::as_sequence)
+                    {
+                        for item in seq {
+                            if let Some(n) = item
+                                .as_mapping()
+                                .and_then(|m| mapping_get_ci(m, "name"))
+                                .and_then(yaml_mihomo_string)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                raw_names.push(n);
+                            }
+                        }
+                    }
+                } else {
+                    let yaml_opt = match ptype.as_str() {
+                        "http" => {
+                            let raw_url = mapping_get_ci(provider_map, "url")
+                                .and_then(Value::as_str);
+                            let pformat = mapping_get_ci(provider_map, "format")
+                                .and_then(Value::as_str);
+                            let primary_cache = safe_http_provider_cache_path(
+                                "proxy-providers",
+                                injected_name,
+                                raw_url,
+                                pformat,
+                            );
+                            read_bounded_local_provider_yaml(&primary_cache).or_else(|| {
+                                if is_pinned && source_pid == active_profile_id {
+                                    // Optional read-only fallback to active profile cache path
+                                    let orig_name = parse_cross_profile_provider_mihomo_name(
+                                        injected_name,
+                                    )
+                                    .map(|(_, n)| n)?;
+                                    let active_cache = safe_http_provider_cache_path(
+                                        "proxy-providers",
+                                        &orig_name,
+                                        raw_url,
+                                        pformat,
+                                    );
+                                    read_bounded_local_provider_yaml(&active_cache)
+                                } else {
+                                    None
+                                }
+                            })
+                        }
+                        "file" => mapping_get_ci(provider_map, "path")
+                            .and_then(Value::as_str)
+                            .and_then(read_bounded_local_provider_yaml),
+                        _ => None,
+                    };
+                    if let Some(raw_yaml) = yaml_opt {
+                        if let Ok(val) = serde_yaml::from_str::<Value>(&raw_yaml) {
+                            if let Some(seq) = val
+                                .as_mapping()
+                                .and_then(|m| mapping_get_ci(m, "proxies"))
+                                .and_then(Value::as_sequence)
+                            {
+                                for item in seq {
+                                    if let Some(n) = item
+                                        .as_mapping()
+                                        .and_then(|m| mapping_get_ci(m, "name"))
+                                        .and_then(yaml_mihomo_string)
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        raw_names.push(n);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if raw_names.is_empty() {
+                    return Vec::new();
+                }
+                // Apply original provider's own filter / exclude-filter (if RE2-compilable)
+                let orig_inc = mapping_get_ci(provider_map, "filter")
+                    .and_then(yaml_mihomo_string)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|pat| compile_custom_group_filter_regex(&pat).ok());
+                let orig_exc = mapping_get_ci(provider_map, "exclude-filter")
+                    .and_then(yaml_mihomo_string)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|pat| compile_custom_group_filter_regex(&pat).ok());
+                let orig_prefix = mapping_get_ci(provider_map, "override")
+                    .and_then(Value::as_mapping)
+                    .and_then(|om| mapping_get_ci(om, "additional-prefix"))
+                    .and_then(yaml_mihomo_string)
+                    .unwrap_or_default();
+                let mut out = Vec::new();
+                for n in raw_names {
+                    if let Some(ref re) = orig_inc {
+                        if !re.is_match(&n) {
+                            continue;
+                        }
+                    }
+                    if let Some(ref re) = orig_exc {
+                        if re.is_match(&n) {
+                            continue;
+                        }
+                    }
+                    out.push(format!("{orig_prefix}{n}"));
+                }
+                out
+            };
+
+        let mut profile_root_cache: HashMap<Uuid, Option<Mapping>> = HashMap::new();
+        let active_root_cache: Option<Mapping> = active_profile_id
+            .and_then(|pid| read_profile_yaml_by_id(&self.home_dir, pid))
+            .and_then(|raw| {
+                let mut val = serde_yaml::from_str::<Value>(&raw).ok()?;
+                apply_yaml_merge_recursive(&mut val).ok()?;
+                match val {
+                    Value::Mapping(m) => Some(m),
+                    _ => None,
+                }
+            });
+        let mut unique_effective_provider_keys: HashSet<String> = HashSet::new();
+        let mut total_provider_preview_count = 0usize;
+
         for source in sources {
             let (include_re, include_error) =
                 validate_and_compile(source.include_filter.as_deref());
@@ -24158,6 +25279,11 @@ impl MihomoManager {
 
             let mut matched_count = 0usize;
             let mut matched_nodes: Vec<String> = Vec::new();
+            let mut provider_count = 0usize;
+            let mut provider_names: Vec<String> = Vec::new();
+            let mut provider_preview_matched_count = 0usize;
+            let mut provider_preview_nodes: Vec<String> = Vec::new();
+            let mut provider_warnings: Vec<String> = Vec::new();
             if include_error.is_none() && exclude_error.is_none() {
                 if let Some(candidates) = candidates_opt {
                     for node_name in candidates {
@@ -24197,6 +25323,162 @@ impl MihomoManager {
                         }
                     }
                 }
+
+                if source.include_providers && !missing_profile {
+                    match source.profile_id {
+                        None => {
+                            if let Some(active_root) = active_root_cache.as_ref() {
+                                if let Some(pmap_sec) = mapping_get_ci(active_root, "proxy-providers")
+                                    .and_then(Value::as_mapping)
+                                {
+                                    for (pk, pv) in pmap_sec {
+                                        let Some(orig_name) = yaml_mihomo_string(pk) else {
+                                            continue;
+                                        };
+                                        if !is_valid_raw_provider_name(&orig_name) {
+                                            continue;
+                                        }
+                                        if provider_count >= MAX_CUSTOM_GROUP_PROVIDERS {
+                                            provider_warnings.push(format!(
+                                                "引用节点集合数量超过上限 {MAX_CUSTOM_GROUP_PROVIDERS} 个，预览已截断"
+                                            ));
+                                            break;
+                                        }
+                                        provider_count += 1;
+                                        provider_names.push(orig_name.clone());
+                                        unique_effective_provider_keys.insert(orig_name.clone());
+                                        if let Some(pmap) = pv.as_mapping() {
+                                            for pnode in extract_provider_preview_names(
+                                                pmap,
+                                                &orig_name,
+                                                false,
+                                                active_profile_id,
+                                            ) {
+                                                if let Some(ref re) = include_re {
+                                                    if !re.is_match(&pnode) {
+                                                        continue;
+                                                    }
+                                                }
+                                                if let Some(ref re) = exclude_re {
+                                                    if re.is_match(&pnode) {
+                                                        continue;
+                                                    }
+                                                }
+                                                provider_preview_matched_count += 1;
+                                                total_provider_preview_count += 1;
+                                                if provider_preview_nodes.len()
+                                                    < MAX_CUSTOM_GROUP_PREVIEW_NODES_PER_SOURCE
+                                                {
+                                                    provider_preview_nodes.push(pnode);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(pid) => {
+                            let root_opt = profile_root_cache.entry(pid).or_insert_with(|| {
+                                let raw = read_profile_yaml_by_id(&self.home_dir, pid)?;
+                                let mut val = serde_yaml::from_str::<Value>(&raw).ok()?;
+                                if apply_yaml_merge_recursive(&mut val).is_err() {
+                                    return None;
+                                }
+                                match val {
+                                    Value::Mapping(m) => Some(m),
+                                    _ => None,
+                                }
+                            });
+                            if let Some(profile_root) = root_opt.as_ref() {
+                                let matching_keys: Vec<&Value> = profile_root
+                                    .keys()
+                                    .filter(|k| {
+                                        k.as_str().is_some_and(|s| {
+                                            s.trim().eq_ignore_ascii_case("proxy-providers")
+                                        })
+                                    })
+                                    .collect();
+                                if matching_keys.len() > 1 {
+                                    provider_warnings.push(
+                                        "源订阅存在重复 proxy-providers 字段，已跳过其节点集合"
+                                            .to_string(),
+                                    );
+                                } else if let Some(sec_key) = matching_keys.into_iter().next() {
+                                    if let Some(providers_map) = profile_root
+                                        .get(sec_key)
+                                        .and_then(Value::as_mapping)
+                                    {
+                                        for (pk, pv) in providers_map {
+                                            let Some(orig_name) = yaml_mihomo_string(pk) else {
+                                                provider_warnings.push(
+                                                    "存在非字符串名称的节点集合，已跳过"
+                                                        .to_string(),
+                                                );
+                                                continue;
+                                            };
+                                            match sanitize_cross_profile_provider_entry(
+                                                pid,
+                                                &orig_name,
+                                                pv,
+                                                profile_root,
+                                            ) {
+                                                Ok((injected_name, _sanitized, _)) => {
+                                                    if provider_count >= MAX_CUSTOM_GROUP_PROVIDERS
+                                                    {
+                                                        provider_warnings.push(format!(
+                                                            "引用节点集合数量超过上限 {MAX_CUSTOM_GROUP_PROVIDERS} 个，预览已截断"
+                                                        ));
+                                                        break;
+                                                    }
+                                                    provider_count += 1;
+                                                    provider_names.push(format!(
+                                                        "{source_label} / {orig_name}"
+                                                    ));
+                                                    unique_effective_provider_keys
+                                                        .insert(injected_name.clone());
+                                                    // Use original provider mapping for preview
+                                                    // so additional-prefix is NOT double-prepended
+                                                    // before user regex matching.
+                                                    if let Some(orig_pmap) = pv.as_mapping() {
+                                                        for pnode in extract_provider_preview_names(
+                                                            orig_pmap,
+                                                            &injected_name,
+                                                            true,
+                                                            Some(pid),
+                                                        ) {
+                                                            if let Some(ref re) = include_re {
+                                                                if !re.is_match(&pnode) {
+                                                                    continue;
+                                                                }
+                                                            }
+                                                            if let Some(ref re) = exclude_re {
+                                                                if re.is_match(&pnode) {
+                                                                    continue;
+                                                                }
+                                                            }
+                                                            provider_preview_matched_count += 1;
+                                                            total_provider_preview_count += 1;
+                                                            if provider_preview_nodes.len()
+                                                                < MAX_CUSTOM_GROUP_PREVIEW_NODES_PER_SOURCE
+                                                            {
+                                                                provider_preview_nodes.push(
+                                                                    format!(
+                                                                        "{source_label} / {pnode}"
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Err(msg) => provider_warnings.push(msg),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             per_source.push(CustomProxyGroupSourcePreviewEntry {
@@ -24207,6 +25489,12 @@ impl MihomoManager {
                 matched_nodes,
                 include_error,
                 exclude_error,
+                include_providers: source.include_providers,
+                provider_count,
+                provider_names,
+                provider_preview_matched_count,
+                provider_preview_nodes,
+                provider_warnings,
             });
         }
 
@@ -24215,6 +25503,8 @@ impl MihomoManager {
             total_dynamic_count: effective_dynamic_nodes.len(),
             raw_dynamic_match_count: seen_raw_dynamic.len(),
             total_combined_count: seen_combined.len(),
+            total_provider_count: unique_effective_provider_keys.len(),
+            total_provider_preview_count,
             truncated,
             has_errors,
             all_dynamic_nodes: effective_dynamic_nodes,
@@ -24272,7 +25562,7 @@ impl MihomoManager {
             custom_proxy_groups,
             source,
         )
-        .0
+        .proxies
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -24288,7 +25578,7 @@ impl MihomoManager {
         custom_proxies: &[ProxyServerConfig],
         custom_proxy_groups: &[CustomProxyGroupConfig],
         override_profile_yaml: Option<(Uuid, &str)>,
-    ) -> (Vec<Mapping>, HashMap<Uuid, ExpandedCustomGroupSources>) {
+    ) -> ResolvedCrossProfileBundle {
         self.resolve_cross_profile_and_group_sources_with_source(
             active_root,
             has_active_profile,
@@ -24318,7 +25608,7 @@ impl MihomoManager {
         custom_proxies: &[ProxyServerConfig],
         custom_proxy_groups: &[CustomProxyGroupConfig],
         source: CrossProfileSource<'_>,
-    ) -> (Vec<Mapping>, HashMap<Uuid, ExpandedCustomGroupSources>) {
+    ) -> ResolvedCrossProfileBundle {
         let mut targets = collect_cross_profile_targets(
             rule_bindings,
             kill_switch_rules,
@@ -24350,7 +25640,7 @@ impl MihomoManager {
                     }
                     read_profile_yaml_by_id(&self.home_dir, pid)
                 };
-                let (expanded, extra_xp) = expand_custom_proxy_group_sources(
+                let (expanded, extra_xp, proxy_providers) = expand_custom_proxy_group_sources(
                     active_root,
                     has_active_profile,
                     custom_proxy_groups,
@@ -24363,11 +25653,15 @@ impl MihomoManager {
                 } else {
                     resolve_cross_profile_proxies_from_targets(&targets, load)
                 };
-                (proxies, expanded)
+                ResolvedCrossProfileBundle {
+                    proxies,
+                    proxy_providers,
+                    expanded_sources: expanded,
+                }
             }
             CrossProfileSource::ExplicitMap(yaml_map) => {
                 let load = |pid: Uuid| yaml_map.get(&pid).cloned();
-                let (expanded, extra_xp) = expand_custom_proxy_group_sources(
+                let (expanded, extra_xp, proxy_providers) = expand_custom_proxy_group_sources(
                     active_root,
                     has_active_profile,
                     custom_proxy_groups,
@@ -24380,7 +25674,11 @@ impl MihomoManager {
                 } else {
                     resolve_cross_profile_proxies_from_targets(&targets, load)
                 };
-                (proxies, expanded)
+                ResolvedCrossProfileBundle {
+                    proxies,
+                    proxy_providers,
+                    expanded_sources: expanded,
+                }
             }
         }
     }
@@ -24465,7 +25763,7 @@ impl MihomoManager {
         let geosite_path = self.home_dir.join("geosite.dat");
         let has_geosite_db = geosite_path.is_file();
         let geosite_dat_path = has_geosite_db.then_some(geosite_path.as_path());
-        let (cross_profile_proxies, expanded_sources) = self
+        let cross_profile_bundle = self
             .resolve_cross_profile_and_group_sources_for_state(
                 Some(&root),
                 has_profile,
@@ -24513,9 +25811,8 @@ impl MihomoManager {
             split_direct_enabled,
             None,
             &nrpt_snapshot,
-            &cross_profile_proxies,
+            &cross_profile_bundle,
             &custom_proxy_groups,
-            &expanded_sources,
             self.is_lan_inbound_desired_suppressed(),
             &mut used_ports,
             |used| {
@@ -29467,7 +30764,7 @@ impl MihomoManager {
         }
         let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
         let delay_test_url = self.config.read().unwrap().delay_test_url.clone();
-        let (cross_profile_proxies, expanded_sources) = self
+        let cross_profile_bundle = self
             .resolve_cross_profile_and_group_sources_for_state(
                 Some(root),
                 has_profile,
@@ -29480,13 +30777,12 @@ impl MihomoManager {
                 &custom_proxy_groups,
                 None,
             );
-        inject_cross_profile_proxies(root, &cross_profile_proxies);
-        let _ = inject_custom_proxies_and_groups_with_expanded(
+        let _ = inject_cross_profile_bundle_and_custom_groups(
             root,
             custom_proxies,
             &custom_proxy_groups,
             &delay_test_url,
-            &expanded_sources,
+            &cross_profile_bundle,
         );
 
         let group_trimmed = group.trim();
@@ -29683,7 +30979,7 @@ impl MihomoManager {
         let Some(root) = val.as_mapping_mut() else {
             return (true, HashSet::new(), HashSet::new());
         };
-        let (cross_profile_proxies, expanded_sources) = self
+        let cross_profile_bundle = self
             .resolve_cross_profile_and_group_sources_for_state(
                 Some(root),
                 has_profile,
@@ -29696,13 +30992,12 @@ impl MihomoManager {
                 &custom_proxy_groups,
                 None,
             );
-        inject_cross_profile_proxies(root, &cross_profile_proxies);
-        let _ = inject_custom_proxies_and_groups_with_expanded(
+        let _ = inject_cross_profile_bundle_and_custom_groups(
             root,
             &custom_proxies,
             &custom_proxy_groups,
             effective_delay_test_url(&cfg),
-            &expanded_sources,
+            &cross_profile_bundle,
         );
         let using_custom_binary = cfg
             .custom_binary_path
@@ -29885,7 +31180,7 @@ impl MihomoManager {
         let ks_rules = self.kill_switch_rules.read().unwrap().clone();
         let custom_listeners = self.custom_listeners.read().unwrap().clone();
         let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
-        let (cross_profile_proxies, expanded_sources) = self
+        let cross_profile_bundle = self
             .resolve_cross_profile_and_group_sources_for_state(
                 Some(root),
                 has_profile,
@@ -29898,13 +31193,12 @@ impl MihomoManager {
                 custom_proxy_groups,
                 None,
             );
-        inject_cross_profile_proxies(root, &cross_profile_proxies);
-        let _ = inject_custom_proxies_and_groups_with_expanded(
+        let _ = inject_cross_profile_bundle_and_custom_groups(
             root,
             &custom_proxies,
             custom_proxy_groups,
             effective_delay_test_url(&cfg),
-            &expanded_sources,
+            &cross_profile_bundle,
         );
         let using_custom_binary = cfg
             .custom_binary_path
@@ -31577,25 +32871,31 @@ impl MihomoManager {
                         .then(|| read_profile_yaml_by_id(&self.home_dir, id))
                         .flatten()
                 };
-                let (expanded_sources, extra_xp) = expand_custom_proxy_group_sources(
-                    Some(root),
-                    true,
-                    &custom_proxy_groups,
-                    &profile_names,
-                    load_profile,
-                );
+                let (expanded_sources, extra_xp, proxy_providers) =
+                    expand_custom_proxy_group_sources(
+                        Some(root),
+                        true,
+                        &custom_proxy_groups,
+                        &profile_names,
+                        load_profile,
+                    );
                 xp_targets.extend(extra_xp);
-                if !xp_targets.is_empty() {
-                    let xp_proxies =
-                        resolve_cross_profile_proxies_from_targets(&xp_targets, load_profile);
-                    inject_cross_profile_proxies(&mut preview_root, &xp_proxies);
-                }
-                let (_, statuses) = inject_custom_proxies_and_groups_with_expanded(
+                let xp_proxies = if xp_targets.is_empty() {
+                    Vec::new()
+                } else {
+                    resolve_cross_profile_proxies_from_targets(&xp_targets, load_profile)
+                };
+                let bundle = ResolvedCrossProfileBundle {
+                    proxies: xp_proxies,
+                    proxy_providers,
+                    expanded_sources,
+                };
+                let (_, statuses) = inject_cross_profile_bundle_and_custom_groups(
                     &mut preview_root,
                     &custom_proxies,
                     &custom_proxy_groups,
                     effective_delay_test_url(&self.config.read().unwrap()),
-                    &expanded_sources,
+                    &bundle,
                 );
                 broken_custom_group_names_ci_from_statuses(&statuses)
             } else {
@@ -32515,7 +33815,7 @@ impl MihomoManager {
         let wsl_detected_mode = *self.wsl_detected_mode.read().unwrap();
         let custom_listeners = self.custom_listeners.read().unwrap().clone();
         let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
-        let (cross_profile_proxies, expanded_sources) = self
+        let cross_profile_bundle = self
             .resolve_cross_profile_and_group_sources_for_state(
                 Some(&root),
                 has_profile,
@@ -32531,13 +33831,12 @@ impl MihomoManager {
         let mut broken_groups_ci = HashSet::new();
         let dns_strategy = if cfg.dns.scope != DnsProxyScope::Off {
             let mut dns_root = root.clone();
-            inject_cross_profile_proxies(&mut dns_root, &cross_profile_proxies);
-            let (_, group_statuses) = inject_custom_proxies_and_groups_with_expanded(
+            let (_, group_statuses) = inject_cross_profile_bundle_and_custom_groups(
                 &mut dns_root,
                 custom_proxies,
                 &custom_proxy_groups,
                 effective_delay_test_url(cfg),
-                &expanded_sources,
+                &cross_profile_bundle,
             );
             broken_groups_ci = broken_custom_group_names_ci_from_statuses(&group_statuses);
             Some(determine_dns_outbound_strategy_with_broken_groups(
@@ -32591,9 +33890,8 @@ impl MihomoManager {
             *self.split_direct_enabled.read().unwrap(),
             None,
             &crate::nrpt::NrptSnapshot::default(),
-            &cross_profile_proxies,
+            &cross_profile_bundle,
             &custom_proxy_groups,
-            &expanded_sources,
             self.is_lan_inbound_desired_suppressed(),
             &mut used_ports,
             |used| {
@@ -89136,16 +90434,19 @@ proxies:
                     profile_id: None,
                     include_filter: Some("(?i)香港|hk".to_string()),
                     exclude_filter: Some("官网|流量".to_string()),
+                    include_providers: true,
                 },
                 CustomProxyGroupSource {
                     profile_id: Some(sub_a_id),
                     include_filter: Some("(?i)香港|hk".to_string()),
                     exclude_filter: Some("官网|流量".to_string()),
+                    include_providers: true,
                 },
                 CustomProxyGroupSource {
                     profile_id: Some(sub_b_id),
                     include_filter: Some("(?i)香港|hk".to_string()),
                     exclude_filter: Some("官网|流量".to_string()),
+                    include_providers: true,
                 },
             ],
             interval_secs: Some(300),
@@ -89179,6 +90480,7 @@ proxies:
                 profile_id: Some(sub_empty_id),
                 include_filter: Some("(?i)香港".to_string()),
                 exclude_filter: None,
+                include_providers: true,
             }],
             interval_secs: None,
             tolerance_ms: None,
@@ -89192,7 +90494,7 @@ proxies:
         // 4. Expand & inject into active root without name collision or include-all leak
         let mut val: Value = serde_yaml::from_str(active_yaml).unwrap();
         let root = val.as_mapping_mut().unwrap();
-        let (xp_proxies, expanded) = mgr.resolve_cross_profile_and_group_sources_for_state(
+        let cross_profile_bundle = mgr.resolve_cross_profile_and_group_sources_for_state(
             Some(root),
             true,
             &[],
@@ -89241,9 +90543,8 @@ proxies:
             false,
             None,
             &crate::nrpt::NrptSnapshot::default(),
-            &xp_proxies,
+            &cross_profile_bundle,
             &[hk_group.clone(), zero_match_group.clone()],
-            &expanded,
             false,
             &mut used,
             |u| {
@@ -89328,12 +90629,13 @@ proxies:
                 profile_id: None,
                 include_filter: Some("^HK-".to_string()),
                 exclude_filter: None,
+                include_providers: true,
             }],
             interval_secs: Some(300),
             tolerance_ms: Some(50),
             strategy: None,
         };
-        let (big_expanded, _) = expand_custom_proxy_group_sources(
+        let (big_expanded, _, _) = expand_custom_proxy_group_sources(
             Some(big_root),
             true,
             &[big_group.clone()],
@@ -89448,6 +90750,7 @@ proxies:
                 profile_id: Some(sub_b),
                 include_filter: Some("HK".to_string()),
                 exclude_filter: None,
+                include_providers: true,
             }],
             interval_secs: Some(300),
             tolerance_ms: Some(50),
@@ -89457,7 +90760,7 @@ proxies:
             let mut names = HashMap::new();
             names.insert(sub_b, "SubB".to_string());
             let val: Value = serde_yaml::from_str(active_yaml).unwrap();
-            let (expanded, extra_xp) = expand_custom_proxy_group_sources(
+            let (expanded, extra_xp, xp_providers) = expand_custom_proxy_group_sources(
                 val.as_mapping(),
                 true,
                 &[group.clone()],
@@ -89476,6 +90779,7 @@ proxies:
                 &[],
                 &[group.clone()],
                 &xp_proxies,
+                &xp_providers,
                 DEFAULT_DELAY_TEST_URL,
                 false,
                 Some(&expanded),
@@ -89504,6 +90808,7 @@ proxies:
                 profile_id: Some(sub_b),
                 include_filter: Some("HK".to_string()),
                 exclude_filter: None,
+                include_providers: true,
             }],
             interval_secs: Some(300),
             tolerance_ms: None,
@@ -89518,7 +90823,7 @@ proxies:
             let mut names = HashMap::new();
             names.insert(sub_b, "SubB".to_string());
             let val: Value = serde_yaml::from_str(active_yaml).unwrap();
-            let (expanded, extra_xp) = expand_custom_proxy_group_sources(
+            let (expanded, extra_xp, xp_providers) = expand_custom_proxy_group_sources(
                 val.as_mapping(),
                 true,
                 &[fb_group.clone()],
@@ -89537,6 +90842,7 @@ proxies:
                 &[],
                 &[fb_group.clone()],
                 &xp_proxies,
+                &xp_providers,
                 DEFAULT_DELAY_TEST_URL,
                 false,
                 Some(&expanded),
@@ -89602,6 +90908,7 @@ proxies:
                 profile_id: Some(sub_b_id),
                 include_filter: Some("HK".to_string()),
                 exclude_filter: None,
+                include_providers: true,
             }],
             interval_secs: None,
             tolerance_ms: None,
@@ -89668,11 +90975,13 @@ proxies:
                         profile_id: Some(sub_a_id),
                         include_filter: Some(r"\p{Han}".to_string()),
                         exclude_filter: None,
+                        include_providers: true,
                     },
                     CustomProxyGroupSource {
                         profile_id: None,
                         include_filter: Some("(unclosed".to_string()),
                         exclude_filter: None,
+                        include_providers: true,
                     },
                 ],
             )
@@ -89731,6 +91040,7 @@ proxies:
                     profile_id: Some(big_sub_id),
                     include_filter: Some("^HK-".to_string()),
                     exclude_filter: None,
+                    include_providers: true,
                 }],
             )
             .unwrap();
@@ -89969,6 +91279,7 @@ rules:
                 &[],
                 std::slice::from_ref(&group),
                 &[],
+                &[],
                 "https://www.gstatic.com/generate_204",
                 false,
                 Some(&HashMap::new()),
@@ -89981,6 +91292,7 @@ rules:
                 &[],
                 &[],
                 std::slice::from_ref(&group),
+                &[],
                 &[],
                 "https://cp.cloudflare.com/generate_204",
                 false,
@@ -90838,9 +92150,8 @@ rules:
                 false,
                 None,
                 &crate::nrpt::NrptSnapshot::default(),
+                &ResolvedCrossProfileBundle::default(),
                 &[],
-                &[],
-                &HashMap::new(),
                 false,
                 &mut used,
                 |_| {
@@ -91074,9 +92385,8 @@ rules:
             false,
             None,
             &crate::nrpt::NrptSnapshot::default(),
+            &ResolvedCrossProfileBundle::default(),
             &[],
-            &[],
-            &HashMap::new(),
             false,
             &mut used,
             |_| {
@@ -91369,9 +92679,8 @@ rules:
             false,
             None,
             &crate::nrpt::NrptSnapshot::default(),
+            &ResolvedCrossProfileBundle::default(),
             &[],
-            &[],
-            &HashMap::new(),
             false,
             &mut used,
             |_| {
@@ -91698,6 +93007,942 @@ rules:
         );
 
         drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn resolve_test_mihomo_binary() -> Option<PathBuf> {
+        if let Ok(raw) = std::env::var("MIHOMO_TEST_BIN") {
+            let p = PathBuf::from(raw.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../runtime/mihomo/x64/mihomo.exe");
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn cross_profile_providers_sanitize_isolate_and_compile_prefix_filter() {
+        use antlane_common::CustomProxyGroupSource;
+
+        let dir = std::env::temp_dir().join(format!("antlane-xp-prov-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("providers")).unwrap();
+        let mgr = MihomoManager::new(&dir.join("mihomo.json"), Arc::new(AtomicU32::new(0)));
+
+        // Write a valid local file provider inside home_dir
+        std::fs::create_dir_all(mgr.home_dir.join("providers")).unwrap();
+        std::fs::write(
+            mgr.home_dir.join("providers/local_b.yaml"),
+            "proxies:\n  - name: \"JP-File\"\n    type: ss\n    server: 198.51.100.20\n    port: 8388\n    cipher: aes-128-gcm\n    password: pw\n",
+        )
+        .unwrap();
+
+        let active_id = Uuid::new_v4();
+        let sub_b_id = Uuid::new_v4();
+        let sub_c_id = Uuid::new_v4();
+
+        let active_yaml = "\
+proxies:
+  - name: ActiveHK
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw
+proxy-providers:
+  active_feed:
+    type: inline
+    payload:
+      - name: \"HK-ActiveProv\"
+        type: ss
+        server: 198.51.100.2
+        port: 8388
+        cipher: aes-128-gcm
+        password: pw
+proxy-groups:
+  - name: AllGroup
+    type: select
+    include-all: true
+  - name: AllProvGroup
+    type: select
+    include-all-providers: true
+  - name: EmptyProvGroup
+    type: select
+    include-all-providers: true
+    proxies: []
+rules:
+  - MATCH,AllGroup
+";
+
+        let sub_b_yaml = "\
+proxies:
+  - name: RelayB
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+proxy-providers:
+  sub1:
+    type: http
+    url: \"https://example.com/b-sub.yaml\"
+    proxy: \"SomeMissingGroupB\"
+    override:
+      additional-prefix: \"[B] \"
+      dialer-proxy: \"RelayB\"
+  sub_direct:
+    type: http
+    url: \"https://example.com/b-direct.yaml\"
+    proxy: \"DIRECT\"
+  local_file:
+    type: file
+    path: \"providers/local_b.yaml\"
+  inline_ok:
+    type: inline
+    payload:
+      - name: \"JP-Inline\"
+        type: ss
+        server: 198.51.100.21
+        port: 8388
+        cipher: aes-128-gcm
+        password: pw
+        dialer-proxy: \"RelayB\"
+      - name: \"US-Inline\"
+        type: ss
+        server: 198.51.100.22
+        port: 8388
+        cipher: aes-128-gcm
+        password: pw
+      - name: \"中文`Node\"
+        type: ss
+        server: 198.51.100.23
+        port: 8388
+        cipher: aes-128-gcm
+        password: pw
+  bad_dialer:
+    type: inline
+    payload:
+      - name: \"BadD\"
+        type: ss
+        server: 198.51.100.24
+        port: 8388
+        cipher: aes-128-gcm
+        password: pw
+        dialer-proxy: \"NonExistentRelay\"
+";
+
+        let sub_c_yaml = "\
+proxy-providers:
+  sub1:
+    type: http
+    url: \"https://example.com/c-sub.yaml\"
+";
+
+        write_profile_yaml(&mgr.home_dir, active_id, active_yaml).unwrap();
+        write_profile_yaml(&mgr.home_dir, sub_b_id, sub_b_yaml).unwrap();
+        write_profile_yaml(&mgr.home_dir, sub_c_id, sub_c_yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.active_profile_id = Some(active_id);
+            for (id, name) in [
+                (active_id, "Active"),
+                (sub_b_id, "SubB"),
+                (sub_c_id, "SubC"),
+            ] {
+                reg.profiles.push(MihomoProfile {
+                    id,
+                    name: name.to_string(),
+                    source_type: ProfileSourceType::Local,
+                    url: None,
+                    user_agent: None,
+                    update_interval_minutes: 0,
+                    use_proxy_for_update: false,
+                    updated_at_ms: 0,
+                    subscription_info: None,
+                    home_page: None,
+                    last_error: None,
+                });
+            }
+        }
+
+        let group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "MultiSrcProv".to_string(),
+            group_type: CustomProxyGroupType::UrlTest,
+            members: Vec::new(),
+            sources: vec![
+                CustomProxyGroupSource {
+                    profile_id: None,
+                    include_filter: Some("^HK".to_string()),
+                    exclude_filter: None,
+                    include_providers: true,
+                },
+                CustomProxyGroupSource {
+                    profile_id: Some(sub_b_id),
+                    include_filter: Some("^JP|\\p{Han}`Node".to_string()),
+                    exclude_filter: None,
+                    include_providers: true,
+                },
+                CustomProxyGroupSource {
+                    profile_id: Some(sub_b_id),
+                    include_filter: Some("US".to_string()),
+                    exclude_filter: None,
+                    include_providers: true,
+                },
+                CustomProxyGroupSource {
+                    profile_id: Some(sub_c_id),
+                    include_filter: Some(".*".to_string()),
+                    exclude_filter: None,
+                    include_providers: true,
+                },
+                CustomProxyGroupSource {
+                    profile_id: Some(sub_c_id),
+                    include_filter: Some("Disabled".to_string()),
+                    exclude_filter: None,
+                    include_providers: false,
+                },
+            ],
+            interval_secs: Some(300),
+            tolerance_ms: Some(50),
+            strategy: None,
+        };
+
+        let mut val: Value = serde_yaml::from_str(active_yaml).unwrap();
+        let root = val.as_mapping_mut().unwrap();
+        let bundle = mgr.resolve_cross_profile_and_group_sources_for_state(
+            Some(root),
+            true,
+            &[],
+            &[],
+            &[],
+            &WslProxyConfig::default(),
+            &SystemUpdaterProxyConfig::default(),
+            &[],
+            std::slice::from_ref(&group),
+            None,
+        );
+
+        let mut used = HashSet::from([39501u16, 39502u16]);
+        let mut next_port = 39600u16;
+        let built = build_runtime_yaml_inner_with_nrpt_and_sources(
+            root,
+            true,
+            &MihomoConfig::default(),
+            true,
+            39501,
+            "pass",
+            39502,
+            "secret",
+            None,
+            false,
+            None,
+            false,
+            &[],
+            &[],
+            false,
+            &[],
+            &LiveProxySelections::default(),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &WslProxyConfig::default(),
+            &[],
+            false,
+            None,
+            None,
+            &[],
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            false,
+            None,
+            &crate::nrpt::NrptSnapshot::default(),
+            &bundle,
+            std::slice::from_ref(&group),
+            false,
+            &mut used,
+            |u| {
+                while u.contains(&next_port) {
+                    next_port += 1;
+                }
+                let p = next_port;
+                next_port += 1;
+                Ok(p)
+            },
+        )
+        .expect("runtime yaml build with cross-profile providers should succeed");
+
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let parsed_root = parsed.as_mapping().unwrap();
+        let provs = mapping_get_ci(parsed_root, "proxy-providers")
+            .and_then(Value::as_mapping)
+            .unwrap();
+
+        let b_sub1 = cross_profile_provider_mihomo_name(sub_b_id, "sub1").unwrap();
+        let c_sub1 = cross_profile_provider_mihomo_name(sub_c_id, "sub1").unwrap();
+        let b_direct = cross_profile_provider_mihomo_name(sub_b_id, "sub_direct").unwrap();
+        let b_inline = cross_profile_provider_mihomo_name(sub_b_id, "inline_ok").unwrap();
+        let b_bad = cross_profile_provider_mihomo_name(sub_b_id, "bad_dialer").unwrap();
+        let b_relay = cross_profile_node_mihomo_name(sub_b_id, "RelayB").unwrap();
+        let b_prefix = cross_profile_provider_node_prefix(sub_b_id);
+
+        assert!(provs.contains_key(&b_sub1));
+        assert!(provs.contains_key(&c_sub1));
+        assert!(!provs.contains_key(&b_bad), "unresolvable dialer-proxy provider must be skipped");
+
+        // Isolated http cache paths for same provider name across profiles
+        let path_b = provs.get(&b_sub1).unwrap().as_mapping().unwrap().get("path").and_then(Value::as_str).unwrap();
+        let path_c = provs.get(&c_sub1).unwrap().as_mapping().unwrap().get("path").and_then(Value::as_str).unwrap();
+        assert_ne!(path_b, path_c);
+
+        // Non-DIRECT proxy stripped; DIRECT proxy preserved
+        assert!(provs.get(&b_sub1).unwrap().as_mapping().unwrap().get("proxy").is_none());
+        assert_eq!(
+            provs.get(&b_direct).unwrap().as_mapping().unwrap().get("proxy").and_then(Value::as_str),
+            Some("DIRECT")
+        );
+
+        // override.additional-prefix injected and preserves existing prefix
+        let ovr_b = provs.get(&b_sub1).unwrap().as_mapping().unwrap().get("override").and_then(Value::as_mapping).unwrap();
+        assert_eq!(
+            ovr_b.get("additional-prefix").and_then(Value::as_str),
+            Some(format!("{b_prefix}[B] ").as_str())
+        );
+        assert_eq!(
+            ovr_b.get("dialer-proxy").and_then(Value::as_str),
+            Some(b_relay.as_str())
+        );
+
+        // inline payload dialer-proxy rewritten to antlane-xp-n-*
+        let inline_payload = provs
+            .get(&b_inline)
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .get("payload")
+            .and_then(Value::as_sequence)
+            .unwrap();
+        assert_eq!(
+            inline_payload[0].as_mapping().unwrap().get("dialer-proxy").and_then(Value::as_str),
+            Some(b_relay.as_str())
+        );
+
+        // Active-profile include-all and include-all-providers pinned to active_feed only
+        for gname in ["AllGroup", "AllProvGroup", "EmptyProvGroup"] {
+            let gmap = find_group_mapping(parsed_root, gname).unwrap();
+            assert!(gmap.get("include-all").is_none(), "{gname} must strip include-all");
+            assert!(
+                gmap.get("include-all-providers").is_none(),
+                "{gname} must strip include-all-providers"
+            );
+            let uses = group_provider_names(parsed_root, gmap);
+            assert_eq!(uses, vec!["active_feed".to_string()], "{gname} must NOT pull cross-profile providers");
+        }
+        let all_g = find_group_mapping(parsed_root, "AllGroup").unwrap();
+        assert_eq!(all_g.get("include-all-proxies").and_then(Value::as_bool), Some(true));
+
+        // Compiled group filter is prefix-scoped, rewrites ^ after prefix, escapes backtick, and
+        // does not include disabled source branch
+        let cg = find_group_mapping(parsed_root, "MultiSrcProv").unwrap();
+        let cg_filter = cg.get("filter").and_then(Value::as_str).unwrap();
+        assert!(cg_filter.contains("^(?!antlane-(?:xp|custom|ks)-)(?=.*?(?:^HK))"));
+        assert!(cg_filter.contains(&format!("^{b_prefix}(?=.*?(?:(?<=^{b_prefix})JP|\\p{{Han}}\\x60Node))")));
+        assert!(cg_filter.contains(&format!("^{b_prefix}(?=.*?(?:US))")));
+        assert!(!cg_filter.contains("Disabled"));
+        assert_eq!(cg.get("empty-fallback").and_then(Value::as_str), Some("REJECT"));
+
+        let st = built
+            .custom_proxy_group_statuses
+            .iter()
+            .find(|s| s.id == group.id)
+            .unwrap();
+        assert_eq!(st.state, CustomProxyGroupRuntimeState::Degraded);
+        assert!(st.expanded_provider_count >= 4);
+        assert!(st.source_warnings.iter().any(|w| w.contains("bad_dialer")));
+
+        if let Some(bin) = resolve_test_mihomo_binary() {
+            let candidate = dir.join("xp-providers-validate.yaml");
+            validate_yaml_with_binary(&bin, &dir, &candidate, &built.yaml)
+                .await
+                .expect("real mihomo.exe must accept YAML with cross-profile providers and prefix-scoped filter");
+        } else {
+            println!("SKIP mihomo.exe validation: set MIHOMO_TEST_BIN or provide bundled binary");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_proxy_group_provider_only_healthy_and_dialer_target_and_invalid_skipped() {
+        use antlane_common::{CustomProxyGroupSource, LoadBalanceStrategy};
+
+        let dir = std::env::temp_dir().join(format!("antlane-xp-prov-only-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("mihomo.json"), Arc::new(AtomicU32::new(0)));
+
+        let active_id = Uuid::new_v4();
+        let sub_b_id = Uuid::new_v4();
+        let active_yaml = "proxies: []\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,Proxy\n";
+        let sub_b_yaml = "\
+proxy-providers:
+  good_inline:
+    type: inline
+    payload:
+      - name: \"HK-1\"
+        type: ss
+        server: 198.51.100.5
+        port: 8388
+        cipher: aes-128-gcm
+        password: pw
+  bad_url:
+    type: http
+    url: \"file:///etc/passwd\"
+  bad_path:
+    type: file
+    path: \"../escape.yaml\"
+";
+        write_profile_yaml(&mgr.home_dir, active_id, active_yaml).unwrap();
+        write_profile_yaml(&mgr.home_dir, sub_b_id, sub_b_yaml).unwrap();
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.active_profile_id = Some(active_id);
+            for (id, name) in [(active_id, "Active"), (sub_b_id, "SubB")] {
+                reg.profiles.push(MihomoProfile {
+                    id,
+                    name: name.to_string(),
+                    source_type: ProfileSourceType::Local,
+                    url: None,
+                    user_agent: None,
+                    update_interval_minutes: 0,
+                    use_proxy_for_update: false,
+                    updated_at_ms: 0,
+                    subscription_info: None,
+                    home_page: None,
+                    last_error: None,
+                });
+            }
+        }
+
+        let make_group = |name: &str, group_type: CustomProxyGroupType, inc: &str| {
+            CustomProxyGroupConfig {
+                id: Uuid::new_v4(),
+                name: name.to_string(),
+                group_type,
+                members: Vec::new(),
+                sources: vec![CustomProxyGroupSource {
+                    profile_id: Some(sub_b_id),
+                    include_filter: Some(inc.to_string()),
+                    exclude_filter: None,
+                    include_providers: true,
+                }],
+                interval_secs: (group_type != CustomProxyGroupType::Select).then_some(300),
+                tolerance_ms: (group_type == CustomProxyGroupType::UrlTest).then_some(50),
+                strategy: (group_type == CustomProxyGroupType::LoadBalance)
+                    .then_some(LoadBalanceStrategy::RoundRobin),
+            }
+        };
+
+        let g_sel = make_group("ProvSel", CustomProxyGroupType::Select, "HK");
+        let g_fb = make_group("ProvFb", CustomProxyGroupType::Fallback, "NOMATCH");
+        let g_ut = make_group("ProvUt", CustomProxyGroupType::UrlTest, "HK");
+        let g_lb = make_group("ProvLb", CustomProxyGroupType::LoadBalance, "HK");
+        let custom_proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "ChainedViaProv".to_string(),
+            protocol: ProxyProtocol::Socks5,
+            host: "203.0.113.5".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_node_yaml: None,
+            mihomo_type: None,
+            mihomo_node_summary: None,
+            dialer_proxy: Some("ProvSel".to_string()),
+        };
+
+        let groups = vec![g_sel.clone(), g_fb.clone(), g_ut.clone(), g_lb.clone()];
+        let mut val: Value = serde_yaml::from_str(active_yaml).unwrap();
+        let root = val.as_mapping_mut().unwrap();
+        let bundle = mgr.resolve_cross_profile_and_group_sources_for_state(
+            Some(root),
+            true,
+            &[],
+            &[],
+            &[],
+            &WslProxyConfig::default(),
+            &SystemUpdaterProxyConfig::default(),
+            std::slice::from_ref(&custom_proxy),
+            &groups,
+            None,
+        );
+        let mut used = HashSet::from([39701u16, 39702u16]);
+        let mut next_port = 39800u16;
+        let built = build_runtime_yaml_inner_with_nrpt_and_sources(
+            root,
+            true,
+            &MihomoConfig::default(),
+            true,
+            39701,
+            "pass",
+            39702,
+            "secret",
+            None,
+            false,
+            None,
+            false,
+            &[],
+            &[],
+            false,
+            std::slice::from_ref(&custom_proxy),
+            &LiveProxySelections::default(),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &WslProxyConfig::default(),
+            &[],
+            false,
+            None,
+            None,
+            &[],
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            false,
+            None,
+            &crate::nrpt::NrptSnapshot::default(),
+            &bundle,
+            &groups,
+            false,
+            &mut used,
+            |u| {
+                while u.contains(&next_port) {
+                    next_port += 1;
+                }
+                let p = next_port;
+                next_port += 1;
+                Ok(p)
+            },
+        )
+        .unwrap();
+
+        assert!(built.has_proxy_providers, "cross-profile providers must set has_proxy_providers");
+        assert!(built.broken_custom_proxies.is_empty(), "custom proxy dialing provider-only group must survive: {:?}", built.broken_custom_proxies);
+
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let parsed_root = parsed.as_mapping().unwrap();
+        for g in &groups {
+            let st = built.custom_proxy_group_statuses.iter().find(|s| s.id == g.id).unwrap();
+            assert_ne!(st.state, CustomProxyGroupRuntimeState::Broken);
+            assert_eq!(st.expanded_member_count, 0);
+            assert_eq!(st.expanded_provider_count, 1);
+            assert!(st.source_warnings.iter().any(|w| w.contains("bad_url")));
+            assert!(st.source_warnings.iter().any(|w| w.contains("bad_path")));
+            let gm = find_group_mapping(parsed_root, &g.name).unwrap();
+            assert!(gm.get("proxies").is_none(), "provider-only group should omit empty proxies:");
+            assert!(gm.get("use").is_some());
+            assert!(gm.get("filter").is_some());
+            assert_eq!(gm.get("empty-fallback").and_then(Value::as_str), Some("REJECT"));
+        }
+
+        // Clean profile with only valid provider must be Healthy
+        let clean_sub_id = Uuid::new_v4();
+        write_profile_yaml(
+            &mgr.home_dir,
+            clean_sub_id,
+            "proxy-providers:\n  only_good:\n    type: inline\n    payload:\n      - name: HK-1\n        type: ss\n        server: 198.51.100.5\n        port: 8388\n        cipher: aes-128-gcm\n        password: pw\n",
+        )
+        .unwrap();
+        mgr.profiles.write().unwrap().profiles.push(MihomoProfile {
+            id: clean_sub_id,
+            name: "Clean".into(),
+            source_type: ProfileSourceType::Local,
+            url: None,
+            user_agent: None,
+            update_interval_minutes: 0,
+            use_proxy_for_update: false,
+            updated_at_ms: 0,
+            subscription_info: None,
+            home_page: None,
+            last_error: None,
+        });
+        let clean_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "CleanProv".into(),
+            group_type: CustomProxyGroupType::Select,
+            members: Vec::new(),
+            sources: vec![CustomProxyGroupSource {
+                profile_id: Some(clean_sub_id),
+                include_filter: None,
+                exclude_filter: None,
+                include_providers: true,
+            }],
+            interval_secs: None,
+            tolerance_ms: None,
+            strategy: None,
+        };
+        let mut clean_val: Value = serde_yaml::from_str(active_yaml).unwrap();
+        let clean_root = clean_val.as_mapping_mut().unwrap();
+        let clean_bundle = mgr.resolve_cross_profile_and_group_sources_for_state(
+            Some(clean_root),
+            true,
+            &[],
+            &[],
+            &[],
+            &WslProxyConfig::default(),
+            &SystemUpdaterProxyConfig::default(),
+            &[],
+            std::slice::from_ref(&clean_group),
+            None,
+        );
+        let (_, clean_statuses) = inject_cross_profile_bundle_and_custom_groups(
+            clean_root,
+            &[],
+            std::slice::from_ref(&clean_group),
+            DEFAULT_DELAY_TEST_URL,
+            &clean_bundle,
+        );
+        assert_eq!(clean_statuses[0].state, CustomProxyGroupRuntimeState::Healthy);
+        assert_eq!(clean_statuses[0].expanded_provider_count, 1);
+
+        if let Some(bin) = resolve_test_mihomo_binary() {
+            let candidate = dir.join("prov-only-validate.yaml");
+            validate_yaml_with_binary(&bin, &dir, &candidate, &built.yaml)
+                .await
+                .expect("real mihomo.exe must accept provider-only select/fallback/url-test/load-balance groups");
+        } else {
+            println!("SKIP mihomo.exe validation: set MIHOMO_TEST_BIN or provide bundled binary");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_profile_providers_kill_switch_fail_closed_and_standard_user_protection() {
+        let sub_b_id = Uuid::new_v4();
+        let xp_prov_http = cross_profile_provider_mihomo_name(sub_b_id, "feed").unwrap();
+        let xp_node = format!("{}HK-01", cross_profile_provider_node_prefix(sub_b_id));
+        let root_yaml = format!(
+            "\
+proxy-providers:
+  {xp_prov_http}:
+    type: http
+    url: \"https://example.com/feed.yaml\"
+    path: \"./providers/proxy-providers/feed.yaml\"
+proxy-groups:
+  - name: CustSel
+    type: select
+    use: [{xp_prov_http}]
+    empty-fallback: REJECT
+  - name: CustAuto
+    type: url-test
+    use: [{xp_prov_http}]
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    empty-fallback: REJECT
+  - name: NodeRef
+    type: select
+    proxies: [\"{xp_node}\"]
+"
+        );
+        let val: Value = serde_yaml::from_str(&root_yaml).unwrap();
+        let root = val.as_mapping().unwrap();
+
+        // Standard-user reachability records protected_cross_profile_ids and blocks dynamic provider
+        let rep = collect_reachable_proxy_groups_ci(root, &["CustSel".into()], false, None);
+        assert!(rep.touched_providers);
+        assert!(rep.dynamic_provider_blocked);
+        assert!(rep.protected_cross_profile_ids.contains(&sub_b_id));
+
+        let rep_node = collect_reachable_proxy_groups_ci(root, &["NodeRef".into()], false, None);
+        assert!(rep_node.protected_cross_profile_ids.contains(&sub_b_id));
+
+        // Kill Switch fail-closed on select with unknown or direct provider node
+        let mut reg = SanitizationRegistry::default();
+        let mut live_unknown = LiveProxySelections::default();
+        live_unknown.selected.insert("CustSel".into(), xp_node.clone());
+        let out_unknown = resolve_strict_outbound(root, "CustSel", &live_unknown, &mut reg);
+        assert!(matches!(out_unknown, StrictTargetOutcome::DirectBlocked(_)));
+
+        let mut live_direct = LiveProxySelections::default();
+        live_direct.selected.insert("CustSel".into(), xp_node.clone());
+        live_direct.provider_node_types.entry(xp_prov_http.clone()).or_default().insert(xp_node.clone(), Some("Direct".into()));
+        let out_direct = resolve_strict_outbound(root, "CustSel", &live_direct, &mut reg);
+        assert!(matches!(out_direct, StrictTargetOutcome::DirectBlocked(_)));
+
+        // Kill Switch allows verified safe provider node via pinned sanitized select group
+        let mut live_safe = LiveProxySelections::default();
+        live_safe.selected.insert("CustSel".into(), xp_node.clone());
+        live_safe.provider_node_types.entry(xp_prov_http.clone()).or_default().insert(xp_node.clone(), Some("Shadowsocks".into()));
+        let out_safe = resolve_strict_outbound(root, "CustSel", &live_safe, &mut reg);
+        assert!(matches!(out_safe, StrictTargetOutcome::SanitizedAutoGroup(_)));
+        assert!(
+            reg.generated_groups.iter().any(|g| {
+                mapping_get_ci(g, "empty-fallback").and_then(Value::as_str) == Some("REJECT")
+                    && mapping_get_ci(g, "exclude-type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.contains("direct"))
+            }),
+            "sanitized provider pin group must enforce empty-fallback: REJECT and exclude-type"
+        );
+
+        // Kill Switch clones and hardens auto group backed by cross-profile provider
+        let mut reg_auto = SanitizationRegistry::default();
+        let out_auto = resolve_strict_outbound(root, "CustAuto", &LiveProxySelections::default(), &mut reg_auto);
+        assert!(matches!(out_auto, StrictTargetOutcome::SanitizedAutoGroup(_)));
+        assert!(reg_auto.generated_groups.iter().any(|g| {
+            mapping_get_ci(g, "empty-fallback").and_then(Value::as_str) == Some("REJECT")
+                && mapping_get_ci(g, "exclude-type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.contains("direct"))
+        }));
+    }
+
+    #[test]
+    fn system_updater_route_tracks_cross_profile_provider_changes_and_include_providers() {
+        use antlane_common::CustomProxyGroupSource;
+
+        let sub_b = Uuid::new_v4();
+        let active_yaml = "proxies: []\n";
+        let compute = |sub_yaml: &str, include_providers: bool| {
+            let group = CustomProxyGroupConfig {
+                id: Uuid::new_v4(),
+                name: "ProvRoute".into(),
+                group_type: CustomProxyGroupType::Select,
+                members: Vec::new(),
+                sources: vec![CustomProxyGroupSource {
+                    profile_id: Some(sub_b),
+                    include_filter: Some("HK".into()),
+                    exclude_filter: None,
+                    include_providers,
+                }],
+                interval_secs: None,
+                tolerance_ms: None,
+                strategy: None,
+            };
+            let mut names = HashMap::new();
+            names.insert(sub_b, "SubB".to_string());
+            let val: Value = serde_yaml::from_str(active_yaml).unwrap();
+            let (expanded, extra_xp, xp_providers) = expand_custom_proxy_group_sources(
+                val.as_mapping(),
+                true,
+                std::slice::from_ref(&group),
+                &names,
+                |id| (id == sub_b).then(|| sub_yaml.to_string()),
+            );
+            let xp_proxies = resolve_cross_profile_proxies_from_targets(&extra_xp, |id| {
+                (id == sub_b).then(|| sub_yaml.to_string())
+            });
+            compute_system_updater_runtime_route_with_binary_kind_and_sources(
+                MihomoMode::Rule,
+                &SystemUpdaterRoutingMode::PinnedTarget("ProvRoute".into()),
+                None,
+                Some(active_yaml),
+                &[],
+                &[],
+                std::slice::from_ref(&group),
+                &xp_proxies,
+                &xp_providers,
+                DEFAULT_DELAY_TEST_URL,
+                false,
+                Some(&expanded),
+            )
+            .unwrap()
+        };
+
+        let y1 = "proxy-providers:\n  p1:\n    type: inline\n    payload:\n      - name: HK-1\n        type: ss\n        server: 198.51.100.1\n        port: 8388\n        cipher: aes-128-gcm\n        password: pw\n";
+        let y2 = "proxy-providers:\n  p1:\n    type: inline\n    payload:\n      - name: HK-1\n        type: ss\n        server: 198.51.100.2\n        port: 8388\n        cipher: aes-128-gcm\n        password: pw\n";
+
+        let r1 = compute(y1, true);
+        let r2 = compute(y2, true);
+        let r_off = compute(y1, false);
+        assert_ne!(r1, r2, "provider payload change must alter route fingerprint");
+        assert_ne!(r1, r_off, "toggling include_providers must alter route fingerprint");
+    }
+
+    #[test]
+    fn parse_proxies_response_preserves_xp_provider_nodes_in_custom_groups_only() {
+        let sub_b = Uuid::new_v4();
+        let xp_prov_node = format!("{}HK-01", cross_profile_provider_node_prefix(sub_b));
+        let body = serde_json::json!({
+            "proxies": {
+                "GLOBAL": {
+                    "type": "Selector",
+                    "now": "SubGroup",
+                    "all": ["SubGroup", "CustomHK", xp_prov_node.clone()]
+                },
+                "SubGroup": {
+                    "type": "Selector",
+                    "now": "ActiveHK",
+                    "all": ["ActiveHK", xp_prov_node.clone()]
+                },
+                "CustomHK": {
+                    "type": "Selector",
+                    "now": xp_prov_node.clone(),
+                    "all": ["ActiveHK", xp_prov_node.clone()]
+                },
+                "ActiveHK": { "type": "Shadowsocks", "udp": true }
+            }
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        let mut custom_set = HashSet::new();
+        custom_set.insert("CustomHK".to_string());
+        let snap = parse_proxies_response_with_options_delay_url_and_custom_groups(
+            200,
+            &raw,
+            MihomoMode::Global,
+            true,
+            None,
+            &custom_set,
+        )
+        .unwrap();
+
+        assert!(!snap.groups.iter().find(|g| g.name == "GLOBAL").unwrap().all.contains(&xp_prov_node));
+        assert!(!snap.groups.iter().find(|g| g.name == "SubGroup").unwrap().all.contains(&xp_prov_node));
+        assert!(snap.groups.iter().find(|g| g.name == "CustomHK").unwrap().all.contains(&xp_prov_node));
+    }
+
+    #[test]
+    fn preview_custom_proxy_group_sources_handles_providers_caps_and_path_traversal() {
+        use antlane_common::CustomProxyGroupSource;
+
+        let dir = std::env::temp_dir().join(format!("antlane-cpg-prov-preview-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("providers/proxy-providers")).unwrap();
+        let mgr = MihomoManager::new(&dir.join("mihomo.json"), Arc::new(AtomicU32::new(0)));
+
+        let sub_b_id = Uuid::new_v4();
+        let injected_http = cross_profile_provider_mihomo_name(sub_b_id, "cached_http").unwrap();
+        let cache_rel = safe_http_provider_cache_path(
+            "proxy-providers",
+            &injected_http,
+            Some("https://example.com/cached.yaml"),
+            None,
+        );
+        std::fs::create_dir_all(mgr.home_dir.join(&cache_rel).parent().unwrap()).unwrap();
+        std::fs::write(
+            mgr.home_dir.join(&cache_rel),
+            "proxies:\n  - name: \"HK-Cached\"\n    type: ss\n    server: 198.51.100.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: pw\n  - name: \"US-Cached\"\n    type: ss\n    server: 198.51.100.2\n    port: 8388\n    cipher: aes-128-gcm\n    password: pw\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(mgr.home_dir.join("providers")).unwrap();
+        std::fs::write(
+            mgr.home_dir.join("providers/local_ok.yaml"),
+            "proxies:\n  - name: \"HK-LocalFile\"\n    type: ss\n    server: 198.51.100.3\n    port: 8388\n    cipher: aes-128-gcm\n    password: pw\n",
+        )
+        .unwrap();
+
+        let sub_b_yaml = "\
+proxy-providers:
+  cached_http:
+    type: http
+    url: \"https://example.com/cached.yaml\"
+  local_ok:
+    type: file
+    path: \"providers/local_ok.yaml\"
+  inline_ok:
+    type: inline
+    payload:
+      - name: \"HK-Inline\"
+        type: ss
+        server: 198.51.100.4
+        port: 8388
+        cipher: aes-128-gcm
+        password: pw
+  traversal:
+    type: file
+    path: \"../outside.yaml\"
+";
+        write_profile_yaml(&mgr.home_dir, sub_b_id, sub_b_yaml).unwrap();
+        mgr.profiles.write().unwrap().profiles.push(MihomoProfile {
+            id: sub_b_id,
+            name: "SubB".into(),
+            source_type: ProfileSourceType::Local,
+            url: None,
+            user_agent: None,
+            update_interval_minutes: 0,
+            use_proxy_for_update: false,
+            updated_at_ms: 0,
+            subscription_info: None,
+            home_page: None,
+            last_error: None,
+        });
+
+        let preview_on = mgr
+            .preview_custom_proxy_group_sources(
+                &[],
+                &[CustomProxyGroupSource {
+                    profile_id: Some(sub_b_id),
+                    include_filter: Some("HK".into()),
+                    exclude_filter: None,
+                    include_providers: true,
+                }],
+            )
+            .unwrap();
+        assert_eq!(preview_on.total_provider_count, 3);
+        assert_eq!(preview_on.per_source[0].provider_count, 3);
+        assert_eq!(preview_on.per_source[0].provider_preview_matched_count, 3);
+        assert_eq!(preview_on.total_provider_preview_count, 3);
+        assert!(preview_on.per_source[0].provider_warnings.iter().any(|w| w.contains("traversal")));
+
+        let preview_off = mgr
+            .preview_custom_proxy_group_sources(
+                &[],
+                &[CustomProxyGroupSource {
+                    profile_id: Some(sub_b_id),
+                    include_filter: Some("HK".into()),
+                    exclude_filter: None,
+                    include_providers: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(preview_off.total_provider_count, 0);
+        assert_eq!(preview_off.total_provider_preview_count, 0);
+
+        // Enforce MAX_CUSTOM_GROUP_PROVIDERS cap
+        let cap_id = Uuid::new_v4();
+        let mut cap_yaml = String::from("proxy-providers:\n");
+        for i in 0..(MAX_CUSTOM_GROUP_PROVIDERS + 5) {
+            cap_yaml.push_str(&format!(
+                "  p_{i:02}:\n    type: inline\n    payload:\n      - name: \"HK-{i:02}\"\n        type: ss\n        server: 198.51.100.1\n        port: 8388\n        cipher: aes-128-gcm\n        password: pw\n"
+            ));
+        }
+        write_profile_yaml(&mgr.home_dir, cap_id, &cap_yaml).unwrap();
+        mgr.profiles.write().unwrap().profiles.push(MihomoProfile {
+            id: cap_id,
+            name: "CapSub".into(),
+            source_type: ProfileSourceType::Local,
+            url: None,
+            user_agent: None,
+            update_interval_minutes: 0,
+            use_proxy_for_update: false,
+            updated_at_ms: 0,
+            subscription_info: None,
+            home_page: None,
+            last_error: None,
+        });
+        let cap_preview = mgr
+            .preview_custom_proxy_group_sources(
+                &[],
+                &[CustomProxyGroupSource {
+                    profile_id: Some(cap_id),
+                    include_filter: None,
+                    exclude_filter: None,
+                    include_providers: true,
+                }],
+            )
+            .unwrap();
+        assert_eq!(cap_preview.per_source[0].provider_count, MAX_CUSTOM_GROUP_PROVIDERS);
+        assert!(cap_preview.per_source[0].provider_warnings.iter().any(|w| w.contains("上限")));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

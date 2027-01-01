@@ -13,6 +13,8 @@ export const WIFI_PERMISSION_REQUIRED = "wifi_permission_required";
 export const CUSTOM_PROXY_MIHOMO_PREFIX = "antlane-custom-";
 export const CROSS_PROFILE_NODE_PREFIX = "antlane-xp-";
 export const CROSS_PROFILE_NODE_KIND_PREFIX = "antlane-xp-n-";
+export const CROSS_PROFILE_PROVIDER_KIND_PREFIX = "antlane-xp-p-";
+export const CROSS_PROFILE_PROVIDER_NODE_PREFIX = "antlane-xp-m-";
 export const CUSTOM_LISTENER_PREFIX = "antlane-in-";
 export const MAX_CUSTOM_LISTENERS = 16;
 export const SPLIT_DIRECT_LISTENER_NAME = "antlane-split-direct";
@@ -88,6 +90,7 @@ export interface ProfileBindableNodesEntry {
   profile_id: string;
   profile_name: string;
   nodes: ProfileBindableNode[];
+  provider_count?: number;
 }
 
 export interface ParsedCrossProfileNodeTarget {
@@ -192,11 +195,83 @@ export function parseCrossProfileNodeMihomoName(
   return { profileId, nodeName };
 }
 
+export interface ParsedCrossProfileProviderTarget {
+  profileId: string;
+  providerName: string;
+}
+
+function isValidCrossProfileRawProviderName(providerName: string): boolean {
+  if (providerName.trim().length === 0 || hasControlChars(providerName)) {
+    return false;
+  }
+  const lower = providerName.trim().toLowerCase();
+  return (
+    !lower.startsWith(CUSTOM_PROXY_MIHOMO_PREFIX) &&
+    !lower.startsWith(CROSS_PROFILE_NODE_PREFIX) &&
+    !lower.startsWith("antlane-ks-")
+  );
+}
+
+export function parseCrossProfileProviderMihomoName(
+  name?: string | null,
+): ParsedCrossProfileProviderTarget | null {
+  if (!name) return null;
+  const trimmed = name.trim();
+  if (Array.from(trimmed).length > 512) return null;
+  if (!trimmed.startsWith(CROSS_PROFILE_PROVIDER_KIND_PREFIX)) return null;
+  const rest = trimmed.slice(CROSS_PROFILE_PROVIDER_KIND_PREFIX.length);
+  if (rest.length <= 33) return null;
+  const hex = rest.slice(0, 32);
+  if (!/^[0-9a-f]{32}$/i.test(hex) || rest[32] !== "-") return null;
+  const encoded = rest.slice(33);
+  const providerName = base64UrlNoPadToUtf8(encoded);
+  if (!providerName || !isValidCrossProfileRawProviderName(providerName)) return null;
+  const lower = hex.toLowerCase();
+  const profileId = `${lower.slice(0, 8)}-${lower.slice(8, 12)}-${lower.slice(12, 16)}-${lower.slice(16, 20)}-${lower.slice(20)}`;
+  return { profileId, providerName };
+}
+
+export function parseCrossProfileProviderNodeMihomoName(
+  name?: string | null,
+): ParsedCrossProfileNodeTarget | null {
+  if (!name) return null;
+  const trimmed = name.trim();
+  if (!trimmed.startsWith(CROSS_PROFILE_PROVIDER_NODE_PREFIX)) return null;
+  const rest = trimmed.slice(CROSS_PROFILE_PROVIDER_NODE_PREFIX.length);
+  if (rest.length <= 33) return null;
+  const hex = rest.slice(0, 32);
+  if (!/^[0-9a-f]{32}$/i.test(hex) || rest[32] !== "-") return null;
+  const rawNodeName = rest.slice(33);
+  if (!rawNodeName || hasControlChars(rawNodeName)) return null;
+  const lower = hex.toLowerCase();
+  const profileId = `${lower.slice(0, 8)}-${lower.slice(8, 12)}-${lower.slice(12, 16)}-${lower.slice(16, 20)}-${lower.slice(20)}`;
+  return { profileId, nodeName: rawNodeName };
+}
+
+export function formatCrossProfileProviderDisplay(
+  name: string | null | undefined,
+  profiles?: Array<{ id: string; name: string }>,
+): { profileName: string; providerName: string; display: string } | null {
+  const parsed = parseCrossProfileProviderMihomoName(name);
+  if (!parsed) return null;
+  const found = profiles?.find(
+    (p) => p.id.toLowerCase() === parsed.profileId.toLowerCase(),
+  );
+  const profileName = found?.name.trim() || parsed.profileId.slice(0, 8);
+  return {
+    profileName,
+    providerName: parsed.providerName,
+    display: `${profileName} / ${parsed.providerName}`,
+  };
+}
+
 export function formatCrossProfileTargetDisplay(
   target: string | null | undefined,
   profiles?: Array<{ id: string; name: string }>,
 ): string | null {
-  const parsed = parseCrossProfileNodeMihomoName(target);
+  const parsed =
+    parseCrossProfileNodeMihomoName(target) ??
+    parseCrossProfileProviderNodeMihomoName(target);
   if (!parsed) return null;
   const found = profiles?.find(
     (p) => p.id.toLowerCase() === parsed.profileId.toLowerCase(),
@@ -536,6 +611,7 @@ export interface CustomProxyGroupSource {
   profile_id?: string | null;
   include_filter?: string | null;
   exclude_filter?: string | null;
+  include_providers?: boolean;
 }
 
 export interface CustomProxyGroupConfig {
@@ -557,6 +633,7 @@ export interface CustomProxyGroupRuntimeStatus {
   state: CustomProxyGroupRuntimeState;
   missing_members: string[];
   expanded_member_count?: number;
+  expanded_provider_count?: number;
   source_warnings?: string[];
   reason?: string | null;
 }
@@ -569,6 +646,12 @@ export interface CustomProxyGroupSourcePreviewEntry {
   matched_nodes: string[];
   include_error?: string | null;
   exclude_error?: string | null;
+  include_providers?: boolean;
+  provider_count?: number;
+  provider_names?: string[];
+  provider_preview_matched_count?: number;
+  provider_preview_nodes?: string[];
+  provider_warnings?: string[];
 }
 
 export interface CustomProxyGroupSourcesPreview {
@@ -576,6 +659,8 @@ export interface CustomProxyGroupSourcesPreview {
   total_dynamic_count: number;
   raw_dynamic_match_count?: number;
   total_combined_count: number;
+  total_provider_count?: number;
+  total_provider_preview_count?: number;
   truncated: boolean;
   has_errors: boolean;
   all_dynamic_nodes: string[];

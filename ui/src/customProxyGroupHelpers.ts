@@ -1,5 +1,6 @@
 import {
   crossProfileNodeMihomoName,
+  formatCrossProfileProviderDisplay,
   isCrossProfileMihomoName,
   parseCustomProxyMihomoName,
   type CustomProxyGroupConfig,
@@ -10,6 +11,8 @@ import {
   type MihomoProxiesSnapshot,
   type ProfileBindableNodesEntry,
 } from "./types";
+
+export { formatCrossProfileProviderDisplay };
 
 export const MAX_CUSTOM_GROUP_EXPANDED_MEMBERS = 256;
 export const MAX_CUSTOM_GROUP_SOURCES = 16;
@@ -169,6 +172,12 @@ export interface SourcePreviewResult {
   includeError: string | null;
   excludeError: string | null;
   missingProfile: boolean;
+  includeProviders: boolean;
+  providerCount: number;
+  providerNames: string[];
+  providerPreviewMatchedCount: number;
+  providerPreviewNodes: string[];
+  providerWarnings: string[];
 }
 
 export interface DynamicSourcesPreview {
@@ -178,6 +187,8 @@ export interface DynamicSourcesPreview {
   /** Total unique dynamic matches before manual-member dedup & 256 cap. */
   rawDynamicMatchCount: number;
   totalUniqueCombined: number;
+  totalProviderCount: number;
+  totalProviderPreviewCount: number;
   /** Effective newly added dynamic members only (excludes manual members and truncated overflow). */
   combinedDisplayNodes: string[];
   truncated: boolean;
@@ -257,9 +268,11 @@ export function previewDynamicSources({
   const effectiveDynamicNodes: string[] = [];
   let truncated = false;
   let hasErrors = false;
+  let totalProviderCount = 0;
 
   const perSource: SourcePreviewResult[] = sources.map((src, index) => {
     const pid = src.profile_id?.trim() || null;
+    const includeProviders = src.include_providers ?? true;
     const includeCompiled = compilePreviewRegex(src.include_filter ?? "");
     const excludeCompiled = compilePreviewRegex(src.exclude_filter ?? "");
     if (includeCompiled.error || excludeCompiled.error) {
@@ -272,11 +285,16 @@ export function previewDynamicSources({
 
     let candidates: string[] | null = null;
     let missingProfile = false;
+    let providerCount = 0;
     if (!pid) {
       if (!activeProfileId && activeNodes.length === 0) {
         missingProfile = true;
       } else {
         candidates = activeNodes;
+        if (includeProviders && activeProfileId) {
+          const entry = profileById.get(activeProfileId.toLowerCase());
+          providerCount = entry?.provider_count ?? 0;
+        }
       }
     } else {
       const entry = profileById.get(pid.toLowerCase());
@@ -284,7 +302,13 @@ export function previewDynamicSources({
         missingProfile = true;
       } else {
         candidates = entry.nodes.map((n) => n.name);
+        if (includeProviders) {
+          providerCount = entry.provider_count ?? 0;
+        }
       }
+    }
+    if (!includeCompiled.error && !excludeCompiled.error && !missingProfile) {
+      totalProviderCount += providerCount;
     }
 
     const matchedNodes: string[] = [];
@@ -331,6 +355,12 @@ export function previewDynamicSources({
       includeError: includeCompiled.error,
       excludeError: excludeCompiled.error,
       missingProfile,
+      includeProviders,
+      providerCount,
+      providerNames: [],
+      providerPreviewMatchedCount: 0,
+      providerPreviewNodes: [],
+      providerWarnings: [],
     };
   });
 
@@ -339,6 +369,8 @@ export function previewDynamicSources({
     totalUniqueDynamic: effectiveDynamicNodes.length,
     rawDynamicMatchCount: seenRawDynamic.size,
     totalUniqueCombined: seenCombined.size,
+    totalProviderCount,
+    totalProviderPreviewCount: 0,
     combinedDisplayNodes: effectiveDynamicNodes,
     truncated,
     hasErrors,
@@ -368,10 +400,12 @@ export function buildSourcesPreviewCacheKey({
     profile_id: s.profile_id?.trim() || null,
     include_filter: s.include_filter?.trim() || null,
     exclude_filter: s.exclude_filter?.trim() || null,
+    include_providers: s.include_providers ?? true,
   }));
   const profilesSig = profileBindableNodes.map((e) => [
     e.profile_id,
     e.profile_name,
+    e.provider_count ?? 0,
     e.nodes.map((n) => n.name),
   ]);
   return JSON.stringify({

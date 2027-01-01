@@ -3264,6 +3264,8 @@ mod tests {
                                 total_dynamic_count: 0,
                                 raw_dynamic_match_count: 0,
                                 total_combined_count: 0,
+                                total_provider_count: 0,
+                                total_provider_preview_count: 0,
                                 truncated: false,
                                 has_errors: false,
                                 all_dynamic_nodes: vec![],

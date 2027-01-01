@@ -4479,6 +4479,7 @@ impl SharedInterceptorState {
                             }
                             None => hasher.update([0u8]),
                         }
+                        hasher.update([u8::from(source.include_providers)]);
                     }
                 }
             }
@@ -27102,11 +27103,13 @@ mod tests {
             profile_id: Some(sub_a),
             include_filter: Some("HK".into()),
             exclude_filter: Some("官网".into()),
+            include_providers: true,
         };
         let src_b = CustomProxyGroupSource {
             profile_id: Some(sub_b),
             include_filter: Some("SG".into()),
             exclude_filter: None,
+            include_providers: true,
         };
 
         let mut cfg = AppConfig::default();
@@ -27174,6 +27177,14 @@ mod tests {
         c_ord.custom_proxy_groups[0].sources = vec![src_b, src_a];
         assert_ne!(
             SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(group_name), &c_ord),
+            base_fp
+        );
+
+        // 4b. include_providers change
+        let mut c_prov = cfg.clone();
+        c_prov.custom_proxy_groups[0].sources[0].include_providers = false;
+        assert_ne!(
+            SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(group_name), &c_prov),
             base_fp
         );
 
