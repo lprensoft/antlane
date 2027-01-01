@@ -5590,32 +5590,6 @@ fn resolve_dns_strategy_with_incomplete_guard(
     (computed_strategy, false)
 }
 
-fn merge_incomplete_live_selections(
-    prev: &LiveProxySelections,
-    partial: &LiveProxySelections,
-) -> LiveProxySelections {
-    let mut merged = prev.clone();
-    for (k, v) in &partial.selected {
-        merged.selected.insert(k.clone(), v.clone());
-    }
-    for (k, v) in &partial.members {
-        merged.members.insert(k.clone(), v.clone());
-    }
-    for (k, v) in &partial.node_types {
-        merged.node_types.insert(k.clone(), v.clone());
-    }
-    for (prov, nodes) in &partial.provider_node_types {
-        let entry = merged.provider_node_types.entry(prov.clone()).or_default();
-        for (n, ty) in nodes {
-            entry.insert(n.clone(), ty.clone());
-        }
-    }
-    merged.provider_enrichment_incomplete =
-        merged.provider_enrichment_incomplete || partial.provider_enrichment_incomplete;
-    merged.group_selections_incomplete = true;
-    merged
-}
-
 #[cfg(test)]
 fn determine_dns_outbound_strategy(
     root: &Mapping,
@@ -20424,13 +20398,9 @@ impl MihomoManager {
             raw_live_strategy,
             live_selections.group_selections_incomplete,
         );
-        let effective_live = if downgrade_suppressed {
-            let prev = self.group_selections.read().unwrap().clone();
-            merge_incomplete_live_selections(&prev, &live_selections)
-        } else {
-            *self.group_selections.write().unwrap() = live_selections.clone();
-            live_selections.clone()
-        };
+        // Never merge stale prior `provider_node_types` / `node_types` / `selected` into fresh live
+        // state; DNS strategy preservation is handled independently by `last_dns_strategy`.
+        *self.group_selections.write().unwrap() = live_selections.clone();
         let dns_config_drifted = self.dns_config_drifted_from_applied(&cfg.dns, block_ipv6_on_proxy);
         let dns_needs_reload = cfg.dns.scope != DnsProxyScope::Off
             && (dns_port_missing
@@ -20438,7 +20408,7 @@ impl MihomoManager {
                 || (!downgrade_suppressed && live_strategy != *current_strategy));
 
         let strict_eval = if has_ks_rules {
-            self.evaluate_strict_state_for_live(cfg, &effective_live)
+            self.evaluate_strict_state_for_live(cfg, &live_selections)
         } else {
             None
         };
@@ -20481,7 +20451,7 @@ impl MihomoManager {
                 existing_ks_rules_port,
                 existing_ks_quic_rules_port,
                 existing_ks_target_ports,
-                Some(&effective_live),
+                Some(&live_selections),
                 true,
             )
             .await
@@ -21211,20 +21181,13 @@ impl MihomoManager {
 
         if !profile_changed {
             if let Some(live) = live_override {
-                let merged = if live.group_selections_incomplete {
-                    let prev = self.group_selections.read().unwrap().clone();
-                    merge_incomplete_live_selections(&prev, live)
-                } else {
-                    live.clone()
-                };
-                *self.group_selections.write().unwrap() = merged.clone();
-                if merged.is_incomplete() {
+                *self.group_selections.write().unwrap() = live.clone();
+                if live.is_incomplete() {
                     self.dns_alignment_pending.store(true, Ordering::Release);
                 }
             } else if let Ok((root, rule_bindings, custom_proxies, _broken_groups_ci)) =
                 self.load_effective_dns_root_mapping()
             {
-                let prev_selections = self.group_selections.read().unwrap().clone();
                 self.provider_node_type_cache.write().unwrap().clear();
                 let ks_rules = self.kill_switch_rules.read().unwrap().clone();
                 if let Ok(live) = self
@@ -21241,12 +21204,7 @@ impl MihomoManager {
                     .await
                 {
                     let is_incomplete = live.is_incomplete();
-                    let next_selections = if live.group_selections_incomplete {
-                        merge_incomplete_live_selections(&prev_selections, &live)
-                    } else {
-                        live
-                    };
-                    *self.group_selections.write().unwrap() = next_selections;
+                    *self.group_selections.write().unwrap() = live;
                     if is_incomplete {
                         self.dns_alignment_pending.store(true, Ordering::Release);
                     }
@@ -26419,10 +26377,6 @@ impl MihomoManager {
                     .entry(proxy.to_string())
                     .or_insert_with(|| ty_opt.clone());
             }
-        }
-        if live.group_selections_incomplete && !instance_or_profile_changed {
-            live = merge_incomplete_live_selections(&prev_live, &live);
-            live.selected.insert(group.to_string(), proxy.to_string());
         }
         *self.group_selections.write().unwrap() = live.clone();
         if live.is_incomplete() {
@@ -91075,6 +91029,288 @@ rules:
         assert!(
             !live2.group_selections_incomplete,
             "HTTP 404 on non-group NodeType lookup must NOT mark group_selections_incomplete"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_balance_hard_expired_provider_still_blocks_kill_switch_while_preserving_dns() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path == "/proxies" {
+                        let mut body = String::with_capacity(8 * 1024 * 1024 + 64);
+                        body.push_str(r#"{"proxies":{"pad":""#);
+                        body.push_str(&"x".repeat(8 * 1024 * 1024 + 16));
+                        body.push_str(r#""}}"#);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if path.starts_with("/providers/proxies/") || path == "/proxies/ProxySub" {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        return;
+                    }
+                    let name = path.strip_prefix("/proxies/").unwrap_or("");
+                    let body = match name {
+                        "GLOBAL" => serde_json::json!({
+                            "name": "GLOBAL",
+                            "type": "Selector",
+                            "now": "LB",
+                            "all": ["DIRECT", "LB", "Wrapper", "Local", "GroupA"]
+                        })
+                        .to_string(),
+                        "GroupA" => serde_json::json!({
+                            "name": "GroupA",
+                            "type": "Selector",
+                            "now": "NodeA",
+                            "all": ["NodeA"]
+                        })
+                        .to_string(),
+                        "Wrapper" => serde_json::json!({
+                            "name": "Wrapper",
+                            "type": "Selector",
+                            "now": "ProxySub",
+                            "all": ["ProxySub"]
+                        })
+                        .to_string(),
+                        "Local" => serde_json::json!({
+                            "name": "Local",
+                            "type": "Selector",
+                            "now": "DIRECT",
+                            "all": ["DIRECT"]
+                        })
+                        .to_string(),
+                        _ => serde_json::json!({
+                            "name": name,
+                            "type": "Shadowsocks"
+                        })
+                        .to_string(),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let yaml = r#"
+proxy-providers:
+  prov1:
+    type: http
+    url: https://example.com/p.yaml
+    path: ./providers/p.yaml
+proxies:
+  - name: "SubHK"
+    type: ss
+    server: 198.51.100.1
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    use:
+      - prov1
+  - name: "LB"
+    type: load-balance
+    strategy: round-robin
+    proxies:
+      - "Wrapper"
+      - "Local"
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    lazy: true
+  - name: "Wrapper"
+    type: select
+    proxies:
+      - "ProxySub"
+  - name: "ProxySub"
+    type: select
+    proxies:
+      - "DIRECT"
+      - "SubHK"
+  - name: "Local"
+    type: select
+    proxies:
+      - "DIRECT"
+rules:
+  - MATCH,DIRECT
+"#;
+        let root = serde_yaml::from_str::<Value>(yaml)
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .clone();
+        let ks_rule_id = Uuid::new_v4();
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: ks_rule_id,
+            target: Some("GroupA".to_string()),
+            allow_quic: false,
+        }];
+        let bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: "LB".to_string(),
+        }];
+
+        let dir = std::env::temp_dir().join(format!("antlane-lb-ks-ttl-{}", Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let profile_id = Uuid::new_v4();
+
+        // Seed hard-expired provider cache AND stale pre-expiry group_selections
+        mgr.provider_node_type_cache.write().unwrap().insert(
+            (Some(profile_id), "prov1".to_string(), "NodeA".to_string()),
+            (
+                Some("Shadowsocks".to_string()),
+                Instant::now() - (PROVIDER_NODE_TYPE_HARD_TTL + Duration::from_secs(1)),
+            ),
+        );
+        {
+            let mut old_live = LiveProxySelections::from_selected(HashMap::from([
+                ("GroupA".to_string(), "NodeA".to_string()),
+                ("ProxySub".to_string(), "SubHK".to_string()),
+            ]));
+            old_live.provider_node_types.insert(
+                "prov1".to_string(),
+                HashMap::from([("NodeA".to_string(), Some("Shadowsocks".to_string()))]),
+            );
+            *mgr.group_selections.write().unwrap() = old_live;
+        }
+
+        let cfg = MihomoConfig {
+            enabled: true,
+            mode: MihomoMode::Global,
+            active_profile_id: Some(profile_id),
+            dns: MihomoDnsConfig {
+                scope: DnsProxyScope::ControlledApps,
+                ..MihomoDnsConfig::default()
+            },
+            ..MihomoConfig::default()
+        };
+
+        let live = mgr
+            .fetch_live_proxy_selections_for_dns(
+                port,
+                "secret",
+                &cfg,
+                &root,
+                &bindings,
+                &ks_rules,
+                &[],
+                Duration::from_millis(350),
+            )
+            .await
+            .expect("partial per-group fallback should return incomplete live selections");
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(live.group_selections_incomplete);
+        assert!(
+            live.provider_node_types
+                .get("prov1")
+                .and_then(|m| m.get("NodeA"))
+                .is_none(),
+            "hard-expired provider node type must NOT be revived"
+        );
+
+        // Simulate a simultaneous reload (block_ipv6_on_proxy toggled) using the fresh incomplete live state
+        let mut root_copy = root.clone();
+        let mut used = HashSet::from([44001u16, 44002u16, 44053u16]);
+        let mut next_port = 44100u16;
+        let built = build_runtime_yaml_inner_with_nrpt_sources_and_prev_dns(
+            &mut root_copy,
+            true,
+            &cfg,
+            false,
+            44001,
+            "pass",
+            44002,
+            "secret",
+            Some(44053),
+            false,
+            None,
+            false,
+            &bindings,
+            &ks_rules,
+            false,
+            &[],
+            &live,
+            Some(&DnsOutboundStrategy::RespectRules),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &WslProxyConfig::default(),
+            &[],
+            false,
+            None,
+            None,
+            &[],
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            false,
+            None,
+            &crate::nrpt::NrptSnapshot::default(),
+            &[],
+            &[],
+            &HashMap::new(),
+            false,
+            &mut used,
+            |_| {
+                let p = next_port;
+                next_port += 1;
+                Ok(p)
+            },
+        )
+        .unwrap();
+
+        // Kill Switch MUST fail closed and block GroupA
+        assert_eq!(
+            built
+                .direct_blocked_rules
+                .iter()
+                .find(|info| info.rule_id == ks_rule_id)
+                .map(|info| &info.reason),
+            Some(&DirectBlockReason::GroupSelectedDirect),
+            "Kill Switch must still block GroupA when provider node type is hard-expired"
+        );
+        // DNS MUST independently preserve RespectRules
+        assert_eq!(built.dns_strategy, Some(DnsOutboundStrategy::RespectRules));
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        assert_eq!(
+            parsed
+                .get("dns")
+                .and_then(Value::as_mapping)
+                .and_then(|m| mapping_get_ci(m, "respect-rules"))
+                .and_then(Value::as_bool),
+            Some(true)
         );
     }
 }
