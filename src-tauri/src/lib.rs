@@ -202,8 +202,11 @@ async fn relaunch_as_standard_user(
 }
 
 #[tauri::command]
-async fn get_status(app: tauri::AppHandle) -> Result<EngineStatus, String> {
-    match ipc_client::get_status_for_current_privilege().await {
+async fn get_status(
+    app: tauri::AppHandle,
+    include_dashboard_sockets: Option<bool>,
+) -> Result<EngineStatus, String> {
+    match ipc_client::get_status_with_dashboard(include_dashboard_sockets.unwrap_or(false)).await {
         Ok(data) => {
             tray::sync_from_engine_status(&app, &data);
             Ok(data)
@@ -840,7 +843,12 @@ fn reconcile_legacy_delete_error(
 }
 
 async fn fetch_server_rules_for_legacy_reconcile() -> Option<Vec<AppRule>> {
-    match ipc_client::request(IpcRequest::GetStatus).await.ok()? {
+    match ipc_client::request(IpcRequest::GetStatus {
+        include_dashboard_sockets: false,
+    })
+    .await
+    .ok()?
+    {
         IpcResponse::Status { data } => Some(data.config.rules),
         _ => None,
     }

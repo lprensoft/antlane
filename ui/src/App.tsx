@@ -1187,7 +1187,9 @@ export default function App() {
       }
 
       try {
-        const s = await api.getStatus();
+        const s = await api.getStatus(
+          elevated && pageRef.current === "dashboard" && !document.hidden,
+        );
         if (seq !== statusReqSeqRef.current) {
           return;
         }

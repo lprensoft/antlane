@@ -100,7 +100,8 @@ export const api = {
     invoke<void>("relaunch_as_admin", { viewState: viewState ?? null }),
   relaunchAsStandardUser: (viewState?: RelaunchViewState | null) =>
     invoke<void>("relaunch_as_standard_user", { viewState: viewState ?? null }),
-  getStatus: () => invoke<EngineStatus>("get_status"),
+  getStatus: (includeDashboardSockets = false) =>
+    invoke<EngineStatus>("get_status", { includeDashboardSockets }),
   getStartupState: () => invoke<BackendStartupStatus>("get_startup_state"),
   getRecentEvents: (sinceId: number, limit = 200) =>
     invoke<ConnectionEvent[]>("get_recent_events", { sinceId, limit }),

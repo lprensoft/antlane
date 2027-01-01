@@ -3262,6 +3262,10 @@ impl AntlaneEngine {
     }
 
     pub async fn get_status(&self) -> EngineStatus {
+        self.get_status_with_dashboard(false).await
+    }
+
+    pub async fn get_status_with_dashboard(&self, include_dashboard_sockets: bool) -> EngineStatus {
         let relay_port = self
             .interceptor
             .lock()
@@ -3375,6 +3379,7 @@ impl AntlaneEngine {
             let eg = self.exit_guard.lock().unwrap();
             (eg.all_statuses(), eg.recent_alerts())
         };
+        let detailed = engine_enabled && include_dashboard_sockets;
         let mut live_apps = self.traffic_stats.live_app_lanes();
         if !exit_guard_statuses.is_empty() {
             let eg_map: HashMap<Uuid, &RuleExitGuardStatus> = exit_guard_statuses
@@ -3416,7 +3421,7 @@ impl AntlaneEngine {
             }
         }
 
-        EngineStatus {
+        let mut status = EngineStatus {
             service_running: true,
             engine_enabled,
             windivert_loaded: self.is_windivert_loaded(),
@@ -3465,7 +3470,31 @@ impl AntlaneEngine {
             automation,
             exit_guard_statuses,
             exit_guard_alerts,
+        };
+        if detailed {
+            let flows = self
+                .traffic_stats
+                .local_outbounds(&status.config.custom_listeners);
+            let processes = Arc::clone(&self.state.process_tree);
+            let core = status.mihomo.pid;
+            let mixed = status.mihomo.mixed_port;
+            let ports = status
+                .config
+                .custom_listeners
+                .iter()
+                .filter(|l| l.enabled)
+                .map(|l| l.port)
+                .collect();
+            // Keep the potentially slow Windows table walk off the async IPC worker.
+            if let Ok(extra) = tokio::task::spawn_blocking(move || {
+                crate::dashboard_lanes::sample(core, mixed, ports, flows, &processes)
+            })
+            .await
+            {
+                extra.append_to(&mut status);
+            }
         }
+        status
     }
 
     pub async fn get_user_status(&self) -> UserEngineStatus {
@@ -33814,6 +33843,7 @@ rules:
                     rule: "DomainKeyword".into(),
                     rule_payload: "hybgzs".into(),
                     metadata: MihomoConnectionMetadata {
+                        local_source: false,
                         network: "tcp".into(),
                         source_port: Some(51001),
                         inbound_name: "antlane-internal-socks".into(),
@@ -33831,6 +33861,7 @@ rules:
                     rule: "Match".into(),
                     rule_payload: String::new(),
                     metadata: MihomoConnectionMetadata {
+                        local_source: false,
                         network: "tcp".into(),
                         source_port: Some(51002),
                         inbound_name: "antlane-internal-socks".into(),
@@ -33848,6 +33879,7 @@ rules:
                     rule: "RuleSet".into(),
                     rule_payload: "Anti-AD".into(),
                     metadata: MihomoConnectionMetadata {
+                        local_source: false,
                         network: "tcp".into(),
                         source_port: Some(51003),
                         inbound_name: "antlane-internal-socks".into(),
@@ -33931,6 +33963,7 @@ rules:
                     rule: "Match".into(),
                     rule_payload: String::new(),
                     metadata: MihomoConnectionMetadata {
+                        local_source: false,
                         network: "tcp".into(),
                         source_port: Some(51001),
                         inbound_name: MIXED_PORT_LISTENER_NAME.into(),
@@ -33948,6 +33981,7 @@ rules:
                     rule: "Match".into(),
                     rule_payload: String::new(),
                     metadata: MihomoConnectionMetadata {
+                        local_source: false,
                         network: "tcp".into(),
                         source_port: Some(51001),
                         inbound_name: "antlane-wsl-mixed-lo".into(),
@@ -33965,6 +33999,7 @@ rules:
                     rule: "Match".into(),
                     rule_payload: String::new(),
                     metadata: MihomoConnectionMetadata {
+                        local_source: false,
                         network: "tcp".into(),
                         source_port: Some(51001),
                         inbound_name: antlane_common::custom_listener_mihomo_name(custom_id),
@@ -33982,6 +34017,7 @@ rules:
                     rule: "Match".into(),
                     rule_payload: String::new(),
                     metadata: MihomoConnectionMetadata {
+                        local_source: false,
                         network: "tcp".into(),
                         source_port: Some(51001),
                         inbound_name: "antlane-t-other".into(),
@@ -33999,6 +34035,7 @@ rules:
                     rule: "DomainKeyword".into(),
                     rule_payload: "hybgzs".into(),
                     metadata: MihomoConnectionMetadata {
+                        local_source: false,
                         network: "tcp".into(),
                         source_port: Some(51001),
                         inbound_name: "antlane-internal-socks".into(),
@@ -34087,6 +34124,7 @@ rules:
                 rule: "Match".into(),
                 rule_payload: String::new(),
                 metadata: MihomoConnectionMetadata {
+                    local_source: false,
                     network: "tcp".into(),
                     source_port: Some(52000),
                     inbound_name: "antlane-internal-socks".into(),

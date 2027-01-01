@@ -191,8 +191,16 @@ pub async fn request(req: IpcRequest) -> Result<IpcResponse> {
 }
 
 pub async fn get_status_for_current_privilege() -> Result<EngineStatus> {
+    get_status_with_dashboard(false).await
+}
+
+pub async fn get_status_with_dashboard(include_dashboard_sockets: bool) -> Result<EngineStatus> {
     if crate::service_bootstrap::is_current_process_elevated() {
-        match request(IpcRequest::GetStatus).await? {
+        match request(IpcRequest::GetStatus {
+            include_dashboard_sockets,
+        })
+        .await?
+        {
             IpcResponse::Status { data } => Ok(*data),
             IpcResponse::Error { message } => Err(anyhow!(message)),
             _ => Err(anyhow!("Unexpected IPC response")),
@@ -523,7 +531,9 @@ mod tests {
             Duration::from_secs(90)
         );
         assert_eq!(
-            timeout_for_request(&IpcRequest::GetStatus),
+            timeout_for_request(&IpcRequest::GetStatus {
+                include_dashboard_sockets: false
+            }),
             Duration::from_secs(45)
         );
     }

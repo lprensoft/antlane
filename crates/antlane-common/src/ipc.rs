@@ -1876,7 +1876,10 @@ impl Default for RunSessionPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
-    GetStatus,
+    GetStatus {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_dashboard_sockets: bool,
+    },
     GetUserStatus,
     GetRecentEvents { since_id: u64, limit: usize },
     ClearEvents,
@@ -2264,7 +2267,7 @@ impl IpcRequest {
             | Self::RefreshWifiStatus => true,
 
             // Admin-only: Full Machine Status, App Rules, Presets/Automation mutations, WFP/Kill Switch, Engine/Core Control, Privacy/Logs/Backups
-            Self::GetStatus
+            Self::GetStatus { .. }
             | Self::SavePreset { .. }
             | Self::DuplicatePreset { .. }
             | Self::DeletePreset { .. }
@@ -2476,6 +2479,28 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_status_opt_in_is_admin_only_and_legacy_safe() {
+        let legacy = r#"{"cmd":"get_status"}"#;
+        let request: IpcRequest = serde_json::from_str(legacy).unwrap();
+        assert!(matches!(
+            request,
+            IpcRequest::GetStatus {
+                include_dashboard_sockets: false
+            }
+        ));
+        assert_eq!(serde_json::to_string(&request).unwrap(), legacy);
+        let detailed = IpcRequest::GetStatus {
+            include_dashboard_sockets: true,
+        };
+        assert!(!detailed.is_standard_user_allowed());
+        let wire = serde_json::to_value(&detailed).unwrap();
+        assert_eq!(wire["include_dashboard_sockets"], true);
+        assert!(EngineStatus::from_user_status(UserEngineStatus::default())
+            .live_apps
+            .is_empty());
+    }
+
+    #[test]
     fn standard_user_allowlist_classifies_all_variants() {
         let dummy_id = Uuid::nil();
         let dummy_proxy = ProxyServerConfig {
@@ -2673,7 +2698,9 @@ mod tests {
         }
 
         let admin_only = [
-            IpcRequest::GetStatus,
+            IpcRequest::GetStatus {
+                include_dashboard_sockets: false,
+            },
             IpcRequest::SavePreset {
                 preset: ConfigPresetInput {
                     id: None,

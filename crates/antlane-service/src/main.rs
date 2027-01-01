@@ -157,7 +157,9 @@ fn main() -> Result<()> {
         "status" => {
             let resp = send_cli_ipc_request_with_timeout(
                 CONTROL_PIPE_NAME,
-                &IpcRequest::GetStatus,
+                &IpcRequest::GetStatus {
+                    include_dashboard_sockets: false,
+                },
                 Duration::from_secs(5),
             )?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -301,8 +303,11 @@ fn run_set_mihomo_binary(args: &[String]) -> Result<()> {
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
+        let request = IpcRequest::GetStatus {
+            include_dashboard_sockets: false,
+        };
         if let Ok(IpcResponse::Status { data }) =
-            send_single_ipc_request(CONTROL_PIPE_NAME, &IpcRequest::GetStatus).await
+            send_single_ipc_request(CONTROL_PIPE_NAME, &request).await
         {
             let mut cfg = data.mihomo.config;
             cfg.custom_binary_path = next_opt;

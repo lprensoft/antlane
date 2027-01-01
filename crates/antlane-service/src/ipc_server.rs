@@ -453,8 +453,13 @@ impl RequestHandler for AntlaneEngine {
             match req {
                 IpcRequest::Ping => IpcResponse::Pong,
                 IpcRequest::Shutdown => IpcResponse::Ok,
-                IpcRequest::GetStatus => IpcResponse::Status {
-                    data: Box::new(self.get_status().await),
+                IpcRequest::GetStatus {
+                    include_dashboard_sockets,
+                } => IpcResponse::Status {
+                    data: Box::new(
+                        self.get_status_with_dashboard(include_dashboard_sockets)
+                            .await,
+                    ),
                 },
                 IpcRequest::GetUserStatus => IpcResponse::UserStatus {
                     data: Box::new(self.get_user_status().await),
@@ -2755,7 +2760,9 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         for req in [
             IpcRequest::Ping,
-            IpcRequest::GetStatus,
+            IpcRequest::GetStatus {
+                include_dashboard_sockets: false,
+            },
             IpcRequest::ClearEvents,
             IpcRequest::EmergencyUnlock,
         ] {
@@ -3398,7 +3405,12 @@ mod tests {
         ));
 
         for admin_req in [
-            IpcRequest::GetStatus,
+            IpcRequest::GetStatus {
+                include_dashboard_sockets: false,
+            },
+            IpcRequest::GetStatus {
+                include_dashboard_sockets: true,
+            },
             IpcRequest::SaveMihomoConfig {
                 config: antlane_common::MihomoConfig::default(),
                 apply_bundled_binary_name: false,

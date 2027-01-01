@@ -571,7 +571,8 @@ const LANE_HOLD_MS = 8000;
 export function orderLanesForDisplay<T extends { idle?: boolean }>(
   lanes: T[],
   maxItems: number,
-): { visible: T[]; overflow: number } {
+  requestedPage = 0,
+): { visible: T[]; overflow: number; page: number; pages: number } {
   const active: T[] = [];
   const idle: T[] = [];
   for (const lane of lanes) {
@@ -581,14 +582,22 @@ export function orderLanesForDisplay<T extends { idle?: boolean }>(
       active.push(lane);
     }
   }
+  if (maxItems < 2) {
+    const visible = [...active, ...idle].slice(0, Math.max(0, maxItems));
+    return { visible, overflow: Math.max(0, active.length - visible.length), page: 0, pages: 1 };
+  }
   if (active.length > maxItems) {
-    const visible = active.slice(0, Math.max(0, maxItems - 1));
-    return { visible, overflow: active.length - visible.length };
+    // Reserve the existing overflow row for navigation without growing the card.
+    const size = maxItems - 1;
+    const pages = Math.ceil(active.length / size);
+    const page = requestedPage >= pages || requestedPage < 0 ? 0 : requestedPage;
+    const visible = active.slice(page * size, (page + 1) * size);
+    return { visible, overflow: active.length - visible.length, page, pages };
   }
   const remaining = maxItems - active.length;
   const visible =
     remaining > 0 ? [...active, ...idle.slice(0, remaining)] : active;
-  return { visible, overflow: 0 };
+  return { visible, overflow: 0, page: 0, pages: 1 };
 }
 
 export interface LiveLaneConnectionSplit {
@@ -1027,24 +1036,12 @@ export function DashboardPage({
     const now = Date.now();
 
     setHeldLanes((prev) => {
-      const next: Array<{ lane: LiveAppLane; lastSeenAt: number; active: boolean }> = [];
-      const incomingById = new Map<string, LiveAppLane>();
-      for (const lane of incoming) {
-        incomingById.set(lane.id, lane);
-      }
-      const seen = new Set<string>();
+      // Follow the service's activity ranking on every poll, including after page changes.
+      const next = incoming.map((lane) => ({ lane, lastSeenAt: now, active: true }));
+      const liveIds = new Set(incoming.map((lane) => lane.id));
       for (const entry of prev) {
-        const updated = incomingById.get(entry.lane.id);
-        if (updated) {
-          next.push({ lane: updated, lastSeenAt: now, active: true });
-          seen.add(entry.lane.id);
-        } else if (now - entry.lastSeenAt < LANE_HOLD_MS) {
-          next.push({ lane: entry.lane, lastSeenAt: entry.lastSeenAt, active: false });
-        }
-      }
-      for (const lane of incoming) {
-        if (!seen.has(lane.id)) {
-          next.push({ lane, lastSeenAt: now, active: true });
+        if (!liveIds.has(entry.lane.id) && now - entry.lastSeenAt < LANE_HOLD_MS) {
+          next.push({ ...entry, active: false });
         }
       }
 
@@ -1114,6 +1111,7 @@ export function DashboardPage({
                 : t("dash.statusOfflinePill");
 
   /* ---------------- Lane map model ---------------- */
+  const [lanePage, setLanePage] = useState(0);
   const laneModel = useMemo(() => {
     if (isStandardUserScope) {
       const targets = new Set<LaneKind>();
@@ -1123,7 +1121,7 @@ export function DashboardPage({
       if (protectState === "locked") {
         targets.add("block");
       }
-      return { visible: [] as LaneApp[], overflow: 0, targets };
+      return { visible: [] as LaneApp[], overflow: 0, page: 0, pages: 1, targets };
     }
 
     const rules = status?.config.rules ?? [];
@@ -1193,6 +1191,7 @@ export function DashboardPage({
 
     const all: LaneApp[] = sourceEntries.map(({ lane, active }) => {
       const matchedRule = rulesById.get(lane.rule_key);
+      const observed = lane.rule_key === "__observed__";
       const isWsl = lane.rule_key === TRAFFIC_WSL_PROXY_KEY;
       const specialLabel = specialRuleLabel(lane.rule_key);
 
@@ -1292,13 +1291,15 @@ export function DashboardPage({
         forceProxied,
       });
 
+      const pending =
+        observed && lane.outbound_kind === "unknown" && (!active || split.unknown === split.total);
       const activeTargets: LaneKind[] = [];
       if (active) {
         if (split.proxied > 0) activeTargets.push("proxy");
         if (split.direct > 0) activeTargets.push("direct");
         if (split.blocked > 0) activeTargets.push("block");
       }
-      if (activeTargets.length === 0) {
+      if (!pending && activeTargets.length === 0) {
         activeTargets.push(target);
       }
 
@@ -1306,6 +1307,8 @@ export function DashboardPage({
       let subContent: ReactNode | undefined;
       if (!active) {
         sub = t("dash.laneIdleSub");
+      } else if (pending) {
+        sub = `${t("dash.lanePending")} · ${t("dash.laneActiveConns", { count: split.total })}`;
       } else if (split.proxied > 0 || split.direct > 0) {
         const trailingLabel =
           split.proxied > 0
@@ -1363,16 +1366,19 @@ export function DashboardPage({
           : matchedRule.action.type
         : "proxy";
 
-      const details: LaneAppDetail[] = [
-        {
+      const details: LaneAppDetail[] = [];
+      if (observed) {
+        details.push({ label: t("dash.laneDetailRule"), value: t("dash.laneObserved") });
+      } else {
+        details.push({
           label: t("rules.colAction"),
           value:
             target === configuredKind
               ? actionLabel(configuredKind)
               : `${actionLabel(configuredKind)} → ${actionLabel(target)}`,
           tone: "lane",
-        },
-      ];
+        });
+      }
       if (!matchedRule && (specialLabel || lane.rule_name)) {
         details.push({
           label: t("dash.laneDetailRule"),
@@ -1417,17 +1423,19 @@ export function DashboardPage({
               )}
               {split.unknown > 0 && (
                 <span className="lane-card-split-item is-unknown">
-                  <span>{`${t("common.unknown")} ${split.unknown}`}</span>
+                  <span>{`${t(observed ? "dash.lanePending" : "common.unknown")} ${split.unknown}`}</span>
                 </span>
               )}
             </span>
           ),
         });
       }
-      details.push({
-        label: t("dash.laneDetailTraffic"),
-        value: `↑ ${formatCompactBytes(lane.upload_bytes)} · ↓ ${formatCompactBytes(lane.download_bytes)}`,
-      });
+      if (!observed) {
+        details.push({
+          label: t("dash.laneDetailTraffic"),
+          value: `↑ ${formatCompactBytes(lane.upload_bytes)} · ↓ ${formatCompactBytes(lane.download_bytes)}`,
+        });
+      }
       const egStatus = exitGuardByRuleId.get(lane.rule_key);
       if (egStatus?.last_probe?.ip) {
         const flag = countryCodeToFlagEmoji(egStatus.last_probe.country_code);
@@ -1471,6 +1479,8 @@ export function DashboardPage({
         subContent,
         target,
         activeTargets,
+        pending,
+        readOnly: observed,
         killSwitch,
         details,
         icon,
@@ -1521,7 +1531,7 @@ export function DashboardPage({
       }
     }
 
-    const { visible, overflow } = orderLanesForDisplay(all, MAX_LANE_APPS);
+    const display = orderLanesForDisplay(all, MAX_LANE_APPS, lanePage);
     const targets = new Set<LaneKind>();
     for (const a of all) {
       if (a.idle) continue;
@@ -1529,8 +1539,9 @@ export function DashboardPage({
         targets.add(k);
       }
     }
-    return { visible, overflow, targets };
+    return { ...display, targets };
   }, [
+    lanePage,
     status,
     heldLanes,
     lanesSuppressed,
@@ -1767,8 +1778,12 @@ export function DashboardPage({
         <LaneMap
           apps={laneModel.visible}
           overflowLabel={
-            laneModel.overflow > 0 ? t("dash.laneMore", { count: laneModel.overflow }) : null
+            laneModel.overflow > 0
+              ? `${t("dash.laneMore", { count: laneModel.overflow })} · ${laneModel.page + 1}/${laneModel.pages} →`
+              : null
           }
+          onNextPage={() => setLanePage((laneModel.page + 1) % laneModel.pages)}
+          pageSize={MAX_LANE_APPS}
           outputs={laneOutputs}
           state={protectState}
           hubLabel="Antlane"

@@ -1,5 +1,6 @@
 pub mod automation;
 pub mod backup;
+mod dashboard_lanes;
 pub(crate) mod dns_policy;
 pub mod engine;
 pub mod exit_guard;

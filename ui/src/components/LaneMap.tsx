@@ -21,6 +21,8 @@ export interface LaneApp {
   target: LaneKind;
   /** All output lanes currently receiving connections from this app. */
   activeTargets?: LaneKind[];
+  pending?: boolean;
+  readOnly?: boolean;
   killSwitch: boolean;
   icon: ReactNode;
   details?: LaneAppDetail[];
@@ -40,6 +42,8 @@ export interface LaneOutput {
 interface LaneMapProps {
   apps: LaneApp[];
   overflowLabel?: string | null;
+  onNextPage?: () => void;
+  pageSize?: number;
   outputs: LaneOutput[];
   state: ProtectState;
   hubLabel: string;
@@ -127,6 +131,8 @@ export function computeLaneCardPosition(
 export function LaneMap({
   apps,
   overflowLabel,
+  onNextPage,
+  pageSize,
   outputs,
   state,
   hubLabel,
@@ -184,14 +190,17 @@ export function LaneMap({
   const leftH =
     apps.length === 0 ? emptyHeight : leftRows * APP_ROW_H + (leftRows - 1) * APP_ROW_GAP;
   const rightH = outputs.length * OUT_ROW_H + (outputs.length - 1) * OUT_ROW_GAP;
-  const height = Math.max(leftH, rightH, MIN_HEIGHT);
+  // Keep the hub and outputs stationary even on a shorter final page.
+  const pageHeight =
+    overflowLabel && pageSize ? pageSize * APP_ROW_H + (pageSize - 1) * APP_ROW_GAP : 0;
+  const height = Math.max(leftH, rightH, MIN_HEIGHT, pageHeight);
 
   const W = Math.max(width, 480);
   const leftW = clamp(W * 0.3, 168, 230);
   const rightW = clamp(W * 0.3, 180, 260);
   const hubX = leftW + (W - leftW - rightW) / 2;
   const hubY = height / 2;
-  const leftTop = apps.length === 0 ? 0 : (height - leftH) / 2;
+  const leftTop = apps.length === 0 ? 0 : (height - Math.max(leftH, pageHeight)) / 2;
   const rightTop = (height - rightH) / 2;
 
   const hovered = hoverId ? apps.find((a) => a.id === hoverId) ?? null : null;
@@ -266,13 +275,13 @@ export function LaneMap({
   ]);
 
   const appLaneLive = (app: LaneApp) =>
-    live && !app.idle && !(coreUnavailable && app.target === "proxy");
+    live && !app.idle && !app.pending && !(coreUnavailable && app.target === "proxy");
   const outLaneLive = (out: LaneOutput) =>
     live && out.active && !(coreUnavailable && out.kind === "proxy");
   const isOutputHovered = (kind: LaneKind) =>
     Boolean(
       hovered &&
-        (hovered.activeTargets?.length
+        (hovered.activeTargets
           ? hovered.activeTargets.includes(kind)
           : hovered.target === kind),
     );
@@ -298,7 +307,7 @@ export function LaneMap({
             return (
               <g
                 key={app.id}
-                className={`lane is-${app.target} ${appLaneLive(app) ? "is-live" : ""} ${
+                className={`lane is-${app.pending ? "pending" : app.target} ${appLaneLive(app) ? "is-live" : ""} ${
                   app.idle ? "is-idle" : ""
                 } ${isOn ? "is-on" : ""}`}
               >
@@ -360,7 +369,7 @@ export function LaneMap({
               }
             }}
             type="button"
-            className={`lane-node is-${app.target} ${app.idle ? "is-idle" : ""} ${
+            className={`lane-node is-${app.pending ? "pending" : app.target} ${app.idle ? "is-idle" : ""} ${
               hovered?.id === app.id ? "is-on" : ""
             }`}
             style={{ height: APP_ROW_H }}
@@ -368,7 +377,8 @@ export function LaneMap({
             onMouseLeave={() => setHoverId(null)}
             onFocus={() => setHoverId(app.id)}
             onBlur={() => setHoverId(null)}
-            onClick={() => onAppClick?.(app.id)}
+            aria-disabled={app.readOnly || undefined}
+            onClick={app.readOnly ? undefined : () => onAppClick?.(app.id)}
             aria-label={`${app.name} · ${app.sub}`}
           >
             <span className="lane-node-icon">{app.icon}</span>
@@ -384,9 +394,14 @@ export function LaneMap({
           </button>
         ))}
         {overflowLabel && (
-          <div className="lane-node-more" style={{ height: APP_ROW_H }}>
+          <button
+            type="button"
+            className="lane-node-more"
+            style={{ height: APP_ROW_H, marginTop: Math.max(0, pageHeight - leftH) }}
+            onClick={onNextPage}
+          >
             {overflowLabel}
-          </div>
+          </button>
         )}
       </div>
 
@@ -397,7 +412,7 @@ export function LaneMap({
         createPortal(
           <div
             ref={cardRef}
-            className={`lane-card is-${hovered.target}`}
+            className={`lane-card is-${hovered.pending ? "pending" : hovered.target}`}
             role="tooltip"
             data-placement={cardPos?.placement}
             style={

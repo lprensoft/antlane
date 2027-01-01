@@ -2491,7 +2491,11 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             "toggle_engine" => {
                 spawn_guarded_tray_action(app, "toggle_engine", |_handle| async {
-                    let status = match ipc_client::request(IpcRequest::GetStatus).await {
+                    let status = match ipc_client::request(IpcRequest::GetStatus {
+                        include_dashboard_sockets: false,
+                    })
+                    .await
+                    {
                         Ok(IpcResponse::Status { data }) => data,
                         Ok(IpcResponse::Error { message }) => return Err(message),
                         Ok(_) => return Err("Unexpected IPC response".into()),

@@ -2075,7 +2075,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       mihomo_target: "ProxyGroup",
     });
 
-    const renderDash = (liveApps, rules) =>
+    const renderDash = (liveApps, rules, isElevated = true) =>
       renderToStaticMarkup(
         React.createElement(mod.DashboardPage, {
           status: makeStatus({
@@ -2090,7 +2090,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
           serviceOffline: false,
           adminUnavailable: false,
           isStartingService: false,
-          isElevated: true,
+          isElevated,
           protectState: "ok",
           profiles: [],
           proxiesSnapshot: null,
@@ -2111,6 +2111,47 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
           onNavigate: () => {},
         }),
       );
+
+    const observed = {
+      id: "observed:browser.exe",
+      rule_key: "__observed__",
+      rule_name: "",
+      app_name: "browser.exe",
+      exe_path: "",
+      kill_switch: false,
+      active_connections: 2,
+      proxied_connections: 0,
+      direct_connections: 0,
+      blocked_connections: 0,
+      outbound_kind: "unknown",
+      upload_bytes: 0,
+      download_bytes: 0,
+    };
+    const pendingHtml = renderDash([observed], []);
+    assert.match(pendingHtml, /lane-node is-pending/);
+    assert.ok(pendingHtml.includes(t("dash.lanePending")));
+    assert.ok(pendingHtml.includes("browser.exe"));
+    assert.ok(!renderDash([observed], [], false).includes("browser.exe"));
+    assert.match(pendingHtml, /<button[^>]*lane-node is-pending[^>]*aria-disabled="true"/);
+    const routedHtml = renderDash(
+      [{ ...observed, proxied_connections: 2, outbound_kind: "proxy", outbound: "Node A" }],
+      [],
+    );
+    assert.match(routedHtml, /lane-sub-target">Node A</);
+    const sharedHtml = renderDash(
+      [{ ...observed, id: "shared", rule_key: "shared", direct_connections: 2, outbound_kind: "direct" }],
+      [mkRule("shared", "SharedRule")],
+    );
+    assert.ok(sharedHtml.includes("SharedRule"));
+    assert.ok(!sharedHtml.includes("browser.exe"));
+    assert.doesNotMatch(sharedHtml, /<button[^>]*lane-node is-direct[^>]*aria-disabled="true"/);
+    const overflowHtml = renderDash(
+      Array.from({ length: 6 }, (_, i) => ({ ...observed, id: String(i), app_name: `app${i}.exe` })),
+      [],
+    );
+    assert.match(overflowHtml, /<button[^>]*lane-node-more/);
+    assert.ok(overflowHtml.includes("1/2"));
+    assert.ok(!overflowHtml.includes("app4.exe"));
 
     const mixedHtml = renderDash(
       [
@@ -2607,6 +2648,11 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       ["a1", "a2", "a3", "a4"],
     );
     assert.equal(r3.overflow, 2);
+    const next = mod.orderLanesForDisplay(sixActiveTwoIdle, 5, 1);
+    assert.deepEqual(next.visible.map((l) => l.id), ["a5", "a6"]);
+    assert.equal(next.pages, 2);
+    const reset = mod.orderLanesForDisplay(sixActiveTwoIdle, 5, 2);
+    assert.deepEqual(reset.visible, r3.visible);
 
     // 2 active + 2 idle -> all 4 visible in active-first order, 0 overflow
     const twoTwo = [

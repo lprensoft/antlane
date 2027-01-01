@@ -7671,6 +7671,11 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   transition: opacity 0.2s ease;
 }
 
+.lane.is-pending,
+.lane-card.is-pending {
+  --lane-c: var(--muted);
+}
+
 .lane.is-direct {
   --lane-c: var(--lane-direct);
 }
@@ -7787,13 +7792,19 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   cursor: pointer;
 }
 
+.lane-node[aria-disabled="true"] {
+  cursor: default;
+}
+
 .lane-node:hover,
+.lane-node-more:hover,
 .lane-node.is-on {
   border-color: var(--border-strong);
   background: var(--card-hover);
 }
 
-.lane-node:focus-visible {
+.lane-node:focus-visible,
+.lane-node-more:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
@@ -7866,6 +7877,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 .lane-node-more {
+  cursor: pointer;
   padding: 0 12px;
   border-style: dashed;
   background: transparent;

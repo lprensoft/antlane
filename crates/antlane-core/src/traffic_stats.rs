@@ -446,8 +446,18 @@ struct MixedConnTracker {
     counted: bool,
 }
 
+/// Ephemeral loopback metadata, kept inside the service and never serialized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalFlow {
+    pub source: u16,
+    pub listener: Option<u16>,
+    pub kind: LiveLaneOutboundKind,
+    pub outbound: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct MixedLiveSnapshotState {
+    local: Vec<(Option<Uuid>, LocalFlow)>,
     /// Count of ALL currently open Mixed Port / WSL Mixed Port connections from the latest
     /// successful Mihomo `/connections` poll (including `DIRECT`, independent of proxy-only
     /// `active_mixed_conns` byte accounting).
@@ -770,6 +780,38 @@ impl TrafficStatsCollector {
         self.live_app_lanes_at(Instant::now())
     }
 
+    pub(crate) fn local_outbounds(
+        &self,
+        listeners: &[antlane_common::CustomListenerConfig],
+    ) -> Vec<LocalFlow> {
+        let state = self.mixed_live_state.lock().unwrap();
+        if state.failing_since.is_some() || Self::is_mixed_state_stale(&state, Instant::now()) {
+            return Vec::new();
+        }
+        // Some controller responses identify a custom listener by its UUID only.
+        // Never match a missing or changed custom port against the main Mixed port.
+        let ports: HashMap<_, _> = listeners
+            .iter()
+            .filter(|l| l.enabled && l.port != 0)
+            .map(|l| (l.id, l.port))
+            .collect();
+        state
+            .local
+            .iter()
+            .filter_map(|(id, flow)| {
+                let mut flow = flow.clone();
+                if let Some(id) = id {
+                    let port = *ports.get(id)?;
+                    if flow.listener.is_some_and(|p| p != port) {
+                        return None;
+                    }
+                    flow.listener = Some(port);
+                }
+                Some(flow)
+            })
+            .collect()
+    }
+
     pub(crate) fn live_app_lanes_at(&self, now: Instant) -> Vec<LiveAppLane> {
         let live_snap_stale = {
             let state = self.mixed_live_state.lock().unwrap();
@@ -1078,6 +1120,7 @@ impl TrafficStatsCollector {
         let mut wsl_blocked_count = 0usize;
         let mut wsl_up = 0u64;
         let mut wsl_down = 0u64;
+        let mut local = Vec::new();
         let mut wsl_live_best: Option<(u64, FlowLiveOutbound)> = None;
         let mut wsl_best_proxy: Option<(u64, String)> = None;
         let mut udp_flow_summaries: HashMap<u64, LiveFlowSummary> = HashMap::new();
@@ -1106,6 +1149,26 @@ impl TrafficStatsCollector {
                 || custom_listener_id.is_some()
             {
                 seen_mixed_ids.insert(conn.id.clone());
+                if !is_wsl && conn.metadata.network == "tcp" && conn.metadata.local_source {
+                    if let Some(source) = conn.metadata.source_port.filter(|p| *p != 0) {
+                        let route = classify_mihomo_chain_live_outbound_with_profiles(
+                            &conn.chains,
+                            proxies_snap.as_deref(),
+                            custom_proxies,
+                            &profile_names,
+                        );
+                        let listener = conn.metadata.inbound_port.filter(|p| *p != 0);
+                        local.push((
+                            custom_listener_id,
+                            LocalFlow {
+                                source,
+                                listener,
+                                kind: route.kind(),
+                                outbound: route.proxy_name(),
+                            },
+                        ));
+                    }
+                }
                 if is_wsl {
                     wsl_seen_count += 1;
                     wsl_up = wsl_up.saturating_add(conn.upload);
@@ -1399,6 +1462,7 @@ impl TrafficStatsCollector {
         {
             let mut live_mixed = self.mixed_live_state.lock().unwrap();
             live_mixed.count = seen_mixed_ids.len();
+            live_mixed.local = local;
             live_mixed.wsl_count = wsl_seen_count;
             live_mixed.wsl_proxied_count = wsl_proxied_count;
             live_mixed.wsl_direct_count = wsl_direct_count;

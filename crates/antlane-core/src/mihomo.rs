@@ -11447,6 +11447,8 @@ fn parse_version_response(status: u16, body: &[u8]) -> Result<String> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MihomoConnectionMetadata {
     pub network: String,
+    /// True only for loopback clients. Do not retain the source address.
+    pub local_source: bool,
     pub source_port: Option<u16>,
     pub inbound_name: String,
     pub inbound_port: Option<u16>,
@@ -11553,6 +11555,13 @@ struct RawConnectionItem {
 #[derive(Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawConnectionMetadata {
+    #[serde(
+        default,
+        rename = "sourceIP",
+        alias = "sourceIp",
+        deserialize_with = "deserialize_null_default"
+    )]
+    source_ip: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     network: String,
     #[serde(default, deserialize_with = "deserialize_opt_port")]
@@ -11968,6 +11977,12 @@ fn parse_connections_response(status: u16, body: &[u8]) -> Result<MihomoConnecti
             rule_payload: item.rule_payload.trim().to_string(),
             metadata: MihomoConnectionMetadata {
                 network: item.metadata.network.trim().to_ascii_lowercase(),
+                local_source: item
+                    .metadata
+                    .source_ip
+                    .trim()
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.to_canonical().is_loopback()),
                 source_port: item.metadata.source_port,
                 inbound_name: item.metadata.inbound_name.trim().to_string(),
                 inbound_port: item.metadata.inbound_port,
@@ -56352,6 +56367,64 @@ rules:
         mgr.stop().await;
         server_task.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dashboard_matches_local_egress_and_discards_stale_routes() {
+        use antlane_common::{CustomListenerConfig, LiveLaneOutboundKind as Kind};
+        let listener: CustomListenerConfig = serde_json::from_value(serde_json::json!({
+            "id":"12345678-1234-1234-1234-123456789abc","port":18001,"name":"fixture"
+        }))
+        .unwrap();
+        let custom = antlane_common::custom_listener_mihomo_name(listener.id);
+        let data = serde_json::json!({"connections":[
+            {"id":"proxy","chains":["Node A","Selector"],"metadata":{
+                "network":"TCP","sourceIP":"127.0.0.1","sourcePort":"50001",
+                "inboundName":"antlane-mixed","inboundPort":"7890"}},
+            {"id":"direct","chains":["DIRECT"],"metadata":{
+                "network":"tcp","sourceIp":"::1","sourcePort":50002,
+                "inboundName":custom}},
+            {"id":"blocked","chains":["REJECT"],"metadata":{
+                "network":"tcp","sourceIP":"::ffff:127.0.0.1","sourcePort":50003,
+                "inboundName":custom,"inboundPort":18001}},
+            {"id":"lan","chains":["DIRECT"],"metadata":{
+                "network":"tcp","sourceIP":"192.0.2.1","sourcePort":50001,
+                "inboundName":"antlane-mixed","inboundPort":7890}},
+            {"id":"old-port","chains":["DIRECT"],"metadata":{
+                "network":"tcp","sourceIP":"127.0.0.1","sourcePort":50004,
+                "inboundName":custom,"inboundPort":18002}},
+            {"id":"udp","chains":["DIRECT"],"metadata":{
+                "network":"udp","sourceIP":"127.0.0.1","sourcePort":50001,
+                "inboundName":"antlane-mixed","inboundPort":7890}}
+        ]});
+        let snapshot =
+            parse_connections_response(200, &serde_json::to_vec(&data).unwrap()).unwrap();
+        let stats = crate::traffic_stats::TrafficStatsCollector::new_in_memory();
+        stats.reconcile_mihomo_connections(&snapshot, &[]);
+        let listeners = [listener];
+        let routes = stats.local_outbounds(&listeners);
+        assert_eq!(routes.len(), 3);
+        assert_eq!(routes[0].outbound.as_deref(), Some("Node A"));
+        assert_eq!(routes[1].outbound, None);
+        assert_eq!(
+            (routes[0].source, routes[0].listener, routes[0].kind),
+            (50001, Some(7890), Kind::Proxy)
+        );
+        assert_eq!(
+            (routes[1].source, routes[1].listener, routes[1].kind),
+            (50002, Some(18001), Kind::Direct)
+        );
+        assert_eq!(
+            (routes[2].source, routes[2].listener, routes[2].kind),
+            (50003, Some(18001), Kind::Block)
+        );
+        assert_eq!(stats.local_outbounds(&[]).len(), 1);
+        stats.record_mihomo_poll_failure(true);
+        assert!(stats.local_outbounds(&listeners).is_empty());
+        stats.reconcile_mihomo_connections(&snapshot, &[]);
+        assert_eq!(stats.local_outbounds(&listeners), routes);
+        stats.reconcile_mihomo_connections(&MihomoConnectionsSnapshot::default(), &[]);
+        assert!(stats.local_outbounds(&listeners).is_empty());
     }
 
     #[test]
