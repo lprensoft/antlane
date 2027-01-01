@@ -766,15 +766,93 @@ describe("styles.css regression checks for dated logs, collapsed sidebar, and UA
       css,
       /\.dash-metrics-wrap\s*\{[^}]*container-type:\s*inline-size;[^}]*container-name:\s*dash-metrics;/,
     );
-    assert.match(
-      css,
-      /\.dash-metrics\s*\{[^}]*minmax\(292px,\s*2\.5fr\)/,
-    );
     assert.match(css, /\.dash-metric\s*\{[^}]*overflow-x:\s*clip;/);
-    assert.match(css, /\.dash-spark\s*\{[^}]*min-width:\s*0;/);
-    assert.match(
-      css,
-      /@container dash-metrics \(max-width:\s*740px\)\s*\{[\s\S]*?\.dash-metrics\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/,
+
+    // Parse tracks, padding, sparkline flex, and container breakpoint for dimensional assertions.
+    const metricsBlock = css.match(/\.dash-metrics\s*\{([^}]*)\}/);
+    assert.ok(metricsBlock, "Expected .dash-metrics CSS rule");
+    const tracksMatch = metricsBlock[1].match(/grid-template-columns:\s*([^;]+);/);
+    assert.ok(tracksMatch, "Expected grid-template-columns on .dash-metrics");
+    const tracks = [...tracksMatch[1].matchAll(/minmax\((\d+)px,\s*([\d.]+)fr\)/g)].map(
+      (m) => ({ min: Number(m[1]), fr: Number(m[2]) }),
     );
+    assert.equal(tracks.length, 5, "Expected 5 minmax(<px>, <fr>) tracks on .dash-metrics");
+
+    const metricBlock = css.match(/\.dash-metric\s*\{([^}]*)\}/);
+    assert.ok(metricBlock, "Expected .dash-metric CSS rule");
+    const padMatch = metricBlock[1].match(/padding:\s*\d+px\s+(\d+)px;/);
+    assert.ok(padMatch, "Expected horizontal padding on .dash-metric");
+    const padX = Number(padMatch[1]);
+
+    const sparkBlock = css.match(/\.dash-spark\s*\{([^}]*)\}/);
+    assert.ok(sparkBlock, "Expected .dash-spark CSS rule");
+    assert.match(sparkBlock[1], /min-width:\s*0;/);
+    assert.match(sparkBlock[1], /flex:\s*1\s+1\s+/);
+    const sparkMaxMatch = sparkBlock[1].match(/max-width:\s*(\d+)px;/);
+    assert.ok(
+      sparkMaxMatch && Number(sparkMaxMatch[1]) >= 360,
+      "Expected .dash-spark max-width >= 360px so it stretches on medium/wide workspaces",
+    );
+
+    const containerMatch = css.match(
+      /@container dash-metrics \(max-width:\s*(\d+)px\)\s*\{[\s\S]*?\.dash-metrics\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/,
+    );
+    assert.ok(containerMatch, "Expected @container dash-metrics 4-column collapse rule");
+    const bp = Number(containerMatch[1]);
+    assert.equal(bp, 799, "Expected collapse breakpoint at 799px");
+
+    const minSum = tracks.reduce((sum, t) => sum + t.min, 0);
+    assert.ok(
+      minSum <= bp + 1,
+      `Expected track minimums (${minSum}px) to fit at single-row floor (${bp + 1}px)`,
+    );
+
+    // Simulate CSS Grid flexible track distribution at a given container width.
+    const resolveInnerWidths = (containerWidth) => {
+      const fixed = new Array(tracks.length).fill(false);
+      const sizes = tracks.map((t) => t.min);
+      let remaining = containerWidth;
+      for (;;) {
+        const freeFr = tracks.reduce((s, t, i) => (fixed[i] ? s : s + t.fr), 0);
+        if (freeFr <= 0) break;
+        const unit = remaining / freeFr;
+        let frozeAny = false;
+        for (let i = 0; i < tracks.length; i++) {
+          if (!fixed[i] && tracks[i].fr * unit < tracks[i].min) {
+            fixed[i] = true;
+            sizes[i] = tracks[i].min;
+            remaining -= tracks[i].min;
+            frozeAny = true;
+          }
+        }
+        if (!frozeAny) {
+          for (let i = 0; i < tracks.length; i++) {
+            if (!fixed[i]) sizes[i] = tracks[i].fr * unit;
+          }
+          break;
+        }
+      }
+      return sizes.map((w, i) =>
+        i === 0 || i === tracks.length - 1 ? w - (2 + padX) : w - 2 * padX,
+      );
+    };
+
+    for (const width of [bp + 1, 816]) {
+      const inner = resolveInnerWidths(width);
+      assert.ok(inner[0] >= 101, `Col 1 inner width at ${width}px (${inner[0]}) < 101px`);
+      assert.ok(inner[1] >= 72, `Col 2 inner width at ${width}px (${inner[1]}) < 72px`);
+      assert.ok(inner[2] >= 270, `Col 3 inner width at ${width}px (${inner[2]}) < 270px`);
+      assert.ok(inner[3] >= 91, `Col 4 inner width at ${width}px (${inner[3]}) < 91px`);
+      assert.ok(inner[4] >= 120, `Col 5 inner width at ${width}px (${inner[4]}) < 120px`);
+    }
+
+    // In 2-row mode (<= 799px), verify top 4 equal columns keep comfortable room.
+    for (const width of [741, 620]) {
+      const colW = width / 4;
+      const topInner = [colW - (2 + padX), colW - 2 * padX, colW - 2 * padX, colW - (2 + padX)];
+      for (const [idx, iw] of topInner.entries()) {
+        assert.ok(iw >= 120, `2-row col ${idx + 1} inner width at ${width}px (${iw}) < 120px`);
+      }
+    }
   });
 });

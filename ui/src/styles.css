@@ -7508,8 +7508,8 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 .dash-metrics {
   display: grid;
   grid-template-columns:
-    minmax(0, 0.9fr) minmax(0, 0.9fr) minmax(292px, 2.5fr) minmax(0, 1fr)
-    minmax(0, 1.1fr);
+    minmax(122px, 1fr) minmax(106px, 0.85fr) minmax(304px, 2.6fr)
+    minmax(126px, 1fr) minmax(142px, 1.15fr);
   margin: 16px 0 18px;
 }
 
@@ -7519,7 +7519,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   gap: 5px;
   min-width: 0;
   overflow-x: clip;
-  padding: 2px 16px;
+  padding: 2px 14px;
   border-left: 1px solid var(--border);
 }
 
@@ -7582,7 +7582,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 .dash-rate {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   min-width: 0;
   height: 24px;
 }
@@ -7626,14 +7626,15 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 .dash-spark {
-  flex: 0 1 80px;
-  width: 80px;
+  flex: 1 1 80px;
+  width: auto;
   min-width: 0;
+  max-width: 480px;
   height: 26px;
   margin-left: auto;
 }
 
-@container dash-metrics (max-width: 740px) {
+@container dash-metrics (max-width: 799px) {
   .dash-metrics {
     grid-template-columns: repeat(4, minmax(0, 1fr));
     row-gap: 12px;
@@ -7648,14 +7649,8 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   }
 
   .dash-metric.is-wide + .dash-metric {
-    padding-left: 16px;
+    padding-left: 14px;
     border-left: 1px solid var(--border);
-  }
-
-  .dash-spark {
-    flex: 1 1 auto;
-    width: auto;
-    max-width: 240px;
   }
 }
 
