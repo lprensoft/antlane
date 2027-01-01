@@ -56,6 +56,8 @@ export const UI_ICON_GLYPHS = {
   "panel-left": "\ue936",
   "content-width": "\ue937",
   "palette": "\ue938",
+  "check-bold": "\ue939",
+  "x-bold": "\ue93a",
 } as const;
 
 export type UiIconName = keyof typeof UI_ICON_GLYPHS;

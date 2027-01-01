@@ -486,6 +486,18 @@ const UI_ICONS = [
       circlePath(8.5, 14, 1),
     ],
   },
+  {
+    name: "check-bold",
+    codepoint: 0xe939,
+    strokeWidth: 2.4,
+    strokes: ["M5 12.5l4.5 4.5L19 7.5"],
+  },
+  {
+    name: "x-bold",
+    codepoint: 0xe93a,
+    strokeWidth: 2.4,
+    strokes: [linePath(6, 6, 18, 18), linePath(18, 6, 6, 18)],
+  },
 ];
 
 function parseWriteTtfArg(argv) {
@@ -800,6 +812,7 @@ function buildGlyphPath(PathKit, icon) {
     return buildUacShieldPath(PathKit);
   }
 
+  const strokeWidth = icon.strokeWidth ?? STROKE_WIDTH;
   const pieces = [];
   let combined = null;
 
@@ -807,7 +820,7 @@ function buildGlyphPath(PathKit, icon) {
     for (const d of icon.strokes ?? []) {
       const raw = PathKit.FromSVGString(d);
       const stroked = raw.stroke({
-        width: STROKE_WIDTH,
+        width: strokeWidth,
         cap: PathKit.StrokeCap.ROUND,
         join: PathKit.StrokeJoin.ROUND,
         miter_limit: 4,
@@ -897,7 +910,13 @@ function buildGlyphsTs() {
 }
 
 async function main() {
-  const writeTtfPath = parseWriteTtfArg(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const checkMode = argv.includes("--check");
+  const writeTtfPath = parseWriteTtfArg(argv);
+  if (checkMode && writeTtfPath) {
+    throw new Error("--check cannot be combined with --write-ttf");
+  }
+
   const wasmBinary = fs.readFileSync(pathkitWasmPath);
   const PathKit = await PathKitInit({ wasmBinary });
 
@@ -911,12 +930,43 @@ async function main() {
   const ttf = svg2ttf(svgFontXml, { ts: 0 });
   const ttfBuffer = Buffer.from(ttf.buffer);
   const woff2Buffer = Buffer.from(await wawoff2.compress(ttfBuffer));
+  const glyphsTs = buildGlyphsTs();
+
+  if (checkMode) {
+    const stale = [];
+    if (!fs.existsSync(OUTPUT_WOFF2)) {
+      stale.push(`${path.relative(uiRoot, OUTPUT_WOFF2)} (missing)`);
+    } else if (Buffer.compare(fs.readFileSync(OUTPUT_WOFF2), woff2Buffer) !== 0) {
+      stale.push(`${path.relative(uiRoot, OUTPUT_WOFF2)} (out of sync)`);
+    }
+
+    if (!fs.existsSync(OUTPUT_GLYPHS_TS)) {
+      stale.push(`${path.relative(uiRoot, OUTPUT_GLYPHS_TS)} (missing)`);
+    } else {
+      const existingTs = fs.readFileSync(OUTPUT_GLYPHS_TS, "utf8").replace(/\r\n/g, "\n");
+      if (existingTs !== glyphsTs.replace(/\r\n/g, "\n")) {
+        stale.push(`${path.relative(uiRoot, OUTPUT_GLYPHS_TS)} (out of sync)`);
+      }
+    }
+
+    if (stale.length > 0) {
+      console.error(
+        `Icon font artifacts are stale: ${stale.join(", ")}. Run "npm --prefix ui run build:icons".`,
+      );
+      process.exit(1);
+    }
+
+    console.log(
+      `Icon font artifacts are up to date (${glyphs.length} glyphs, ${woff2Buffer.length} bytes).`,
+    );
+    return;
+  }
 
   fs.mkdirSync(path.dirname(OUTPUT_WOFF2), { recursive: true });
   fs.writeFileSync(OUTPUT_WOFF2, woff2Buffer);
 
   fs.mkdirSync(path.dirname(OUTPUT_GLYPHS_TS), { recursive: true });
-  fs.writeFileSync(OUTPUT_GLYPHS_TS, buildGlyphsTs(), "utf8");
+  fs.writeFileSync(OUTPUT_GLYPHS_TS, glyphsTs, "utf8");
 
   if (writeTtfPath) {
     fs.mkdirSync(path.dirname(writeTtfPath), { recursive: true });

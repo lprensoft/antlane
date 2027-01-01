@@ -563,6 +563,12 @@ textarea,
   height: 1em;
   flex-shrink: 0;
   -webkit-font-smoothing: antialiased;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.ui-icon::before {
+  content: attr(data-glyph);
 }
 
 .nav-item-icon .ui-icon {

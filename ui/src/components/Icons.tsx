@@ -4,7 +4,10 @@ import { UI_ICON_GLYPHS, type UiIconName } from "./iconGlyphs";
 export type IconProps = Omit<HTMLAttributes<HTMLSpanElement>, "children"> & {
   width?: number | string;
   height?: number | string;
-  strokeWidth?: number | string;
+};
+
+export type BoldableIconProps = IconProps & {
+  bold?: boolean;
 };
 
 interface IconBaseProps extends IconProps {
@@ -15,7 +18,6 @@ function IconBase({
   name,
   width,
   height,
-  strokeWidth: _strokeWidth,
   className,
   style,
   ...rest
@@ -36,10 +38,9 @@ function IconBase({
       style={mergedStyle}
       aria-hidden="true"
       data-icon={name}
+      data-glyph={UI_ICON_GLYPHS[name]}
       {...rest}
-    >
-      {UI_ICON_GLYPHS[name]}
-    </span>
+    />
   );
 }
 
@@ -179,12 +180,12 @@ export function StopIcon(props: IconProps) {
   return <IconBase name="stop" {...props} />;
 }
 
-export function CheckIcon(props: IconProps) {
-  return <IconBase name="check" {...props} />;
+export function CheckIcon({ bold, ...props }: BoldableIconProps) {
+  return <IconBase name={bold ? "check-bold" : "check"} {...props} />;
 }
 
-export function XIcon(props: IconProps) {
-  return <IconBase name="x" {...props} />;
+export function XIcon({ bold, ...props }: BoldableIconProps) {
+  return <IconBase name={bold ? "x-bold" : "x"} {...props} />;
 }
 
 export function AlertCircleIcon(props: IconProps) {
