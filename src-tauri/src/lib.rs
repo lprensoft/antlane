@@ -3418,6 +3418,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let persisted_same = req_ks_on.clone();
         let wfp_msg = "规则已保存，但 WFP 内核网络锁应用失败: mock".to_string();
@@ -3461,6 +3462,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let persisted_custom = AppRule {
             name: "tool.exe".into(),
@@ -3495,6 +3497,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let persisted_direct = AppRule {
             mihomo_target: None,
@@ -3549,6 +3552,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let wfp_msg = "规则已删除，但 WFP 内核同步失败: mock".to_string();
 

@@ -87,6 +87,8 @@ pub const SPLIT_DIRECT_LISTENER_NAME: &str = "antlane-split-direct";
 pub const MAX_BATCH_RULES: usize = 64;
 pub const MAX_SPLIT_LANES_PER_RULE: usize = 16;
 pub const MAX_SPLIT_LANE_PATTERNS: usize = 64;
+pub const MAX_FLOW_IP_TARGETS: usize = 64;
+pub const MAX_FLOW_PORTS: usize = 64;
 
 pub const MAX_EXIT_GUARD_COUNTRIES: usize = 64;
 pub const EXIT_GUARD_AI_SERVICES: &[&str] = &["chatgpt", "claude", "gemini"];
@@ -1219,6 +1221,422 @@ pub enum SplitLaneTarget {
         mihomo_target: String,
     },
     Direct,
+    Block,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FlowTargetCriteria {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domain_presets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ip_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<String>,
+}
+
+fn parse_ipv4_trailing_wildcard_cidr(s: &str) -> Option<(std::net::Ipv4Addr, u8)> {
+    if !s.contains('*') || s.contains('/') || s.contains('-') {
+        return None;
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    if !(2..=4).contains(&parts.len()) {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    let mut leading_count = 0usize;
+    let mut seen_wildcard = false;
+    for part in parts {
+        if part == "*" {
+            seen_wildcard = true;
+            continue;
+        }
+        if seen_wildcard || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return None;
+        }
+        let val: u8 = part.parse().ok()?;
+        octets[leading_count] = val;
+        leading_count += 1;
+    }
+    if leading_count == 0 || !seen_wildcard {
+        return None;
+    }
+    let prefix = (leading_count * 8) as u8;
+    Some((std::net::Ipv4Addr::from(octets), prefix))
+}
+
+fn mask_ipv4(ip: std::net::Ipv4Addr, prefix: u8) -> std::net::Ipv4Addr {
+    let mask = if prefix == 0 {
+        0u32
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    std::net::Ipv4Addr::from(u32::from(ip) & mask)
+}
+
+fn mask_ipv6(ip: std::net::Ipv6Addr, prefix: u8) -> std::net::Ipv6Addr {
+    let mask = if prefix == 0 {
+        0u128
+    } else if prefix >= 128 {
+        u128::MAX
+    } else {
+        !0u128 << (128 - prefix)
+    };
+    std::net::Ipv6Addr::from(u128::from(ip) & mask)
+}
+
+/// Normalizes and validates a flow IP target specification.
+/// Supported forms:
+/// - Single IPv4 or IPv6 address (canonical string)
+/// - CIDR (`ip/prefix`, rejecting `/0`, canonicalized to masked network address)
+/// - Same-family IP range (`start-end`, `start <= end`, collapsing `ip-ip` to `ip`)
+/// - Proxifier-style IPv4 trailing wildcard (`192.168.1.*` -> `192.168.1.0/24`, `10.*` -> `10.0.0.0/8`)
+pub fn normalize_flow_ip_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 128
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    if let Some((addr_s, prefix_s)) = trimmed.split_once('/') {
+        if prefix_s.is_empty()
+            || prefix_s.contains('/')
+            || !prefix_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let prefix: u8 = prefix_s.parse().ok()?;
+        if prefix == 0 {
+            return None;
+        }
+        let addr: std::net::IpAddr = addr_s.parse().ok()?;
+        return match addr {
+            std::net::IpAddr::V4(v4) if prefix <= 32 => {
+                Some(format!("{}/{}", mask_ipv4(v4, prefix), prefix))
+            }
+            std::net::IpAddr::V6(v6) if prefix <= 128 => {
+                Some(format!("{}/{}", mask_ipv6(v6, prefix), prefix))
+            }
+            _ => None,
+        };
+    }
+    if let Some((start_s, end_s)) = trimmed.split_once('-') {
+        if start_s.is_empty() || end_s.is_empty() || end_s.contains('-') {
+            return None;
+        }
+        let start: std::net::IpAddr = start_s.parse().ok()?;
+        let end: std::net::IpAddr = end_s.parse().ok()?;
+        return match (start, end) {
+            (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) => {
+                let (au, bu) = (u32::from(a), u32::from(b));
+                if au > bu {
+                    return None;
+                }
+                if au == bu {
+                    Some(a.to_string())
+                } else {
+                    Some(format!("{a}-{b}"))
+                }
+            }
+            (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) => {
+                let (au, bu) = (u128::from(a), u128::from(b));
+                if au > bu {
+                    return None;
+                }
+                if au == bu {
+                    Some(a.to_string())
+                } else {
+                    Some(format!("{a}-{b}"))
+                }
+            }
+            _ => None,
+        };
+    }
+    if let Some((net, prefix)) = parse_ipv4_trailing_wildcard_cidr(trimmed) {
+        return Some(format!("{net}/{prefix}"));
+    }
+    if trimmed.contains('*') {
+        return None;
+    }
+    let ip: std::net::IpAddr = trimmed.parse().ok()?;
+    Some(ip.to_string())
+}
+
+/// Matches a normalized or raw flow IP target specification against `ip`.
+pub fn match_flow_ip_target(spec: &str, ip: std::net::IpAddr) -> bool {
+    let s = spec.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if let Some((addr_s, prefix_s)) = s.split_once('/') {
+        if prefix_s.is_empty()
+            || prefix_s.contains('/')
+            || !prefix_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        let Ok(prefix) = prefix_s.parse::<u8>() else {
+            return false;
+        };
+        if prefix == 0 {
+            return false;
+        }
+        let Ok(net) = addr_s.parse::<std::net::IpAddr>() else {
+            return false;
+        };
+        return match (net, ip) {
+            (std::net::IpAddr::V4(n), std::net::IpAddr::V4(t)) if prefix <= 32 => {
+                mask_ipv4(n, prefix) == mask_ipv4(t, prefix)
+            }
+            (std::net::IpAddr::V6(n), std::net::IpAddr::V6(t)) if prefix <= 128 => {
+                mask_ipv6(n, prefix) == mask_ipv6(t, prefix)
+            }
+            _ => false,
+        };
+    }
+    if let Some((start_s, end_s)) = s.split_once('-') {
+        if start_s.is_empty() || end_s.is_empty() || end_s.contains('-') {
+            return false;
+        }
+        let (Ok(start), Ok(end)) = (
+            start_s.parse::<std::net::IpAddr>(),
+            end_s.parse::<std::net::IpAddr>(),
+        ) else {
+            return false;
+        };
+        return match (start, end, ip) {
+            (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b), std::net::IpAddr::V4(t)) => {
+                let (au, bu, tu) = (u32::from(a), u32::from(b), u32::from(t));
+                au <= bu && au <= tu && tu <= bu
+            }
+            (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b), std::net::IpAddr::V6(t)) => {
+                let (au, bu, tu) = (u128::from(a), u128::from(b), u128::from(t));
+                au <= bu && au <= tu && tu <= bu
+            }
+            _ => false,
+        };
+    }
+    if let Some((net, prefix)) = parse_ipv4_trailing_wildcard_cidr(s) {
+        return match ip {
+            std::net::IpAddr::V4(t) => mask_ipv4(net, prefix) == mask_ipv4(t, prefix),
+            std::net::IpAddr::V6(_) => false,
+        };
+    }
+    s.parse::<std::net::IpAddr>().ok() == Some(ip)
+}
+
+/// Normalizes and validates a port or port range (`1..=65535`).
+pub fn normalize_flow_port_spec(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    if let Some((start_s, end_s)) = trimmed.split_once('-') {
+        if start_s.is_empty()
+            || end_s.is_empty()
+            || end_s.contains('-')
+            || !start_s.bytes().all(|b| b.is_ascii_digit())
+            || !end_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let start: u16 = start_s.parse().ok()?;
+        let end: u16 = end_s.parse().ok()?;
+        if start == 0 || end == 0 || start > end {
+            return None;
+        }
+        if start == end {
+            Some(start.to_string())
+        } else {
+            Some(format!("{start}-{end}"))
+        }
+    } else {
+        if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port: u16 = trimmed.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        Some(port.to_string())
+    }
+}
+
+/// Matches a normalized or raw port specification against `port`.
+pub fn match_flow_port_spec(spec: &str, port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let s = spec.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if let Some((start_s, end_s)) = s.split_once('-') {
+        if !start_s.bytes().all(|b| b.is_ascii_digit())
+            || !end_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        let (Ok(start), Ok(end)) = (start_s.parse::<u16>(), end_s.parse::<u16>()) else {
+            return false;
+        };
+        start >= 1 && start <= end && start <= port && port <= end
+    } else if s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse::<u16>().ok() == Some(port)
+    } else {
+        false
+    }
+}
+
+impl FlowTargetCriteria {
+    pub fn is_empty(&self) -> bool {
+        self.domains.is_empty()
+            && self.domain_presets.is_empty()
+            && self.ip_targets.is_empty()
+            && self.ports.is_empty()
+    }
+
+    pub fn has_host_criteria(&self) -> bool {
+        !self.domains.is_empty() || !self.domain_presets.is_empty() || !self.ip_targets.is_empty()
+    }
+
+    pub fn has_domain_criteria(&self) -> bool {
+        !self.domains.is_empty() || !self.domain_presets.is_empty()
+    }
+
+    pub fn matches_port(&self, port: u16) -> bool {
+        self.ports.is_empty() || self.ports.iter().any(|p| match_flow_port_spec(p, port))
+    }
+
+    pub fn matches_ip(&self, ip: std::net::IpAddr) -> bool {
+        self.ip_targets
+            .iter()
+            .any(|spec| match_flow_ip_target(spec, ip))
+    }
+
+    pub fn matches_domain(&self, domain: &str) -> bool {
+        if self
+            .domains
+            .iter()
+            .any(|p| match_split_lane_domain_pattern(p, domain))
+        {
+            return true;
+        }
+        for preset_id in &self.domain_presets {
+            if let Some(preset) = find_split_lane_domain_preset(preset_id) {
+                if preset
+                    .patterns
+                    .iter()
+                    .any(|p| match_split_lane_domain_pattern(p, domain))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn matches_flow(
+        &self,
+        dst_ip: std::net::IpAddr,
+        dst_port: u16,
+        domain: Option<&str>,
+    ) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if !self.ports.is_empty() && !self.matches_port(dst_port) {
+            return false;
+        }
+        if !self.has_host_criteria() {
+            return true;
+        }
+        self.matches_ip(dst_ip) || domain.is_some_and(|d| self.matches_domain(d))
+    }
+}
+
+pub fn normalize_and_validate_flow_target_criteria(
+    criteria: &FlowTargetCriteria,
+) -> Result<Option<FlowTargetCriteria>, String> {
+    let mut domains = Vec::new();
+    let mut seen_domains = std::collections::HashSet::new();
+    for raw_dom in &criteria.domains {
+        let norm = normalize_split_lane_domain_pattern(raw_dom)?;
+        if seen_domains.insert(norm.clone()) {
+            domains.push(norm);
+        }
+    }
+    if domains.len() > MAX_SPLIT_LANE_PATTERNS {
+        return Err(format!(
+            "目标域名数量不能超过 {MAX_SPLIT_LANE_PATTERNS} 条"
+        ));
+    }
+
+    let mut domain_presets = Vec::new();
+    let mut seen_presets = std::collections::HashSet::new();
+    for raw_preset in &criteria.domain_presets {
+        let Some(def) = find_split_lane_domain_preset(raw_preset) else {
+            return Err(format!("引用了未知的域名预设「{}」", raw_preset.trim()));
+        };
+        if seen_presets.insert(def.id) {
+            domain_presets.push(def.id.to_string());
+        }
+    }
+
+    let mut ip_targets = Vec::new();
+    let mut seen_ips = std::collections::HashSet::new();
+    for raw_ip in &criteria.ip_targets {
+        let trimmed = raw_ip.trim();
+        let Some(norm) = normalize_flow_ip_target(trimmed) else {
+            return Err(format!(
+                "目标 IP / 网段 / 范围「{trimmed}」格式无效（支持 IPv4/IPv6、CIDR（不含 /0）、IP 范围及 192.168.1.* 通配符）"
+            ));
+        };
+        if seen_ips.insert(norm.clone()) {
+            ip_targets.push(norm);
+        }
+    }
+    if ip_targets.len() > MAX_FLOW_IP_TARGETS {
+        return Err(format!(
+            "目标 IP / 网段数量不能超过 {MAX_FLOW_IP_TARGETS} 条"
+        ));
+    }
+
+    let mut ports = Vec::new();
+    let mut seen_ports = std::collections::HashSet::new();
+    for raw_port in &criteria.ports {
+        let trimmed = raw_port.trim();
+        let Some(norm) = normalize_flow_port_spec(trimmed) else {
+            return Err(format!(
+                "目标端口「{trimmed}」格式无效（支持 1–65535 单个端口或范围，如 80、8000-8080）"
+            ));
+        };
+        if seen_ports.insert(norm.clone()) {
+            ports.push(norm);
+        }
+    }
+    if ports.len() > MAX_FLOW_PORTS {
+        return Err(format!("目标端口规则数量不能超过 {MAX_FLOW_PORTS} 条"));
+    }
+
+    let normalized = FlowTargetCriteria {
+        domains,
+        domain_presets,
+        ip_targets,
+        ports,
+    };
+    if normalized.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(normalized))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1229,6 +1647,10 @@ pub struct SplitLaneMatchCriteria {
     pub domains: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domain_presets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ip_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<String>,
     #[serde(default)]
     pub combine_mode: SplitLaneCombineMode,
 }
@@ -1504,8 +1926,20 @@ impl SplitLaneMatchCriteria {
         !self.domains.is_empty() || !self.domain_presets.is_empty()
     }
 
+    pub fn has_host_criteria(&self) -> bool {
+        self.has_domain_criteria() || !self.ip_targets.is_empty()
+    }
+
+    pub fn has_port_criteria(&self) -> bool {
+        !self.ports.is_empty()
+    }
+
+    pub fn has_target_criteria(&self) -> bool {
+        self.has_host_criteria() || self.has_port_criteria()
+    }
+
     pub fn is_empty(&self) -> bool {
-        !self.has_process_criteria() && !self.has_domain_criteria()
+        !self.has_process_criteria() && !self.has_target_criteria()
     }
 
     pub fn matches_domain(&self, domain: &str) -> bool {
@@ -1533,17 +1967,21 @@ impl SplitLaneMatchCriteria {
     /// Evaluates whether a flow matches this split lane's criteria.
     /// - `is_child_process`: must be `true` ONLY when `flow.root_process_name.is_some()`
     ///   (derivative child process), never for the root process itself.
-    /// - If only one category (processes vs domains/presets) is configured, matches that category.
-    /// - If both categories are configured, applies `combine_mode` (`Any` or `All`).
-    pub fn matches(
+    /// - Within target criteria: port AND host (Proxifier semantics).
+    /// - Between process criteria and target criteria: applies `combine_mode` (`Any` or `All`).
+    pub fn matches_flow(
         &self,
         process_name: &str,
         is_child_process: bool,
+        dst_ip: Option<std::net::IpAddr>,
+        dst_port: u16,
         domain: Option<&str>,
     ) -> bool {
         let has_proc = self.has_process_criteria();
-        let has_dom = self.has_domain_criteria();
-        if !has_proc && !has_dom {
+        let has_host = self.has_host_criteria();
+        let has_port = self.has_port_criteria();
+        let has_target = has_host || has_port;
+        if !has_proc && !has_target {
             return false;
         }
         let proc_matched = if has_proc {
@@ -1560,20 +1998,40 @@ impl SplitLaneMatchCriteria {
         } else {
             false
         };
-        let dom_matched = if has_dom {
-            domain.is_some_and(|d| self.matches_domain(d))
+        let target_matched = if has_target {
+            if has_port && !self.ports.iter().any(|p| match_flow_port_spec(p, dst_port)) {
+                false
+            } else if !has_host {
+                true
+            } else {
+                dst_ip.is_some_and(|ip| {
+                    self.ip_targets
+                        .iter()
+                        .any(|spec| match_flow_ip_target(spec, ip))
+                }) || domain.is_some_and(|d| self.matches_domain(d))
+            }
         } else {
             false
         };
-        match (has_proc, has_dom) {
+        match (has_proc, has_target) {
             (true, false) => proc_matched,
-            (false, true) => dom_matched,
+            (false, true) => target_matched,
             (true, true) => match self.combine_mode {
-                SplitLaneCombineMode::Any => proc_matched || dom_matched,
-                SplitLaneCombineMode::All => proc_matched && dom_matched,
+                SplitLaneCombineMode::Any => proc_matched || target_matched,
+                SplitLaneCombineMode::All => proc_matched && target_matched,
             },
             (false, false) => false,
         }
+    }
+
+    /// Evaluates whether a flow matches this split lane's criteria without IP/port context.
+    pub fn matches(
+        &self,
+        process_name: &str,
+        is_child_process: bool,
+        domain: Option<&str>,
+    ) -> bool {
+        self.matches_flow(process_name, is_child_process, None, 0, domain)
     }
 }
 
@@ -1667,21 +2125,62 @@ pub fn normalize_and_validate_split_lanes(
             }
         }
 
+        let mut ip_targets = Vec::new();
+        let mut seen_ips = std::collections::HashSet::new();
+        for raw_ip in &lane.criteria.ip_targets {
+            let trimmed = raw_ip.trim();
+            let Some(norm) = normalize_flow_ip_target(trimmed) else {
+                return Err(format!(
+                    "副通道「{name}」：目标 IP / 网段 / 范围「{trimmed}」格式无效"
+                ));
+            };
+            if seen_ips.insert(norm.clone()) {
+                ip_targets.push(norm);
+            }
+        }
+        if ip_targets.len() > MAX_FLOW_IP_TARGETS {
+            return Err(format!(
+                "副通道「{name}」的目标 IP / 网段数量不能超过 {MAX_FLOW_IP_TARGETS} 条"
+            ));
+        }
+
+        let mut ports = Vec::new();
+        let mut seen_ports = std::collections::HashSet::new();
+        for raw_port in &lane.criteria.ports {
+            let trimmed = raw_port.trim();
+            let Some(norm) = normalize_flow_port_spec(trimmed) else {
+                return Err(format!(
+                    "副通道「{name}」：目标端口「{trimmed}」格式无效"
+                ));
+            };
+            if seen_ports.insert(norm.clone()) {
+                ports.push(norm);
+            }
+        }
+        if ports.len() > MAX_FLOW_PORTS {
+            return Err(format!(
+                "副通道「{name}」的目标端口规则数量不能超过 {MAX_FLOW_PORTS} 条"
+            ));
+        }
+
         let criteria = SplitLaneMatchCriteria {
             child_processes,
             domains,
             domain_presets,
+            ip_targets,
+            ports,
             combine_mode: lane.criteria.combine_mode,
         };
         if criteria.is_empty() {
             return Err(format!(
-                "副通道「{name}」至少需要配置一项子进程名、内置域名预设或自定义域名"
+                "副通道「{name}」至少需要配置一项子进程名、内置域名预设、自定义域名、目标 IP 或端口"
             ));
         }
 
         let target = match &lane.target {
             SplitLaneTarget::BuiltinAuto => SplitLaneTarget::BuiltinAuto,
             SplitLaneTarget::Direct => SplitLaneTarget::Direct,
+            SplitLaneTarget::Block => SplitLaneTarget::Block,
             SplitLaneTarget::Proxy { mihomo_target } => {
                 let trimmed = mihomo_target.trim();
                 if trimmed.is_empty() {
@@ -2562,6 +3061,8 @@ pub struct AppRule {
     pub exit_guard: Option<RuleExitGuardConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_filter: Option<ProcessRuntimeFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_scope: Option<FlowTargetCriteria>,
 }
 
 impl AppRule {
@@ -2569,6 +3070,18 @@ impl AppRule {
         self.process_filter
             .as_ref()
             .is_some_and(|f| !f.is_empty())
+    }
+
+    pub fn has_target_scope(&self) -> bool {
+        self.target_scope
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn has_domain_target_scope(&self) -> bool {
+        self.target_scope
+            .as_ref()
+            .is_some_and(|s| s.has_domain_criteria())
     }
 }
 
@@ -4378,6 +4891,8 @@ mod tests {
                 child_processes: vec!["cargo.exe".into(), "uv.exe".into()],
                 domains: vec!["+.crates.io".into(), "*.example.com".into()],
                 domain_presets: vec!["dev_packages".into()],
+                ip_targets: Vec::new(),
+                ports: Vec::new(),
                 combine_mode: SplitLaneCombineMode::Any,
             },
             target: SplitLaneTarget::Proxy {
@@ -4455,6 +4970,8 @@ mod tests {
             child_processes: vec!["git.exe".into()],
             domains: vec![],
             domain_presets: vec![],
+            ip_targets: vec![],
+            ports: vec![],
             combine_mode: SplitLaneCombineMode::All, // single non-empty category ignores All
         };
         assert!(proc_only.matches("git.exe", true, None));
@@ -4467,6 +4984,8 @@ mod tests {
             child_processes: vec![],
             domains: vec![],
             domain_presets: vec!["github_assets".into()],
+            ip_targets: vec![],
+            ports: vec![],
             combine_mode: SplitLaneCombineMode::All,
         };
         assert!(preset_only.matches("cursor.exe", false, Some("release-assets.githubusercontent.com")));
@@ -4478,6 +4997,8 @@ mod tests {
             child_processes: vec!["cargo.exe".into()],
             domains: vec!["+.crates.io".into()],
             domain_presets: vec![],
+            ip_targets: vec![],
+            ports: vec![],
             combine_mode: SplitLaneCombineMode::Any,
         };
         assert!(both_any.matches("cargo.exe", true, Some("example.com")));
@@ -4797,5 +5318,184 @@ mod tests {
         assert_eq!(partial.cmdline_patterns, vec!["mcp"]);
         assert!(partial.cwd_prefixes.is_empty());
         assert_eq!(partial.combine_mode, ProcessFilterCombineMode::All);
+    }
+
+    #[test]
+    fn flow_ip_target_and_port_normalization_and_matching() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        // Single IPv4 & IPv6
+        assert_eq!(normalize_flow_ip_target(" 1.2.3.4 ").as_deref(), Some("1.2.3.4"));
+        assert_eq!(normalize_flow_ip_target("2001:0db8::0001").as_deref(), Some("2001:db8::1"));
+        assert!(match_flow_ip_target("1.2.3.4", IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))));
+        assert!(!match_flow_ip_target("1.2.3.4", IpAddr::V4(Ipv4Addr::new(1, 2, 3, 5))));
+        assert!(match_flow_ip_target("2001:db8::1", IpAddr::V6("2001:db8::1".parse().unwrap())));
+
+        // CIDR canonicalization and /0 rejection
+        assert_eq!(
+            normalize_flow_ip_target("192.168.1.55/24").as_deref(),
+            Some("192.168.1.0/24")
+        );
+        assert_eq!(
+            normalize_flow_ip_target("2001:db8:abcd:0012::99/64").as_deref(),
+            Some("2001:db8:abcd:12::/64")
+        );
+        assert_eq!(normalize_flow_ip_target("0.0.0.0/0"), None);
+        assert_eq!(normalize_flow_ip_target("::/0"), None);
+        assert_eq!(normalize_flow_ip_target("10.0.0.1/33"), None);
+        assert_eq!(normalize_flow_ip_target("2001:db8::1/129"), None);
+        assert!(match_flow_ip_target("192.168.1.0/24", IpAddr::V4(Ipv4Addr::new(192, 168, 1, 200))));
+        assert!(!match_flow_ip_target("192.168.1.0/24", IpAddr::V4(Ipv4Addr::new(192, 168, 2, 1))));
+        assert!(match_flow_ip_target(
+            "2001:db8::/32",
+            IpAddr::V6("2001:db8:ffff::1".parse::<Ipv6Addr>().unwrap())
+        ));
+
+        // IP ranges (collapse equal bounds, reject reversed or mixed family)
+        assert_eq!(
+            normalize_flow_ip_target("10.0.0.10-10.0.0.20").as_deref(),
+            Some("10.0.0.10-10.0.0.20")
+        );
+        assert_eq!(
+            normalize_flow_ip_target("10.0.0.10-10.0.0.10").as_deref(),
+            Some("10.0.0.10")
+        );
+        assert_eq!(normalize_flow_ip_target("10.0.0.20-10.0.0.10"), None);
+        assert_eq!(normalize_flow_ip_target("10.0.0.1-::1"), None);
+        assert!(match_flow_ip_target("10.0.0.10-10.0.0.20", IpAddr::V4(Ipv4Addr::new(10, 0, 0, 15))));
+        assert!(!match_flow_ip_target("10.0.0.10-10.0.0.20", IpAddr::V4(Ipv4Addr::new(10, 0, 0, 21))));
+        assert!(match_flow_ip_target(
+            "2001:db8::1-2001:db8::10",
+            IpAddr::V6("2001:db8::a".parse().unwrap())
+        ));
+
+        // Proxifier-style IPv4 trailing wildcards
+        assert_eq!(
+            normalize_flow_ip_target("192.168.1.*").as_deref(),
+            Some("192.168.1.0/24")
+        );
+        assert_eq!(
+            normalize_flow_ip_target("192.168.*.*").as_deref(),
+            Some("192.168.0.0/16")
+        );
+        assert_eq!(
+            normalize_flow_ip_target("192.168.*").as_deref(),
+            Some("192.168.0.0/16")
+        );
+        assert_eq!(
+            normalize_flow_ip_target("10.*.*.*").as_deref(),
+            Some("10.0.0.0/8")
+        );
+        assert_eq!(
+            normalize_flow_ip_target("10.*").as_deref(),
+            Some("10.0.0.0/8")
+        );
+        assert_eq!(normalize_flow_ip_target("*"), None);
+        assert_eq!(normalize_flow_ip_target("*.*.*.*"), None);
+        assert_eq!(normalize_flow_ip_target("192.168.*.1"), None);
+        assert_eq!(normalize_flow_ip_target("300.*"), None);
+        assert!(match_flow_ip_target("192.168.1.*", IpAddr::V4(Ipv4Addr::new(192, 168, 1, 9))));
+        assert!(!match_flow_ip_target("192.168.1.*", IpAddr::V4(Ipv4Addr::new(192, 168, 2, 9))));
+
+        // Ports & port ranges
+        assert_eq!(normalize_flow_port_spec(" 443 ").as_deref(), Some("443"));
+        assert_eq!(normalize_flow_port_spec("8000-8080").as_deref(), Some("8000-8080"));
+        assert_eq!(normalize_flow_port_spec("8080-8080").as_deref(), Some("8080"));
+        assert_eq!(normalize_flow_port_spec("0"), None);
+        assert_eq!(normalize_flow_port_spec("0-80"), None);
+        assert_eq!(normalize_flow_port_spec("8080-8000"), None);
+        assert_eq!(normalize_flow_port_spec("65536"), None);
+        assert!(match_flow_port_spec("8000-8080", 8042));
+        assert!(!match_flow_port_spec("8000-8080", 8081));
+        assert!(!match_flow_port_spec("443", 0));
+    }
+
+    #[test]
+    fn flow_target_criteria_and_app_rule_target_scope_serde() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let legacy_json = r#"{
+            "id": "00000000-0000-4000-8000-000000000002",
+            "name": "Legacy",
+            "match_mode": "process_name",
+            "pattern": "curl.exe",
+            "action": { "type": "proxy", "proxy_id": "00000000-0000-4000-8000-6d69686f6d6f" }
+        }"#;
+        let legacy: AppRule = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.has_target_scope());
+        assert_eq!(legacy.target_scope, None);
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("target_scope"));
+
+        // Normalization & dedup
+        let raw = FlowTargetCriteria {
+            domains: vec!["API.EXAMPLE.COM.".into(), "api.example.com".into()],
+            domain_presets: vec!["dev_packages".into(), "DEV_PACKAGES".into()],
+            ip_targets: vec!["192.168.1.*".into(), "192.168.1.55/24".into()],
+            ports: vec!["443".into(), "443-443".into(), "8000-8080".into()],
+        };
+        let norm = normalize_and_validate_flow_target_criteria(&raw)
+            .unwrap()
+            .expect("non-empty scope");
+        assert_eq!(norm.domains, vec!["api.example.com"]);
+        assert_eq!(norm.domain_presets, vec!["dev_packages"]);
+        assert_eq!(norm.ip_targets, vec!["192.168.1.0/24"]);
+        assert_eq!(norm.ports, vec!["443", "8000-8080"]);
+
+        // Port AND Host (Proxifier semantics)
+        assert!(norm.matches_flow(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7)), 443, None));
+        assert!(norm.matches_flow(
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+            8010,
+            Some("api.example.com")
+        ));
+        assert!(!norm.matches_flow(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7)), 80, None));
+        assert!(!norm.matches_flow(
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+            443,
+            Some("other.example.com")
+        ));
+
+        // Port-only scope matches any host on matching ports
+        let port_only = FlowTargetCriteria {
+            ports: vec!["22".into(), "2222".into()],
+            ..Default::default()
+        };
+        assert!(port_only.matches_flow(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 22, None));
+        assert!(!port_only.matches_flow(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443, None));
+
+        // Split-lane Block target + IP/port criteria validation & matching
+        let block_lane = AppSplitLaneRule {
+            id: Uuid::new_v4(),
+            name: "Block Telemetry".into(),
+            enabled: true,
+            criteria: SplitLaneMatchCriteria {
+                child_processes: Vec::new(),
+                domains: Vec::new(),
+                domain_presets: Vec::new(),
+                ip_targets: vec!["10.20.*".into()],
+                ports: vec!["443".into(), "8443-8445".into()],
+                combine_mode: SplitLaneCombineMode::Any,
+            },
+            target: SplitLaneTarget::Block,
+        };
+        let validated = normalize_and_validate_split_lanes(&[block_lane]).unwrap();
+        assert_eq!(validated[0].target, SplitLaneTarget::Block);
+        assert_eq!(validated[0].criteria.ip_targets, vec!["10.20.0.0/16"]);
+        let json = serde_json::to_string(&validated[0].target).unwrap();
+        assert_eq!(json, r#"{"type":"block"}"#);
+        assert!(validated[0].criteria.matches_flow(
+            "app.exe",
+            false,
+            Some(IpAddr::V4(Ipv4Addr::new(10, 20, 3, 4))),
+            8444,
+            None
+        ));
+        assert!(!validated[0].criteria.matches_flow(
+            "app.exe",
+            false,
+            Some(IpAddr::V4(Ipv4Addr::new(10, 20, 3, 4))),
+            80,
+            None
+        ));
     }
 }

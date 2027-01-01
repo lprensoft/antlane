@@ -706,14 +706,19 @@ pub fn extract_mihomo_kill_switch_rules(rules: &[AppRule]) -> Vec<KillSwitchRule
 
 pub fn has_split_direct_rules(rules: &[AppRule]) -> bool {
     rules.iter().any(|r| {
-        r.enabled
-            && matches!(
-                r.action,
-                RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
-            )
-            && r.split_lanes
-                .iter()
-                .any(|lane| lane.enabled && matches!(lane.target, SplitLaneTarget::Direct))
+        if !r.enabled {
+            return false;
+        }
+        if r.has_target_scope() {
+            return true;
+        }
+        matches!(
+            r.action,
+            RuleAction::Proxy { proxy_id } if proxy_id == BUILTIN_MIHOMO_PROXY_ID
+        ) && r
+            .split_lanes
+            .iter()
+            .any(|lane| lane.enabled && matches!(lane.target, SplitLaneTarget::Direct))
     })
 }
 
@@ -7334,6 +7339,10 @@ fn check_strict_run_persistent_rule_conflict(
         block_ipv6_on_proxy,
     ) {
         None => Ok(()),
+        Some(StrictPersistentRuleIncompatibility::TargetScopedRule) => Err(anyhow!(
+            "无法以 --fail-closed / --strict 模式启动：目标程序已匹配「仅指定目标」条件规则{}，未命中目标的流量将直接放行，无法兑现严格防泄漏保护",
+            rule_label
+        )),
         Some(StrictPersistentRuleIncompatibility::DirectAction) => Err(anyhow!(
             "无法以 --fail-closed / --strict 模式启动：目标程序已被管理员持久化直连（DIRECT）规则{}覆盖，无法兑现严格防泄漏保护",
             rule_label
@@ -7540,6 +7549,7 @@ impl AntlaneEngine {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let activates_policy =
             rule.mihomo_target.is_some() || rule.kill_switch || rule.allow_quic;
@@ -7797,6 +7807,30 @@ impl AntlaneEngine {
                         ));
                     }
                     rule.process_filter = norm_pf;
+                }
+                if let Some(ref scope) = rule.target_scope {
+                    rule.target_scope =
+                        antlane_common::normalize_and_validate_flow_target_criteria(scope)
+                            .map_err(|e| anyhow!(e))?;
+                }
+                if rule.has_target_scope() {
+                    match rule.action {
+                        RuleAction::Direct => {
+                            return Err(anyhow!("直连规则无需配置「仅指定目标」过滤条件"));
+                        }
+                        RuleAction::Proxy { .. } | RuleAction::Block => {
+                            if rule.kill_switch {
+                                return Err(anyhow!(
+                                    "仅针对指定目标生效的规则不支持开启防泄露（Kill Switch），以避免误拦截该程序的其他直连流量"
+                                ));
+                            }
+                            if !rule.split_lanes.is_empty() {
+                                return Err(anyhow!(
+                                    "仅针对指定目标生效的规则暂不支持同时配置副通道分流例外（Split-Lane）"
+                                ));
+                            }
+                        }
+                    }
                 }
                 if rule.name.trim().is_empty() {
                     rule.name = match rule.match_mode {
@@ -17202,6 +17236,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         assert!(!config_needs_wfp(&cfg, None));
 
@@ -17227,6 +17262,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         assert!(config_needs_wfp(&cfg, None));
         assert!(!config_needs_wfp(&cfg, Some(&exe)));
@@ -17281,6 +17317,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -17298,6 +17335,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -17315,6 +17353,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
 
         save_config(&cfg_path, &cfg).unwrap();
@@ -17390,6 +17429,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         assert!(config_references_builtin_mihomo(&cfg));
         let json = serde_json::to_string(&cfg).unwrap();
@@ -17420,6 +17460,7 @@ mod tests {
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             },
             AppRule {
                 id: Uuid::new_v4(),
@@ -17439,6 +17480,7 @@ mod tests {
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             },
         ];
         let bindings = extract_mihomo_rule_bindings(&rules);
@@ -17681,6 +17723,7 @@ mod tests {
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -17700,6 +17743,7 @@ mod tests {
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -17719,6 +17763,7 @@ mod tests {
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -17736,6 +17781,7 @@ mod tests {
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 AppRule {
                     id: Uuid::new_v4(),
@@ -17753,6 +17799,7 @@ mod tests {
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
             ],
             ..AppConfig::default()
@@ -18139,6 +18186,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let test_proc = crate::process_tree::ProcessRecord {
             pid: 999901,
@@ -18480,6 +18528,7 @@ mod tests {
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 AppRule {
                     id: normal_id,
@@ -18497,6 +18546,7 @@ mod tests {
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
             ],
             ..AppConfig::default()
@@ -18821,6 +18871,7 @@ mod tests {
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             };
             let err = engine
                 .save_rule(ks_rule)
@@ -18849,6 +18900,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         match engine.save_rule(non_ks_rule).await {
             Ok(()) => {}
@@ -18892,6 +18944,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         assert!(engine.save_rule_with_result(invalid_rule).await.is_err());
         assert!(engine.state.config.read().unwrap().rules.is_empty());
@@ -18917,6 +18970,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let save_ok = engine
             .save_rule_with_result(valid_rule.clone())
@@ -19291,6 +19345,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         cfg.system_updater = SystemUpdaterProxyConfig {
             enabled: true,
@@ -19869,6 +19924,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         save_config(&cfg_path, &cfg).unwrap();
 
@@ -20109,6 +20165,7 @@ mod tests {
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             });
         }
         assert_eq!(engine.get_status().await.builtin_proxy_kill_switch_rules_count, Some(0));
@@ -20135,6 +20192,7 @@ mod tests {
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             });
         }
         assert_eq!(engine.get_status().await.builtin_proxy_kill_switch_rules_count, Some(1));
@@ -20163,6 +20221,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let rules = vec![
             make(true, true, MatchMode::ProcessName, RuleAction::Block),
@@ -20433,6 +20492,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
         let mihomo_pid = Arc::new(AtomicU32::new(0));
@@ -20710,6 +20770,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         save_config(&cfg_path, &cfg).unwrap();
 
@@ -21568,6 +21629,7 @@ rules:
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 })
                 .await,
         );
@@ -21590,6 +21652,7 @@ rules:
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 })
                 .await,
         );
@@ -21616,6 +21679,7 @@ rules:
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 })
                 .await,
         );
@@ -21640,6 +21704,7 @@ rules:
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 })
                 .await,
         );
@@ -21991,6 +22056,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         save_config(&cfg_path, &cfg).unwrap();
 
@@ -24309,6 +24375,7 @@ rules:
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             })
             .await
             .is_err());
@@ -24330,6 +24397,7 @@ rules:
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             }],
             ..AppConfig::default()
         };
@@ -24378,6 +24446,7 @@ rules:
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 owner_client_pid: 1,
                 owner_client_creation_time: 1,
@@ -24454,6 +24523,7 @@ rules:
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 owner_client_pid: self_pid,
                 owner_client_creation_time: self_rec.creation_time,
@@ -24520,6 +24590,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let strict_policy = RunSessionPolicy {
             fail_closed: true,
@@ -24617,6 +24688,8 @@ rules:
                     child_processes: vec!["git.exe".into()],
                     domains: vec![],
                     domain_presets: vec![],
+                    ip_targets: Vec::new(),
+                    ports: Vec::new(),
                     combine_mode: antlane_common::SplitLaneCombineMode::Any,
                 },
                 target,
@@ -24763,6 +24836,7 @@ rules:
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 owner_client_pid: std::process::id(),
                 owner_client_creation_time: 1,
@@ -25007,6 +25081,7 @@ rules:
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 owner_client_pid: std::process::id(),
                 owner_client_creation_time: 1,
@@ -25386,6 +25461,7 @@ rules:
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 Some(DEFAULT_PRESET_ID),
                 Some(rev1),
@@ -25659,6 +25735,7 @@ rules:
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 });
             }
             save_presets_registry(&presets_path(&cfg_path), &reg).unwrap();
@@ -25726,6 +25803,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         let backup_bytes = serde_json::to_vec(&locked_backup_app).unwrap();
         let b_journal = PendingBackupImportJournal {
@@ -26831,6 +26909,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         engine
             .save_rule_with_result_expected(r.clone(), None, None)
@@ -27275,6 +27354,7 @@ rules:
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 None,
                 None,
@@ -27324,6 +27404,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         assert_eq!(sanitize_reserved_rule_ids(&mut dirty_cfg), 1);
         assert_ne!(dirty_cfg.rules[0].id, DEFAULT_POLICY_RULE_ID);
@@ -27966,6 +28047,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let rule_b = AppRule {
             id: Uuid::new_v4(),
@@ -27983,6 +28065,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         engine
@@ -28437,6 +28520,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let rule_b = AppRule {
             id: Uuid::new_v4(),
@@ -28454,6 +28538,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         engine
@@ -33137,6 +33222,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         assert!(engine.save_rule_with_result(bad_rule).await.is_err());
 
@@ -33161,6 +33247,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         assert!(engine.save_rule_with_result(missing_rule).await.is_err());
 
@@ -33185,6 +33272,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         engine.save_rule_with_result(valid_rule).await.unwrap();
 
@@ -33286,6 +33374,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         engine.save_rule_with_result(ks_rule).await.unwrap();
 
@@ -36163,6 +36252,7 @@ rules:
             }],
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         assert!(engine.save_rule(direct_with_split).await.is_err());
 
@@ -36196,6 +36286,7 @@ rules:
             }],
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         assert!(engine.save_rule(ks_direct_proxy_split).await.is_err());
 
@@ -36236,6 +36327,8 @@ rules:
                     enabled: true,
                     criteria: SplitLaneMatchCriteria {
                         domain_presets: vec!["dev_packages".into()],
+                        ip_targets: Vec::new(),
+                        ports: Vec::new(),
                         ..Default::default()
                     },
                     target: SplitLaneTarget::Proxy {
@@ -36248,6 +36341,8 @@ rules:
                     enabled: true,
                     criteria: SplitLaneMatchCriteria {
                         domain_presets: vec!["ai_model_hubs".into()],
+                        ip_targets: Vec::new(),
+                        ports: Vec::new(),
                         ..Default::default()
                     },
                     target: SplitLaneTarget::Proxy {
@@ -36257,6 +36352,7 @@ rules:
             ],
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         engine.save_rule(valid_rule.clone()).await.unwrap();
 
@@ -36313,6 +36409,7 @@ rules:
             }],
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         assert!(engine.save_rule(colliding_with_rule_id).await.is_err());
 
@@ -36344,6 +36441,7 @@ rules:
             }],
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         assert!(engine.save_rule(colliding_with_lane_id).await.is_err());
 
@@ -36364,6 +36462,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         assert!(engine.save_rule(rule_id_collides_with_lane).await.is_err());
 
@@ -36433,6 +36532,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: Some(RuleExitGuardConfig::default()),
             process_filter: None,
+            target_scope: None,
         };
         assert!(engine.save_rule(bad_direct).await.is_err());
 
@@ -36461,6 +36561,7 @@ rules:
                 ..Default::default()
             }),
             process_filter: None,
+            target_scope: None,
         };
         assert!(engine.save_rule(bad_ks.clone()).await.is_err());
         assert_eq!(
@@ -36496,6 +36597,7 @@ rules:
                 ..Default::default()
             }),
             process_filter: None,
+            target_scope: None,
         };
         engine.save_rule(r1).await.unwrap();
 
@@ -36525,6 +36627,7 @@ rules:
                 ..Default::default()
             }),
             process_filter: None,
+            target_scope: None,
         };
         engine.save_rule(r2).await.unwrap();
 
@@ -36564,6 +36667,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         assert!(engine.save_rule(bad_reserved_rule).await.is_err());
 
@@ -36673,6 +36777,7 @@ rules:
                 ..Default::default()
             }),
             process_filter: None,
+            target_scope: None,
         };
 
         let r_block = make_rule("rblock", "T1", false, ExitGuardAction::Block);
@@ -36958,6 +37063,7 @@ rules:
                 ..Default::default()
             }),
             process_filter: None,
+            target_scope: None,
         };
 
         // 1. Cross-batch route-epoch invalidation for shared fallback group "FB-Group":
@@ -37287,6 +37393,7 @@ rules:
                 ..Default::default()
             }),
             process_filter: None,
+            target_scope: None,
         };
         let cfg = AppConfig {
             rules: vec![rule.clone()],
@@ -37390,6 +37497,8 @@ rules:
                     root_process_name: None,
                     direct_dns_port: None,
                     is_fake_ip_fallback: false,
+            is_conditional_direct_fake_ip: false,
+            matched_scope_domain: None,
                     preset_id: None,
                     process_creation_time: 500,
                     created_at: std::time::Instant::now(),
@@ -37525,6 +37634,7 @@ rules:
             bypass_lan_direct: false,
             split_lanes: Vec::new(),
             process_filter: None,
+            target_scope: None,
             exit_guard: None,
             action: RuleAction::Proxy { proxy_id: BUILTIN_MIHOMO_PROXY_ID },
             mihomo_target: Some(custom_proxy_mihomo_name(node_id)),
@@ -37958,6 +38068,7 @@ rules:
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             });
         }
         let create_wsl = CustomProxyGroupConfig {
@@ -38348,6 +38459,168 @@ rules:
                 assert_eq!(saved.tolerance_ms, None);
             }
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn target_scope_save_validation_and_has_split_direct_rules() {
+        use antlane_common::FlowTargetCriteria;
+        let tmp_dir = std::env::temp_dir().join(format!("antlane-target-scope-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(tmp_dir.join("config.json"));
+
+        let make_rule = |name: &str,
+                         pattern: &str,
+                         action: RuleAction,
+                         kill_switch: bool,
+                         split_lanes: Vec<antlane_common::AppSplitLaneRule>,
+                         scope: Option<FlowTargetCriteria>| AppRule {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: pattern.into(),
+            include_children: true,
+            kill_switch,
+            action,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes,
+            exit_guard: None,
+            process_filter: None,
+            target_scope: scope,
+        };
+
+        let domain_scope = FlowTargetCriteria {
+            domains: vec!["API.EXAMPLE.COM".into()],
+            ip_targets: vec!["192.168.1.*".into()],
+            ports: vec!["443".into(), "443-443".into()],
+            ..Default::default()
+        };
+
+        // 1. Direct rule with target_scope is rejected
+        let direct_bad = make_rule(
+            "DirectScoped",
+            "curl.exe",
+            RuleAction::Direct,
+            false,
+            Vec::new(),
+            Some(domain_scope.clone()),
+        );
+        assert!(engine
+            .save_rules_internal(vec![direct_bad], None, None)
+            .await
+            .is_err());
+
+        // 2. Proxy/Block rule with target_scope + kill_switch is rejected
+        let proxy_ks_bad = make_rule(
+            "ProxyScopedKs",
+            "curl.exe",
+            RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            true,
+            Vec::new(),
+            Some(domain_scope.clone()),
+        );
+        assert!(engine
+            .save_rules_internal(vec![proxy_ks_bad], None, None)
+            .await
+            .is_err());
+
+        let block_ks_bad = make_rule(
+            "BlockScopedKs",
+            "curl.exe",
+            RuleAction::Block,
+            true,
+            Vec::new(),
+            Some(domain_scope.clone()),
+        );
+        assert!(engine
+            .save_rules_internal(vec![block_ks_bad], None, None)
+            .await
+            .is_err());
+
+        // 3. Proxy rule with target_scope + split_lanes is rejected
+        let lane = antlane_common::AppSplitLaneRule {
+            id: Uuid::new_v4(),
+            name: "BlockSub".into(),
+            enabled: true,
+            criteria: antlane_common::SplitLaneMatchCriteria {
+                ports: vec!["80".into()],
+                ..Default::default()
+            },
+            target: SplitLaneTarget::Block,
+        };
+        let proxy_lane_bad = make_rule(
+            "ProxyScopedLane",
+            "curl.exe",
+            RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            false,
+            vec![lane],
+            Some(domain_scope.clone()),
+        );
+        assert!(engine
+            .save_rules_internal(vec![proxy_lane_bad], None, None)
+            .await
+            .is_err());
+
+        // 4. Valid batch save: conditional Proxy + conditional Block
+        let ok_proxy = make_rule(
+            "CondProxy",
+            "curl.exe",
+            RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            false,
+            Vec::new(),
+            Some(domain_scope),
+        );
+        let ok_block = make_rule(
+            "CondBlock",
+            "telemetry.exe",
+            RuleAction::Block,
+            false,
+            Vec::new(),
+            Some(FlowTargetCriteria {
+                domains: vec!["+.tracker.example".into()],
+                ..Default::default()
+            }),
+        );
+        engine
+            .save_rules_internal(vec![ok_proxy.clone(), ok_block.clone()], None, None)
+            .await
+            .expect("conditional Proxy and Block rules should save");
+
+        let rules = engine.state.config.read().unwrap().rules.clone();
+        assert_eq!(rules.len(), 2);
+        let saved_scope = rules[0].target_scope.as_ref().unwrap();
+        assert_eq!(saved_scope.domains, vec!["api.example.com"]);
+        assert_eq!(saved_scope.ip_targets, vec!["192.168.1.0/24"]);
+        assert_eq!(saved_scope.ports, vec!["443"]);
+        assert!(has_split_direct_rules(&rules));
+        assert!(has_split_direct_rules(&[rules[1].clone()]));
+
+        // IP-only conditional rule also requires split-direct listener under SystemTransparent + Fake-IP
+        let ip_only_rule = make_rule(
+            "IpOnly",
+            "ssh.exe",
+            RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            false,
+            Vec::new(),
+            Some(FlowTargetCriteria {
+                ip_targets: vec!["10.0.0.1".into()],
+                ..Default::default()
+            }),
+        );
+        assert!(has_split_direct_rules(&[ip_only_rule]));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

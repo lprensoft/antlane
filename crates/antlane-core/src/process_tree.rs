@@ -6702,6 +6702,7 @@ fn initiate_terminate_untracked_strict_root(root_pid: u32, root_ct: u64) -> Untr
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StrictPersistentRuleIncompatibility {
+    TargetScopedRule,
     DirectAction,
     ProxyWithoutKillSwitch,
     Ipv6BlockDisabled,
@@ -6718,6 +6719,9 @@ pub fn strict_persistent_rule_incompatibility(
     strict_bypass_lan_direct: bool,
     block_ipv6_on_proxy: bool,
 ) -> Option<StrictPersistentRuleIncompatibility> {
+    if persistent_rule.has_target_scope() {
+        return Some(StrictPersistentRuleIncompatibility::TargetScopedRule);
+    }
     match persistent_rule.action {
         antlane_common::RuleAction::Block => None,
         antlane_common::RuleAction::Direct => {
@@ -6749,6 +6753,7 @@ pub fn strict_persistent_rule_incompatibility(
             }
             for lane in persistent_rule.split_lanes.iter().filter(|l| l.enabled) {
                 match &lane.target {
+                    antlane_common::SplitLaneTarget::Block => {}
                     antlane_common::SplitLaneTarget::Direct
                     | antlane_common::SplitLaneTarget::BuiltinAuto => {
                         return Some(StrictPersistentRuleIncompatibility::SplitLaneDirectOrAuto);
@@ -6812,6 +6817,9 @@ fn synthesize_strict_conflict_block_rule(persistent_rule: &AppRule) -> AppRule {
     blocked.name = format!("{} [strict conflict]", persistent_rule.name);
     blocked.action = antlane_common::RuleAction::Block;
     blocked.kill_switch = true;
+    blocked.target_scope = None;
+    blocked.split_lanes.clear();
+    blocked.exit_guard = None;
     blocked
 }
 
@@ -7820,6 +7828,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -7874,6 +7883,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let preset_id = Uuid::new_v4();
         tracker.update_rules_with_preset(&[rule], Some(preset_id));
@@ -7973,6 +7983,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         tracker.update_rules(std::slice::from_ref(&initial_rule));
 
@@ -8023,6 +8034,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         tracker.update_rules(&[initial_rule, curl_rule]);
 
@@ -8070,6 +8082,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -8121,6 +8134,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let preset_id = Uuid::new_v4();
         tracker.update_rules_with_preset(&[rule], Some(preset_id));
@@ -8210,6 +8224,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let preset_id = Uuid::new_v4();
         tracker.update_rules_with_preset(&[rule], Some(preset_id));
@@ -8377,6 +8392,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         }]);
         let mut after_epoch_queried = false;
         assert!(tracker
@@ -8460,6 +8476,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         }]);
 
         let pid = 888_201;
@@ -8605,6 +8622,7 @@ mod tests {
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             },
             AppRule {
                 id: direct_rule_id,
@@ -8622,6 +8640,7 @@ mod tests {
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             },
         ]);
 
@@ -8765,6 +8784,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let preset_id = Uuid::new_v4();
         tracker.update_rules_with_preset(&[rule], Some(preset_id));
@@ -8930,6 +8950,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -8981,6 +9002,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -9033,6 +9055,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         tracker.update_rules(&[rule.clone(), unrelated_rule.clone()]);
         assert!(
@@ -9126,6 +9149,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let reset_job_so_pid_is_unassigned = |tracker: &ProcessTreeTracker| {
@@ -9190,6 +9214,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -9244,6 +9269,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         tracker.update_rules(std::slice::from_ref(&initial_rule));
         let gen1 = tracker.jobs.get(&rule_id).expect("initial job group").generation;
@@ -9297,6 +9323,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -9354,6 +9381,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let mut tracker = ProcessTreeTracker::new();
@@ -9403,6 +9431,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let preset_id = Uuid::new_v4();
         tracker.update_rules_with_preset(&[rule], Some(preset_id));
@@ -9553,6 +9582,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -9655,6 +9685,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -9767,6 +9798,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let rule_dir = AppRule {
             id: Uuid::new_v4(),
@@ -9786,6 +9818,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -9841,6 +9874,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let direct_dir_rule = AppRule {
             id: Uuid::new_v4(),
@@ -9858,6 +9892,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -9900,6 +9935,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let low_direct_rule = AppRule {
             id: Uuid::new_v4(),
@@ -9917,6 +9953,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -9955,6 +9992,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let low_direct_rule = AppRule {
             id: Uuid::new_v4(),
@@ -9972,6 +10010,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let tracker = ProcessTreeTracker::new();
@@ -10017,6 +10056,7 @@ mod tests {
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             },
             owner_client_pid,
             owner_client_creation_time,
@@ -10103,6 +10143,7 @@ mod tests {
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             }]);
             // update_rules must preserve active run sessions.
             assert_eq!(tracker.active_run_session_rules().len(), 1);
@@ -10582,6 +10623,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         tracker.update_rules(&[direct_git_rule.clone()]);
 
@@ -10716,6 +10758,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         tracker.update_rules(&[direct_git_rule, cmd_proxy_ks]);
         let strict_root_rec = ProcessRecord {
@@ -10792,6 +10835,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         tracker.update_rules(&[direct_parent_rule]);
 
@@ -10870,6 +10914,8 @@ mod tests {
                 child_processes: vec!["git.exe".into()],
                 domains: vec![],
                 domain_presets: vec![],
+                ip_targets: Vec::new(),
+                ports: Vec::new(),
                 combine_mode: SplitLaneCombineMode::Any,
             },
             target,
@@ -10892,6 +10938,7 @@ mod tests {
             split_lanes: vec![],
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         // Enabled Direct / BuiltinAuto / DIRECT-or-empty Proxy split lanes are incompatible.
@@ -10957,6 +11004,48 @@ mod tests {
             false,
             true
         ));
+
+        // Conditional (target_scope) rules allow unmatched traffic direct and are incompatible with --strict.
+        let scope = antlane_common::FlowTargetCriteria {
+            domains: vec!["+.example.com".into()],
+            ..Default::default()
+        };
+        let mut cond_block = base_rule.clone();
+        cond_block.action = RuleAction::Block;
+        cond_block.kill_switch = false;
+        cond_block.target_scope = Some(scope.clone());
+        assert_eq!(
+            strict_persistent_rule_incompatibility(&cond_block, false, false, true),
+            Some(StrictPersistentRuleIncompatibility::TargetScopedRule)
+        );
+        assert!(!is_persistent_rule_compatible_with_strict_policy(
+            &cond_block,
+            false,
+            false,
+            true
+        ));
+
+        let mut cond_proxy = base_rule.clone();
+        cond_proxy.action = RuleAction::Proxy {
+            proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID,
+        };
+        cond_proxy.kill_switch = true;
+        cond_proxy.target_scope = Some(scope);
+        cond_proxy.split_lanes = vec![make_lane(true, SplitLaneTarget::Block)];
+        cond_proxy.exit_guard = Some(antlane_common::RuleExitGuardConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            strict_persistent_rule_incompatibility(&cond_proxy, false, false, true),
+            Some(StrictPersistentRuleIncompatibility::TargetScopedRule)
+        );
+        let synthesized = synthesize_strict_conflict_block_rule(&cond_proxy);
+        assert_eq!(synthesized.action, RuleAction::Block);
+        assert!(synthesized.kill_switch);
+        assert!(synthesized.target_scope.is_none());
+        assert!(synthesized.split_lanes.is_empty());
+        assert!(synthesized.exit_guard.is_none());
 
         // Runtime strict session resolution converts an incompatible split-lane rule into Block.
         let tracker = ProcessTreeTracker::new();
@@ -11587,6 +11676,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         }]);
         let child_resolved = tracker
             .resolve_record(ProcessRecord {
@@ -11640,6 +11730,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: filter,
+            target_scope: None,
         };
 
         // 1. When no rule has process_filter, query_runtime is NEVER invoked.
@@ -11785,6 +11876,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let node_codex = AppRule {
             id: node_codex_id,
@@ -11808,6 +11900,7 @@ mod tests {
                 cwd_prefixes: Vec::new(),
                 combine_mode: ProcessFilterCombineMode::All,
             }),
+            target_scope: None,
         };
 
         // Rule order MUST stay [git_block (idx 0), node_codex (idx 1)].
@@ -11876,6 +11969,7 @@ mod tests {
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             },
             AppRule {
                 id: filtered_id,
@@ -11899,6 +11993,7 @@ mod tests {
                     cwd_prefixes: vec![r"C:\Work\".into()],
                     combine_mode: ProcessFilterCombineMode::All,
                 }),
+                target_scope: None,
             },
         ];
 
@@ -12043,6 +12138,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let make_filtered = |pat: &str| AppRule {
             id: filtered_id,
@@ -12064,6 +12160,7 @@ mod tests {
                 cwd_prefixes: Vec::new(),
                 combine_mode: ProcessFilterCombineMode::All,
             }),
+            target_scope: None,
         };
         let mk_node_rec = || ProcessRecord {
             pid: live_pid,
@@ -12223,6 +12320,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let make_filtered = |pat: &str| AppRule {
             id: filtered_id,
@@ -12244,6 +12342,7 @@ mod tests {
                 cwd_prefixes: Vec::new(),
                 combine_mode: ProcessFilterCombineMode::All,
             }),
+            target_scope: None,
         };
 
         tracker.update_rules(&[broad_block.clone()]);
@@ -12330,6 +12429,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let filtered_rule = AppRule {
             id: filtered_id,
@@ -12351,6 +12451,7 @@ mod tests {
                 cwd_prefixes: Vec::new(),
                 combine_mode: ProcessFilterCombineMode::All,
             }),
+            target_scope: None,
         };
 
         tracker.update_rules(&[broad_rule.clone()]);
@@ -12429,6 +12530,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: filter,
+            target_scope: None,
         };
 
         let r1_id = Uuid::new_v4();
@@ -12544,6 +12646,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: filter,
+            target_scope: None,
         };
 
         let r1_id = Uuid::new_v4();
@@ -12610,6 +12713,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: filter,
+            target_scope: None,
         };
 
         let r1_id = Uuid::new_v4();
@@ -12691,6 +12795,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: filter,
+            target_scope: None,
         };
 
         let dir = std::env::temp_dir().join(format!(
@@ -12823,6 +12928,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: filter,
+            target_scope: None,
         };
 
         let marker = format!("antlane-p1b-{}", Uuid::new_v4().simple());
@@ -12964,6 +13070,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: filter,
+            target_scope: None,
         };
 
         let dir = std::env::temp_dir().join(format!(
@@ -13185,6 +13292,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let r_filt = AppRule {
             id: filt_id,
@@ -13206,6 +13314,7 @@ mod tests {
                 cwd_prefixes: Vec::new(),
                 combine_mode: antlane_common::ProcessFilterCombineMode::All,
             }),
+            target_scope: None,
         };
         tracker.update_rules(&[r_broad.clone(), r_filt.clone()]);
         let b_gen = tracker.jobs.get(&broad_id).unwrap().generation;
@@ -13250,6 +13359,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter,
+            target_scope: None,
         };
 
         let dir = std::env::temp_dir().join(format!(
@@ -13439,6 +13549,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter,
+            target_scope: None,
         };
 
         let dir = std::env::temp_dir().join(format!(
@@ -13643,6 +13754,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter,
+            target_scope: None,
         };
 
         let dir = std::env::temp_dir().join(format!(
@@ -13829,6 +13941,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter,
+            target_scope: None,
         };
 
         let dir = std::env::temp_dir().join(format!(
@@ -14095,6 +14208,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter,
+            target_scope: None,
         };
 
         let dir = std::env::temp_dir().join(format!(
@@ -14344,6 +14458,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter,
+            target_scope: None,
         };
 
         let dir = std::env::temp_dir().join(format!(
@@ -14586,6 +14701,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let preset_id = Uuid::new_v4();
         tracker.update_rules_with_preset(&[rule], Some(preset_id));
@@ -14766,6 +14882,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         tracker.update_rules(&[direct_rule]);
         let epoch_1 = tracker.policy_epoch.load(Ordering::Acquire);
@@ -14959,6 +15076,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: filter,
+            target_scope: None,
         };
 
         let disabled_id = Uuid::new_v4();
@@ -15145,6 +15263,7 @@ mod tests {
                 cmdline_patterns: vec!["--memo".into()],
                 cwd_prefixes: Vec::new(),
             }),
+            target_scope: None,
         };
         tracker.update_rules(std::slice::from_ref(&rule));
 
@@ -15285,6 +15404,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let replaced_rule = AppRule {
             id: replaced_rule_id,
@@ -15304,6 +15424,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         tracker.update_rules(&[kept_rule.clone(), replaced_rule.clone()]);
 
@@ -15391,6 +15512,7 @@ mod tests {
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 0,
             ));
@@ -15422,6 +15544,7 @@ mod tests {
                         cmdline_patterns: vec![format!("--tag={i};")],
                         cwd_prefixes: Vec::new(),
                     }),
+                    target_scope: None,
                 },
                 0,
             ));

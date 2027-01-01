@@ -1377,6 +1377,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: eg,
             process_filter: None,
+            target_scope: None,
         }
     }
 

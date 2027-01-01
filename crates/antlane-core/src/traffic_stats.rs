@@ -3366,6 +3366,7 @@ mod tests {
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             }],
             ..Default::default()
         };
@@ -4160,6 +4161,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
 
         {
@@ -4347,6 +4349,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         let proxies_snap = MihomoProxiesSnapshot {
             mode: MihomoMode::Rule,

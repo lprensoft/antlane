@@ -56400,6 +56400,7 @@ rules:
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             },
             AppRule {
                 id: ks_id,
@@ -56419,6 +56420,7 @@ rules:
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             },
             AppRule {
                 id: blank_id,
@@ -56438,6 +56440,7 @@ rules:
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             },
         ];
 
@@ -83931,6 +83934,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let warnings = mgr.preview_effective_yaml_warnings(
             Some("rules:\n  - MATCH,DIRECT\n"),
@@ -90748,6 +90752,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let good_default = antlane_common::DefaultAppPolicy::Proxy {
             mihomo_target: Some("GoodGroup".to_string()),
@@ -90784,6 +90789,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let bad_default = antlane_common::DefaultAppPolicy::Proxy {
             mihomo_target: Some("Relay".to_string()),

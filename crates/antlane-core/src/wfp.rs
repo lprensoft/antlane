@@ -1862,7 +1862,7 @@ where
     let mut seen_unreadable = HashSet::new();
 
     for rule in &config.rules {
-        if !rule.enabled || rule.has_process_filter() {
+        if !rule.enabled || rule.has_process_filter() || rule.has_target_scope() {
             continue;
         }
         let is_block = matches!(rule.action, RuleAction::Block);
@@ -1975,7 +1975,7 @@ fn collect_rule_executables_detailed<FRead>(
 ) where
     FRead: FnMut(&Path) -> std::io::Result<Vec<std::io::Result<ScannedDirEntry>>>,
 {
-    if rule.has_process_filter() {
+    if rule.has_process_filter() || rule.has_target_scope() {
         return;
     }
     match rule.match_mode {
@@ -3489,6 +3489,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -3506,6 +3507,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -3523,6 +3525,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
 
         let collected = collect_kill_switch_targets(&cfg);
@@ -3648,6 +3651,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
 
         // Case A: Directory metadata exists (root.is_dir() == true), but enumerating root fails (e.g. ACL denied).
@@ -3773,6 +3777,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -3790,6 +3795,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
 
         let mut read_counts: HashMap<PathBuf, usize> = HashMap::new();
@@ -3938,7 +3944,7 @@ mod tests {
         health.insert(
             BUILTIN_MIHOMO_PROXY_ID,
             ProxyHealthStatus {
-                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID,
                 healthy: true,
                 latency_ms: Some(12),
                 last_checked_ms: 100,
@@ -3960,11 +3966,12 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             action: RuleAction::Proxy {
-                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID,
             },
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         cfg.rules.push(AppRule {
             id: allowed_rule_id,
@@ -3979,11 +3986,12 @@ mod tests {
             bypass_tailscale: false,
             bypass_lan_direct: false,
             action: RuleAction::Proxy {
-                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID,
             },
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
 
         let blocked_ids = HashSet::from([blocked_rule_id]);
@@ -4033,6 +4041,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         }
     }
 
@@ -4276,6 +4285,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let proxy_overlap = make_test_ks_proxy_rule("ProxyOverlap", &overlap_exe, proxy_id, true, true);
         let proxy_clean = make_test_ks_proxy_rule("ProxyClean", &clean_exe, proxy_id, true, true);
@@ -4797,6 +4807,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let mut cfg_cargo = AppConfig::default();
@@ -5056,6 +5067,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: Some(pf.clone()),
+            target_scope: None,
         });
         // Filtered Proxy+KillSwitch rule on node.exe MUST NOT produce persistent WFP filters.
         cfg.rules.push(AppRule {
@@ -5076,6 +5088,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: Some(pf),
+            target_scope: None,
         });
         // Unfiltered rule on native.exe MUST still be included.
         cfg.rules.push(AppRule {
@@ -5094,6 +5107,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
 
         let collected = collect_kill_switch_targets(&cfg);
@@ -5126,6 +5140,95 @@ mod tests {
         );
         assert!(out.is_empty());
         assert!(missing.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conditional_target_scope_rules_emit_zero_wfp_targets() {
+        let root =
+            std::env::temp_dir().join(format!("antlane_wfp_target_scope_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let app_block = root.join("block_cond.exe");
+        let app_proxy = root.join("proxy_cond.exe");
+        let whole_dir = root.join("whole");
+        std::fs::create_dir_all(&whole_dir).unwrap();
+        let app_whole = whole_dir.join("whole_block.exe");
+        std::fs::write(&app_block, b"MZ").unwrap();
+        std::fs::write(&app_proxy, b"MZ").unwrap();
+        std::fs::write(&app_whole, b"MZ").unwrap();
+
+        let scope = antlane_common::FlowTargetCriteria {
+            domains: vec!["+.example.com".into()],
+            ..Default::default()
+        };
+        let mut cfg = AppConfig::default();
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "Conditional Block".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: app_block.to_string_lossy().into_owned(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(scope.clone()),
+        });
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "Conditional Proxy".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: app_proxy.to_string_lossy().into_owned(),
+            include_children: true,
+            kill_switch: true, // even if somehow set true, WFP must never block whole exe
+            action: RuleAction::Proxy {
+                proxy_id: antlane_common::BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(scope),
+        });
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "Whole Block".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: app_whole.to_string_lossy().into_owned(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: None,
+        });
+
+        let targets = collect_kill_switch_targets(&cfg);
+        let keys: HashSet<String> = targets
+            .executables
+            .iter()
+            .map(|p| normalize_win_path(p))
+            .collect();
+        assert!(!keys.contains(&normalize_win_path(&app_block)));
+        assert!(!keys.contains(&normalize_win_path(&app_proxy)));
+        assert!(keys.contains(&normalize_win_path(&app_whole)));
 
         let _ = std::fs::remove_dir_all(&root);
     }
