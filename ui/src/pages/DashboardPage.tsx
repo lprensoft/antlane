@@ -1851,60 +1851,62 @@ export function DashboardPage({
       </section>
 
       {/* Borderless live metrics strip */}
-      <section className="dash-metrics">
-        <div className="dash-metric">
-          <span className="dash-metric-label">{t("dash.liveConnections")}</span>
-          <MetricValue
-            text={activeConnectionsCount !== null ? String(activeConnectionsCount) : "-"}
-          />
-        </div>
-        <div className="dash-metric">
-          <span className="dash-metric-label">{t("dash.liveApps")}</span>
-          <MetricValue text={activeAppsCount !== null ? String(activeAppsCount) : "-"} />
-        </div>
-        <div className="dash-metric is-wide">
-          <span className="dash-metric-label">{t("dash.liveRate")}</span>
-          <div className="dash-rate">
-            <RateValue direction="up" bytesPerSec={upBps} />
-            <RateValue direction="down" bytesPerSec={downBps} />
-            <svg
-              className="dash-spark"
-              viewBox="0 0 160 30"
-              preserveAspectRatio="none"
-              aria-hidden="true"
-            >
-              {chartPaths.up.line && (
-                <path
-                  d={chartPaths.up.line}
-                  fill="none"
-                  stroke="var(--traffic-up)"
-                  strokeWidth="1.6"
-                  strokeLinecap="round"
-                  vectorEffect="non-scaling-stroke"
-                />
-              )}
-              {chartPaths.down.line && (
-                <path
-                  d={chartPaths.down.line}
-                  fill="none"
-                  stroke="var(--traffic-down)"
-                  strokeWidth="1.6"
-                  strokeLinecap="round"
-                  vectorEffect="non-scaling-stroke"
-                />
-              )}
-            </svg>
+      <div className="dash-metrics-wrap">
+        <section className="dash-metrics">
+          <div className="dash-metric">
+            <span className="dash-metric-label">{t("dash.liveConnections")}</span>
+            <MetricValue
+              text={activeConnectionsCount !== null ? String(activeConnectionsCount) : "-"}
+            />
           </div>
-        </div>
-        <div className="dash-metric">
-          <span className="dash-metric-label">{t("dash.coreMemLabel")}</span>
-          <MetricValue text={memText} />
-        </div>
-        <div className="dash-metric">
-          <span className="dash-metric-label">{t("dash.uptimeLabel")}</span>
-          <MetricValue text={uptimeValue} />
-        </div>
-      </section>
+          <div className="dash-metric">
+            <span className="dash-metric-label">{t("dash.liveApps")}</span>
+            <MetricValue text={activeAppsCount !== null ? String(activeAppsCount) : "-"} />
+          </div>
+          <div className="dash-metric is-wide">
+            <span className="dash-metric-label">{t("dash.liveRate")}</span>
+            <div className="dash-rate">
+              <RateValue direction="up" bytesPerSec={upBps} />
+              <RateValue direction="down" bytesPerSec={downBps} />
+              <svg
+                className="dash-spark"
+                viewBox="0 0 160 30"
+                preserveAspectRatio="none"
+                aria-hidden="true"
+              >
+                {chartPaths.up.line && (
+                  <path
+                    d={chartPaths.up.line}
+                    fill="none"
+                    stroke="var(--traffic-up)"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                )}
+                {chartPaths.down.line && (
+                  <path
+                    d={chartPaths.down.line}
+                    fill="none"
+                    stroke="var(--traffic-down)"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                )}
+              </svg>
+            </div>
+          </div>
+          <div className="dash-metric">
+            <span className="dash-metric-label">{t("dash.coreMemLabel")}</span>
+            <MetricValue text={memText} />
+          </div>
+          <div className="dash-metric">
+            <span className="dash-metric-label">{t("dash.uptimeLabel")}</span>
+            <MetricValue text={uptimeValue} />
+          </div>
+        </section>
+      </div>
 
       <section className="dash-grid">
         {/* Routing & entry */}

@@ -733,7 +733,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(normalHtml.includes("实时通道"));
     assert.ok(normalHtml.includes("lane-map is-ok"));
     assert.ok(normalHtml.includes("Work"));
-    assert.ok(normalHtml.includes("默认: 代理"));
+    assert.ok(normalHtml.includes("默认：代理"));
     assert.ok(normalHtml.includes(t("dash.automationCardTitle")));
     assert.ok(normalHtml.includes("当前订阅"));
     // Dashboard live counts must reflect active_connections (6) and active_apps (2), not total_proxied (80) or active_tracked_pids (3)
@@ -1319,8 +1319,8 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(stdHtml.includes('data-uac-locked="true"'));
     assert.ok(stdHtml.includes("uac-shield-icon"));
     assert.ok(stdHtml.includes("订阅缺失"));
-    assert.ok(stdHtml.includes("默认: 代理"));
-    assert.ok(stdHtml.includes("默认: 阻止"));
+    assert.ok(stdHtml.includes("默认：代理"));
+    assert.ok(stdHtml.includes("默认：阻止"));
     assert.ok(stdHtml.includes("preset-row is-active"));
     // Work has allow_standard_user_switch=true and valid refs -> 启用 button should NOT be disabled
     const workActivateMatch = /Work[\s\S]*?<button[^>]*>启用<\/button>/.exec(stdHtml);

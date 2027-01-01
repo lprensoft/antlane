@@ -603,3 +603,85 @@ describe("resolveInboundAuthPayload", () => {
     assert.equal(Boolean(cleared.username && cleared.password), false);
   });
 });
+
+describe("rule split menu sizing and Chinese punctuation conventions", () => {
+  it("sizes .rule-split-menu to fit its labels without wrapping the Chinese file picker item", () => {
+    const css = fs.readFileSync(path.join(uiRoot, "src", "styles.css"), "utf8");
+    const menuMatch = css.match(/\.rule-split-menu\s*\{([^}]*)\}/);
+    assert.ok(menuMatch, "Expected .rule-split-menu CSS rule");
+    assert.match(menuMatch[1], /width:\s*max-content;/);
+    assert.match(menuMatch[1], /min-width:\s*max\(100%,\s*248px\);/);
+    assert.match(menuMatch[1], /max-width:\s*min\(380px,\s*calc\(100vw\s*-\s*32px\)\);/);
+  });
+
+  it("avoids prose half-width parentheses, colons, trailing ellipses, and single quotes in zh-CN and zh-TW", () => {
+    const src = fs.readFileSync(path.join(uiRoot, "src", "i18n.ts"), "utf8");
+    const lines = src.split(/\r?\n/);
+
+    const parseBlock = (startLine, endLine) => {
+      const entries = [];
+      let i = startLine - 1;
+      while (i < endLine) {
+        const line = lines[i];
+        const m1 = line.match(/^\s*"([^"]+)":\s*"((?:[^"\\]|\\.)*)"\s*,?\s*$/);
+        if (m1) {
+          entries.push({ key: m1[1], val: JSON.parse('"' + m1[2] + '"') });
+          i++;
+          continue;
+        }
+        const m2 = line.match(/^\s*"([^"]+)":\s*$/);
+        if (m2 && i + 1 < endLine) {
+          const mVal = lines[i + 1].match(/^\s*"((?:[^"\\]|\\.)*)"\s*,?\s*$/);
+          if (mVal) {
+            entries.push({ key: m2[1], val: JSON.parse('"' + mVal[1] + '"') });
+            i += 2;
+            continue;
+          }
+        }
+        i++;
+      }
+      return entries;
+    };
+
+    const zhCnStart = lines.findIndex((l) => l.startsWith("const zhCN =")) + 1;
+    const zhTwStart = lines.findIndex((l) => l.startsWith("const zhTW:")) + 1;
+    const enStart = lines.findIndex((l) => l.startsWith("const en:")) + 1;
+
+    const blocks = [
+      ["zh-CN", parseBlock(zhCnStart, zhTwStart - 1)],
+      ["zh-TW", parseBlock(zhTwStart, enStart - 1)],
+    ];
+
+    for (const [locale, entries] of blocks) {
+      assert.ok(entries.length > 2000, `Expected parsed entries for ${locale}`);
+      for (const { key, val } of entries) {
+        if (key !== "customGroups.sourceIncludePlaceholder") {
+          assert.equal(
+            /[()]/.test(val),
+            false,
+            `Unexpected half-width parenthesis in ${locale}:${key}: ${val}`,
+          );
+        }
+        const withoutTechPrefixes = val.replace(
+          /\b(?:domain|suffix|full|geosite|rule-set):/gi,
+          "<PREFIX>",
+        );
+        assert.equal(
+          /:\s/.test(withoutTechPrefixes),
+          false,
+          `Unexpected prose half-width colon in ${locale}:${key}: ${val}`,
+        );
+        assert.equal(
+          val.endsWith("..."),
+          false,
+          `Unexpected trailing ASCII ellipsis in ${locale}:${key}: ${val}`,
+        );
+        assert.equal(
+          /'/.test(val),
+          false,
+          `Unexpected half-width single quote in ${locale}:${key}: ${val}`,
+        );
+      }
+    }
+  });
+});

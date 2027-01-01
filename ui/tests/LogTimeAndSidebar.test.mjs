@@ -750,4 +750,27 @@ describe("styles.css regression checks for dated logs, collapsed sidebar, and UA
     assert.match(toggleMatch[1], /border-radius:\s*6px;/);
     assert.doesNotMatch(toggleMatch[1], /999px/);
   });
+
+  it("uses a container query for dashboard metrics so wide sidebars never overlap the sparkline", () => {
+    const css = fs.readFileSync(path.join(uiRoot, "src", "styles.css"), "utf8");
+    const dashboardSrc = fs.readFileSync(
+      path.join(uiRoot, "src", "pages", "DashboardPage.tsx"),
+      "utf8",
+    );
+
+    assert.match(
+      dashboardSrc,
+      /<div className="dash-metrics-wrap">\s*<section className="dash-metrics">/,
+    );
+    assert.match(
+      css,
+      /\.dash-metrics-wrap\s*\{[^}]*container-type:\s*inline-size;[^}]*container-name:\s*dash-metrics;/,
+    );
+    assert.match(css, /\.dash-metric\s*\{[^}]*overflow-x:\s*clip;/);
+    assert.match(css, /\.dash-spark\s*\{[^}]*min-width:\s*0;/);
+    assert.match(
+      css,
+      /@container dash-metrics \(max-width:\s*930px\)\s*\{[\s\S]*?\.dash-metrics\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/,
+    );
+  });
 });
