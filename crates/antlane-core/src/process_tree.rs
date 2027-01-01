@@ -646,7 +646,29 @@ pub(crate) fn registered_windowsapps_roots_epoch() -> u64 {
 }
 
 #[cfg(test)]
-pub(crate) fn bump_registered_windowsapps_roots_epoch_for_test() {
+static REGISTERED_WINDOWSAPPS_ROOTS_EPOCH_TEST_LOCK: std::sync::RwLock<()> =
+    std::sync::RwLock::new(());
+
+#[cfg(test)]
+pub(crate) fn lock_registered_windowsapps_roots_epoch_read(
+) -> std::sync::RwLockReadGuard<'static, ()> {
+    REGISTERED_WINDOWSAPPS_ROOTS_EPOCH_TEST_LOCK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn lock_registered_windowsapps_roots_epoch_write(
+) -> std::sync::RwLockWriteGuard<'static, ()> {
+    REGISTERED_WINDOWSAPPS_ROOTS_EPOCH_TEST_LOCK
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn bump_registered_windowsapps_roots_epoch_for_test(
+    _guard: &std::sync::RwLockWriteGuard<'_, ()>,
+) {
     REGISTERED_WINDOWSAPPS_ROOTS_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -8169,6 +8191,7 @@ mod tests {
 
     #[test]
     fn resolve_pid_fast_cache_hits_and_invalidates_on_pid_reuse_and_epoch_changes() {
+        let roots_epoch_guard = lock_registered_windowsapps_roots_epoch_write();
         let tracker = ProcessTreeTracker::new();
         let rule_id = Uuid::new_v4();
         let rule = AppRule {
@@ -8396,7 +8419,7 @@ mod tests {
             exited: false,
             exited_at_ms: None,
         });
-        bump_registered_windowsapps_roots_epoch_for_test();
+        bump_registered_windowsapps_roots_epoch_for_test(&roots_epoch_guard);
         let mut after_roots_queried = false;
         assert!(tracker
             .resolve_pid_with_identity_query(
@@ -8416,6 +8439,7 @@ mod tests {
 
     #[test]
     fn resolve_pid_fast_cache_re_evaluates_when_package_family_appears() {
+        let _roots_epoch_guard = lock_registered_windowsapps_roots_epoch_read();
         let tracker = ProcessTreeTracker::new();
         let rule_id = Uuid::new_v4();
         tracker.update_rules(&[AppRule {
@@ -8560,6 +8584,7 @@ mod tests {
 
     #[test]
     fn resolve_pid_fast_cache_re_evaluates_lower_priority_direct_when_higher_priority_package_family_block_appears() {
+        let _roots_epoch_guard = lock_registered_windowsapps_roots_epoch_read();
         let tracker = ProcessTreeTracker::new();
         let block_rule_id = Uuid::new_v4();
         let direct_rule_id = Uuid::new_v4();
@@ -14722,6 +14747,7 @@ mod tests {
 
     #[test]
     fn lineage_handles_strict_conflict_default_proxy_target_reload_and_pid_reuse() {
+        let _roots_epoch_guard = lock_registered_windowsapps_roots_epoch_read();
         let tracker = ProcessTreeTracker::new();
         let rule_id = Uuid::new_v4();
         let direct_rule = AppRule {

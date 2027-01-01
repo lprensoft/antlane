@@ -21481,7 +21481,8 @@ impl MihomoManager {
         let bin_dir = self.bundled_alias_dir();
         let staged_tmp =
             bin_dir.join(format!("bundled-alias.{}.exe.tmp", Uuid::new_v4().simple()));
-        let moved_aside = match fs::rename(staged_alias_path, &staged_tmp) {
+        let moved_aside =
+            match rename_file_with_transient_retry_async(staged_alias_path, &staged_tmp).await {
             Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => {
@@ -34958,6 +34959,35 @@ pub async fn install_custom_mihomo_binary_offline(
 mod tests {
     use super::*;
     use antlane_common::WSL_PROXY_LISTENER_NAME;
+
+    async fn open_exclusive_file_with_retry_for_test(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut attempt = 0usize;
+        loop {
+            match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(path)
+            {
+                Ok(file) => return file,
+                Err(e)
+                    if is_transient_win_fs_error(&e)
+                        && attempt < WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS.len() =>
+                {
+                    tokio::time::sleep(Duration::from_millis(
+                        WINDOWS_TRANSIENT_REPLACE_RETRY_DELAYS_MS[attempt],
+                    ))
+                    .await;
+                    attempt += 1;
+                }
+                Err(e) => panic!(
+                    "failed to acquire exclusive lock on {}: {e}",
+                    path.display()
+                ),
+            }
+        }
+    }
 
     #[test]
     fn runtime_yaml_sanitizes_ports_forces_tun_off_and_respects_ipv6() {
@@ -66872,8 +66902,6 @@ proxies:
 
     #[tokio::test]
     async fn apply_staged_managed_core_fails_and_rolls_back_when_new_managed_core_unreadable_instead_of_bundled_fallback() {
-        use std::os::windows::fs::OpenOptionsExt;
-
         let real_bundled = repo_bundled_mihomo_path();
         assert!(real_bundled.is_file());
 
@@ -66924,15 +66952,10 @@ proxies:
             let lock_slot = Arc::clone(&lock_for_hook);
             let bin_p = bin_for_hook.clone();
             Box::pin(async move {
-                let mut guard = lock_slot.lock().unwrap();
-                if guard.is_none() {
-                    let file = fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .share_mode(0)
-                        .open(&bin_p)
-                        .unwrap();
-                    *guard = Some(file);
+                let need_lock = lock_slot.lock().unwrap().is_none();
+                if need_lock {
+                    let file = open_exclusive_file_with_retry_for_test(&bin_p).await;
+                    *lock_slot.lock().unwrap() = Some(file);
                 }
                 Ok(())
             })
@@ -67014,8 +67037,6 @@ proxies:
 
     #[tokio::test]
     async fn watchdog_blocks_unconfirmed_managed_core_after_rollback_failure_and_startup_recovers_pending_tx() {
-        use std::os::windows::fs::OpenOptionsExt;
-
         let real_bundled = repo_bundled_mihomo_path();
         assert!(real_bundled.is_file());
 
@@ -67076,21 +67097,11 @@ proxies:
             let bin_p = bin_for_hook.clone();
             let man_p = manifest_for_hook.clone();
             Box::pin(async move {
-                let mut guard = lock_slot.lock().unwrap();
-                if guard.is_none() {
-                    let f1 = fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .share_mode(0)
-                        .open(&bin_p)
-                        .unwrap();
-                    let f2 = fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .share_mode(0)
-                        .open(&man_p)
-                        .unwrap();
-                    *guard = Some((f1, f2));
+                let need_lock = lock_slot.lock().unwrap().is_none();
+                if need_lock {
+                    let f1 = open_exclusive_file_with_retry_for_test(&bin_p).await;
+                    let f2 = open_exclusive_file_with_retry_for_test(&man_p).await;
+                    *lock_slot.lock().unwrap() = Some((f1, f2));
                 }
                 bail!("injected apply failure while files are locked");
             })
@@ -67152,8 +67163,6 @@ proxies:
 
     #[tokio::test]
     async fn apply_staged_managed_core_fails_and_retains_backups_when_tx_marker_clear_fails() {
-        use std::os::windows::fs::OpenOptionsExt;
-
         let real_bundled = repo_bundled_mihomo_path();
         assert!(real_bundled.is_file());
 
@@ -67201,12 +67210,7 @@ proxies:
             let lock_slot = Arc::clone(&lock_for_hook);
             let pending_p = pending_for_hook.clone();
             Box::pin(async move {
-                let file = fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .share_mode(0)
-                    .open(&pending_p)
-                    .unwrap();
+                let file = open_exclusive_file_with_retry_for_test(&pending_p).await;
                 *lock_slot.lock().unwrap() = Some(file);
                 Ok(())
             })
@@ -68470,8 +68474,6 @@ proxies:
     #[tokio::test]
     async fn transient_file_lock_during_bundled_probe_does_not_poison_availability_or_future_probes(
     ) {
-        use std::os::windows::fs::OpenOptionsExt;
-
         let real_bundled = repo_bundled_mihomo_path();
         assert!(real_bundled.is_file());
 
@@ -68490,12 +68492,7 @@ proxies:
         let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
 
         // Hold an exclusive sharing lock on the healthy binary so CreateProcess fails transiently
-        let lock_file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(&locked_bundled)
-            .unwrap();
+        let lock_file = open_exclusive_file_with_retry_for_test(&locked_bundled).await;
 
         assert_eq!(mgr.probe_bundled_version_for_path(&locked_bundled).await, None);
         assert!(
@@ -68649,8 +68646,6 @@ proxies:
     #[tokio::test]
     async fn save_user_config_patch_custom_rules_during_pending_recovery_does_not_execute_unconfirmed_alias(
     ) {
-        use std::os::windows::fs::OpenOptionsExt;
-
         let real_bundled = repo_bundled_mihomo_path();
         assert!(real_bundled.is_file());
 
@@ -68696,12 +68691,7 @@ proxies:
         mgr.set_managed_core_tx_state(ManagedCoreTxState::RecoveryPending);
 
         // Even under an exclusive Windows file lock on the alias, failure must come from recovery guard (not OS error 32)
-        let lock_file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(&alias_path)
-            .unwrap();
+        let lock_file = open_exclusive_file_with_retry_for_test(&alias_path).await;
         let err_locked = mgr
             .save_user_config_patch(
                 antlane_common::ipc::UserMihomoConfigPatch {

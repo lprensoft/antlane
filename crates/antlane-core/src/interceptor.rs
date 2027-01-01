@@ -15285,6 +15285,8 @@ mod tests {
 
     #[test]
     fn udp_policy_cache_invalidates_when_registered_package_volumes_change() {
+        let roots_epoch_guard =
+            crate::process_tree::lock_registered_windowsapps_roots_epoch_write();
         struct NoopSink;
         impl EventSink for NoopSink {
             fn emit(&self, _event: ConnectionEvent) {}
@@ -15386,7 +15388,7 @@ mod tests {
         assert!(lookup_cached_udp_policy(&state, other_local_key, 4242, old_epoch).is_none());
         assert!(lookup_cached_udp_policy(&state, other_remote_key, 4242, old_epoch).is_none());
 
-        crate::process_tree::bump_registered_windowsapps_roots_epoch_for_test();
+        crate::process_tree::bump_registered_windowsapps_roots_epoch_for_test(&roots_epoch_guard);
         let new_epoch = crate::process_tree::registered_windowsapps_roots_epoch();
         assert_ne!(new_epoch, old_epoch);
         assert!(lookup_cached_udp_policy(&state, policy_key, 4242, new_epoch).is_none());
