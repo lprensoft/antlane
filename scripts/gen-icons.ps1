@@ -1,7 +1,7 @@
 using namespace System.Windows.Media
 using namespace System.Windows.Media.Imaging
 
-# Regenerate the checked-in Windows and dashboard assets from the two C1 masters.
+# Regenerate the checked-in Windows icon assets from the two C1 masters.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName WindowsBase, PresentationCore
 $root = Split-Path -Parent $PSScriptRoot
@@ -73,4 +73,3 @@ try {
 [System.IO.File]::WriteAllBytes((Join-Path $icons '128x128.png'), $frames[128])
 [System.IO.File]::WriteAllBytes((Join-Path $icons '128x128@2x.png'), $frames[256])
 [System.IO.File]::WriteAllBytes((Join-Path $icons 'icon.png'), (New-AntlanePng 512))
-[System.IO.File]::WriteAllBytes((Join-Path $public 'app-icon.png'), $frames[128])
