@@ -91313,4 +91313,300 @@ rules:
             Some(true)
         );
     }
+
+    #[tokio::test]
+    async fn load_balance_align_controller_hard_expired_provider_ipv6_toggle_blocks_ks_and_preserves_dns() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let reload_called = Arc::new(AtomicBool::new(false));
+        let reload_called_srv = Arc::clone(&reload_called);
+        let seen_reqs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_reqs_srv = Arc::clone(&seen_reqs);
+        let mock = MockControllerServerGuard::spawn(move |mut sock| {
+            let reload_flag = Arc::clone(&reload_called_srv);
+            let seen_req = Arc::clone(&seen_reqs_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            let Some(header_end) =
+                                req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            else {
+                                continue;
+                            };
+                            let (method, path, total_len) = {
+                                let header = String::from_utf8_lossy(&req_buf[..header_end]);
+                                let first_line = header.lines().next().unwrap_or("");
+                                let mut parts = first_line.split_whitespace();
+                                let method = parts.next().unwrap_or("GET").to_string();
+                                let path = parts.next().unwrap_or("/").to_string();
+                                let content_len = header
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                let total_len = header_end + 4 + content_len;
+                                (method, path, total_len)
+                            };
+                            if req_buf.len() < total_len {
+                                continue;
+                            }
+                            req_buf.drain(..total_len);
+                            let method = method.as_str();
+                            let path = path.as_str();
+                            seen_req.lock().unwrap().push(format!("{method} {path}"));
+
+                            if method == "PUT" && path.starts_with("/configs") {
+                                reload_flag.store(true, Ordering::SeqCst);
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
+                                break;
+                            }
+                            if path == "/proxies" {
+                                let mut body = String::with_capacity(8 * 1024 * 1024 + 64);
+                                body.push_str(r#"{"proxies":{"pad":""#);
+                                body.push_str(&"x".repeat(8 * 1024 * 1024 + 16));
+                                body.push_str(r#""}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                                break;
+                            }
+                            if path.starts_with("/providers/proxies/") || path == "/proxies/ProxySub"
+                            {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                break;
+                            }
+                            let name = path.strip_prefix("/proxies/").unwrap_or("");
+                            let body = match name {
+                                "GLOBAL" => serde_json::json!({
+                                    "name": "GLOBAL",
+                                    "type": "Selector",
+                                    "now": "LB",
+                                    "all": ["DIRECT", "LB", "Wrapper", "Local", "GroupA"]
+                                })
+                                .to_string(),
+                                "GroupA" => serde_json::json!({
+                                    "name": "GroupA",
+                                    "type": "Selector",
+                                    "now": "NodeA",
+                                    "all": ["NodeA"]
+                                })
+                                .to_string(),
+                                "Wrapper" => serde_json::json!({
+                                    "name": "Wrapper",
+                                    "type": "Selector",
+                                    "now": "ProxySub",
+                                    "all": ["ProxySub"]
+                                })
+                                .to_string(),
+                                "Local" => serde_json::json!({
+                                    "name": "Local",
+                                    "type": "Selector",
+                                    "now": "DIRECT",
+                                    "all": ["DIRECT"]
+                                })
+                                .to_string(),
+                                _ => serde_json::json!({
+                                    "name": name,
+                                    "type": "Shadowsocks"
+                                })
+                                .to_string(),
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            break;
+                        }
+                    }
+                }
+            });
+        });
+
+        let dir = std::env::temp_dir().join(format!("antlane-lb-align-ks-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        manager.set_skip_binary_validation_for_test(true);
+        std::fs::create_dir_all(manager.home_dir()).unwrap();
+        let fake_bin = manager.staged_custom_binary_path();
+        std::fs::write(&fake_bin, b"").unwrap();
+
+        let profile_yaml = r#"
+proxy-providers:
+  prov1:
+    type: http
+    url: https://example.com/p.yaml
+    path: ./providers/p.yaml
+proxies:
+  - name: "SubHK"
+    type: ss
+    server: 198.51.100.1
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "GroupA"
+    type: select
+    use:
+      - prov1
+  - name: "LB"
+    type: load-balance
+    strategy: round-robin
+    proxies:
+      - "Wrapper"
+      - "Local"
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    lazy: true
+  - name: "Wrapper"
+    type: select
+    proxies:
+      - "ProxySub"
+  - name: "ProxySub"
+    type: select
+    proxies:
+      - "DIRECT"
+      - "SubHK"
+  - name: "Local"
+    type: select
+    proxies:
+      - "DIRECT"
+rules:
+  - MATCH,DIRECT
+"#;
+        let profile_id = Uuid::new_v4();
+        let profile_path =
+            crate::mihomo_profiles::profile_file_path(manager.home_dir(), profile_id);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(&profile_path, profile_yaml).unwrap();
+        manager.profiles.write().unwrap().active_profile_id = Some(profile_id);
+
+        let cfg = MihomoConfig {
+            enabled: true,
+            mode: MihomoMode::Global,
+            active_profile_id: Some(profile_id),
+            dns: MihomoDnsConfig {
+                scope: DnsProxyScope::ControlledApps,
+                ..MihomoDnsConfig::default()
+            },
+            ..MihomoConfig::default()
+        };
+        let ks_rule_id = Uuid::new_v4();
+        *manager.kill_switch_rules.write().unwrap() = vec![KillSwitchRulePolicy {
+            rule_id: ks_rule_id,
+            target: Some("GroupA".to_string()),
+            allow_quic: false,
+        }];
+        *manager.rule_bindings.write().unwrap() = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: "LB".to_string(),
+        }];
+        *manager.last_dns_strategy.write().unwrap() = Some(DnsOutboundStrategy::RespectRules);
+        *manager.applied_dns_config.write().unwrap() = Some((cfg.dns.clone(), true));
+
+        // Seed hard-expired provider cache AND stale pre-expiry group_selections
+        manager.provider_node_type_cache.write().unwrap().insert(
+            (Some(profile_id), "prov1".to_string(), "NodeA".to_string()),
+            (
+                Some("Shadowsocks".to_string()),
+                Instant::now() - (PROVIDER_NODE_TYPE_HARD_TTL + Duration::from_secs(1)),
+            ),
+        );
+        {
+            let mut old_live = LiveProxySelections::from_selected(HashMap::from([
+                ("GroupA".to_string(), "NodeA".to_string()),
+                ("ProxySub".to_string(), "SubHK".to_string()),
+            ]));
+            old_live.provider_node_types.insert(
+                "prov1".to_string(),
+                HashMap::from([("NodeA".to_string(), Some("Shadowsocks".to_string()))]),
+            );
+            *manager.group_selections.write().unwrap() = old_live;
+        }
+
+        // Toggle block_ipv6_on_proxy true -> false while ProxySub & prov1 stall and prov1 cache is hard-expired
+        let aligned = manager
+            .align_dns_strategy_from_controller_locked(
+                &fake_bin,
+                &cfg,
+                false,
+                RuntimeEndpointParams {
+                    internal_socks_port: 45001,
+                    internal_socks_pass: "pass",
+                    controller_port: mock.port,
+                    controller_secret: "secret",
+                    internal_dns_port: Some(45053),
+                },
+                &HashMap::new(),
+                &Some(DnsOutboundStrategy::RespectRules),
+                Duration::from_millis(350),
+            )
+            .await;
+
+        assert!(
+            reload_called.load(Ordering::SeqCst),
+            "IPv6 toggle must trigger PUT /configs reload (aligned={aligned}, last_err={:?}, root_err={:?}, yaml_exists={}, pending={}, reqs={:?})",
+            *manager.last_error.read().unwrap(),
+            manager.load_effective_dns_root_mapping().err(),
+            manager.runtime_yaml_path().exists(),
+            manager.dns_alignment_pending.load(Ordering::Acquire),
+            *seen_reqs.lock().unwrap(),
+        );
+        let blocked = manager.runtime_direct_blocked_rules();
+        assert_eq!(
+            blocked
+                .iter()
+                .find(|info| info.rule_id == ks_rule_id)
+                .map(|info| &info.reason),
+            Some(&DirectBlockReason::GroupSelectedDirect),
+            "Kill Switch must block GroupA when provider node type is hard-expired"
+        );
+        assert_eq!(
+            *manager.last_dns_strategy.read().unwrap(),
+            Some(DnsOutboundStrategy::RespectRules)
+        );
+        assert!(manager.dns_alignment_pending.load(Ordering::Acquire));
+        assert!(
+            manager
+                .group_selections
+                .read()
+                .unwrap()
+                .provider_node_types
+                .get("prov1")
+                .and_then(|m| m.get("NodeA"))
+                .is_none(),
+            "hard-expired provider node type must NOT remain in group_selections"
+        );
+        let written_yaml = std::fs::read_to_string(manager.runtime_yaml_path()).unwrap();
+        let parsed: Value = serde_yaml::from_str(&written_yaml).unwrap();
+        assert_eq!(
+            parsed
+                .get("dns")
+                .and_then(Value::as_mapping)
+                .and_then(|m| mapping_get_ci(m, "respect-rules"))
+                .and_then(Value::as_bool),
+            Some(true),
+            "written runtime.yaml must keep dns.respect-rules: true"
+        );
+
+        drop(mock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
