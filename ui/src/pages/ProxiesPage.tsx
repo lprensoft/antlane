@@ -2132,6 +2132,7 @@ export function ProxiesPage({
                   <div className="field">
                     <label>{t("customGroups.typeLabel")}</label>
                     <SegmentedControl<CustomProxyGroupType>
+                      className="custom-group-type-segmented"
                       value={groupType}
                       onChange={setGroupType}
                       options={[
@@ -2145,10 +2146,22 @@ export function ProxiesPage({
                 </div>
                 <div className="custom-group-sources-section">
                   <div className="custom-group-section-head">
-                    <div>
+                    <div className="custom-group-section-title-group">
                       <label>{t("customGroups.sourcesLabel")}</label>
-                      <span className="inline-hint" style={{ display: "block" }}>
-                        {t("customGroups.sourcesHint")}
+                      <span className="custom-group-section-quota">
+                        {pendingSourceIds.length > 0
+                          ? t("customGroups.sourcesRemainingHintWithPending", {
+                              remaining: Math.max(
+                                0,
+                                remainingSourceSlots - pendingSourceIds.length,
+                              ),
+                              pending: pendingSourceIds.length,
+                              max: MAX_CUSTOM_GROUP_SOURCES,
+                            })
+                          : t("customGroups.sourcesRemainingHint", {
+                              remaining: remainingSourceSlots,
+                              max: MAX_CUSTOM_GROUP_SOURCES,
+                            })}
                       </span>
                     </div>
                     <div className="custom-group-section-actions">
@@ -2171,21 +2184,9 @@ export function ProxiesPage({
                       </Button>
                     </div>
                   </div>
-                  <span className="inline-hint">
-                    {pendingSourceIds.length > 0
-                      ? t("customGroups.sourcesRemainingHintWithPending", {
-                          remaining: Math.max(
-                            0,
-                            remainingSourceSlots - pendingSourceIds.length,
-                          ),
-                          pending: pendingSourceIds.length,
-                          max: MAX_CUSTOM_GROUP_SOURCES,
-                        })
-                      : t("customGroups.sourcesRemainingHint", {
-                          remaining: remainingSourceSlots,
-                          max: MAX_CUSTOM_GROUP_SOURCES,
-                        })}
-                  </span>
+                  <p className="custom-group-section-desc">
+                    {t("customGroups.sourcesHint")}
+                  </p>
 
                   <div className="custom-group-preset-bar">
                     <span className="custom-group-preset-label">
@@ -2620,7 +2621,26 @@ export function ProxiesPage({
 
                 <div className="field">
                   <div className="custom-group-section-head">
-                    <label>{t("customGroups.manualMembersLabel")}</label>
+                    <div className="custom-group-section-title-group">
+                      <label>{t("customGroups.manualMembersLabel")}</label>
+                      <span className="custom-group-section-quota">
+                        {batchSelectedMembers.length > 0
+                          ? t("customGroups.membersRemainingHintWithPending", {
+                              remaining: Math.max(
+                                0,
+                                MAX_CUSTOM_GROUP_MANUAL_MEMBERS -
+                                  groupMembers.length -
+                                  batchSelectedMembers.length,
+                              ),
+                              pending: batchSelectedMembers.length,
+                              max: MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
+                            })
+                          : t("customGroups.membersRemainingHint", {
+                              remaining: remainingMemberSlots,
+                              max: MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
+                            })}
+                      </span>
+                    </div>
                     <button
                       type="button"
                       className="custom-group-inline-link-btn"
@@ -2640,23 +2660,6 @@ export function ProxiesPage({
                           : t("customGroups.batchAddBtn")}
                     </button>
                   </div>
-                  <span className="inline-hint">
-                    {batchSelectedMembers.length > 0
-                      ? t("customGroups.membersRemainingHintWithPending", {
-                          remaining: Math.max(
-                            0,
-                            MAX_CUSTOM_GROUP_MANUAL_MEMBERS -
-                              groupMembers.length -
-                              batchSelectedMembers.length,
-                          ),
-                          pending: batchSelectedMembers.length,
-                          max: MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
-                        })
-                      : t("customGroups.membersRemainingHint", {
-                          remaining: remainingMemberSlots,
-                          max: MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
-                        })}
-                  </span>
                   <div className="custom-group-member-picker">
                     <CustomSelect<string>
                       fullWidth
