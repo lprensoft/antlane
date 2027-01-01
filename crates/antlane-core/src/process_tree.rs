@@ -666,7 +666,9 @@ pub(crate) fn lock_registered_windowsapps_roots_epoch_write(
 }
 
 #[cfg(test)]
-pub(crate) fn bump_registered_windowsapps_roots_epoch_for_test() {
+pub(crate) fn bump_registered_windowsapps_roots_epoch_for_test(
+    _guard: &std::sync::RwLockWriteGuard<'_, ()>,
+) {
     REGISTERED_WINDOWSAPPS_ROOTS_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -8189,7 +8191,7 @@ mod tests {
 
     #[test]
     fn resolve_pid_fast_cache_hits_and_invalidates_on_pid_reuse_and_epoch_changes() {
-        let _roots_epoch_guard = lock_registered_windowsapps_roots_epoch_write();
+        let roots_epoch_guard = lock_registered_windowsapps_roots_epoch_write();
         let tracker = ProcessTreeTracker::new();
         let rule_id = Uuid::new_v4();
         let rule = AppRule {
@@ -8417,7 +8419,7 @@ mod tests {
             exited: false,
             exited_at_ms: None,
         });
-        bump_registered_windowsapps_roots_epoch_for_test();
+        bump_registered_windowsapps_roots_epoch_for_test(&roots_epoch_guard);
         let mut after_roots_queried = false;
         assert!(tracker
             .resolve_pid_with_identity_query(
