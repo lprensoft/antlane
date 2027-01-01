@@ -551,8 +551,9 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(!autoBtnMatch[0].includes("nav-update-dot"));
     assert.ok(!autoBtnMatch[0].includes("nav-status-dot"));
     assert.ok(!autoBtnMatch[0].includes("title="));
-    // Automation nav uses ZapIcon rather than WifiIcon
-    assert.ok(autoBtnMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
+    // Automation nav uses the zap icon rather than WifiIcon
+    assert.ok(autoBtnMatch[0].includes('data-icon="zap"'));
+    assert.ok(!autoBtnMatch[0].includes('data-icon="wifi"'));
     assert.ok(!autoBtnMatch[0].includes("M5 12.55a11 11 0 0 1 14.08 0"));
 
     const autoActiveHtml = renderToStaticMarkup(
@@ -1417,10 +1418,10 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     // Enable automation row uses ZapIcon while current network context row keeps WifiIcon
     const enableRowMatch =
       /<div class="setting-row">[\s\S]*?启用网络自动切换/.exec(html);
-    assert.ok(enableRowMatch && enableRowMatch[0].includes("M13 2L4 14h7l-1 8 9-12h-7l1-8z"));
+    assert.ok(enableRowMatch && enableRowMatch[0].includes('data-icon="zap"'));
     const networkRowMatch =
       /<div class="setting-row">[\s\S]*?当前网络上下文/.exec(html);
-    assert.ok(networkRowMatch && networkRowMatch[0].includes("M5 12.55a11 11 0 0 1 14.08 0"));
+    assert.ok(networkRowMatch && networkRowMatch[0].includes('data-icon="wifi"'));
   });
 
   it("AutomationPage disables all write controls when snapshot is null (not yet loaded)", () => {
@@ -1665,7 +1666,13 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(!wslTargetBtns[0].includes('disabled=""'));
     const addInboundButtons = (
       inboundsHtml.match(/<button\b[^>]*>(?:(?!<\/button>)[\s\S])*?<\/button>/g) ?? []
-    ).filter((b) => b.replace(/<[^>]+>/g, "").trim() === t("rules.inboundAddBtn"));
+    ).filter(
+      (b) =>
+        b
+          .replace(/<span[^>]*aria-hidden="true"[^>]*>[\s\S]*?<\/span>/g, "")
+          .replace(/<[^>]+>/g, "")
+          .trim() === t("rules.inboundAddBtn"),
+    );
     assert.ok(
       addInboundButtons.length >= 2,
       `Expected at least 2 Add Inbound buttons (header + section), got ${addInboundButtons.length}`,

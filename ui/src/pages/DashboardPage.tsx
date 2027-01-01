@@ -2430,7 +2430,7 @@ export function DashboardPage({
                         <CheckIcon
                           width={12}
                           height={12}
-                          strokeWidth={2.4}
+                          bold
                           className="dash-ai-status-icon"
                         />
                       )}
@@ -2438,7 +2438,7 @@ export function DashboardPage({
                         <XIcon
                           width={12}
                           height={12}
-                          strokeWidth={2.4}
+                          bold
                           className="dash-ai-status-icon"
                         />
                       )}
