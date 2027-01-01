@@ -23,7 +23,8 @@ use crate::presets::{
 use antlane_common::{
     custom_proxy_mihomo_name, is_cross_profile_mihomo_name,
     normalize_and_validate_direct_bypass_config, normalize_and_validate_exit_guard,
-    normalize_and_validate_process_filter, normalize_and_validate_split_lanes, parse_cross_profile_node_mihomo_name,
+    normalize_and_validate_flow_target_criteria, normalize_and_validate_process_filter,
+    normalize_and_validate_split_lanes, parse_cross_profile_node_mihomo_name,
     parse_custom_proxy_mihomo_name, AppConfig, AppRule, AutomationConfig, BackupEnvelopeInfo,
     BackupPreview, BackupUiPrefs, BackupWarning, ConfigPreset, CustomListenerConfig,
     DefaultAppPolicy, DirectBypassConfig, DnsEnhancedMode, DnsProxyScope, ExitGuardAction,
@@ -1178,6 +1179,7 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                         "split_lanes",
                         "exit_guard",
                         "process_filter",
+                        "target_scope",
                     ],
                     &mut out,
                 );
@@ -1815,6 +1817,31 @@ fn validate_and_normalize_rules(
                 );
             }
             rule.process_filter = norm_pf;
+        }
+        if let Some(ref scope) = rule.target_scope {
+            rule.target_scope = normalize_and_validate_flow_target_criteria(scope)
+                .map_err(|e| anyhow!("规则「{}」目标范围配置无效：{e}", rule.name))?;
+        }
+        if rule.has_target_scope() {
+            match rule.action {
+                RuleAction::Direct => {
+                    bail!("规则「{}」为直连规则，无需配置「仅指定目标」过滤条件", rule.name);
+                }
+                RuleAction::Proxy { .. } | RuleAction::Block => {
+                    if rule.kill_switch {
+                        bail!(
+                            "规则「{}」仅针对指定目标生效，不支持开启防泄露（Kill Switch）",
+                            rule.name
+                        );
+                    }
+                    if !rule.split_lanes.is_empty() {
+                        bail!(
+                            "规则「{}」仅针对指定目标生效，暂不支持同时配置副通道分流例外（Split-Lane）",
+                            rule.name
+                        );
+                    }
+                }
+            }
         }
         if rule.name.is_empty() {
             rule.name = match rule.match_mode {
@@ -3533,6 +3560,7 @@ mod tests {
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             }],
             block_ipv6_on_proxy: true,
             scan_app_dir_for_kill_switch: true,
@@ -4666,6 +4694,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
 
         let exported =
@@ -4727,6 +4756,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
         let exported = build_backup_json(
             &app,
@@ -5040,6 +5070,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         });
 
         let exported =
@@ -5801,6 +5832,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let legacy_cmd_rule = AppRule {
             id: Uuid::new_v4(),
@@ -6415,6 +6447,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         let app_cfg = AppConfig {
             rules: vec![rule],
@@ -6474,6 +6507,7 @@ mod tests {
                 split_lanes: Vec::new(),
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             }],
             ..AppConfig::default()
         };
@@ -6544,6 +6578,8 @@ mod tests {
                             child_processes: vec!["git.exe".into()],
                             domains: vec!["+.crates.io".into()],
                             domain_presets: vec!["dev_packages".into()],
+                            ip_targets: Vec::new(),
+                            ports: Vec::new(),
                             combine_mode: SplitLaneCombineMode::All,
                         },
                         target: SplitLaneTarget::Direct,
@@ -6554,6 +6590,8 @@ mod tests {
                         enabled: true,
                         criteria: SplitLaneMatchCriteria {
                             domain_presets: vec!["github_assets".into()],
+                            ip_targets: Vec::new(),
+                            ports: Vec::new(),
                             ..Default::default()
                         },
                         target: SplitLaneTarget::Proxy {
@@ -6566,6 +6604,8 @@ mod tests {
                         enabled: true,
                         criteria: SplitLaneMatchCriteria {
                             domain_presets: vec!["ai_model_hubs".into()],
+                            ip_targets: Vec::new(),
+                            ports: Vec::new(),
                             ..Default::default()
                         },
                         target: SplitLaneTarget::Proxy {
@@ -6575,6 +6615,7 @@ mod tests {
                 ],
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             }],
             ..AppConfig::default()
         };
@@ -6646,6 +6687,7 @@ mod tests {
                 }],
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             }],
             ..AppConfig::default()
         };
@@ -6692,6 +6734,7 @@ mod tests {
                 }],
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             }],
             ..AppConfig::default()
         };
@@ -6738,6 +6781,7 @@ mod tests {
                     }],
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 AppRule {
                     id: shared_id,
@@ -6755,6 +6799,7 @@ mod tests {
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
             ],
             ..AppConfig::default()
@@ -6829,6 +6874,7 @@ mod tests {
                     },
                 }),
                 process_filter: None,
+                target_scope: None,
             }],
             ..AppConfig::default()
         };
@@ -6935,6 +6981,7 @@ mod tests {
                 cwd_prefixes: vec!["C:/Work/AI".into()],
                 combine_mode: ProcessFilterCombineMode::All,
             }),
+            target_scope: None,
         });
         let mihomo_cfg = MihomoConfig::default();
         let json = build_backup_json(&cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
@@ -7222,5 +7269,91 @@ mod tests {
             enc_prepared.preview.unknown_fields
         );
         assert_eq!(enc_prepared.app_config.custom_proxy_groups, vec![group]);
+    }
+
+    #[test]
+    fn backup_round_trips_target_scope_and_split_lane_block_ip_ports() {
+        let mut cfg = AppConfig::default();
+        let mihomo_cfg = MihomoConfig::default();
+        let scope = antlane_common::FlowTargetCriteria {
+            domains: vec!["API.EXAMPLE.COM.".into()],
+            domain_presets: vec!["dev_packages".into()],
+            ip_targets: vec!["192.168.1.*".into()],
+            ports: vec!["443".into(), "8000-8080".into()],
+        };
+        let block_lane = antlane_common::AppSplitLaneRule {
+            id: Uuid::new_v4(),
+            name: "Block Telemetry".into(),
+            enabled: true,
+            criteria: antlane_common::SplitLaneMatchCriteria {
+                child_processes: Vec::new(),
+                domains: Vec::new(),
+                domain_presets: Vec::new(),
+                ip_targets: vec!["10.20.*".into()],
+                ports: vec!["443".into()],
+                combine_mode: antlane_common::SplitLaneCombineMode::Any,
+            },
+            target: SplitLaneTarget::Block,
+        };
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "Cond Proxy".into(),
+            enabled: true,
+            match_mode: antlane_common::MatchMode::ProcessName,
+            pattern: "curl.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(scope),
+        });
+        cfg.rules.push(AppRule {
+            id: Uuid::new_v4(),
+            name: "Main Proxy".into(),
+            enabled: true,
+            match_mode: antlane_common::MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: vec![block_lane],
+            exit_guard: None,
+            process_filter: None,
+            target_scope: None,
+        });
+
+        let json = build_backup_json(&cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
+        let prepared = prepare_backup_import(&json, None, 19080, &[], None).unwrap();
+        assert!(
+            prepared.preview.unknown_fields.is_empty(),
+            "unexpected unknown fields: {:?}",
+            prepared.preview.unknown_fields
+        );
+        let cond_scope = prepared.app_config.rules[0]
+            .target_scope
+            .as_ref()
+            .expect("target_scope preserved");
+        assert_eq!(cond_scope.domains, vec!["api.example.com"]);
+        assert_eq!(cond_scope.ip_targets, vec!["192.168.1.0/24"]);
+        assert_eq!(cond_scope.ports, vec!["443", "8000-8080"]);
+
+        let lane = &prepared.app_config.rules[1].split_lanes[0];
+        assert_eq!(lane.target, SplitLaneTarget::Block);
+        assert_eq!(lane.criteria.ip_targets, vec!["10.20.0.0/16"]);
+        assert_eq!(lane.criteria.ports, vec!["443"]);
     }
 }

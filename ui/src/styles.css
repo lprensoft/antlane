@@ -11144,7 +11144,75 @@ html[data-palette-texture="on"] :where(
 
 @media (max-width: 680px) {
   .rule-outbound-grid,
-  .rule-core-toggles-grid {
+  .rule-core-toggles-grid,
+  .rule-target-scope-grid {
     grid-template-columns: 1fr;
   }
+}
+
+.rule-target-scope-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--pane-bg);
+}
+
+.rule-target-scope-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.rule-target-scope-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rule-target-scope-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.rule-target-scope-chip:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.rule-target-scope-chip.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.rule-target-scope-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.rule-scope-row-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid color-mix(in srgb, var(--info, var(--accent)) 35%, transparent);
+  background: color-mix(in srgb, var(--info, var(--accent)) 12%, transparent);
+  color: var(--info, var(--accent));
 }

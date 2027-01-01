@@ -21,6 +21,8 @@ export const SPLIT_DIRECT_LISTENER_NAME = "antlane-split-direct";
 export const MAX_BATCH_RULES = 64;
 export const MAX_SPLIT_LANES_PER_RULE = 16;
 export const MAX_SPLIT_LANE_PATTERNS = 64;
+export const MAX_FLOW_IP_TARGETS = 64;
+export const MAX_FLOW_PORTS = 64;
 export const PASSWORD_MASK = "********";
 
 export type InboundListenerProtocol = "mixed" | "socks5" | "http";
@@ -834,12 +836,22 @@ export type SplitLaneCombineMode = "any" | "all";
 export type SplitLaneTarget =
   | { type: "builtin_auto" }
   | { type: "proxy"; mihomo_target: string }
-  | { type: "direct" };
+  | { type: "direct" }
+  | { type: "block" };
+
+export interface FlowTargetCriteria {
+  domains?: string[];
+  domain_presets?: string[];
+  ip_targets?: string[];
+  ports?: string[];
+}
 
 export interface SplitLaneMatchCriteria {
   child_processes?: string[];
   domains?: string[];
   domain_presets?: string[];
+  ip_targets?: string[];
+  ports?: string[];
   combine_mode?: SplitLaneCombineMode;
 }
 
@@ -937,6 +949,7 @@ export interface AppRule {
   split_lanes?: AppSplitLaneRule[];
   exit_guard?: RuleExitGuardConfig | null;
   process_filter?: ProcessRuntimeFilter | null;
+  target_scope?: FlowTargetCriteria | null;
 }
 
 export interface RuleSaveResult {

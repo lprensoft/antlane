@@ -1,10 +1,13 @@
 import {
+  MAX_FLOW_IP_TARGETS,
+  MAX_FLOW_PORTS,
   MAX_SPLIT_LANES_PER_RULE,
   MAX_SPLIT_LANE_PATTERNS,
   SPLIT_DIRECT_LISTENER_NAME,
   formatCrossProfileTargetDisplay,
   parseCustomProxyMihomoName,
   type AppSplitLaneRule,
+  type FlowTargetCriteria,
   type SplitLaneCombineMode,
   type SplitLaneTarget,
 } from "./types";
@@ -219,6 +222,388 @@ export function isReservedSplitLaneTarget(target: string): boolean {
   );
 }
 
+function parseStrictIpv4Bytes(raw: string): number[] | null {
+  const parts = raw.split(".");
+  if (parts.length !== 4) return null;
+  const out: number[] = [];
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith("0")) return null;
+    const val = Number(part);
+    if (!Number.isInteger(val) || val < 0 || val > 255) return null;
+    out.push(val);
+  }
+  return out;
+}
+
+function formatIpv4Bytes(bytes: readonly number[]): string {
+  return `${bytes[0]}.${bytes[1]}.${bytes[2]}.${bytes[3]}`;
+}
+
+function parseIpv4ToBigInt(raw: string): bigint | null {
+  const bytes = parseStrictIpv4Bytes(raw);
+  if (!bytes) return null;
+  return (
+    (BigInt(bytes[0]) << 24n) |
+    (BigInt(bytes[1]) << 16n) |
+    (BigInt(bytes[2]) << 8n) |
+    BigInt(bytes[3])
+  );
+}
+
+function parseIpv6ToGroups(raw: string): number[] | null {
+  if (!raw || raw.includes("%")) return null;
+  const dblIdx = raw.indexOf("::");
+  if (dblIdx !== -1 && raw.indexOf("::", dblIdx + 1) !== -1) return null;
+
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const parts = side.split(":");
+    const groups: number[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (!part) return null;
+      if (part.includes(".")) {
+        if (i !== parts.length - 1) return null;
+        const v4 = parseStrictIpv4Bytes(part);
+        if (!v4) return null;
+        groups.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(part)) return null;
+        groups.push(parseInt(part, 16));
+      }
+    }
+    return groups;
+  };
+
+  if (dblIdx === -1) {
+    const groups = parseSide(raw);
+    return groups && groups.length === 8 ? groups : null;
+  }
+  const left = parseSide(raw.slice(0, dblIdx));
+  const right = parseSide(raw.slice(dblIdx + 2));
+  if (!left || !right) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function ipv6GroupsToBigInt(groups: readonly number[]): bigint {
+  let out = 0n;
+  for (const g of groups) {
+    out = (out << 16n) | BigInt(g);
+  }
+  return out;
+}
+
+function bigIntToIpv6Groups(val: bigint): number[] {
+  const groups = new Array<number>(8);
+  let cur = val;
+  for (let i = 7; i >= 0; i--) {
+    groups[i] = Number(cur & 0xffffn);
+    cur >>= 16n;
+  }
+  return groups;
+}
+
+function formatCanonicalIpv6(groups: readonly number[]): string {
+  // RFC 5952 compression of longest run of >= 2 zero groups (first tie wins)
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (groups[i] === 0) {
+      if (curStart === -1) {
+        curStart = i;
+        curLen = 1;
+      } else {
+        curLen += 1;
+      }
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestLen < 2) {
+    return groups.map((g) => g.toString(16)).join(":");
+  }
+  const left = groups.slice(0, bestStart).map((g) => g.toString(16)).join(":");
+  const right = groups.slice(bestStart + bestLen).map((g) => g.toString(16)).join(":");
+  return `${left}::${right}`;
+}
+
+function parseIpv4TrailingWildcardCidr(raw: string): string | null {
+  if (!raw.includes("*") || raw.includes("/") || raw.includes("-")) return null;
+  const parts = raw.split(".");
+  if (parts.length < 2 || parts.length > 4) return null;
+  const octets = [0, 0, 0, 0];
+  let leadingCount = 0;
+  let seenWildcard = false;
+  for (const part of parts) {
+    if (part === "*") {
+      seenWildcard = true;
+      continue;
+    }
+    if (seenWildcard || !/^\d+$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith("0")) return null;
+    const val = Number(part);
+    if (!Number.isInteger(val) || val < 0 || val > 255) return null;
+    octets[leadingCount] = val;
+    leadingCount += 1;
+  }
+  if (leadingCount === 0 || !seenWildcard) return null;
+  return `${formatIpv4Bytes(octets)}/${leadingCount * 8}`;
+}
+
+export function normalizeFlowIpTarget(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || Array.from(trimmed).length > 128 || hasControlOrWhitespace(trimmed)) {
+    return null;
+  }
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx !== -1) {
+    const addrS = trimmed.slice(0, slashIdx);
+    const prefixS = trimmed.slice(slashIdx + 1);
+    if (!addrS || !prefixS || prefixS.includes("/") || !/^\d+$/.test(prefixS)) {
+      return null;
+    }
+    const prefix = Number(prefixS);
+    if (!Number.isInteger(prefix) || prefix <= 0) return null;
+    const v4 = parseIpv4ToBigInt(addrS);
+    if (v4 !== null) {
+      if (prefix > 32) return null;
+      const mask = prefix === 32 ? 0xffffffffn : (0xffffffffn << BigInt(32 - prefix)) & 0xffffffffn;
+      const net = v4 & mask;
+      const bytes = [
+        Number((net >> 24n) & 0xffn),
+        Number((net >> 16n) & 0xffn),
+        Number((net >> 8n) & 0xffn),
+        Number(net & 0xffn),
+      ];
+      return `${formatIpv4Bytes(bytes)}/${prefix}`;
+    }
+    const v6Groups = parseIpv6ToGroups(addrS);
+    if (v6Groups !== null) {
+      if (prefix > 128) return null;
+      const fullMask = (1n << 128n) - 1n;
+      const mask = prefix === 128 ? fullMask : (fullMask << BigInt(128 - prefix)) & fullMask;
+      const net = ipv6GroupsToBigInt(v6Groups) & mask;
+      return `${formatCanonicalIpv6(bigIntToIpv6Groups(net))}/${prefix}`;
+    }
+    return null;
+  }
+
+  const dashIdx = trimmed.indexOf("-");
+  if (dashIdx !== -1) {
+    const startS = trimmed.slice(0, dashIdx);
+    const endS = trimmed.slice(dashIdx + 1);
+    if (!startS || !endS || endS.includes("-")) return null;
+    const a4 = parseIpv4ToBigInt(startS);
+    const b4 = parseIpv4ToBigInt(endS);
+    if (a4 !== null && b4 !== null) {
+      if (a4 > b4) return null;
+      const normA = formatIpv4Bytes(parseStrictIpv4Bytes(startS)!);
+      const normB = formatIpv4Bytes(parseStrictIpv4Bytes(endS)!);
+      return a4 === b4 ? normA : `${normA}-${normB}`;
+    }
+    const a6g = parseIpv6ToGroups(startS);
+    const b6g = parseIpv6ToGroups(endS);
+    if (a6g !== null && b6g !== null) {
+      const a6 = ipv6GroupsToBigInt(a6g);
+      const b6 = ipv6GroupsToBigInt(b6g);
+      if (a6 > b6) return null;
+      const normA = formatCanonicalIpv6(a6g);
+      const normB = formatCanonicalIpv6(b6g);
+      return a6 === b6 ? normA : `${normA}-${normB}`;
+    }
+    return null;
+  }
+
+  const wildcardCidr = parseIpv4TrailingWildcardCidr(trimmed);
+  if (wildcardCidr !== null) return wildcardCidr;
+  if (trimmed.includes("*")) return null;
+
+  const v4Bytes = parseStrictIpv4Bytes(trimmed);
+  if (v4Bytes !== null) return formatIpv4Bytes(v4Bytes);
+
+  const v6Groups = parseIpv6ToGroups(trimmed);
+  if (v6Groups !== null) return formatCanonicalIpv6(v6Groups);
+
+  return null;
+}
+
+export function normalizeFlowPortSpec(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || hasControlOrWhitespace(trimmed)) return null;
+  const dashIdx = trimmed.indexOf("-");
+  if (dashIdx !== -1) {
+    const startS = trimmed.slice(0, dashIdx);
+    const endS = trimmed.slice(dashIdx + 1);
+    if (!startS || !endS || endS.includes("-") || !/^\d+$/.test(startS) || !/^\d+$/.test(endS)) {
+      return null;
+    }
+    const start = Number(startS);
+    const end = Number(endS);
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < 1 ||
+      end < 1 ||
+      start > 65535 ||
+      end > 65535 ||
+      start > end
+    ) {
+      return null;
+    }
+    return start === end ? `${start}` : `${start}-${end}`;
+  }
+  if (!/^\d+$/.test(trimmed)) return null;
+  const port = Number(trimmed);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return `${port}`;
+}
+
+export type FlowTargetScopeValidationError =
+  | { code: "empty_scope" }
+  | { code: "invalid_host"; value: string }
+  | { code: "max_domains"; max: number }
+  | { code: "max_ip_targets"; max: number }
+  | { code: "invalid_port"; value: string }
+  | { code: "max_ports"; max: number };
+
+export function parseAndValidateFlowTargetScope(input: {
+  hostsText: string;
+  domainPresets: string[];
+  portsText: string;
+}):
+  | { ok: true; scope: FlowTargetCriteria }
+  | { ok: false; error: FlowTargetScopeValidationError } {
+  const domains: string[] = [];
+  const seenDomains = new Set<string>();
+  const ip_targets: string[] = [];
+  const seenIps = new Set<string>();
+
+  for (const part of input.hostsText.split(/[\r\n,;，；]+/)) {
+    const raw = part.trim();
+    if (!raw) continue;
+    const normIp = normalizeFlowIpTarget(raw);
+    if (normIp !== null) {
+      if (!seenIps.has(normIp)) {
+        seenIps.add(normIp);
+        ip_targets.push(normIp);
+      }
+      continue;
+    }
+    const normDom = normalizeSplitLaneDomainPattern(raw);
+    if (normDom !== null) {
+      if (!seenDomains.has(normDom)) {
+        seenDomains.add(normDom);
+        domains.push(normDom);
+      }
+      continue;
+    }
+    return { ok: false, error: { code: "invalid_host", value: raw } };
+  }
+
+  if (domains.length > MAX_SPLIT_LANE_PATTERNS) {
+    return { ok: false, error: { code: "max_domains", max: MAX_SPLIT_LANE_PATTERNS } };
+  }
+  if (ip_targets.length > MAX_FLOW_IP_TARGETS) {
+    return { ok: false, error: { code: "max_ip_targets", max: MAX_FLOW_IP_TARGETS } };
+  }
+
+  const domain_presets = Array.from(
+    new Set(
+      input.domainPresets
+        .map((id) => id.trim().toLowerCase())
+        .filter((id) => Boolean(findSplitLanePreset(id))),
+    ),
+  );
+
+  const ports: string[] = [];
+  const seenPorts = new Set<string>();
+  for (const part of input.portsText.split(/[\r\n,;，；]+/)) {
+    const raw = part.trim();
+    if (!raw) continue;
+    const normPort = normalizeFlowPortSpec(raw);
+    if (normPort === null) {
+      return { ok: false, error: { code: "invalid_port", value: raw } };
+    }
+    if (!seenPorts.has(normPort)) {
+      seenPorts.add(normPort);
+      ports.push(normPort);
+    }
+  }
+  if (ports.length > MAX_FLOW_PORTS) {
+    return { ok: false, error: { code: "max_ports", max: MAX_FLOW_PORTS } };
+  }
+
+  if (
+    domains.length === 0 &&
+    domain_presets.length === 0 &&
+    ip_targets.length === 0 &&
+    ports.length === 0
+  ) {
+    return { ok: false, error: { code: "empty_scope" } };
+  }
+
+  return {
+    ok: true,
+    scope: {
+      ...(domains.length > 0 ? { domains } : {}),
+      ...(domain_presets.length > 0 ? { domain_presets } : {}),
+      ...(ip_targets.length > 0 ? { ip_targets } : {}),
+      ...(ports.length > 0 ? { ports } : {}),
+    },
+  };
+}
+
+export function hasActiveFlowTargetScope(scope?: FlowTargetCriteria | null): boolean {
+  if (!scope) return false;
+  return (
+    (scope.domains?.length ?? 0) > 0 ||
+    (scope.domain_presets?.length ?? 0) > 0 ||
+    (scope.ip_targets?.length ?? 0) > 0 ||
+    (scope.ports?.length ?? 0) > 0
+  );
+}
+
+export function formatFlowTargetScopeSummary(
+  scope: FlowTargetCriteria | null | undefined,
+  labels?: {
+    presetLabel?: (id: string) => string;
+  },
+): string {
+  if (!scope) return "";
+  const parts: string[] = [];
+  const presets = scope.domain_presets ?? [];
+  const domains = scope.domains ?? [];
+  const ips = scope.ip_targets ?? [];
+  const ports = scope.ports ?? [];
+  if (presets.length > 0) {
+    parts.push(
+      presets
+        .map((id) => (labels?.presetLabel ? labels.presetLabel(id) : id))
+        .join(", "),
+    );
+  }
+  if (domains.length > 0) {
+    parts.push(domains.slice(0, 2).join(", ") + (domains.length > 2 ? ` +${domains.length - 2}` : ""));
+  }
+  if (ips.length > 0) {
+    parts.push(ips.slice(0, 2).join(", ") + (ips.length > 2 ? ` +${ips.length - 2}` : ""));
+  }
+  if (ports.length > 0) {
+    parts.push(`:${ports.slice(0, 3).join(",")}${ports.length > 3 ? ` +${ports.length - 3}` : ""}`);
+  }
+  return parts.join(" · ");
+}
+
 export type SplitLaneValidationError =
   | { code: "max_lanes"; max: number }
   | { code: "empty_name" }
@@ -227,6 +612,10 @@ export type SplitLaneValidationError =
   | { code: "invalid_process"; value: string }
   | { code: "invalid_domain"; value: string }
   | { code: "max_patterns"; max: number }
+  | { code: "invalid_ip_target"; value: string }
+  | { code: "max_ip_targets"; max: number }
+  | { code: "invalid_port"; value: string }
+  | { code: "max_ports"; max: number }
   | { code: "missing_proxy_target" }
   | { code: "reserved_target"; value: string }
   | { code: "ks_direct_proxy_target" };
@@ -238,8 +627,10 @@ export interface SplitLaneDraftInput {
   childProcessesText: string;
   domainsText: string;
   domainPresets: string[];
+  ipTargetsText?: string;
+  portsText?: string;
   combineMode: SplitLaneCombineMode;
-  targetType: "builtin_auto" | "proxy" | "direct";
+  targetType: "builtin_auto" | "proxy" | "direct" | "block";
   proxyTarget: string;
 }
 
@@ -285,6 +676,42 @@ export function buildValidatedSplitLane(
     };
   }
 
+  const ip_targets: string[] = [];
+  const seenIps = new Set<string>();
+  for (const part of (draft.ipTargetsText ?? "").split(/[\r\n,;，；]+/)) {
+    const raw = part.trim();
+    if (!raw) continue;
+    const norm = normalizeFlowIpTarget(raw);
+    if (norm === null) {
+      return { ok: false, error: { code: "invalid_ip_target", value: raw } };
+    }
+    if (!seenIps.has(norm)) {
+      seenIps.add(norm);
+      ip_targets.push(norm);
+    }
+  }
+  if (ip_targets.length > MAX_FLOW_IP_TARGETS) {
+    return { ok: false, error: { code: "max_ip_targets", max: MAX_FLOW_IP_TARGETS } };
+  }
+
+  const ports: string[] = [];
+  const seenPorts = new Set<string>();
+  for (const part of (draft.portsText ?? "").split(/[\r\n,;，；]+/)) {
+    const raw = part.trim();
+    if (!raw) continue;
+    const norm = normalizeFlowPortSpec(raw);
+    if (norm === null) {
+      return { ok: false, error: { code: "invalid_port", value: raw } };
+    }
+    if (!seenPorts.has(norm)) {
+      seenPorts.add(norm);
+      ports.push(norm);
+    }
+  }
+  if (ports.length > MAX_FLOW_PORTS) {
+    return { ok: false, error: { code: "max_ports", max: MAX_FLOW_PORTS } };
+  }
+
   const domain_presets = Array.from(
     new Set(
       draft.domainPresets
@@ -296,7 +723,9 @@ export function buildValidatedSplitLane(
   if (
     child_processes.length === 0 &&
     domains.length === 0 &&
-    domain_presets.length === 0
+    domain_presets.length === 0 &&
+    ip_targets.length === 0 &&
+    ports.length === 0
   ) {
     return { ok: false, error: { code: "empty_criteria" } };
   }
@@ -306,6 +735,8 @@ export function buildValidatedSplitLane(
     target = { type: "builtin_auto" };
   } else if (draft.targetType === "direct") {
     target = { type: "direct" };
+  } else if (draft.targetType === "block") {
+    target = { type: "block" };
   } else {
     const trimmedTarget = draft.proxyTarget.trim();
     if (!trimmedTarget) {
@@ -336,6 +767,8 @@ export function buildValidatedSplitLane(
         ...(child_processes.length > 0 ? { child_processes } : {}),
         ...(domains.length > 0 ? { domains } : {}),
         ...(domain_presets.length > 0 ? { domain_presets } : {}),
+        ...(ip_targets.length > 0 ? { ip_targets } : {}),
+        ...(ports.length > 0 ? { ports } : {}),
         combine_mode: draft.combineMode,
       },
       target,
@@ -422,26 +855,32 @@ export function reorderSplitLanes(
 
 export function shouldShowKillSwitchSplitWarning(
   parentKillSwitch: boolean,
-  targetType: "builtin_auto" | "proxy" | "direct",
+  targetType: "builtin_auto" | "proxy" | "direct" | "block",
 ): boolean {
   return parentKillSwitch && (targetType === "direct" || targetType === "builtin_auto");
 }
 
+export interface SplitLaneTargetLabelOptions {
+  builtinAuto: string;
+  direct: string;
+  block?: string;
+  unknownProxy: string;
+  proxiesById?: Map<string, { name: string }>;
+  profiles?: Array<{ id: string; name: string }>;
+}
+
 export function formatSplitLaneTargetLabel(
   target: SplitLaneTarget,
-  labels: {
-    builtinAuto: string;
-    direct: string;
-    unknownProxy: string;
-    proxiesById?: Map<string, { name: string }>;
-    profiles?: Array<{ id: string; name: string }>;
-  },
+  labels: SplitLaneTargetLabelOptions,
 ): string {
   if (target.type === "builtin_auto") {
     return labels.builtinAuto;
   }
   if (target.type === "direct") {
     return labels.direct;
+  }
+  if (target.type === "block") {
+    return labels.block ?? "Block";
   }
   const raw = target.mihomo_target;
   const customId = parseCustomProxyMihomoName(raw);
@@ -457,13 +896,8 @@ export function formatSplitLaneTargetLabel(
 
 export function formatSplitLanesTooltip(
   lanes: readonly AppSplitLaneRule[],
-  labels: {
-    builtinAuto: string;
-    direct: string;
-    unknownProxy: string;
+  labels: SplitLaneTargetLabelOptions & {
     disabledSuffix: string;
-    proxiesById?: Map<string, { name: string }>;
-    profiles?: Array<{ id: string; name: string }>;
   },
 ): string {
   return lanes

@@ -1,0 +1,249 @@
+import { after, before, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const uiRoot = path.resolve(__dirname, "..");
+const require = createRequire(path.join(uiRoot, "package.json"));
+const esbuild = require("esbuild");
+
+let tmpDir;
+let helpers;
+let types;
+
+before(async () => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-target-scope-test-"));
+  const helpersOut = path.join(tmpDir, "splitLaneHelpers.cjs");
+  const typesOut = path.join(tmpDir, "types.cjs");
+  await esbuild.build({
+    entryPoints: [path.join(uiRoot, "src/splitLaneHelpers.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile: helpersOut,
+  });
+  await esbuild.build({
+    entryPoints: [path.join(uiRoot, "src/types.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile: typesOut,
+  });
+  helpers = require(helpersOut);
+  types = require(typesOut);
+});
+
+after(() => {
+  if (tmpDir) {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+describe("conditional target scope & split-lane IP/port/block helpers", () => {
+  it("normalizes IPv4, IPv6, CIDR, ranges, and trailing wildcards with Rust parity", () => {
+    assert.equal(helpers.normalizeFlowIpTarget(" 1.2.3.4 "), "1.2.3.4");
+    assert.equal(helpers.normalizeFlowIpTarget("2001:0db8::0001"), "2001:db8::1");
+    assert.equal(helpers.normalizeFlowIpTarget("192.168.1.55/24"), "192.168.1.0/24");
+    assert.equal(helpers.normalizeFlowIpTarget("2001:db8:abcd:0012::99/64"), "2001:db8:abcd:12::/64");
+    assert.equal(helpers.normalizeFlowIpTarget("0.0.0.0/0"), null);
+    assert.equal(helpers.normalizeFlowIpTarget("::/0"), null);
+    assert.equal(helpers.normalizeFlowIpTarget("10.0.0.1/33"), null);
+    assert.equal(helpers.normalizeFlowIpTarget("2001:db8::1/129"), null);
+
+    assert.equal(helpers.normalizeFlowIpTarget("10.0.0.10-10.0.0.20"), "10.0.0.10-10.0.0.20");
+    assert.equal(helpers.normalizeFlowIpTarget("10.0.0.10-10.0.0.10"), "10.0.0.10");
+    assert.equal(helpers.normalizeFlowIpTarget("10.0.0.20-10.0.0.10"), null);
+    assert.equal(helpers.normalizeFlowIpTarget("10.0.0.1-::1"), null);
+
+    assert.equal(helpers.normalizeFlowIpTarget("192.168.1.*"), "192.168.1.0/24");
+    assert.equal(helpers.normalizeFlowIpTarget("192.168.*.*"), "192.168.0.0/16");
+    assert.equal(helpers.normalizeFlowIpTarget("192.168.*"), "192.168.0.0/16");
+    assert.equal(helpers.normalizeFlowIpTarget("10.*.*.*"), "10.0.0.0/8");
+    assert.equal(helpers.normalizeFlowIpTarget("10.*"), "10.0.0.0/8");
+    assert.equal(helpers.normalizeFlowIpTarget("*"), null);
+    assert.equal(helpers.normalizeFlowIpTarget("*.*.*.*"), null);
+    assert.equal(helpers.normalizeFlowIpTarget("192.168.*.1"), null);
+    assert.equal(helpers.normalizeFlowIpTarget("300.*"), null);
+  });
+
+  it("normalizes ports and port ranges", () => {
+    assert.equal(helpers.normalizeFlowPortSpec(" 443 "), "443");
+    assert.equal(helpers.normalizeFlowPortSpec("8000-8080"), "8000-8080");
+    assert.equal(helpers.normalizeFlowPortSpec("8080-8080"), "8080");
+    assert.equal(helpers.normalizeFlowPortSpec("0"), null);
+    assert.equal(helpers.normalizeFlowPortSpec("0-80"), null);
+    assert.equal(helpers.normalizeFlowPortSpec("8080-8000"), null);
+    assert.equal(helpers.normalizeFlowPortSpec("65536"), null);
+    assert.equal(helpers.normalizeFlowPortSpec("abc"), null);
+  });
+
+  it("parses mixed hosts, presets, and ports with dedup and limits", () => {
+    const ok = helpers.parseAndValidateFlowTargetScope({
+      hostsText: "API.EXAMPLE.COM.\n192.168.1.*, 192.168.1.55/24\n+.openai.com, api.example.com",
+      domainPresets: ["dev_packages", "DEV_PACKAGES", "unknown_preset"],
+      portsText: "443, 443-443\n8000-8080",
+    });
+    assert.equal(ok.ok, true);
+    assert.deepEqual(ok.scope, {
+      domains: ["api.example.com", "+.openai.com"],
+      domain_presets: ["dev_packages"],
+      ip_targets: ["192.168.1.0/24"],
+      ports: ["443", "8000-8080"],
+    });
+
+    const empty = helpers.parseAndValidateFlowTargetScope({
+      hostsText: "   ",
+      domainPresets: [],
+      portsText: "",
+    });
+    assert.equal(empty.ok, false);
+    assert.equal(empty.error.code, "empty_scope");
+
+    const badHost = helpers.parseAndValidateFlowTargetScope({
+      hostsText: "0.0.0.0/0",
+      domainPresets: [],
+      portsText: "",
+    });
+    assert.equal(badHost.ok, false);
+    assert.equal(badHost.error.code, "invalid_host");
+
+    const badPort = helpers.parseAndValidateFlowTargetScope({
+      hostsText: "",
+      domainPresets: [],
+      portsText: "0",
+    });
+    assert.equal(badPort.ok, false);
+    assert.equal(badPort.error.code, "invalid_port");
+
+    const tooManyIps = helpers.parseAndValidateFlowTargetScope({
+      hostsText: Array.from(
+        { length: types.MAX_FLOW_IP_TARGETS + 1 },
+        (_, i) => `10.0.0.${i}`,
+      ).join(","),
+      domainPresets: [],
+      portsText: "",
+    });
+    assert.equal(tooManyIps.ok, false);
+    assert.equal(tooManyIps.error.code, "max_ip_targets");
+
+    const tooManyPorts = helpers.parseAndValidateFlowTargetScope({
+      hostsText: "",
+      domainPresets: [],
+      portsText: Array.from(
+        { length: types.MAX_FLOW_PORTS + 1 },
+        (_, i) => `${i + 1}`,
+      ).join(","),
+    });
+    assert.equal(tooManyPorts.ok, false);
+    assert.equal(tooManyPorts.error.code, "max_ports");
+  });
+
+  it("validates split-lane ip_targets, ports, and block target", () => {
+    const res = helpers.buildValidatedSplitLane(
+      {
+        id: "55555555-5555-4555-8555-555555555555",
+        name: "Block Subnet",
+        enabled: true,
+        childProcessesText: "",
+        domainsText: "",
+        domainPresets: [],
+        ipTargetsText: "10.20.*, 10.20.1.9/16",
+        portsText: "443, 8443-8445",
+        combineMode: "any",
+        targetType: "block",
+        proxyTarget: "",
+      },
+      { parentKillSwitch: true },
+    );
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.lane, {
+      id: "55555555-5555-4555-8555-555555555555",
+      name: "Block Subnet",
+      enabled: true,
+      criteria: {
+        ip_targets: ["10.20.0.0/16"],
+        ports: ["443", "8443-8445"],
+        combine_mode: "any",
+      },
+      target: { type: "block" },
+    });
+    assert.equal(helpers.shouldShowKillSwitchSplitWarning(true, "block"), false);
+    assert.equal(
+      helpers.formatSplitLaneTargetLabel(
+        { type: "block" },
+        { builtinAuto: "Auto", direct: "Direct", block: "Block!", unknownProxy: "Unknown" },
+      ),
+      "Block!",
+    );
+    assert.equal(
+      helpers.formatSplitLaneTargetLabel(
+        { type: "block" },
+        { builtinAuto: "Auto", direct: "Direct", unknownProxy: "Unknown" },
+      ),
+      "Block",
+    );
+  });
+
+  it("includes all new i18n keys across 4 locales with strict Chinese punctuation", () => {
+    const i18nSource = fs.readFileSync(path.join(uiRoot, "src/i18n.ts"), "utf8");
+    const keys = [
+      "rules.targetScopeLabel",
+      "rules.targetScopeAll",
+      "rules.targetScopeMatched",
+      "rules.targetScopeHostsLabel",
+      "rules.targetScopePortsLabel",
+      "rules.targetScopePresetsLabel",
+      "rules.targetScopeUnmatchedHint",
+      "rules.targetScopeDnsOffWarn",
+      "rules.targetScopeKillSwitchDisabledHint",
+      "rules.targetScopeSplitLaneDisabledHint",
+      "rules.targetScopeBadge",
+      "rules.targetScopeErrEmpty",
+      "rules.targetScopeErrInvalidHost",
+      "rules.targetScopeErrMaxDomains",
+      "rules.targetScopeErrMaxIps",
+      "rules.targetScopeErrInvalidPort",
+      "rules.targetScopeErrMaxPorts",
+      "rules.splitLaneTargetBlock",
+      "rules.splitLaneIpTargetsLabel",
+      "rules.splitLanePortsLabel",
+      "rules.splitLaneErrInvalidIp",
+      "rules.splitLaneErrMaxIps",
+      "rules.splitLaneErrInvalidPort",
+      "rules.splitLaneErrMaxPorts",
+    ];
+    for (const key of keys) {
+      const escaped = key.replace(/\./g, "\\.");
+      const matches = i18nSource.match(new RegExp(`"${escaped}":\\s*"[^"]*"`, "g")) ?? [];
+      assert.equal(matches.length, 4, `expected 4 locale entries for ${key}, found ${matches.length}`);
+      // Verify first two entries (zh-CN and zh-TW) have zero half-width () / ': ' / '...' / '\''
+      for (const zhEntry of matches.slice(0, 2)) {
+        const value = zhEntry.replace(/^"[^"]+":\s*"/, "").slice(0, -1);
+        assert.doesNotMatch(value, /[()]/, `half-width parens in ${zhEntry}`);
+        assert.doesNotMatch(value, /: /, `half-width colon-space in ${zhEntry}`);
+        assert.doesNotMatch(value, /\.\.\./, `half-width ellipsis in ${zhEntry}`);
+        assert.doesNotMatch(value, /'/, `half-width single quote in ${zhEntry}`);
+      }
+    }
+  });
+
+  it("wires target scope controls, Kill Switch guard, and Split-Lane IP/port/block in RulesPage.tsx", () => {
+    const src = fs.readFileSync(path.join(uiRoot, "src/pages/RulesPage.tsx"), "utf8");
+    assert.match(src, /className="rule-target-scope-panel"/);
+    assert.match(src, /targetScopeKillSwitchDisabledHint/);
+    assert.match(src, /targetScopeSplitLaneDisabledHint/);
+    assert.match(src, /rules\.splitLaneIpTargetsLabel/);
+    assert.match(src, /rules\.splitLanePortsLabel/);
+    assert.match(src, /value:\s*"block"/);
+    assert.match(src, /rule-scope-row-badge/);
+
+    const css = fs.readFileSync(path.join(uiRoot, "src/styles.css"), "utf8");
+    const added = css.slice(css.indexOf(".rule-target-scope-panel"));
+    assert.doesNotMatch(added, /999px|9999px/, "must use rounded-rectangle radii only");
+  });
+});

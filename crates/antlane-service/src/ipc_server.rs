@@ -2959,6 +2959,7 @@ mod tests {
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 expected_preset_id: None,
                 expected_revision: None,
@@ -2980,6 +2981,7 @@ mod tests {
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 }],
                 expected_preset_id: None,
                 expected_revision: None,
@@ -3487,6 +3489,7 @@ mod tests {
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 expected_preset_id: None,
                 expected_revision: None,
@@ -3508,6 +3511,7 @@ mod tests {
                     split_lanes: Vec::new(),
                     exit_guard: None,
                     process_filter: None,
+                    target_scope: None,
                 },
                 expected_preset_id: None,
                 expected_revision: None,
@@ -4219,6 +4223,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
         match engine.save_rule(rule).await {
             Ok(()) => {}
@@ -4286,6 +4291,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         // Case 1: Mock WFP sync succeeds -> persisted = true, apply_error = None.
@@ -4413,6 +4419,7 @@ rules:
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         // 1. Standard (non-elevated) callers are denied at the IPC permission gate.
@@ -4449,12 +4456,15 @@ rules:
                     child_processes: vec!["git.exe".into()],
                     domains: Vec::new(),
                     domain_presets: Vec::new(),
+                    ip_targets: Vec::new(),
+                    ports: Vec::new(),
                     combine_mode: antlane_common::SplitLaneCombineMode::Any,
                 },
                 target: antlane_common::SplitLaneTarget::Direct,
             }],
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         };
 
         let collision_err = engine

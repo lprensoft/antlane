@@ -58,6 +58,7 @@ import {
   type CustomListenerConfig,
   type CustomListenerRuntimeStatus,
   type EngineStatus,
+  type FlowTargetCriteria,
   type InboundListenScope,
   type InboundListenerProtocol,
   type InstalledAppInfo,
@@ -104,12 +105,16 @@ import {
   SPLIT_LANE_DOMAIN_PRESETS,
   SPLIT_LANE_QUICK_PROCESSES,
   canAddSplitLane,
+  formatFlowTargetScopeSummary,
   formatSplitLaneTargetLabel,
   formatSplitLanesTooltip,
+  hasActiveFlowTargetScope,
+  parseAndValidateFlowTargetScope,
   parseSplitLaneTokens,
   reorderSplitLanes,
   resolveSplitLanesForRuleSave,
   shouldShowKillSwitchSplitWarning,
+  type FlowTargetScopeValidationError,
   type SplitLanePresetId,
   type SplitLaneValidationError,
 } from "../splitLaneHelpers";
@@ -311,7 +316,11 @@ function resolveBlockProtectionState(
   rule: AppRule,
   status: EngineStatus | null,
 ): BlockProtectionState {
-  if (rule.match_mode === "process_name" || hasActiveProcessFilter(rule.process_filter)) {
+  if (
+    rule.match_mode === "process_name" ||
+    hasActiveProcessFilter(rule.process_filter) ||
+    hasActiveFlowTargetScope(rule.target_scope)
+  ) {
     return "dynamic_process_name";
   }
   if (!rule.enabled) {
@@ -432,12 +441,22 @@ export function RulesPage({
   const [splitLaneChildProcsText, setSplitLaneChildProcsText] = useState("");
   const [splitLaneDomainsText, setSplitLaneDomainsText] = useState("");
   const [splitLanePresets, setSplitLanePresets] = useState<string[]>([]);
+  const [splitLaneIpTargetsText, setSplitLaneIpTargetsText] = useState("");
+  const [splitLanePortsText, setSplitLanePortsText] = useState("");
   const [splitLanePreviewPresetId, setSplitLanePreviewPresetId] = useState<string | null>(null);
   const [splitLaneCombineMode, setSplitLaneCombineMode] = useState<SplitLaneCombineMode>("any");
-  const [splitLaneTargetType, setSplitLaneTargetType] = useState<"builtin_auto" | "proxy" | "direct">("builtin_auto");
+  const [splitLaneTargetType, setSplitLaneTargetType] = useState<"builtin_auto" | "proxy" | "direct" | "block">("builtin_auto");
   const [splitLaneTargetSource, setSplitLaneTargetSource] = useState("");
   const [splitLaneProxyTarget, setSplitLaneProxyTarget] = useState("");
   const [splitLaneFormError, setSplitLaneFormError] = useState<string | null>(null);
+  const [targetScopeMode, setTargetScopeMode] = useState<"all" | "matched">("all");
+  const [targetScopeHostsText, setTargetScopeHostsText] = useState("");
+  const [targetScopePresets, setTargetScopePresets] = useState<string[]>([]);
+  const [targetScopePortsText, setTargetScopePortsText] = useState("");
+  const [targetScopeFormError, setTargetScopeFormError] = useState<string | null>(null);
+  const isTargetScopeActive =
+    (actionType === "proxy" || actionType === "block") &&
+    targetScopeMode === "matched";
   const [exitGuardDraft, setExitGuardDraft] = useState<ExitGuardDraft>(() =>
     createDefaultExitGuardDraft(null),
   );
@@ -1422,8 +1441,18 @@ export function RulesPage({
     setShowSplitLanes(false);
     setEditingSplitLaneId(null);
     setSplitLaneIsNew(false);
+    setSplitLaneChildProcsText("");
+    setSplitLaneDomainsText("");
+    setSplitLanePresets([]);
+    setSplitLaneIpTargetsText("");
+    setSplitLanePortsText("");
     setSplitLaneFormError(null);
     setSplitLanePreviewPresetId(null);
+    setTargetScopeMode("all");
+    setTargetScopeHostsText("");
+    setTargetScopePresets([]);
+    setTargetScopePortsText("");
+    setTargetScopeFormError(null);
     setExitGuardDraft(createDefaultExitGuardDraft(null));
     setShowExitGuard(false);
     setExitGuardFallbackSource("");
@@ -2399,6 +2428,23 @@ export function RulesPage({
     }
   };
 
+  const formatTargetScopeError = (err: FlowTargetScopeValidationError): string => {
+    switch (err.code) {
+      case "empty_scope":
+        return t("rules.targetScopeErrEmpty");
+      case "invalid_host":
+        return t("rules.targetScopeErrInvalidHost", { value: err.value });
+      case "max_domains":
+        return t("rules.targetScopeErrMaxDomains", { max: err.max });
+      case "max_ip_targets":
+        return t("rules.targetScopeErrMaxIps", { max: err.max });
+      case "invalid_port":
+        return t("rules.targetScopeErrInvalidPort", { value: err.value });
+      case "max_ports":
+        return t("rules.targetScopeErrMaxPorts", { max: err.max });
+    }
+  };
+
   const formatSplitLaneError = (err: SplitLaneValidationError): string => {
     switch (err.code) {
       case "max_lanes":
@@ -2415,6 +2461,14 @@ export function RulesPage({
         return t("rules.splitLaneErrInvalidDomain", { value: err.value });
       case "max_patterns":
         return t("rules.splitLaneErrMaxPatterns", { max: err.max });
+      case "invalid_ip_target":
+        return t("rules.splitLaneErrInvalidIp", { value: err.value });
+      case "max_ip_targets":
+        return t("rules.splitLaneErrMaxIps", { max: err.max });
+      case "invalid_port":
+        return t("rules.splitLaneErrInvalidPort", { value: err.value });
+      case "max_ports":
+        return t("rules.splitLaneErrMaxPorts", { max: err.max });
       case "missing_proxy_target":
         return t("rules.splitLaneErrMissingTarget");
       case "reserved_target":
@@ -2480,8 +2534,32 @@ export function RulesPage({
       setRuleFormError(t("rules.errSelectCrossProfileNode"));
       return;
     }
+    let finalTargetScope: FlowTargetCriteria | undefined = undefined;
+    if (isTargetScopeActive) {
+      const scopeRes = parseAndValidateFlowTargetScope({
+        hostsText: targetScopeHostsText,
+        domainPresets: targetScopePresets,
+        portsText: targetScopePortsText,
+      });
+      if (!scopeRes.ok) {
+        const msg = formatTargetScopeError(scopeRes.error);
+        setRuleFormTab("basic");
+        setTargetScopeFormError(msg);
+        setRuleFormError(msg);
+        return;
+      }
+      setTargetScopeFormError(null);
+      finalTargetScope = scopeRes.scope;
+    } else {
+      setTargetScopeFormError(null);
+    }
+
     const finalKillSwitch =
-      actionType === "direct" ? false : actionType === "block" ? true : killSwitch;
+      actionType === "direct" || isTargetScopeActive
+        ? false
+        : actionType === "block"
+          ? true
+          : killSwitch;
     if (
       action.type === "proxy" &&
       finalKillSwitch &&
@@ -2498,7 +2576,7 @@ export function RulesPage({
     const finalBypassLanDirect =
       actionType === "proxy" ? bypassLanDirect : false;
     let finalSplitLanes: AppSplitLaneRule[] = [];
-    if (actionType === "proxy") {
+    if (actionType === "proxy" && !isTargetScopeActive) {
       const liveExistingLane = editingSplitLaneId
         ? splitLanes.find((l) => l.id === editingSplitLaneId)
         : undefined;
@@ -2512,6 +2590,8 @@ export function RulesPage({
               childProcessesText: splitLaneChildProcsText,
               domainsText: splitLaneDomainsText,
               domainPresets: splitLanePresets,
+              ipTargetsText: splitLaneIpTargetsText,
+              portsText: splitLanePortsText,
               combineMode: splitLaneCombineMode,
               targetType: splitLaneTargetType,
               proxyTarget: splitLaneProxyTarget,
@@ -2607,6 +2687,7 @@ export function RulesPage({
           bypass_lan_direct: finalBypassLanDirect,
           ...(finalSplitLanes.length > 0 ? { split_lanes: finalSplitLanes } : {}),
           ...(finalExitGuard ? { exit_guard: finalExitGuard } : {}),
+          ...(finalTargetScope ? { target_scope: finalTargetScope } : {}),
         },
         nextId: () => crypto.randomUUID(),
       });
@@ -2665,6 +2746,7 @@ export function RulesPage({
       ...(finalSplitLanes.length > 0 ? { split_lanes: finalSplitLanes } : {}),
       ...(finalExitGuard ? { exit_guard: finalExitGuard } : {}),
       ...(finalProcessFilter ? { process_filter: finalProcessFilter } : {}),
+      ...(finalTargetScope ? { target_scope: finalTargetScope } : {}),
     };
 
     setFormSubmitting(true);
@@ -2734,6 +2816,24 @@ export function RulesPage({
     setPattern(rule.pattern);
     setIncludeChildren(rule.include_children);
     setKillSwitch(rule.kill_switch);
+    const existingScope = rule.target_scope;
+    if (hasActiveFlowTargetScope(existingScope)) {
+      setTargetScopeMode("matched");
+      setTargetScopeHostsText(
+        [
+          ...(existingScope?.domains ?? []),
+          ...(existingScope?.ip_targets ?? []),
+        ].join("\n"),
+      );
+      setTargetScopePresets(existingScope?.domain_presets ?? []);
+      setTargetScopePortsText((existingScope?.ports ?? []).join(", "));
+    } else {
+      setTargetScopeMode("all");
+      setTargetScopeHostsText("");
+      setTargetScopePresets([]);
+      setTargetScopePortsText("");
+    }
+    setTargetScopeFormError(null);
     const existingPf = rule.process_filter
       ? normalizeProcessFilterArrays(rule.process_filter)
       : null;
@@ -4236,6 +4336,128 @@ export function RulesPage({
                           )}
                       </>
                     )}
+                    {(actionType === "proxy" || actionType === "block") && (
+                      <div className="field">
+                        <label>{t("rules.targetScopeLabel")}</label>
+                        <SegmentedControl<"all" | "matched">
+                          role="radiogroup"
+                          ariaLabel={t("rules.targetScopeLabel")}
+                          disabled={formDisabled}
+                          value={targetScopeMode}
+                          onChange={(nextMode) => {
+                            setTargetScopeMode(nextMode);
+                            setTargetScopeFormError(null);
+                            if (nextMode === "matched") {
+                              setKillSwitch(false);
+                            }
+                          }}
+                          options={[
+                            {
+                              value: "all",
+                              label: t("rules.targetScopeAll"),
+                            },
+                            {
+                              value: "matched",
+                              label: t("rules.targetScopeMatched"),
+                            },
+                          ]}
+                        />
+                        {targetScopeMode === "matched" && (
+                          <div className="rule-target-scope-panel">
+                            <div className="rule-target-scope-grid">
+                              <div className="field">
+                                <label>{t("rules.targetScopeHostsLabel")}</label>
+                                <textarea
+                                  className="input mono"
+                                  rows={3}
+                                  disabled={formDisabled}
+                                  value={targetScopeHostsText}
+                                  placeholder={t("rules.targetScopeHostsPlaceholder")}
+                                  onChange={(ev) => {
+                                    setTargetScopeHostsText(ev.target.value);
+                                    setTargetScopeFormError(null);
+                                  }}
+                                />
+                                <div className="inline-hint">
+                                  {t("rules.targetScopeHostsHint")}
+                                </div>
+                              </div>
+                              <div className="field">
+                                <label>{t("rules.targetScopePresetsLabel")}</label>
+                                <div className="rule-target-scope-presets">
+                                  {SPLIT_LANE_DOMAIN_PRESETS.map((preset) => {
+                                    const active = targetScopePresets.includes(preset.id);
+                                    const presetLabel =
+                                      preset.id === "dev_packages"
+                                        ? t("rules.splitLanePresetDevPackages")
+                                        : preset.id === "github_assets"
+                                          ? t("rules.splitLanePresetGithubAssets")
+                                          : preset.id === "ai_model_hubs"
+                                            ? t("rules.splitLanePresetAiModelHubs")
+                                            : t("rules.splitLanePresetIdeExtensions");
+                                    return (
+                                      <button
+                                        key={preset.id}
+                                        type="button"
+                                        className={`rule-target-scope-chip${active ? " is-active" : ""}`}
+                                        disabled={formDisabled}
+                                        onClick={() => {
+                                          setTargetScopePresets((cur) =>
+                                            cur.includes(preset.id)
+                                              ? cur.filter((id) => id !== preset.id)
+                                              : [...cur, preset.id],
+                                          );
+                                          setTargetScopeFormError(null);
+                                        }}
+                                      >
+                                        {presetLabel}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                                <div className="field" style={{ marginTop: 8 }}>
+                                  <label>{t("rules.targetScopePortsLabel")}</label>
+                                  <input
+                                    type="text"
+                                    className="input mono"
+                                    disabled={formDisabled}
+                                    value={targetScopePortsText}
+                                    placeholder={t("rules.targetScopePortsPlaceholder")}
+                                    onChange={(ev) => {
+                                      setTargetScopePortsText(ev.target.value);
+                                      setTargetScopeFormError(null);
+                                    }}
+                                  />
+                                  <div className="inline-hint">
+                                    {t("rules.targetScopePortsHint")}
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                            {targetScopeFormError && (
+                              <div className="inline-hint danger">
+                                {targetScopeFormError}
+                              </div>
+                            )}
+                            <div className="inline-hint">
+                              {t("rules.targetScopeUnmatchedHint")}
+                            </div>
+                            {(targetScopePresets.length > 0 ||
+                              /[a-z]/i.test(
+                                targetScopeHostsText
+                                  .split(/[\r\n,;，；]+/)
+                                  .filter((s) => !/^[0-9a-fA-F:.\-/\*\s]*$/.test(s))
+                                  .join(""),
+                              )) &&
+                              status?.mihomo?.config?.dns?.scope === "off" && (
+                                <div className="inline-hint warn">
+                                  {t("rules.targetScopeDnsOffWarn")}
+                                </div>
+                              )}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </section>
 
                   <section className="rule-form-section">
@@ -4280,14 +4502,30 @@ export function RulesPage({
                           </div>
                           <ToggleSwitch
                             size="sm"
-                            checked={actionType === "block" ? true : killSwitch}
-                            disabled={formDisabled || actionType === "block"}
+                            checked={
+                              isTargetScopeActive
+                                ? false
+                                : actionType === "block"
+                                  ? true
+                                  : killSwitch
+                            }
+                            disabled={
+                              formDisabled ||
+                              actionType === "block" ||
+                              isTargetScopeActive
+                            }
                             onChange={setKillSwitch}
                             ariaLabel={t("rules.killSwitchAria")}
                           />
                         </div>
                       )}
                     </div>
+
+                    {isTargetScopeActive && (
+                      <div className="inline-hint">
+                        {t("rules.targetScopeKillSwitchDisabledHint")}
+                      </div>
+                    )}
 
                     {actionType !== "direct" &&
                       killSwitch &&
@@ -4467,6 +4705,8 @@ export function RulesPage({
                       setSplitLaneChildProcsText("");
                       setSplitLaneDomainsText("");
                       setSplitLanePresets([]);
+                      setSplitLaneIpTargetsText("");
+                      setSplitLanePortsText("");
                       setSplitLanePreviewPresetId(null);
                       setSplitLaneCombineMode("any");
                       setSplitLaneTargetType("builtin_auto");
@@ -4484,6 +4724,8 @@ export function RulesPage({
                       setSplitLaneChildProcsText((lane.criteria.child_processes ?? []).join(", "));
                       setSplitLaneDomainsText((lane.criteria.domains ?? []).join("\n"));
                       setSplitLanePresets(lane.criteria.domain_presets ?? []);
+                      setSplitLaneIpTargetsText((lane.criteria.ip_targets ?? []).join(", "));
+                      setSplitLanePortsText((lane.criteria.ports ?? []).join(", "));
                       setSplitLanePreviewPresetId(null);
                       setSplitLaneCombineMode(lane.criteria.combine_mode ?? "any");
                       setSplitLaneTargetType(lane.target.type);
@@ -4519,6 +4761,8 @@ export function RulesPage({
                           childProcessesText: splitLaneChildProcsText,
                           domainsText: splitLaneDomainsText,
                           domainPresets: splitLanePresets,
+                          ipTargetsText: splitLaneIpTargetsText,
+                          portsText: splitLanePortsText,
                           combineMode: splitLaneCombineMode,
                           targetType: splitLaneTargetType,
                           proxyTarget: splitLaneProxyTarget,
@@ -4650,10 +4894,23 @@ export function RulesPage({
                     const splitTargetLabels = {
                       builtinAuto: t("rules.splitLaneTargetBuiltinAuto"),
                       direct: t("rules.splitLaneTargetDirect"),
+                      block: t("rules.splitLaneTargetBlock"),
                       unknownProxy: t("rules.unknownProxy"),
                       proxiesById: proxiesMap,
                       profiles,
                     };
+
+                    if (isTargetScopeActive) {
+                      return (
+                        <div className="rule-adv-net rule-split-lane-panel">
+                          <div className="rule-adv-net-body" style={{ padding: "12px 14px" }}>
+                            <div className="inline-hint">
+                              {t("rules.targetScopeSplitLaneDisabledHint")}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }
 
                     return (
                       <div className="rule-adv-net rule-split-lane-panel">
@@ -4741,6 +4998,22 @@ export function RulesPage({
                                           : ""),
                                     );
                                   }
+                                  if ((lane.criteria.ip_targets?.length ?? 0) > 0) {
+                                    criteriaBits.push(
+                                      lane.criteria.ip_targets!.slice(0, 2).join(", ") +
+                                        (lane.criteria.ip_targets!.length > 2
+                                          ? ` +${lane.criteria.ip_targets!.length - 2}`
+                                          : ""),
+                                    );
+                                  }
+                                  if ((lane.criteria.ports?.length ?? 0) > 0) {
+                                    criteriaBits.push(
+                                      `:${lane.criteria.ports!.slice(0, 3).join(",")}` +
+                                        (lane.criteria.ports!.length > 3
+                                          ? ` +${lane.criteria.ports!.length - 3}`
+                                          : ""),
+                                    );
+                                  }
                                   return (
                                     <div
                                       key={lane.id}
@@ -4758,11 +5031,13 @@ export function RulesPage({
                                           </span>
                                           <Badge
                                             tone={
-                                              lane.target.type === "direct"
-                                                ? "accent"
-                                                : lane.target.type === "proxy"
-                                                  ? "info"
-                                                  : "neutral"
+                                              lane.target.type === "block"
+                                                ? "danger"
+                                                : lane.target.type === "direct"
+                                                  ? "accent"
+                                                  : lane.target.type === "proxy"
+                                                    ? "info"
+                                                    : "neutral"
                                             }
                                           >
                                             {tgtLabel}
@@ -5022,6 +5297,43 @@ export function RulesPage({
                                   </div>
                                 </div>
 
+                                <div className="rule-target-scope-grid">
+                                  <div className="field">
+                                    <label>{t("rules.splitLaneIpTargetsLabel")}</label>
+                                    <input
+                                      type="text"
+                                      className="input mono"
+                                      disabled={formDisabled}
+                                      value={splitLaneIpTargetsText}
+                                      placeholder={t("rules.splitLaneIpTargetsPlaceholder")}
+                                      onChange={(ev) => {
+                                        setSplitLaneIpTargetsText(ev.target.value);
+                                        setSplitLaneFormError(null);
+                                      }}
+                                    />
+                                    <div className="inline-hint">
+                                      {t("rules.splitLaneIpTargetsHint")}
+                                    </div>
+                                  </div>
+                                  <div className="field">
+                                    <label>{t("rules.splitLanePortsLabel")}</label>
+                                    <input
+                                      type="text"
+                                      className="input mono"
+                                      disabled={formDisabled}
+                                      value={splitLanePortsText}
+                                      placeholder={t("rules.splitLanePortsPlaceholder")}
+                                      onChange={(ev) => {
+                                        setSplitLanePortsText(ev.target.value);
+                                        setSplitLaneFormError(null);
+                                      }}
+                                    />
+                                    <div className="inline-hint">
+                                      {t("rules.splitLanePortsHint")}
+                                    </div>
+                                  </div>
+                                </div>
+
                                 <div className="field">
                                   <label>{t("rules.splitLaneCombineLabel")}</label>
                                   <SegmentedControl<SplitLaneCombineMode>
@@ -5054,7 +5366,11 @@ export function RulesPage({
                                     value={splitLaneTargetType}
                                     onChange={(val) => {
                                       setSplitLaneTargetType(
-                                        val as "builtin_auto" | "proxy" | "direct",
+                                        val as
+                                          | "builtin_auto"
+                                          | "proxy"
+                                          | "direct"
+                                          | "block",
                                       );
                                       setSplitLaneFormError(null);
                                     }}
@@ -5070,6 +5386,10 @@ export function RulesPage({
                                       {
                                         value: "direct",
                                         label: t("rules.splitLaneTargetDirect"),
+                                      },
+                                      {
+                                        value: "block",
+                                        label: t("rules.splitLaneTargetBlock"),
                                       },
                                     ]}
                                   />
@@ -5963,6 +6283,25 @@ export function RulesPage({
                                   </span>
                                 );
                               })()}
+                              {hasActiveFlowTargetScope(r.target_scope) && (
+                                <span
+                                  className="rule-scope-row-badge"
+                                  title={formatFlowTargetScopeSummary(r.target_scope, {
+                                    presetLabel: (pid) =>
+                                      pid === "dev_packages"
+                                        ? t("rules.splitLanePresetDevPackages")
+                                        : pid === "github_assets"
+                                          ? t("rules.splitLanePresetGithubAssets")
+                                          : pid === "ai_model_hubs"
+                                            ? t("rules.splitLanePresetAiModelHubs")
+                                            : pid === "ide_extensions"
+                                              ? t("rules.splitLanePresetIdeExtensions")
+                                              : pid,
+                                  })}
+                                >
+                                  {t("rules.targetScopeBadge")}
+                                </span>
+                              )}
                             </div>
                             <div
                               className="rule-app-pattern mono"
@@ -6084,6 +6423,7 @@ export function RulesPage({
                                   const splitTip = formatSplitLanesTooltip(lanes, {
                                     builtinAuto: t("rules.splitLaneTargetBuiltinAuto"),
                                     direct: t("rules.splitLaneTargetDirect"),
+                                    block: t("rules.splitLaneTargetBlock"),
                                     unknownProxy: t("rules.unknownProxy"),
                                     disabledSuffix: t("rules.splitLaneDisabledShort"),
                                     proxiesById: proxiesMap,

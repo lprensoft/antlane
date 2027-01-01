@@ -821,6 +821,7 @@ mod tests {
             split_lanes: Vec::new(),
             exit_guard: None,
             process_filter: None,
+            target_scope: None,
         }
     }
 
@@ -1187,6 +1188,7 @@ mod tests {
                 }],
                 exit_guard: None,
                 process_filter: None,
+                target_scope: None,
             }],
             active_profile_id: None,
             active_routing_template_id: None,
