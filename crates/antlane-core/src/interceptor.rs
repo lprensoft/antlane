@@ -2779,6 +2779,158 @@ pub(crate) fn parse_dns_response_info(dns_payload: &[u8]) -> DnsResponseInfo {
     info
 }
 
+const TCP_DNS_DECODER_MAX_BUF: usize = 128 * 1024;
+
+#[derive(Default)]
+pub(crate) struct TcpDnsMessageDecoder {
+    buf: Vec<u8>,
+    desynced: bool,
+}
+
+impl TcpDnsMessageDecoder {
+    #[cfg(test)]
+    pub(crate) fn is_desynced(&self) -> bool {
+        self.desynced
+    }
+
+    pub(crate) fn push_bytes(&mut self, chunk: &[u8], mut on_msg: impl FnMut(&[u8])) {
+        if self.desynced || chunk.is_empty() {
+            return;
+        }
+        if self.buf.len().saturating_add(chunk.len()) > TCP_DNS_DECODER_MAX_BUF {
+            self.desynced = true;
+            self.buf.clear();
+            return;
+        }
+        self.buf.extend_from_slice(chunk);
+        let mut offset = 0usize;
+        while self.buf.len().saturating_sub(offset) >= 2 {
+            let msg_len = u16::from_be_bytes([self.buf[offset], self.buf[offset + 1]]) as usize;
+            if msg_len < 12 {
+                self.desynced = true;
+                self.buf.clear();
+                return;
+            }
+            let frame_len = 2 + msg_len;
+            if self.buf.len().saturating_sub(offset) < frame_len {
+                break;
+            }
+            on_msg(&self.buf[offset + 2..offset + frame_len]);
+            offset += frame_len;
+        }
+        if offset > 0 {
+            self.buf.drain(..offset);
+        }
+    }
+}
+
+pub(crate) enum DnsEchCacheHandle {
+    State(Arc<SharedInterceptorState>),
+    #[cfg(test)]
+    Direct(Arc<DnsEchCache>),
+}
+
+impl DnsEchCacheHandle {
+    fn record_dns_response(&self, msg: &[u8]) {
+        match self {
+            Self::State(state) => state.dns_ech_cache.record_dns_response(msg),
+            #[cfg(test)]
+            Self::Direct(cache) => cache.record_dns_response(msg),
+        }
+    }
+}
+
+pub(crate) struct TcpDnsResponseSniffStream<S> {
+    upstream: S,
+    dns_ech_cache: DnsEchCacheHandle,
+    decoder: TcpDnsMessageDecoder,
+}
+
+impl<S> TcpDnsResponseSniffStream<S> {
+    pub(crate) fn for_state(upstream: S, state: Arc<SharedInterceptorState>) -> Self {
+        Self {
+            upstream,
+            dns_ech_cache: DnsEchCacheHandle::State(state),
+            decoder: TcpDnsMessageDecoder::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(upstream: S, dns_ech_cache: Arc<DnsEchCache>) -> Self {
+        Self {
+            upstream,
+            dns_ech_cache: DnsEchCacheHandle::Direct(dns_ech_cache),
+            decoder: TcpDnsMessageDecoder::default(),
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TcpDnsResponseSniffStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.upstream).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &poll {
+            let filled = buf.filled();
+            if filled.len() > before {
+                let new_bytes = &filled[before..];
+                let this = self.get_mut();
+                let cache = &this.dns_ech_cache;
+                this.decoder.push_bytes(new_bytes, |msg| {
+                    cache.record_dns_response(msg);
+                });
+            }
+        }
+        poll
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TcpDnsResponseSniffStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.upstream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.upstream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.upstream).poll_shutdown(cx)
+    }
+}
+
+pub(crate) fn resolve_authoritative_tcp_domain(
+    orig_dst_ip: Ipv4Addr,
+    sniffed: Option<&SniffedHost>,
+    is_ech_public_name: bool,
+    tls_client_hello_incomplete: bool,
+    dns_cached_domain: Option<&str>,
+    display_domain: Option<&str>,
+) -> Option<String> {
+    if is_ech_public_name {
+        if is_fake_ip_v4(orig_dst_ip)
+            || (sniffed.is_some_and(|s| s.has_tls_ech_outer) && !tls_client_hello_incomplete)
+        {
+            return dns_cached_domain.map(str::to_string);
+        }
+        return None;
+    }
+    display_domain.map(str::to_string)
+}
+
 pub(crate) fn resolve_relayed_tcp_target(
     orig_dst_ip: Ipv4Addr,
     orig_dst_port: u16,
@@ -12976,8 +13128,10 @@ async fn handle_relayed_tcp(
                         }
                     }
                 };
+                let mut sniffed_upstream =
+                    TcpDnsResponseSniffStream::for_state(upstream, Arc::clone(&state));
                 tokio::select! {
-                    _ = relay_bidirectional_with_half_close_timeout(&mut client_stream, &mut upstream, TCP_HALF_CLOSE_TIMEOUT) => {}
+                    _ = relay_bidirectional_with_half_close_timeout(&mut client_stream, &mut sniffed_upstream, TCP_HALF_CLOSE_TIMEOUT) => {}
                     _ = wait_revoked => {
                         debug!("Revoked active TCP DNS flow {} after policy/DNS update", flow.flow_id);
                     }
@@ -13111,6 +13265,14 @@ async fn handle_relayed_tcp(
         initial.tls_client_hello_incomplete,
         dns_cached.as_deref(),
     );
+    let authoritative_domain = resolve_authoritative_tcp_domain(
+        orig_dst_ip,
+        sniffed_info.as_ref(),
+        is_ech_pub,
+        initial.tls_client_hello_incomplete,
+        dns_cached.as_deref(),
+        display_domain.as_deref(),
+    );
 
     let mut proxy = proxy;
     let mut event_rule_name = flow.rule_name.clone();
@@ -13140,7 +13302,7 @@ async fn handle_relayed_tcp(
             flow.rule_id,
             orig_dst_ip,
             flow.orig_dst_port,
-            display_domain.as_deref(),
+            authoritative_domain.as_deref(),
         ) {
             proxy.port = direct_port;
             effective_traffic_target = Some("DIRECT".to_string());
@@ -13170,7 +13332,7 @@ async fn handle_relayed_tcp(
                         &flow.process_name,
                         flow.root_process_name.is_some(),
                         IpAddr::V4(orig_dst_ip),
-                        display_domain.as_deref(),
+                        authoritative_domain.as_deref(),
                         flow.orig_dst_port,
                     )
                 })
@@ -13274,7 +13436,7 @@ async fn handle_relayed_tcp(
                     &state,
                     &flow,
                     orig_dst_ip,
-                    display_domain.as_deref(),
+                    authoritative_domain.as_deref(),
                     direct_port,
                 )
             } else {
@@ -13282,7 +13444,7 @@ async fn handle_relayed_tcp(
                     &state,
                     &flow,
                     orig_dst_ip,
-                    display_domain.as_deref(),
+                    authoritative_domain.as_deref(),
                     active_split_lane.as_ref(),
                 )
             };
@@ -13355,7 +13517,7 @@ async fn handle_relayed_tcp(
                             &state,
                             &flow,
                             orig_dst_ip,
-                            display_domain.as_deref(),
+                            authoritative_domain.as_deref(),
                             direct_port,
                         )
                     } else {
@@ -13363,7 +13525,7 @@ async fn handle_relayed_tcp(
                             &state,
                             &flow,
                             orig_dst_ip,
-                            display_domain.as_deref(),
+                            authoritative_domain.as_deref(),
                             active_split_lane.as_ref(),
                         )
                     };
@@ -13716,8 +13878,11 @@ pub(crate) fn resolve_conditional_tcp_post_sniff_direct(
     rule_id: Uuid,
     orig_dst_ip: Ipv4Addr,
     orig_dst_port: u16,
-    display_domain: Option<&str>,
+    authoritative_domain: Option<&str>,
 ) -> Option<u16> {
+    // Only switch an already-SYN-matched conditional Proxy flow to DIRECT when a real
+    // non-matching domain was reliably identified (never on ECH placeholders or unknown SNI).
+    authoritative_domain?;
     let cfg = state.config.read().unwrap();
     let rule = cfg.rules.iter().find(|r| r.id == rule_id && r.enabled)?;
     if !rule.has_target_scope() {
@@ -13728,7 +13893,7 @@ pub(crate) fn resolve_conditional_tcp_post_sniff_direct(
         rule,
         IpAddr::V4(orig_dst_ip),
         orig_dst_port,
-        display_domain,
+        authoritative_domain,
     )
     .is_some()
     {
@@ -13737,14 +13902,17 @@ pub(crate) fn resolve_conditional_tcp_post_sniff_direct(
     (*state.mihomo_split_direct_port.read().unwrap()).filter(|&p| p > 0)
 }
 
-pub(crate) fn is_conditional_sni_direct_flow_still_authorized(
+#[allow(clippy::too_many_arguments)]
+fn is_conditional_sni_direct_flow_still_authorized_with_resolved(
     state: &SharedInterceptorState,
+    cfg: &AppConfig,
     flow: &NatFlowEntry,
     orig_dst_ip: Ipv4Addr,
-    display_domain: Option<&str>,
+    authoritative_domain: Option<&str>,
     split_direct_port: u16,
+    resolved_opt: Option<&ResolvedProcess>,
+    is_live_process: bool,
 ) -> bool {
-    let cfg = state.config.read().unwrap().clone();
     if !cfg.engine_enabled {
         return false;
     }
@@ -13753,7 +13921,30 @@ pub(crate) fn is_conditional_sni_direct_flow_still_authorized(
     {
         return false;
     }
-    let Some(rule) = cfg.rules.iter().find(|r| r.id == flow.rule_id && r.enabled) else {
+    if let Some(resolved) = resolved_opt {
+        return resolved.rule.id == flow.rule_id
+            && resolved.rule.enabled
+            && matches!(resolved.rule.action, RuleAction::Proxy { proxy_id } if proxy_id == flow.proxy_id)
+            && resolved.rule.has_target_scope()
+            && matches_rule_target_scope_with_domain(
+                state,
+                &resolved.rule,
+                IpAddr::V4(orig_dst_ip),
+                flow.orig_dst_port,
+                authoritative_domain,
+            )
+            .is_none();
+    }
+    if is_live_process {
+        return false;
+    }
+    let Some(rule) = cfg.rules.iter().find(|r| {
+        r.id == flow.rule_id
+            && r.enabled
+            && r.match_mode == flow.rule_match_mode
+            && AppConfig::normalize_pattern(r.match_mode, &r.pattern) == flow.rule_pattern
+            && matches!(r.action, RuleAction::Proxy { proxy_id } if proxy_id == flow.proxy_id)
+    }) else {
         return false;
     };
     rule.has_target_scope()
@@ -13762,9 +13953,31 @@ pub(crate) fn is_conditional_sni_direct_flow_still_authorized(
             rule,
             IpAddr::V4(orig_dst_ip),
             flow.orig_dst_port,
-            display_domain,
+            authoritative_domain,
         )
         .is_none()
+}
+
+pub(crate) fn is_conditional_sni_direct_flow_still_authorized(
+    state: &SharedInterceptorState,
+    flow: &NatFlowEntry,
+    orig_dst_ip: Ipv4Addr,
+    authoritative_domain: Option<&str>,
+    split_direct_port: u16,
+) -> bool {
+    let cfg = state.config.read().unwrap().clone();
+    let resolved_opt = state.process_tree.resolve_pid(flow.pid);
+    let is_live = resolved_opt.is_none() && crate::process_tree::query_live_process(flow.pid).is_some();
+    is_conditional_sni_direct_flow_still_authorized_with_resolved(
+        state,
+        &cfg,
+        flow,
+        orig_dst_ip,
+        authoritative_domain,
+        split_direct_port,
+        resolved_opt.as_ref(),
+        is_live,
+    )
 }
 
 pub(crate) fn is_relayed_tcp_flow_still_authorized(
@@ -29082,13 +29295,16 @@ mod tests {
             ),
             Some(31055)
         );
-        // Authorized while unrelated.com remains unmatched
-        assert!(is_conditional_sni_direct_flow_still_authorized(
+        // Authorized while unrelated.com remains unmatched (exited process graceful drain)
+        assert!(is_conditional_sni_direct_flow_still_authorized_with_resolved(
             &state,
+            &state.config.read().unwrap().clone(),
             &flow,
             shared_ip,
             Some("unrelated.com"),
             31055,
+            None,
+            false,
         ));
         // Updating rule to include unrelated.com revokes the direct reroute
         state.config.write().unwrap().rules[0]
@@ -29097,13 +29313,299 @@ mod tests {
             .unwrap()
             .domains
             .push("unrelated.com".into());
-        assert!(!is_conditional_sni_direct_flow_still_authorized(
+        assert!(!is_conditional_sni_direct_flow_still_authorized_with_resolved(
             &state,
+            &state.config.read().unwrap().clone(),
             &flow,
             shared_ip,
             Some("unrelated.com"),
             31055,
+            None,
+            false,
         ));
+    }
+
+    #[test]
+    fn ech_outer_placeholder_never_switches_conditional_proxy_to_direct_or_revokes() {
+        let state = make_forward_test_state();
+        *state.mihomo_split_direct_port.write().unwrap() = Some(31055);
+        let shared_ip = Ipv4Addr::new(104, 18, 1, 2);
+        let now = Instant::now();
+        // Ambiguous shared IP: both api.openai.com and unrelated.com map to shared_ip
+        state.dns_ech_cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("api.openai.com", shared_ip, 60),
+            now,
+        );
+        state.dns_ech_cache.record_dns_response_at(
+            &build_dns_a_response_with_ttl("unrelated.com", shared_ip, 60),
+            now,
+        );
+        let rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "OpenAI".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                domains: vec!["+.openai.com".into()],
+                ..Default::default()
+            }),
+        };
+        state.config.write().unwrap().rules = vec![rule.clone()];
+        let ech_sniff = SniffedHost {
+            domain: "cloudflare-ech.com".into(),
+            has_tls_ech_outer: true,
+        };
+
+        // 1. ECH outer placeholder with ambiguous DNS cache -> authoritative_domain == None -> stays Proxy
+        let auth_ambig = resolve_authoritative_tcp_domain(
+            shared_ip,
+            Some(&ech_sniff),
+            true,
+            false,
+            None,
+            Some("cloudflare-ech.com"),
+        );
+        assert_eq!(auth_ambig, None);
+        assert_eq!(
+            resolve_conditional_tcp_post_sniff_direct(
+                &state,
+                rule.id,
+                shared_ip,
+                443,
+                auth_ambig.as_deref(),
+            ),
+            None
+        );
+
+        // Verify matches_rule_target_scope_with_domain with None falls back to DnsEchCache (keeps Proxy!)
+        assert!(matches_rule_target_scope_with_domain(
+            &state,
+            &rule,
+            IpAddr::V4(shared_ip),
+            443,
+            auth_ambig.as_deref(),
+        )
+        .is_some());
+
+        // 2. Incomplete TLS ClientHello with ECH placeholder -> authoritative_domain == None -> stays Proxy
+        let auth_incomplete = resolve_authoritative_tcp_domain(
+            shared_ip,
+            Some(&ech_sniff),
+            true,
+            true,
+            Some("unrelated.com"),
+            Some("cloudflare-ech.com"),
+        );
+        assert_eq!(auth_incomplete, None);
+        assert_eq!(
+            resolve_conditional_tcp_post_sniff_direct(
+                &state,
+                rule.id,
+                shared_ip,
+                443,
+                auth_incomplete.as_deref(),
+            ),
+            None
+        );
+
+        // 3. Complete ECH outer ClientHello with unambiguous dns_cached = Some("unrelated.com") -> switches to DIRECT
+        let auth_unambig = resolve_authoritative_tcp_domain(
+            shared_ip,
+            Some(&ech_sniff),
+            true,
+            false,
+            Some("unrelated.com"),
+            Some("unrelated.com"),
+        );
+        assert_eq!(auth_unambig.as_deref(), Some("unrelated.com"));
+        assert_eq!(
+            resolve_conditional_tcp_post_sniff_direct(
+                &state,
+                rule.id,
+                shared_ip,
+                443,
+                auth_unambig.as_deref(),
+            ),
+            Some(31055)
+        );
+    }
+
+    #[test]
+    fn conditional_sni_direct_auth_revokes_when_higher_priority_block_rule_matches_pid() {
+        let state = make_forward_test_state();
+        *state.mihomo_split_direct_port.write().unwrap() = Some(31055);
+        let cond_proxy_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "CondProxy".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                domains: vec!["+.openai.com".into()],
+                ..Default::default()
+            }),
+        };
+        let higher_block_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "WholeBlock".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: r"C:\Apps\app.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: None,
+        };
+        let cfg = AppConfig {
+            rules: vec![higher_block_rule.clone(), cond_proxy_rule.clone()],
+            ..AppConfig::default()
+        };
+        let flow = NatFlowEntry {
+            flow_id: 7,
+            orig_dst_port: 443,
+            if_idx: 0,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id: cond_proxy_rule.id,
+            rule_name: cond_proxy_rule.name.clone(),
+            mihomo_target: None,
+            upstream_fingerprint: None,
+            rule_match_mode: MatchMode::ProcessName,
+            rule_pattern: "app.exe".into(),
+            pid: 6000,
+            process_name: "app.exe".into(),
+            process_path: r"C:\Apps\app.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            is_conditional_direct_fake_ip: false,
+            preset_id: None,
+            process_creation_time: 1,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+        let resolved_to_block = ResolvedProcess {
+            pid: 6000,
+            exe_path: r"C:\Apps\app.exe".into(),
+            exe_name: "app.exe".into(),
+            rule: higher_block_rule,
+            preset_id: None,
+            root_process_name: None,
+            root_pid: None,
+            root_process_path: None,
+            shim_name: None,
+            inheritance_source: LineageInheritanceSource::DirectMatch,
+            creation_time: 1,
+        };
+
+        // Even though cond_proxy_rule is still enabled, live PID now resolves to WholeBlock -> revoked (false)!
+        assert!(!is_conditional_sni_direct_flow_still_authorized_with_resolved(
+            &state,
+            &cfg,
+            &flow,
+            Ipv4Addr::new(104, 18, 1, 2),
+            Some("unrelated.com"),
+            31055,
+            Some(&resolved_to_block),
+            true,
+        ));
+    }
+
+    #[tokio::test]
+    async fn tcp_dns_decoder_and_sniff_stream_populate_cache_and_handle_errors() {
+        let cache = Arc::new(DnsEchCache::default());
+        let v4 = Ipv4Addr::new(198, 51, 100, 10);
+        let v6: Ipv6Addr = "2001:db8:42::1".parse().unwrap();
+        let msg_v4 = build_dns_a_response_with_ttl("tcp-v4.example", v4, 60);
+        let msg_v6 = build_dns_aaaa_response("tcp-v6.example", v6, 60);
+
+        let frame = |m: &[u8]| {
+            let mut f = (m.len() as u16).to_be_bytes().to_vec();
+            f.extend_from_slice(m);
+            f
+        };
+
+        // 1. Fragmented length prefix & payload across tiny chunks
+        let mut decoder = TcpDnsMessageDecoder::default();
+        let f_v4 = frame(&msg_v4);
+        let f_v6 = frame(&msg_v6);
+        for chunk in f_v4.chunks(3).chain(f_v6.chunks(1)) {
+            decoder.push_bytes(chunk, |m| cache.record_dns_response(m));
+        }
+        assert!(!decoder.is_desynced());
+        assert_eq!(cache.lookup_domain_for_ip(v4).as_deref(), Some("tcp-v4.example"));
+        assert_eq!(cache.lookup_domain_for_ipv6(v6).as_deref(), Some("tcp-v6.example"));
+
+        // 2. Coalesced multiple responses in a single buffer
+        cache.clear();
+        let mut combined = f_v4.clone();
+        combined.extend_from_slice(&f_v6);
+        decoder.push_bytes(&combined, |m| cache.record_dns_response(m));
+        assert!(!decoder.is_desynced());
+        assert_eq!(cache.lookup_domain_for_ip(v4).as_deref(), Some("tcp-v4.example"));
+        assert_eq!(cache.lookup_domain_for_ipv6(v6).as_deref(), Some("tcp-v6.example"));
+
+        // 3. Invalid length < 12 triggers desynced safely without panic or corrupting cache
+        let mut bad_decoder = TcpDnsMessageDecoder::default();
+        bad_decoder.push_bytes(&[0x00, 0x05, 1, 2, 3, 4, 5], |_| {
+            panic!("invalid short frame must not emit");
+        });
+        assert!(bad_decoder.is_desynced());
+        bad_decoder.push_bytes(&combined, |_| {
+            panic!("desynced decoder must ignore subsequent bytes");
+        });
+
+        // 4. Async TcpDnsResponseSniffStream forwards exact bytes untouched while populating DnsEchCache
+        cache.clear();
+        let (mut server, client) = tokio::io::duplex(256);
+        let mut sniff_stream = TcpDnsResponseSniffStream::new(client, Arc::clone(&cache));
+        let expected = combined.clone();
+        let writer = tokio::spawn(async move {
+            server.write_all(&combined[..5]).await.unwrap();
+            tokio::task::yield_now().await;
+            server.write_all(&combined[5..]).await.unwrap();
+            server.shutdown().await.unwrap();
+        });
+        let mut forwarded = Vec::new();
+        sniff_stream.read_to_end(&mut forwarded).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(forwarded, expected);
+        assert_eq!(cache.lookup_domain_for_ip(v4).as_deref(), Some("tcp-v4.example"));
+        assert_eq!(cache.lookup_domain_for_ipv6(v6).as_deref(), Some("tcp-v6.example"));
     }
 
     #[test]
