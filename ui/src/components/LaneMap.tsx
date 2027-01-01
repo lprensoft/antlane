@@ -453,7 +453,7 @@ export function LaneMap({
           {locked ? (
             <LockIcon width={26} height={26} className="lane-hub-lock" />
           ) : (
-            <AntlaneMarkIcon width={34} height={34} className="lane-hub-logo" />
+            <AntlaneMarkIcon className="lane-hub-logo" />
           )}
         </div>
         <div className="lane-hub-label">{hubLabel}</div>

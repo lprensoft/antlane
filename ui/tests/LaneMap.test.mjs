@@ -69,6 +69,7 @@ describe("LaneMap monochrome hub mark", () => {
     assert.match(markMatch[0], /\baria-hidden="true"/);
     assert.match(markMatch[0], /\bdata-icon="antlane-mark"/);
     assert.match(markMatch[0], /\bdata-glyph="[^"]+"/);
+    assert.doesNotMatch(markMatch[0], /\bstyle=/);
 
     assert.doesNotMatch(html, /<svg\b[^>]*class="lane-hub-logo"/i);
     assert.doesNotMatch(html, /<img\b/i);
