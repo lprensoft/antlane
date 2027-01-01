@@ -1,4 +1,4 @@
-import type { MatchMode } from "./types";
+import type { AppRule, AppSplitLaneRule, MatchMode } from "./types";
 
 export interface FilterableSelectOption<T extends string = string> {
   value: T;
@@ -294,4 +294,204 @@ export function resolveInboundAuthPayload(
         ? mask
         : null,
   };
+}
+
+export interface BatchRuleTarget {
+  key: string;
+  name: string;
+  matchMode: MatchMode;
+  pattern: string;
+  fallbackPackageFamily?: string | null;
+}
+
+function stripOuterQuotesForBatch(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+/**
+ * Builds a canonical case-insensitive deduplication key for a rule target.
+ */
+export function normalizeTargetKey(matchMode: MatchMode, pattern: string): string {
+  let norm = pattern.trim();
+  if (matchMode === "executable_path" || matchMode === "directory_prefix") {
+    norm = stripOuterQuotesForBatch(norm).replace(/\//g, "\\");
+    if (matchMode === "directory_prefix") {
+      norm = norm.replace(/\\+$/, "");
+    }
+  }
+  return `${matchMode}:${norm.toLowerCase()}`;
+}
+
+/**
+ * Collects canonical target keys for all existing rules so pickers and batch lists
+ * can mark duplicates consistently.
+ */
+export function buildExistingRuleTargetKeySet(
+  rules: readonly Pick<AppRule, "match_mode" | "pattern">[],
+): Set<string> {
+  const set = new Set<string>();
+  for (const r of rules) {
+    if (!r.pattern.trim()) continue;
+    set.add(normalizeTargetKey(r.match_mode, r.pattern));
+  }
+  return set;
+}
+
+/**
+ * Parses one or more manually entered rule targets separated by newlines or semicolons
+ * (and commas when `matchMode === "process_name"`), deduplicating by canonical key.
+ */
+export function parseBatchManualTargets(
+  raw: string,
+  matchMode: MatchMode,
+): BatchRuleTarget[] {
+  const sep =
+    matchMode === "process_name" ? /[\r\n;；,，]+/ : /[\r\n;；]+/;
+  const seen = new Set<string>();
+  const out: BatchRuleTarget[] = [];
+  for (const part of raw.split(sep)) {
+    const cleaned =
+      matchMode === "executable_path" || matchMode === "directory_prefix"
+        ? stripOuterQuotesForBatch(part)
+        : part.trim();
+    if (!cleaned) continue;
+    const key = normalizeTargetKey(matchMode, cleaned);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      key,
+      name: deriveTargetDisplayName("", matchMode, cleaned) || cleaned,
+      matchMode,
+      pattern: cleaned,
+    });
+  }
+  return out;
+}
+
+/**
+ * Deep-clones split-lane rules with fresh IDs so batch-created rules never collide
+ * on cross-rule split-lane UUID uniqueness checks.
+ */
+export function cloneSplitLanesWithFreshIds(
+  lanes: readonly AppSplitLaneRule[],
+  nextId: () => string,
+): AppSplitLaneRule[] {
+  return lanes.map((lane) => ({
+    ...lane,
+    id: nextId(),
+    criteria: {
+      ...(lane.criteria.child_processes
+        ? { child_processes: [...lane.criteria.child_processes] }
+        : {}),
+      ...(lane.criteria.domains ? { domains: [...lane.criteria.domains] } : {}),
+      ...(lane.criteria.domain_presets
+        ? { domain_presets: [...lane.criteria.domain_presets] }
+        : {}),
+      combine_mode: lane.criteria.combine_mode,
+    },
+    target: { ...lane.target },
+  }));
+}
+
+/**
+ * Splits a shared rule draft into independent per-target `AppRule` entries,
+ * assigning fresh rule and split-lane UUIDs and clearing incompatible per-target fields.
+ */
+export function buildBatchRulesFromDraft(params: {
+  targets: readonly BatchRuleTarget[];
+  templateRule: Omit<AppRule, "id" | "name" | "match_mode" | "pattern">;
+  nextId: () => string;
+}): AppRule[] {
+  const { targets, templateRule, nextId } = params;
+  return targets.map((target) => {
+    const clonedSplitLanes =
+      templateRule.split_lanes && templateRule.split_lanes.length > 0
+        ? cloneSplitLanesWithFreshIds(templateRule.split_lanes, nextId)
+        : undefined;
+    const clonedExitGuard = templateRule.exit_guard
+      ? {
+          ...templateRule.exit_guard,
+          ...(templateRule.exit_guard.allowed_countries
+            ? { allowed_countries: [...templateRule.exit_guard.allowed_countries] }
+            : {}),
+          ...(templateRule.exit_guard.required_ai_services
+            ? {
+                required_ai_services: [
+                  ...templateRule.exit_guard.required_ai_services,
+                ],
+              }
+            : {}),
+          ...(templateRule.exit_guard.action
+            ? { action: { ...templateRule.exit_guard.action } }
+            : {}),
+          pinned_ip: null,
+          pinned_country_code: null,
+        }
+      : undefined;
+    const rule: AppRule = {
+      ...templateRule,
+      id: nextId(),
+      name:
+        target.name.trim() ||
+        deriveTargetDisplayName("", target.matchMode, target.pattern) ||
+        target.pattern,
+      match_mode: target.matchMode,
+      pattern: target.pattern.trim(),
+    };
+    if (clonedSplitLanes) {
+      rule.split_lanes = clonedSplitLanes;
+    } else {
+      delete rule.split_lanes;
+    }
+    if (clonedExitGuard) {
+      rule.exit_guard = clonedExitGuard;
+    } else {
+      delete rule.exit_guard;
+    }
+    if (target.matchMode === "package_family") {
+      delete rule.process_filter;
+    }
+    return rule;
+  });
+}
+
+/**
+ * Counts how many distinct advanced options are currently enabled on the rule editor
+ * so the Advanced tab badge stays concise and accurate.
+ */
+export function countActiveAdvancedRuleOptions(params: {
+  actionType: "proxy" | "block" | "direct";
+  allowQuic: boolean;
+  bypassTailscale: boolean;
+  bypassLanDirect: boolean;
+  splitLanesCount: number;
+  exitGuardEnabled: boolean;
+  processFilterActiveCount: number;
+  isBatchMode: boolean;
+  matchMode: MatchMode;
+}): number {
+  let count = 0;
+  if (params.actionType === "proxy") {
+    if (params.allowQuic) count += 1;
+    if (params.bypassTailscale) count += 1;
+    if (params.bypassLanDirect) count += 1;
+    if (params.splitLanesCount > 0) count += 1;
+    if (params.exitGuardEnabled) count += 1;
+  }
+  if (
+    !params.isBatchMode &&
+    params.matchMode !== "package_family" &&
+    params.processFilterActiveCount > 0
+  ) {
+    count += 1;
+  }
+  return count;
 }

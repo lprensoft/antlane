@@ -62,6 +62,7 @@ import type {
   RuleDeleteResult,
   RuleExitGuardStatus,
   RuleSaveResult,
+  RulesBatchSaveResult,
   RunningProcessInfo,
   SavedRoutingTemplateResult,
   ShimCommandCandidate,
@@ -169,6 +170,11 @@ export const api = {
   saveRule: (rule: AppRule, token?: PresetConcurrencyToken) =>
     invoke<RuleSaveResult>("save_rule", {
       rule,
+      ...withPresetToken(token),
+    }),
+  saveRulesBatch: (rules: AppRule[], token?: PresetConcurrencyToken) =>
+    invoke<RulesBatchSaveResult>("save_rules_batch", {
+      rules,
       ...withPresetToken(token),
     }),
   deleteRule: (ruleId: string, token?: PresetConcurrencyToken) =>

@@ -15,11 +15,17 @@ import {
   isStandardUserAdminLocked,
 } from "../adminTooltip";
 import {
+  buildBatchRulesFromDraft,
+  buildExistingRuleTargetKeySet,
+  countActiveAdvancedRuleOptions,
   createTargetPickTracker,
   deriveTargetDisplayName,
   detectCliTargetHint,
+  normalizeTargetKey,
+  parseBatchManualTargets,
   resolveInboundAuthPayload,
   shouldAutofillRuleName,
+  type BatchRuleTarget,
   type TargetPickTracker,
 } from "../ruleFormHelpers";
 import {
@@ -149,6 +155,7 @@ import {
   Button,
   CustomSelect,
   EmptyState,
+  HelpTooltip,
   Modal,
   PageHeader,
   SearchInput,
@@ -370,6 +377,9 @@ export function RulesPage({
   const formPresetTokenRef = useRef<PresetConcurrencyToken | undefined>(undefined);
 
   const [showRuleForm, setShowRuleForm] = useState(false);
+  const [ruleFormTab, setRuleFormTab] = useState<"basic" | "advanced">("basic");
+  const [batchTargets, setBatchTargets] = useState<BatchRuleTarget[]>([]);
+  const [pickerDraftTargets, setPickerDraftTargets] = useState<BatchRuleTarget[]>([]);
   const [ruleId, setRuleId] = useState<string>(() => crypto.randomUUID());
   const [editingRule, setEditingRule] = useState(false);
   const [ruleEnabled, setRuleEnabled] = useState(true);
@@ -549,6 +559,12 @@ export function RulesPage({
   const proxies = status?.config.proxies ?? [];
   const hasActiveProfile = Boolean(status?.mihomo?.has_profile);
   const ruleEditorOpen = showRuleForm || editingRule;
+  const isBatchMode = !editingRule && batchTargets.length > 1;
+  const pickerMultiSelect = !editingRule && !pickerForFilterOnly;
+  const existingRuleTargetKeySet = useMemo(
+    () => buildExistingRuleTargetKeySet(rules),
+    [rules],
+  );
   const hasMsixRule = useMemo(
     () =>
       rules.some(
@@ -1351,6 +1367,9 @@ export function RulesPage({
   const resetRuleForm = () => {
     ruleFormEpochRef.current += 1;
     formPresetTokenRef.current = getStatusPresetToken(status);
+    setRuleFormTab("basic");
+    setBatchTargets([]);
+    setPickerDraftTargets([]);
     setRuleId(crypto.randomUUID());
     setEditingRule(false);
     setRuleEnabled(true);
@@ -1761,9 +1780,101 @@ export function RulesPage({
     }
   };
 
-  const applyResolvedRuleTarget = (resolved: ResolvedRuleTarget) => {
+  const applySingleTargetState = (target: BatchRuleTarget) => {
+    setMatchMode(target.matchMode);
+    setPattern(target.pattern);
+    setTargetMissingError(false);
+    setShowTargetMenu(false);
+    setInspectedTargetState(null);
+    setResolvedFileNotice(null);
+    maybeAutofillRuleName(target.name);
+  };
+
+  const upsertBatchTarget = (target: BatchRuleTarget, appendInCreate: boolean) => {
+    if (!editingRule && appendInCreate && batchTargets.length > 0) {
+      setBatchTargets((prev) => {
+        if (prev.some((t) => t.key === target.key)) {
+          return prev;
+        }
+        const next = [...prev, target];
+        if (next.length > 1) {
+          setShowManualTargetEditor(false);
+          setPfOpen(false);
+        }
+        return next;
+      });
+      setTargetMissingError(false);
+      setShowTargetMenu(false);
+      setInspectedTargetState(null);
+      return;
+    }
+    setBatchTargets(!editingRule ? [target] : []);
+    applySingleTargetState(target);
+  };
+
+  const handleRemoveBatchTarget = (key: string) => {
+    setBatchTargets((prev) => {
+      const next = prev.filter((t) => t.key !== key);
+      if (next.length === 1) {
+        const only = next[0];
+        setMatchMode(only.matchMode);
+        setPattern(only.pattern);
+        ruleNameManuallyEditedRef.current = false;
+        setRuleName(only.name);
+      } else if (next.length === 0) {
+        setPattern("");
+        ruleNameManuallyEditedRef.current = false;
+        setRuleName("");
+      }
+      return next;
+    });
+  };
+
+  const handleAddManualTargetsToBatch = () => {
+    const parsed = parseBatchManualTargets(pattern, matchMode);
+    if (parsed.length === 0) return;
+    setBatchTargets((prev) => {
+      const seen = new Set(prev.map((t) => t.key));
+      const next = [...prev];
+      for (const item of parsed) {
+        if (!seen.has(item.key)) {
+          seen.add(item.key);
+          next.push(item);
+        }
+      }
+      if (next.length === 1) {
+        applySingleTargetState(next[0]);
+      } else {
+        setShowManualTargetEditor(false);
+        setPfOpen(false);
+      }
+      return next;
+    });
+    setTargetMissingError(false);
+    setInspectedTargetState(null);
+    setResolvedFileNotice(null);
+  };
+
+  const applyResolvedRuleTarget = (resolved: ResolvedRuleTarget, append = false) => {
     const nextMode: MatchMode =
       resolved.kind === "package_family" ? "package_family" : "executable_path";
+    const displayName =
+      resolved.suggested_name?.trim() ||
+      deriveTargetDisplayName("", nextMode, resolved.pattern) ||
+      resolved.pattern;
+    const target: BatchRuleTarget = {
+      key: normalizeTargetKey(nextMode, resolved.pattern),
+      name: displayName,
+      matchMode: nextMode,
+      pattern: resolved.pattern,
+      fallbackPackageFamily: nextMode === "package_family" ? resolved.pattern : null,
+    };
+    if (!editingRule && append && batchTargets.length >= 1) {
+      upsertBatchTarget(target, true);
+      setResolvedFileNotice(formatResolvedSourceNotice(resolved));
+      return;
+    }
+    setBatchTargets(!editingRule ? [target] : []);
     setMatchMode(nextMode);
     setPattern(resolved.pattern);
     setTargetMissingError(false);
@@ -1775,7 +1886,7 @@ export function RulesPage({
     }
   };
 
-  const handlePickExe = async () => {
+  const handlePickExe = async (append = false) => {
     if (adminUnavailable || ruleSaving) return;
     const token = targetPickTracker.begin(ruleFormEpochRef.current);
     if (!token) return;
@@ -1789,7 +1900,7 @@ export function RulesPage({
         return;
       }
       if (resolved) {
-        applyResolvedRuleTarget(resolved);
+        applyResolvedRuleTarget(resolved, append);
       }
     } catch (err) {
       if (
@@ -1804,7 +1915,7 @@ export function RulesPage({
     }
   };
 
-  const handlePickDir = async () => {
+  const handlePickDir = async (append = false) => {
     if (adminUnavailable || ruleSaving) return;
     const token = targetPickTracker.begin(ruleFormEpochRef.current);
     if (!token) return;
@@ -1818,6 +1929,18 @@ export function RulesPage({
         return;
       }
       if (dir) {
+        const dirName = dir.split(/[/\\]/).filter(Boolean).pop() || "AppDir";
+        const target: BatchRuleTarget = {
+          key: normalizeTargetKey("directory_prefix", dir),
+          name: dirName,
+          matchMode: "directory_prefix",
+          pattern: dir,
+        };
+        if (!editingRule && append && batchTargets.length >= 1) {
+          upsertBatchTarget(target, true);
+          return;
+        }
+        setBatchTargets(!editingRule ? [target] : []);
         setMatchMode("directory_prefix");
         setPattern(dir);
         setTargetMissingError(false);
@@ -1825,7 +1948,7 @@ export function RulesPage({
         setInspectedTargetState(null);
         setResolvedFileNotice(null);
         if (!ruleNameManuallyEditedRef.current && !ruleNameRef.current.trim()) {
-          setRuleName(dir.split(/[/\\]/).filter(Boolean).pop() || "AppDir");
+          setRuleName(dirName);
         }
       }
     } catch (err) {
@@ -1911,6 +2034,24 @@ export function RulesPage({
     setPickerForFilterOnly(false);
     setExpandedPickerExes({});
     setInstalledKindFilter(matchMode === "package_family" ? "msix" : "all");
+    if (!editingRule) {
+      if (batchTargets.length > 0) {
+        setPickerDraftTargets(batchTargets);
+      } else if (pattern.trim()) {
+        const single: BatchRuleTarget = {
+          key: normalizeTargetKey(matchMode, pattern.trim()),
+          name: deriveTargetDisplayName(ruleName, matchMode, pattern.trim()) || pattern.trim(),
+          matchMode,
+          pattern: pattern.trim(),
+          fallbackPackageFamily: matchMode === "package_family" ? pattern.trim() : null,
+        };
+        setPickerDraftTargets([single]);
+      } else {
+        setPickerDraftTargets([]);
+      }
+    } else {
+      setPickerDraftTargets([]);
+    }
     setShowProcessPicker(true);
     void refreshInstalledApps();
   };
@@ -2018,25 +2159,97 @@ export function RulesPage({
     }
   };
 
+  const toBatchTargetFromInstalledApp = (
+    app: InstalledAppInfo,
+  ): BatchRuleTarget | null => {
+    if (app.kind === "msix" && app.package_family_name) {
+      return {
+        key: normalizeTargetKey("package_family", app.package_family_name),
+        name: app.display_name,
+        matchMode: "package_family",
+        pattern: app.package_family_name,
+        fallbackPackageFamily: app.package_family_name,
+      };
+    }
+    if (app.exe_path) {
+      return {
+        key: normalizeTargetKey("executable_path", app.exe_path),
+        name: app.display_name,
+        matchMode: "executable_path",
+        pattern: app.exe_path,
+        fallbackPackageFamily: app.package_family_name,
+      };
+    }
+    return null;
+  };
+
+  const toBatchTargetFromProcess = (proc: RunningProcessInfo): BatchRuleTarget => {
+    const detectedPfn = proc.package_family_name?.trim() || null;
+    if (detectedPfn) {
+      return {
+        key: normalizeTargetKey("package_family", detectedPfn),
+        name: proc.name.replace(/\.exe$/i, "") || proc.name,
+        matchMode: "package_family",
+        pattern: detectedPfn,
+        fallbackPackageFamily: detectedPfn,
+      };
+    }
+    return {
+      key: normalizeTargetKey("executable_path", proc.exe_path),
+      name: proc.name.replace(/\.exe$/i, "") || proc.name,
+      matchMode: "executable_path",
+      pattern: proc.exe_path,
+      fallbackPackageFamily: proc.package_family_name,
+    };
+  };
+
+  const handleTogglePickerDraftTarget = (target: BatchRuleTarget) => {
+    if (existingRuleTargetKeySet.has(target.key)) {
+      return;
+    }
+    setPickerDraftTargets((prev) =>
+      prev.some((t) => t.key === target.key)
+        ? prev.filter((t) => t.key !== target.key)
+        : [...prev, target],
+    );
+  };
+
+  const handleConfirmMultiPick = () => {
+    if (pickerDraftTargets.length === 0) return;
+    targetPickTracker.invalidate();
+    setTargetMissingError(false);
+    setShowTargetMenu(false);
+    setInspectedTargetState(null);
+    setResolvedFileNotice(null);
+    setBatchTargets(pickerDraftTargets);
+    if (pickerDraftTargets.length === 1) {
+      const only = pickerDraftTargets[0];
+      setMatchMode(only.matchMode);
+      setPattern(only.pattern);
+      ruleNameManuallyEditedRef.current = false;
+      setRuleName(only.name);
+    } else {
+      setShowManualTargetEditor(false);
+      setPfOpen(false);
+    }
+    closeAppPicker();
+  };
+
   const handleSelectProcessInstance = (
     proc: RunningProcessInfo,
     inst: RunningProcessInstance,
   ) => {
     if (!pickerForFilterOnly) {
-      const detectedPfn = proc.package_family_name?.trim() || null;
-      if (detectedPfn) {
-        setMatchMode("package_family");
-        setPattern(detectedPfn);
-      } else {
-        setMatchMode("executable_path");
-        setPattern(proc.exe_path);
-      }
+      const single = toBatchTargetFromProcess(proc);
+      setBatchTargets(!editingRule ? [single] : []);
+      setMatchMode(single.matchMode);
+      setPattern(single.pattern);
       targetPickTracker.invalidate();
       setTargetMissingError(false);
       setShowTargetMenu(false);
       setInspectedTargetState(null);
       setResolvedFileNotice(null);
-      maybeAutofillRuleName(proc.name.replace(/\.exe$/i, ""));
+      maybeAutofillRuleName(single.name);
     }
     const suggested = suggestProcessFilterFromInstance(inst);
     if (suggested.cmdlinePattern) {
@@ -2055,6 +2268,7 @@ export function RulesPage({
     }
     setPfFormError(null);
     setPfOpen(true);
+    setRuleFormTab("advanced");
     setPickerForFilterOnly(false);
     closeAppPicker();
   };
@@ -2085,15 +2299,14 @@ export function RulesPage({
   };
 
   const handleSelectInstalledApp = (app: InstalledAppInfo) => {
-    if (app.kind === "msix" && app.package_family_name) {
-      setMatchMode("package_family");
-      setPattern(app.package_family_name);
-    } else if (app.exe_path) {
-      setMatchMode("executable_path");
-      setPattern(app.exe_path);
-    } else {
+    const target = toBatchTargetFromInstalledApp(app);
+    if (!target) return;
+    if (pickerMultiSelect) {
+      handleTogglePickerDraftTarget(target);
       return;
     }
+    setMatchMode(target.matchMode);
+    setPattern(target.pattern);
     targetPickTracker.invalidate();
     setTargetMissingError(false);
     setShowTargetMenu(false);
@@ -2104,20 +2317,19 @@ export function RulesPage({
   };
 
   const handleSelectProcess = (proc: RunningProcessInfo) => {
-    const detectedPfn = proc.package_family_name?.trim() || null;
-    if (detectedPfn) {
-      setMatchMode("package_family");
-      setPattern(detectedPfn);
-    } else {
-      setMatchMode("executable_path");
-      setPattern(proc.exe_path);
+    const target = toBatchTargetFromProcess(proc);
+    if (pickerMultiSelect) {
+      handleTogglePickerDraftTarget(target);
+      return;
     }
+    setMatchMode(target.matchMode);
+    setPattern(target.pattern);
     targetPickTracker.invalidate();
     setTargetMissingError(false);
     setShowTargetMenu(false);
     setInspectedTargetState(null);
     setResolvedFileNotice(null);
-    maybeAutofillRuleName(proc.name.replace(/\.exe$/i, ""));
+    maybeAutofillRuleName(target.name);
     closeAppPicker();
   };
 
@@ -2177,7 +2389,23 @@ export function RulesPage({
       return;
     }
     onError(null);
-    if (!pattern.trim()) {
+    const manualBatchFromPattern =
+      !editingRule &&
+      batchTargets.length <= 1 &&
+      matchMode === "process_name" &&
+      /[\r\n;；,，]/.test(pattern)
+        ? parseBatchManualTargets(pattern, matchMode)
+        : [];
+    const effectiveBatchTargets: BatchRuleTarget[] =
+      !editingRule && batchTargets.length > 1
+        ? batchTargets
+        : manualBatchFromPattern.length > 1
+          ? manualBatchFromPattern
+          : [];
+    const savingBatch = effectiveBatchTargets.length > 1;
+
+    if (!savingBatch && !pattern.trim()) {
+      setRuleFormTab("basic");
       setTargetMissingError(true);
       onError(t("rules.errMissingTarget"));
       if (showManualTargetEditor) {
@@ -2199,6 +2427,7 @@ export function RulesPage({
         ? ruleMihomoTarget
         : null;
     if (action.type === "proxy" && ruleTargetSource && !mihomoTarget) {
+      setRuleFormTab("basic");
       onError(t("rules.errSelectCrossProfileNode"));
       return;
     }
@@ -2210,6 +2439,7 @@ export function RulesPage({
       mihomoTarget &&
       ["DIRECT", "PASS", "COMPATIBLE"].includes(mihomoTarget.trim().toUpperCase())
     ) {
+      setRuleFormTab("basic");
       onError(t("rules.errKillSwitchDirectTarget"));
       return;
     }
@@ -2242,6 +2472,7 @@ export function RulesPage({
       );
       if (!splitRes.ok) {
         const errMsg = formatSplitLaneError(splitRes.error);
+        setRuleFormTab("advanced");
         setShowSplitLanes(true);
         setSplitLaneFormError(errMsg);
         onError(errMsg);
@@ -2274,6 +2505,7 @@ export function RulesPage({
         const msg = egRes.errorDetail
           ? `${t(egRes.errorKey as TranslationKey)} (${egRes.errorDetail})`
           : t(egRes.errorKey as TranslationKey);
+        setRuleFormTab("advanced");
         setShowExitGuard(true);
         setExitGuardFormError(msg);
         onError(msg);
@@ -2284,7 +2516,7 @@ export function RulesPage({
     }
 
     let finalProcessFilter: AppRule["process_filter"] = undefined;
-    if (matchMode !== "package_family") {
+    if (!savingBatch && matchMode !== "package_family") {
       const pfRes = buildAndValidateProcessFilter({
         cmdlinePatterns: effectiveProcessFilter.cmdlinePatterns,
         cwdPrefixes: effectiveProcessFilter.cwdPrefixes,
@@ -2292,6 +2524,7 @@ export function RulesPage({
       });
       if (pfRes.errorCode) {
         const msg = formatProcessFilterError(pfRes.errorCode, pfRes.errorDetail);
+        setRuleFormTab("advanced");
         setPfOpen(true);
         setPfFormError(msg);
         onError(msg);
@@ -2302,6 +2535,53 @@ export function RulesPage({
     }
 
     const saveEpoch = ruleFormEpochRef.current;
+
+    if (savingBatch) {
+      const batchRules = buildBatchRulesFromDraft({
+        targets: effectiveBatchTargets,
+        templateRule: {
+          enabled: true,
+          include_children: includeChildren,
+          kill_switch: finalKillSwitch,
+          action,
+          mihomo_target: mihomoTarget,
+          allow_quic: finalAllowQuic,
+          bypass_tailscale: finalBypassTailscale,
+          bypass_lan_direct: finalBypassLanDirect,
+          ...(finalSplitLanes.length > 0 ? { split_lanes: finalSplitLanes } : {}),
+          ...(finalExitGuard ? { exit_guard: finalExitGuard } : {}),
+        },
+        nextId: () => crypto.randomUUID(),
+      });
+      setFormSubmitting(true);
+      try {
+        const outcome = await ruleCoordinator.saveBatchFormRules({
+          rules: batchRules,
+          presetToken: formPresetTokenRef.current ?? getStatusPresetToken(status),
+          shouldCommit: () => mountedRef.current,
+          shouldUpdateUi: () =>
+            mountedRef.current && ruleFormEpochRef.current === saveEpoch,
+          onSuccess: () => {
+            resetRuleForm();
+            setShowRuleForm(false);
+          },
+          onError: (err) => {
+            if (isPresetChangedConflict(err)) {
+              onError(formatPresetConflictError(err, t));
+            }
+          },
+        });
+        if (outcome.status === "error" && isPresetChangedConflict(outcome.error)) {
+          await onRefreshStatus(true);
+        }
+      } finally {
+        if (mountedRef.current) {
+          setFormSubmitting(false);
+        }
+      }
+      return;
+    }
+
     const draftRule: AppRule = {
       id: ruleId,
       name: ruleName.trim() || pattern.trim(),
@@ -2362,6 +2642,9 @@ export function RulesPage({
     ruleFormEpochRef.current += 1;
     formPresetTokenRef.current = getStatusPresetToken(status);
     targetPickTracker.invalidate();
+    setRuleFormTab("basic");
+    setBatchTargets([]);
+    setPickerDraftTargets([]);
     setInspectedTargetState(null);
     setResolvedFileNotice(null);
     setShowManualTargetEditor(false);
@@ -2437,7 +2720,6 @@ export function RulesPage({
       setExitGuardFallbackSource("");
       setExitGuardFormError(null);
     }
-    onScrollTop();
   };
 
   // Closed-Loop Synergy: jump from TrafficStats / Lineage / Connection Detail -> pre-filled Split-Lane draft
@@ -2453,6 +2735,7 @@ export function RulesPage({
     const domain = pendingSplitLaneJump.domain?.trim() ?? "";
     const childProcess = pendingSplitLaneJump.childProcess?.trim() ?? "";
     handleEditRule(targetRule);
+    setRuleFormTab("advanced");
     setShowSplitLanes(true);
     setEditingSplitLaneId(crypto.randomUUID());
     setSplitLaneIsNew(true);
@@ -2526,10 +2809,13 @@ export function RulesPage({
     onSubTabChange("apps");
     handleEditRule(targetRule);
     if (pendingRuleEditJump.section === "split_lanes") {
+      setRuleFormTab("advanced");
       setShowSplitLanes(true);
     } else if (pendingRuleEditJump.section === "exit_guard") {
+      setRuleFormTab("advanced");
       setShowExitGuard(true);
     } else if (pendingRuleEditJump.section === "process_filter") {
+      setRuleFormTab("advanced");
       setPfOpen(true);
     }
     onConsumePendingRuleEditJump?.();
@@ -2715,11 +3001,11 @@ export function RulesPage({
               title={adminTip}
               onClick={() => {
                 if (ruleEditorOpen && !editingRule) {
+                  resetRuleForm();
                   setShowRuleForm(false);
                 } else {
                   resetRuleForm();
                   setShowRuleForm(true);
-                  onScrollTop();
                 }
               }}
             >
@@ -2999,7 +3285,7 @@ export function RulesPage({
           if (bypassLanDirect) activeAdvNetTags.push(t("rules.advNetTagLan"));
         }
 
-        const renderTargetDropdownMenu = (alignRight: boolean) => (
+        const renderTargetDropdownMenu = (alignRight: boolean, append = false) => (
           <div
             className={`rule-split-menu${alignRight ? " is-align-right" : ""}`}
             role="menu"
@@ -3011,7 +3297,7 @@ export function RulesPage({
               disabled={formDisabled || targetPicking}
               onClick={() => {
                 setShowTargetMenu(false);
-                void handlePickExe();
+                void handlePickExe(append);
               }}
             >
               <FileIcon width={14} height={14} />
@@ -3024,643 +3310,907 @@ export function RulesPage({
               disabled={formDisabled || targetPicking}
               onClick={() => {
                 setShowTargetMenu(false);
-                void handlePickDir();
+                void handlePickDir(append);
               }}
             >
               <FolderIcon width={14} height={14} />
               <span>{t("rules.pickFromDirMenu")}</span>
             </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="rule-split-menu-item"
-              disabled={formDisabled}
-              onClick={openManualTargetEditor}
-            >
-              <EditIcon width={14} height={14} />
-              <span>{t("rules.manualTargetMenu")}</span>
-            </button>
+            {!append && (
+              <button
+                type="button"
+                role="menuitem"
+                className="rule-split-menu-item"
+                disabled={formDisabled}
+                onClick={openManualTargetEditor}
+              >
+                <EditIcon width={14} height={14} />
+                <span>{t("rules.manualTargetMenu")}</span>
+              </button>
+            )}
           </div>
         );
 
-        return (
-          <form
-            className="form-card rule-form-card"
-            onSubmit={(e) => void handleSaveRule(e)}
-          >
-            <div className="form-card-header">
-              <h2 className="form-card-title">
-                {editingRule ? t("rules.formEditTitle") : t("rules.formCreateTitle")}
-              </h2>
-              <Button
-                size="sm"
-                disabled={ruleSaving}
-                onClick={() => {
-                  resetRuleForm();
-                  setShowRuleForm(false);
-                }}
+        const advancedActiveCount = countActiveAdvancedRuleOptions({
+          actionType,
+          allowQuic: !quicDisabled && allowQuic,
+          bypassTailscale,
+          bypassLanDirect,
+          splitLanesCount: splitLanes.length,
+          exitGuardEnabled: exitGuardDraft.enabled,
+          processFilterActiveCount: effectiveProcessFilter.activeCount,
+          isBatchMode,
+          matchMode,
+        });
+        const hasAnyAdvancedSection =
+          actionType === "proxy" || (!isBatchMode && matchMode !== "package_family");
+        const manualBatchPreview =
+          !editingRule &&
+          batchTargets.length <= 1 &&
+          matchMode === "process_name" &&
+          /[\r\n;；,，]/.test(pattern)
+            ? parseBatchManualTargets(pattern, matchMode)
+            : [];
+        const effectiveBatchCount =
+          !editingRule && batchTargets.length > 1
+            ? batchTargets.length
+            : manualBatchPreview.length > 1
+              ? manualBatchPreview.length
+              : 0;
+        const submitIsBatch = effectiveBatchCount > 1;
+        const batchHasProcessName =
+          !editingRule &&
+          batchTargets.some((item) => item.matchMode === "process_name");
+        const closeRuleEditor = () => {
+          resetRuleForm();
+          setShowRuleForm(false);
+        };
+        const renderProcessFilterPanel = () => {
+          if (isBatchMode || matchMode === "package_family") return null;
+          const activeCount = effectiveProcessFilter.activeCount;
+          const hasBothPfCategories = effectiveProcessFilter.hasBothCategories;
+          return (
+            <div className="rule-adv-net">
+              <button
+                type="button"
+                className="rule-adv-net-toggle"
+                aria-expanded={pfOpen}
+                disabled={formDisabled}
+                onClick={() => setPfOpen((v) => !v)}
               >
-                {t("common.cancel")}
-              </Button>
-            </div>
-
-            <section className="rule-form-section">
-              <div className="rule-form-section-title">{t("rules.stepTargetTitle")}</div>
-
-              {!hasTarget && !showManualTargetEditor && (
-                <div
-                  className={`rule-target-empty-box${targetMissingError ? " is-error" : ""}`}
-                >
-                  <div
-                    ref={targetMenuAnchorRef}
-                    className="rule-split-wrap is-primary-entry"
-                  >
-                    <button
-                      type="button"
-                      className="btn is-primary rule-split-btn rule-split-main"
-                      disabled={formDisabled}
-                      onClick={() => {
-                        setShowTargetMenu(false);
-                        handleOpenAppPicker();
-                      }}
-                    >
-                      <CpuIcon />
-                      <span>{t("rules.pickAppPrimary")}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn is-primary rule-split-btn rule-split-caret"
-                      aria-haspopup="menu"
-                      aria-expanded={showTargetMenu}
-                      aria-label={t("rules.pickMoreMenuAria")}
-                      disabled={formDisabled}
-                      onClick={() => setShowTargetMenu((v) => !v)}
-                    >
-                      <ChevronDownIcon width={14} height={14} />
-                    </button>
-                    {showTargetMenu && renderTargetDropdownMenu(false)}
-                  </div>
-                  <div className="rule-target-empty-hint">{t("rules.targetEmptyHint")}</div>
-                  {targetMissingError && (
-                    <div className="inline-hint danger rule-target-missing-hint">
-                      {t("rules.errMissingTarget")}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {hasTarget && (
-                <div className="rule-target-preview-card">
-                  <RuleAppIcon
-                    matchMode={matchMode}
-                    pattern={pattern}
-                    iconTone={previewIconTone}
+                <span className="rule-adv-net-left">
+                  <ChevronRightIcon
+                    width={14}
+                    height={14}
+                    className={`rule-adv-net-chevron${pfOpen ? " is-open" : ""}`}
                   />
-                  <div className="rule-target-preview-main">
-                    <div className="rule-target-preview-head">
-                      <span
-                        className="rule-target-preview-name"
-                        title={targetDisplayName}
-                      >
-                        {targetDisplayName}
-                      </span>
-                      <Badge tone="info" className="rule-type-badge">
-                        {t(`mode.${matchMode}`)}
+                  <span className="rule-adv-net-title">{t("rules.pfTitle")}</span>
+                  <span className="rule-adv-net-sub">{t("rules.pfSub")}</span>
+                </span>
+                <span className="rule-adv-net-badges">
+                  {activeCount > 0 && (
+                    <>
+                      <Badge tone="accent">
+                        {t("rules.pfBadgeActive", { count: activeCount })}
                       </Badge>
-                    </div>
-                    <div
-                      className="rule-target-preview-pattern mono"
-                      title={trimmedPattern}
-                    >
-                      {trimmedPattern}
-                    </div>
-                  </div>
-                  <div className="rule-target-preview-actions">
-                    <div
-                      ref={targetMenuAnchorRef}
-                      className="rule-split-wrap is-compact"
-                    >
-                      <button
-                        type="button"
-                        className="btn is-sm rule-split-btn rule-split-main"
-                        disabled={formDisabled}
-                        onClick={() => {
-                          setShowTargetMenu(false);
-                          handleOpenAppPicker();
-                        }}
-                      >
-                        <span>{t("rules.changeAppBtn")}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn is-sm rule-split-btn rule-split-caret"
-                        aria-haspopup="menu"
-                        aria-expanded={showTargetMenu}
-                        aria-label={t("rules.pickMoreMenuAria")}
-                        disabled={formDisabled}
-                        onClick={() => setShowTargetMenu((v) => !v)}
-                      >
-                        <ChevronDownIcon width={13} height={13} />
-                      </button>
-                      {showTargetMenu && renderTargetDropdownMenu(true)}
-                    </div>
-                    <Button
-                      size="sm"
-                      disabled={formDisabled}
-                      title={t("rules.adjustTargetTitle")}
-                      onClick={() => setShowManualTargetEditor((v) => !v)}
-                    >
-                      {showManualTargetEditor
-                        ? t("rules.collapseAdvancedFields")
-                        : t("rules.adjustTargetBtn")}
-                    </Button>
-                  </div>
-                </div>
-              )}
-
-              {showManualTargetEditor && (
-                <div
-                  className={`rule-target-advanced-panel${
-                    targetMissingError && !hasTarget ? " is-error" : ""
-                  }`}
-                >
-                  <div className="rule-target-advanced-head">
-                    <span className="rule-target-advanced-title">
-                      {t("rules.manualEditorTitle")}
-                    </span>
-                    <Button
-                      size="sm"
-                      disabled={formDisabled}
-                      onClick={() => setShowManualTargetEditor(false)}
-                    >
-                      {t("rules.collapseAdvancedFields")}
-                    </Button>
-                  </div>
-                  <div className="rule-target-advanced-grid">
-                    <div className="field">
-                      <label>{t("rules.nameLabel")}</label>
+                      <Badge tone="warn">{t("rules.pfBadgeRuntimeOnly")}</Badge>
+                    </>
+                  )}
+                </span>
+              </button>
+              {pfOpen && (
+                <div className="rule-adv-net-body rule-pf-body">
+                  <div className="rule-pf-group">
+                    <span className="rule-pf-label">{t("rules.pfCmdLabel")}</span>
+                    <div className="rule-pf-input-row">
                       <input
-                        className="input"
                         type="text"
+                        className="input mono"
+                        value={pfCmdInput}
                         disabled={formDisabled}
-                        value={ruleName}
+                        placeholder={t("rules.pfCmdPlaceholder")}
                         onChange={(e) => {
-                          ruleNameManuallyEditedRef.current = true;
-                          setRuleName(e.target.value);
+                          setPfCmdInput(e.target.value);
+                          setPfFormError(null);
                         }}
-                        placeholder={t("rules.namePlaceholder")}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            handleAddPfCmdPattern();
+                          }
+                        }}
                       />
-                    </div>
-                    <div className="field">
-                      <label>{t("rules.matchModeLabel")}</label>
-                      <CustomSelect<MatchMode>
-                        fullWidth
+                      <Button
+                        disabled={formDisabled || !pfCmdInput.trim()}
+                        onClick={handleAddPfCmdPattern}
+                      >
+                        {t("rules.pfCmdAdd")}
+                      </Button>
+                      <Button
                         disabled={formDisabled}
-                        value={matchMode}
-                        onChange={(next) => {
-                          targetPickTracker.invalidate();
-                          setMatchMode(next);
-                          setInspectedTargetState(null);
-                          setResolvedFileNotice(null);
+                        onClick={handleOpenProcessPickerForFilter}
+                      >
+                        {t("rules.pfCmdPickBtn")}
+                      </Button>
+                    </div>
+                    {pfCmdPatterns.length > 0 ? (
+                      <div className="rule-pf-chips">
+                        {pfCmdPatterns.map((pat) => (
+                          <span key={pat} className="rule-pf-chip mono" title={pat}>
+                            <span className="rule-pf-chip-text">{pat}</span>
+                            <button
+                              type="button"
+                              className="rule-pf-chip-remove"
+                              disabled={formDisabled}
+                              aria-label={`Remove ${pat}`}
+                              onClick={() =>
+                                setPfCmdPatterns((prev) => prev.filter((p) => p !== pat))
+                              }
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="rule-adv-net-sub">{t("rules.pfCmdEmpty")}</span>
+                    )}
+                  </div>
+
+                  <div className="rule-pf-group">
+                    <span className="rule-pf-label">{t("rules.pfCwdLabel")}</span>
+                    <div className="rule-pf-input-row">
+                      <input
+                        type="text"
+                        className="input mono"
+                        value={pfCwdInput}
+                        disabled={formDisabled}
+                        placeholder={t("rules.pfCwdPlaceholder")}
+                        onChange={(e) => {
+                          setPfCwdInput(e.target.value);
+                          setPfFormError(null);
                         }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            handleAddPfCwdPrefix();
+                          }
+                        }}
+                      />
+                      <Button
+                        disabled={formDisabled || !pfCwdInput.trim()}
+                        onClick={() => handleAddPfCwdPrefix()}
+                      >
+                        {t("rules.pfCmdAdd")}
+                      </Button>
+                      <Button
+                        disabled={formDisabled}
+                        onClick={handleBrowsePfCwd}
+                      >
+                        {t("rules.pfCwdBrowse")}
+                      </Button>
+                    </div>
+                    {pfCwdPrefixes.length > 0 ? (
+                      <div className="rule-pf-chips">
+                        {pfCwdPrefixes.map((cwd) => (
+                          <span key={cwd} className="rule-pf-chip mono" title={cwd}>
+                            <span className="rule-pf-chip-text">{cwd}</span>
+                            <button
+                              type="button"
+                              className="rule-pf-chip-remove"
+                              disabled={formDisabled}
+                              aria-label={`Remove ${cwd}`}
+                              onClick={() =>
+                                setPfCwdPrefixes((prev) => prev.filter((c) => c !== cwd))
+                              }
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="rule-adv-net-sub">{t("rules.pfCwdEmpty")}</span>
+                    )}
+                  </div>
+
+                  {hasBothPfCategories && (
+                    <div className="rule-pf-group">
+                      <span className="rule-pf-label">{t("rules.pfCombineLabel")}</span>
+                      <SegmentedControl<ProcessFilterCombineMode>
+                        size="sm"
+                        ariaLabel={t("rules.pfCombineLabel")}
+                        disabled={formDisabled}
+                        value={pfCombineMode}
+                        onChange={setPfCombineMode}
                         options={[
-                          { value: "executable_path", label: t("rules.matchModeExe") },
-                          { value: "directory_prefix", label: t("rules.matchModeDir") },
-                          { value: "process_name", label: t("rules.matchModeProc") },
-                          { value: "package_family", label: t("rules.matchModePkg") },
+                          { value: "all", label: t("rules.pfCombineAll") },
+                          { value: "any", label: t("rules.pfCombineAny") },
                         ]}
                       />
                     </div>
-                  </div>
-                  <div className="field">
-                    <label>
-                      {matchMode === "package_family"
-                        ? t("rules.targetLabelPkg")
-                        : t("rules.targetLabel")}
-                    </label>
-                    <input
-                      ref={targetPatternInputRef}
-                      className="input mono"
-                      type="text"
-                      disabled={formDisabled}
-                      value={pattern}
-                      onChange={(e) => {
-                        targetPickTracker.invalidate();
-                        setPattern(e.target.value);
-                        if (e.target.value.trim()) {
-                          setTargetMissingError(false);
-                        }
-                        setInspectedTargetState(null);
-                        setResolvedFileNotice(null);
-                      }}
-                      onPaste={handleTargetInputPaste}
-                      placeholder={
-                        matchMode === "package_family"
-                          ? t("rules.targetPlaceholderPkg")
-                          : t("rules.targetPlaceholder")
-                      }
-                    />
-                  </div>
-                  {targetMissingError && !hasTarget && (
-                    <div className="inline-hint danger rule-target-missing-hint">
-                      {t("rules.errMissingTarget")}
-                    </div>
+                  )}
+
+                  {pfFormError && <div className="inline-hint danger">{pfFormError}</div>}
+
+                  {activeCount > 0 && (
+                    <div className="inline-hint warn">{t("rules.pfRuntimeOnlyHint")}</div>
                   )}
                 </div>
               )}
+            </div>
+          );
+        };
 
-              {inspectedTargetSuggestion ? (
-                <div
-                  className="inline-hint"
-                  style={{
-                    marginTop: 8,
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 10,
-                  }}
-                >
-                  <span>
-                    <AlertIcon style={{ verticalAlign: "middle", marginRight: 6 }} />
-                    {formatResolveSuggestionText(inspectedTargetSuggestion)}
-                  </span>
+        return (
+          <Modal
+            open={ruleEditorOpen}
+            onClose={closeRuleEditor}
+            preventClose={ruleSaving || showProcessPicker || directBypassModalOpen}
+            size="lg"
+            cardClassName="rule-editor-modal"
+            bodyClassName="rule-editor-modal-body"
+            ariaLabel={editingRule ? t("rules.formEditTitle") : t("rules.formCreateTitle")}
+            title={editingRule ? t("rules.formEditTitle") : t("rules.formCreateTitle")}
+            subtitle={!editingRule ? t("rules.formCreateSubtitle") : undefined}
+            headerActions={
+              <Button
+                size="sm"
+                disabled={ruleSaving}
+                onClick={closeRuleEditor}
+              >
+                {t("common.cancel")}
+              </Button>
+            }
+            footer={
+              <>
+                <div className="rule-editor-footer-hint">
+                  {submitIsBatch
+                    ? t("rules.batchSplitSummary", { count: effectiveBatchCount })
+                    : null}
+                </div>
+                <div className="modal-footer-actions">
+                  <Button disabled={ruleSaving} onClick={closeRuleEditor}>
+                    {t("common.cancel")}
+                  </Button>
                   <Button
-                    size="sm"
-                    disabled={formDisabled}
-                    onClick={() => {
-                      targetPickTracker.invalidate();
-                      applyResolvedRuleTarget(inspectedTargetSuggestion);
-                    }}
+                    type="submit"
+                    form="rule-editor-form"
+                    variant="primary"
+                    disabled={formDisabled || targetPicking}
                   >
-                    {inspectedTargetSuggestion.kind === "package_family"
-                      ? t("rules.resolveApplyPkgBtn")
-                      : t("rules.resolveApplyTargetBtn")}
+                    {submitIsBatch
+                      ? t("rules.batchSaveAndCreate", { count: effectiveBatchCount })
+                      : t("rules.saveAndApply")}
                   </Button>
                 </div>
-              ) : (
-                resolvedFileNotice && (
-                  <div className="inline-hint" style={{ marginTop: 8 }}>
-                    <CheckCircleIcon style={{ verticalAlign: "middle", marginRight: 6 }} />
-                    <span>{resolvedFileNotice}</span>
-                  </div>
-                )
-              )}
-
-              {wslPatternHint && (
-                <div className="inline-hint warn wsl-inline-callout" style={{ marginTop: 8 }}>
-                  <span className="wsl-inline-callout-text">
-                    <InfoIcon width={14} height={14} />
-                    <span>{t("rules.wslAntiFootgunHint")}</span>
-                  </span>
-                  <Button size="sm" onClick={handleJumpToWsl}>
-                    {t("rules.wslAntiFootgunBtn")}
-                  </Button>
-                </div>
-              )}
-
-              {!wslPatternHint && cliTargetHint && (
-                <div className="inline-hint warn wsl-inline-callout" style={{ marginTop: 8 }}>
-                  <span className="wsl-inline-callout-text">
-                    <InfoIcon width={14} height={14} />
-                    <span>
-                      {t(
-                        cliTargetHint === "script_wrapper"
-                          ? "rules.cliScriptWrapperHint"
-                          : cliTargetHint === "shared_runtime"
-                            ? "rules.cliSharedRuntimeHint"
-                            : "rules.cliNpmPackageHint",
-                      )}
-                    </span>
-                  </span>
-                  {cliTargetHint === "shared_runtime" && matchMode !== "package_family" && (
-                    <Button size="sm" onClick={() => setPfOpen(true)}>
-                      {t("rules.cliSharedRuntimeFilterBtn")}
-                    </Button>
-                  )}
-                </div>
-              )}
-
-              {matchMode !== "package_family" && (() => {
-                const activeCount = effectiveProcessFilter.activeCount;
-                const hasBothPfCategories = effectiveProcessFilter.hasBothCategories;
-                return (
-                  <div className="rule-adv-net">
-                    <button
-                      type="button"
-                      className="rule-adv-net-toggle"
-                      aria-expanded={pfOpen}
-                      disabled={formDisabled}
-                      onClick={() => setPfOpen((v) => !v)}
-                    >
-                      <span className="rule-adv-net-left">
-                        <ChevronRightIcon
-                          width={14}
-                          height={14}
-                          className={`rule-adv-net-chevron${pfOpen ? " is-open" : ""}`}
-                        />
-                        <span className="rule-adv-net-title">{t("rules.pfTitle")}</span>
-                        <span className="rule-adv-net-sub">{t("rules.pfSub")}</span>
-                      </span>
-                      <span className="rule-adv-net-badges">
-                        {activeCount > 0 && (
-                          <>
-                            <Badge tone="accent">
-                              {t("rules.pfBadgeActive", { count: activeCount })}
-                            </Badge>
-                            <Badge tone="warn">{t("rules.pfBadgeRuntimeOnly")}</Badge>
-                          </>
-                        )}
-                      </span>
-                    </button>
-                    {pfOpen && (
-                      <div className="rule-adv-net-body rule-pf-body">
-                        <div className="rule-pf-group">
-                          <span className="rule-pf-label">{t("rules.pfCmdLabel")}</span>
-                          <div className="rule-pf-input-row">
-                            <input
-                              type="text"
-                              className="input mono"
-                              value={pfCmdInput}
-                              disabled={formDisabled}
-                              placeholder={t("rules.pfCmdPlaceholder")}
-                              onChange={(e) => {
-                                setPfCmdInput(e.target.value);
-                                setPfFormError(null);
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") {
-                                  e.preventDefault();
-                                  handleAddPfCmdPattern();
-                                }
-                              }}
-                            />
-                            <Button
-                              disabled={formDisabled || !pfCmdInput.trim()}
-                              onClick={handleAddPfCmdPattern}
-                            >
-                              {t("rules.pfCmdAdd")}
-                            </Button>
-                            <Button
-                              disabled={formDisabled}
-                              onClick={handleOpenProcessPickerForFilter}
-                            >
-                              {t("rules.pfCmdPickBtn")}
-                            </Button>
-                          </div>
-                          {pfCmdPatterns.length > 0 ? (
-                            <div className="rule-pf-chips">
-                              {pfCmdPatterns.map((pat) => (
-                                <span key={pat} className="rule-pf-chip mono" title={pat}>
-                                  <span className="rule-pf-chip-text">{pat}</span>
-                                  <button
-                                    type="button"
-                                    className="rule-pf-chip-remove"
-                                    disabled={formDisabled}
-                                    aria-label={`Remove ${pat}`}
-                                    onClick={() =>
-                                      setPfCmdPatterns((prev) => prev.filter((p) => p !== pat))
-                                    }
-                                  >
-                                    ×
-                                  </button>
-                                </span>
-                              ))}
-                            </div>
-                          ) : (
-                            <span className="rule-adv-net-sub">{t("rules.pfCmdEmpty")}</span>
-                          )}
-                        </div>
-
-                        <div className="rule-pf-group">
-                          <span className="rule-pf-label">{t("rules.pfCwdLabel")}</span>
-                          <div className="rule-pf-input-row">
-                            <input
-                              type="text"
-                              className="input mono"
-                              value={pfCwdInput}
-                              disabled={formDisabled}
-                              placeholder={t("rules.pfCwdPlaceholder")}
-                              onChange={(e) => {
-                                setPfCwdInput(e.target.value);
-                                setPfFormError(null);
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") {
-                                  e.preventDefault();
-                                  handleAddPfCwdPrefix();
-                                }
-                              }}
-                            />
-                            <Button
-                              disabled={formDisabled || !pfCwdInput.trim()}
-                              onClick={() => handleAddPfCwdPrefix()}
-                            >
-                              {t("rules.pfCmdAdd")}
-                            </Button>
-                            <Button
-                              disabled={formDisabled}
-                              onClick={handleBrowsePfCwd}
-                            >
-                              {t("rules.pfCwdBrowse")}
-                            </Button>
-                          </div>
-                          {pfCwdPrefixes.length > 0 ? (
-                            <div className="rule-pf-chips">
-                              {pfCwdPrefixes.map((cwd) => (
-                                <span key={cwd} className="rule-pf-chip mono" title={cwd}>
-                                  <span className="rule-pf-chip-text">{cwd}</span>
-                                  <button
-                                    type="button"
-                                    className="rule-pf-chip-remove"
-                                    disabled={formDisabled}
-                                    aria-label={`Remove ${cwd}`}
-                                    onClick={() =>
-                                      setPfCwdPrefixes((prev) => prev.filter((c) => c !== cwd))
-                                    }
-                                  >
-                                    ×
-                                  </button>
-                                </span>
-                              ))}
-                            </div>
-                          ) : (
-                            <span className="rule-adv-net-sub">{t("rules.pfCwdEmpty")}</span>
-                          )}
-                        </div>
-
-                        {hasBothPfCategories && (
-                          <div className="rule-pf-group">
-                            <span className="rule-pf-label">{t("rules.pfCombineLabel")}</span>
-                            <SegmentedControl<ProcessFilterCombineMode>
-                              size="sm"
-                              ariaLabel={t("rules.pfCombineLabel")}
-                              disabled={formDisabled}
-                              value={pfCombineMode}
-                              onChange={setPfCombineMode}
-                              options={[
-                                { value: "all", label: t("rules.pfCombineAll") },
-                                { value: "any", label: t("rules.pfCombineAny") },
-                              ]}
-                            />
-                          </div>
-                        )}
-
-                        {pfFormError && <div className="inline-hint danger">{pfFormError}</div>}
-
-                        {activeCount > 0 && (
-                          <div className="inline-hint warn">{t("rules.pfRuntimeOnlyHint")}</div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
-            </section>
-
-            <section className="rule-form-section">
-              <div className="rule-form-section-title">{t("rules.stepActionTitle")}</div>
-              <SegmentedControl<"proxy" | "block" | "direct">
-                className="rule-action-segmented"
-                role="radiogroup"
-                ariaLabel={t("rules.actionLabel")}
-                disabled={formDisabled}
-                value={actionType}
-                onChange={setActionType}
-                options={[
+              </>
+            }
+          >
+            <div className="rule-editor-tabs-bar">
+              <SubTabBar<"basic" | "advanced">
+                compact
+                value={ruleFormTab}
+                onChange={setRuleFormTab}
+                ariaLabel={editingRule ? t("rules.formEditTitle") : t("rules.formCreateTitle")}
+                tabs={[
+                  { value: "basic", label: t("rules.editorTabBasic") },
                   {
-                    value: "proxy",
-                    label: t("rules.actionProxySeg"),
-                    title: t("rules.actionProxyOpt"),
-                  },
-                  {
-                    value: "block",
-                    label: t("rules.actionBlockSeg"),
-                    title: t("rules.actionBlockOpt"),
-                  },
-                  {
-                    value: "direct",
-                    label: t("rules.actionDirectSeg"),
-                    title: t("rules.actionDirectOpt"),
+                    value: "advanced",
+                    label: t("rules.editorTabAdvanced"),
+                    ...(advancedActiveCount > 0 ? { count: advancedActiveCount } : {}),
                   },
                 ]}
               />
+            </div>
 
-              {actionType === "proxy" && (
+            <form
+              id="rule-editor-form"
+              className="rule-editor-form"
+              onSubmit={(e) => void handleSaveRule(e)}
+            >
+              {ruleFormTab === "basic" && (
                 <>
-                  {showTargetSourcePicker && (
-                    <div className="field">
-                      <label>{t("rules.targetSourceLabel")}</label>
-                      <CustomSelect
-                        fullWidth
-                        disabled={formDisabled}
-                        value={ruleTargetSource}
-                        onChange={(nextSource) => {
-                          setRuleTargetSource(nextSource);
-                          setRuleMihomoTarget("");
+                  <section className="rule-form-section">
+                    <div className="rule-form-section-title">{t("rules.stepTargetTitle")}</div>
+
+                    {isBatchMode && (
+                      <div className="rule-batch-card">
+                        <div className="rule-batch-head">
+                          <span className="rule-batch-title">
+                            {t("rules.batchSelectedTitle", { count: batchTargets.length })}
+                          </span>
+                          <div className="rule-batch-actions">
+                            <div
+                              ref={targetMenuAnchorRef}
+                              className="rule-split-wrap is-compact"
+                            >
+                              <button
+                                type="button"
+                                className="btn is-sm rule-split-btn rule-split-main"
+                                disabled={formDisabled}
+                                onClick={() => {
+                                  setShowTargetMenu(false);
+                                  handleOpenAppPicker();
+                                }}
+                              >
+                                <PlusIcon width={13} height={13} />
+                                <span>{t("rules.batchAddMoreBtn")}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn is-sm rule-split-btn rule-split-caret"
+                                aria-haspopup="menu"
+                                aria-expanded={showTargetMenu}
+                                aria-label={t("rules.pickMoreMenuAria")}
+                                disabled={formDisabled}
+                                onClick={() => setShowTargetMenu((v) => !v)}
+                              >
+                                <ChevronDownIcon width={13} height={13} />
+                              </button>
+                              {showTargetMenu && renderTargetDropdownMenu(true, true)}
+                            </div>
+                            <Button
+                              size="sm"
+                              disabled={formDisabled}
+                              onClick={() => {
+                                setBatchTargets([]);
+                                setPattern("");
+                                ruleNameManuallyEditedRef.current = false;
+                                setRuleName("");
+                              }}
+                            >
+                              {t("rules.batchClearAllBtn")}
+                            </Button>
+                          </div>
+                        </div>
+                        <div className="rule-batch-list">
+                          {batchTargets.map((item) => {
+                            const exists = existingRuleTargetKeySet.has(item.key);
+                            return (
+                              <div key={item.key} className="rule-batch-item">
+                                <RuleAppIcon
+                                  lazy
+                                  matchMode={item.matchMode}
+                                  pattern={item.pattern}
+                                  iconTone={previewIconTone}
+                                  fallbackPackageFamily={item.fallbackPackageFamily}
+                                />
+                                <div className="rule-batch-item-main">
+                                  <div className="rule-batch-item-head">
+                                    <span className="rule-batch-item-name" title={item.name}>
+                                      {item.name}
+                                    </span>
+                                    <Badge tone="info" className="rule-type-badge">
+                                      {t(`mode.${item.matchMode}`)}
+                                    </Badge>
+                                    {exists && (
+                                      <Badge tone="warn">
+                                        {t("rules.batchAlreadyExistsBadge")}
+                                      </Badge>
+                                    )}
+                                  </div>
+                                  <div
+                                    className="rule-batch-item-pattern mono"
+                                    title={item.pattern}
+                                  >
+                                    {item.pattern}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="rule-batch-remove"
+                                  disabled={formDisabled}
+                                  aria-label={`Remove ${item.name}`}
+                                  onClick={() => handleRemoveBatchTarget(item.key)}
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {!isBatchMode && !hasTarget && !showManualTargetEditor && (
+                      <div
+                        className={`rule-target-empty-box${targetMissingError ? " is-error" : ""}`}
+                      >
+                        <div
+                          ref={targetMenuAnchorRef}
+                          className="rule-split-wrap is-primary-entry"
+                        >
+                          <button
+                            type="button"
+                            className="btn is-primary rule-split-btn rule-split-main"
+                            disabled={formDisabled}
+                            onClick={() => {
+                              setShowTargetMenu(false);
+                              handleOpenAppPicker();
+                            }}
+                          >
+                            <CpuIcon />
+                            <span>{t("rules.pickAppPrimary")}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn is-primary rule-split-btn rule-split-caret"
+                            aria-haspopup="menu"
+                            aria-expanded={showTargetMenu}
+                            aria-label={t("rules.pickMoreMenuAria")}
+                            disabled={formDisabled}
+                            onClick={() => setShowTargetMenu((v) => !v)}
+                          >
+                            <ChevronDownIcon width={14} height={14} />
+                          </button>
+                          {showTargetMenu && renderTargetDropdownMenu(false)}
+                        </div>
+                        <div className="rule-target-empty-hint">{t("rules.targetEmptyHint")}</div>
+                        {targetMissingError && (
+                          <div className="inline-hint danger rule-target-missing-hint">
+                            {t("rules.errMissingTarget")}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {!isBatchMode && hasTarget && (
+                      <div className="rule-target-preview-card">
+                        <RuleAppIcon
+                          matchMode={matchMode}
+                          pattern={pattern}
+                          iconTone={previewIconTone}
+                        />
+                        <div className="rule-target-preview-main">
+                          <div className="rule-target-preview-head">
+                            <span
+                              className="rule-target-preview-name"
+                              title={targetDisplayName}
+                            >
+                              {targetDisplayName}
+                            </span>
+                            <Badge tone="info" className="rule-type-badge">
+                              {t(`mode.${matchMode}`)}
+                            </Badge>
+                          </div>
+                          <div
+                            className="rule-target-preview-pattern mono"
+                            title={trimmedPattern}
+                          >
+                            {trimmedPattern}
+                          </div>
+                        </div>
+                        <div className="rule-target-preview-actions">
+                          {!editingRule && (
+                            <Button
+                              size="sm"
+                              disabled={formDisabled}
+                              onClick={handleOpenAppPicker}
+                            >
+                              <PlusIcon width={13} height={13} />
+                              <span>{t("rules.batchAddMoreBtn")}</span>
+                            </Button>
+                          )}
+                          <div
+                            ref={targetMenuAnchorRef}
+                            className="rule-split-wrap is-compact"
+                          >
+                            <button
+                              type="button"
+                              className="btn is-sm rule-split-btn rule-split-main"
+                              disabled={formDisabled}
+                              onClick={() => {
+                                setShowTargetMenu(false);
+                                handleOpenAppPicker();
+                              }}
+                            >
+                              <span>{t("rules.changeAppBtn")}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn is-sm rule-split-btn rule-split-caret"
+                              aria-haspopup="menu"
+                              aria-expanded={showTargetMenu}
+                              aria-label={t("rules.pickMoreMenuAria")}
+                              disabled={formDisabled}
+                              onClick={() => setShowTargetMenu((v) => !v)}
+                            >
+                              <ChevronDownIcon width={13} height={13} />
+                            </button>
+                            {showTargetMenu && renderTargetDropdownMenu(true)}
+                          </div>
+                          <Button
+                            size="sm"
+                            disabled={formDisabled}
+                            title={t("rules.adjustTargetTitle")}
+                            onClick={() => setShowManualTargetEditor((v) => !v)}
+                          >
+                            {showManualTargetEditor
+                              ? t("rules.collapseAdvancedFields")
+                              : t("rules.adjustTargetBtn")}
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+
+                    {!isBatchMode && showManualTargetEditor && (
+                      <div
+                        className={`rule-target-advanced-panel${
+                          targetMissingError && !hasTarget ? " is-error" : ""
+                        }`}
+                      >
+                        <div className="rule-target-advanced-head">
+                          <span className="rule-target-advanced-title">
+                            {t("rules.manualEditorTitle")}
+                          </span>
+                          <Button
+                            size="sm"
+                            disabled={formDisabled}
+                            onClick={() => setShowManualTargetEditor(false)}
+                          >
+                            {t("rules.collapseAdvancedFields")}
+                          </Button>
+                        </div>
+                        <div className="rule-target-advanced-grid">
+                          <div className="field">
+                            <label>{t("rules.nameLabel")}</label>
+                            <input
+                              className="input"
+                              type="text"
+                              disabled={formDisabled}
+                              value={ruleName}
+                              onChange={(e) => {
+                                ruleNameManuallyEditedRef.current = true;
+                                setRuleName(e.target.value);
+                              }}
+                              placeholder={t("rules.namePlaceholder")}
+                            />
+                          </div>
+                          <div className="field">
+                            <label>{t("rules.matchModeLabel")}</label>
+                            <CustomSelect<MatchMode>
+                              fullWidth
+                              disabled={formDisabled}
+                              value={matchMode}
+                              onChange={(next) => {
+                                targetPickTracker.invalidate();
+                                setMatchMode(next);
+                                setInspectedTargetState(null);
+                                setResolvedFileNotice(null);
+                              }}
+                              options={[
+                                { value: "executable_path", label: t("rules.matchModeExe") },
+                                { value: "directory_prefix", label: t("rules.matchModeDir") },
+                                { value: "process_name", label: t("rules.matchModeProc") },
+                                { value: "package_family", label: t("rules.matchModePkg") },
+                              ]}
+                            />
+                          </div>
+                        </div>
+                        <div className="field">
+                          <label>
+                            {matchMode === "package_family"
+                              ? t("rules.targetLabelPkg")
+                              : t("rules.targetLabel")}
+                          </label>
+                          <div className="rule-manual-target-row">
+                            <input
+                              ref={targetPatternInputRef}
+                              className="input mono"
+                              type="text"
+                              disabled={formDisabled}
+                              value={pattern}
+                              onChange={(e) => {
+                                targetPickTracker.invalidate();
+                                setPattern(e.target.value);
+                                if (!editingRule) {
+                                  setBatchTargets([]);
+                                }
+                                if (e.target.value.trim()) {
+                                  setTargetMissingError(false);
+                                }
+                                setInspectedTargetState(null);
+                                setResolvedFileNotice(null);
+                              }}
+                              onPaste={handleTargetInputPaste}
+                              placeholder={
+                                matchMode === "package_family"
+                                  ? t("rules.targetPlaceholderPkg")
+                                  : t("rules.targetPlaceholder")
+                              }
+                            />
+                            {!editingRule && manualBatchPreview.length > 1 && (
+                              <Button
+                                disabled={formDisabled}
+                                onClick={handleAddManualTargetsToBatch}
+                              >
+                                {t("rules.batchAddMoreBtn")} ({manualBatchPreview.length})
+                              </Button>
+                            )}
+                          </div>
+                          {!editingRule && matchMode === "process_name" && (
+                            <div className="setting-hint-muted">
+                              {t("rules.batchManualMultiHint")}
+                            </div>
+                          )}
+                        </div>
+                        {targetMissingError && !hasTarget && (
+                          <div className="inline-hint danger rule-target-missing-hint">
+                            {t("rules.errMissingTarget")}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {!isBatchMode && (inspectedTargetSuggestion ? (
+                      <div
+                        className="inline-hint"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
                         }}
-                        options={targetSourceOptions}
-                      />
-                    </div>
-                  )}
-                  <div className="field">
-                    <label>{t("rules.proxyTargetLabel")}</label>
-                    <CustomSelect
-                      fullWidth
-                      searchable
-                      searchPlaceholder={t("rules.proxyTargetSearchPlaceholder")}
-                      emptySearchText={
-                        ruleTargetSource && (selectedSourceEntry?.nodes.length ?? 0) === 0
-                          ? t("rules.crossProfileEmptyNodes")
-                          : t("rules.proxyTargetSearchEmpty")
-                      }
-                      placeholder={
-                        ruleTargetSource
-                          ? t("rules.crossProfileNodePlaceholder")
-                          : ""
-                      }
-                      disabled={formDisabled}
-                      value={ruleMihomoTarget}
-                      onChange={setRuleMihomoTarget}
-                      options={targetOptions}
-                    />
-                    {ruleTargetSource !== "" && (
-                      <div className="inline-hint" style={{ marginTop: 8 }}>
-                        {t("rules.crossProfilePinnedHint")}
+                      >
+                        <span>
+                          <AlertIcon style={{ verticalAlign: "middle", marginRight: 6 }} />
+                          {formatResolveSuggestionText(inspectedTargetSuggestion)}
+                        </span>
+                        <Button
+                          size="sm"
+                          disabled={formDisabled}
+                          onClick={() => {
+                            targetPickTracker.invalidate();
+                            applyResolvedRuleTarget(inspectedTargetSuggestion);
+                          }}
+                        >
+                          {inspectedTargetSuggestion.kind === "package_family"
+                            ? t("rules.resolveApplyPkgBtn")
+                            : t("rules.resolveApplyTargetBtn")}
+                        </Button>
+                      </div>
+                    ) : (
+                      resolvedFileNotice && (
+                        <div className="inline-hint">
+                          <CheckCircleIcon style={{ verticalAlign: "middle", marginRight: 6 }} />
+                          <span>{resolvedFileNotice}</span>
+                        </div>
+                      )
+                    ))}
+
+                    {!isBatchMode && wslPatternHint && (
+                      <div className="inline-hint warn wsl-inline-callout">
+                        <span className="wsl-inline-callout-text">
+                          <InfoIcon width={14} height={14} />
+                          <span>{t("rules.wslAntiFootgunHint")}</span>
+                        </span>
+                        <Button size="sm" onClick={handleJumpToWsl}>
+                          {t("rules.wslAntiFootgunBtn")}
+                        </Button>
                       </div>
                     )}
-                    {!serviceOffline && status?.mihomo && !status.mihomo.running && (
-                      <div className="inline-hint warn" style={{ marginTop: 8 }}>
-                        {t("rules.coreNotRunningHint")}
+
+                    {!isBatchMode && !wslPatternHint && cliTargetHint && (
+                      <div className="inline-hint warn wsl-inline-callout">
+                        <span className="wsl-inline-callout-text">
+                          <InfoIcon width={14} height={14} />
+                          <span>
+                            {t(
+                              cliTargetHint === "script_wrapper"
+                                ? "rules.cliScriptWrapperHint"
+                                : cliTargetHint === "shared_runtime"
+                                  ? "rules.cliSharedRuntimeHint"
+                                  : "rules.cliNpmPackageHint",
+                            )}
+                          </span>
+                        </span>
+                        {cliTargetHint === "shared_runtime" && matchMode !== "package_family" && (
+                          <Button
+                            size="sm"
+                            onClick={() => {
+                              setRuleFormTab("advanced");
+                              setPfOpen(true);
+                            }}
+                          >
+                            {t("rules.cliSharedRuntimeFilterBtn")}
+                          </Button>
+                        )}
                       </div>
                     )}
-                    {!serviceOffline &&
-                      status?.mihomo &&
-                      !status.mihomo.has_profile &&
-                      ruleTargetSource === "" &&
-                      ruleMihomoTarget.trim() === "" && (
-                        <div className="inline-hint warn" style={{ marginTop: 8 }}>
-                          {t("rules.noProfileAutoWarn")}
+
+                    {!isBatchMode &&
+                      matchMode !== "package_family" &&
+                      cliTargetHint !== "shared_runtime" &&
+                      effectiveProcessFilter.activeCount > 0 && (
+                        <div className="inline-hint wsl-inline-callout">
+                          <span className="wsl-inline-callout-text">
+                            <InfoIcon width={14} height={14} />
+                            <span>
+                              {t("rules.pfTitle")} ·{" "}
+                              {t("rules.pfBadgeActive", {
+                                count: effectiveProcessFilter.activeCount,
+                              })}
+                            </span>
+                          </span>
+                          <Button
+                            size="sm"
+                            onClick={() => {
+                              setRuleFormTab("advanced");
+                              setPfOpen(true);
+                            }}
+                          >
+                            {t("rules.pfJumpAdvancedBtn")}
+                          </Button>
                         </div>
                       )}
-                  </div>
+                  </section>
+
+                  <section className="rule-form-section">
+                    <div className="rule-form-section-title">{t("rules.stepActionTitle")}</div>
+                    <SegmentedControl<"proxy" | "block" | "direct">
+                      className="rule-action-segmented"
+                      role="radiogroup"
+                      ariaLabel={t("rules.actionLabel")}
+                      disabled={formDisabled}
+                      value={actionType}
+                      onChange={setActionType}
+                      options={[
+                        {
+                          value: "proxy",
+                          label: t("rules.actionProxySeg"),
+                          title: t("rules.actionProxyOpt"),
+                        },
+                        {
+                          value: "block",
+                          label: t("rules.actionBlockSeg"),
+                          title: t("rules.actionBlockOpt"),
+                        },
+                        {
+                          value: "direct",
+                          label: t("rules.actionDirectSeg"),
+                          title: t("rules.actionDirectOpt"),
+                        },
+                      ]}
+                    />
+
+                    {actionType === "proxy" && (
+                      <>
+                        <div className={showTargetSourcePicker ? "rule-outbound-grid" : ""}>
+                          {showTargetSourcePicker && (
+                            <div className="field">
+                              <label>{t("rules.targetSourceLabel")}</label>
+                              <CustomSelect
+                                fullWidth
+                                disabled={formDisabled}
+                                value={ruleTargetSource}
+                                onChange={(nextSource) => {
+                                  setRuleTargetSource(nextSource);
+                                  setRuleMihomoTarget("");
+                                }}
+                                options={targetSourceOptions}
+                              />
+                            </div>
+                          )}
+                          <div className="field">
+                            <label>{t("rules.proxyTargetLabel")}</label>
+                            <CustomSelect
+                              fullWidth
+                              searchable
+                              searchPlaceholder={t("rules.proxyTargetSearchPlaceholder")}
+                              emptySearchText={
+                                ruleTargetSource && (selectedSourceEntry?.nodes.length ?? 0) === 0
+                                  ? t("rules.crossProfileEmptyNodes")
+                                  : t("rules.proxyTargetSearchEmpty")
+                              }
+                              placeholder={
+                                ruleTargetSource
+                                  ? t("rules.crossProfileNodePlaceholder")
+                                  : ""
+                              }
+                              disabled={formDisabled}
+                              value={ruleMihomoTarget}
+                              onChange={setRuleMihomoTarget}
+                              options={targetOptions}
+                            />
+                          </div>
+                        </div>
+                        {ruleTargetSource !== "" && (
+                          <div className="inline-hint">
+                            {t("rules.crossProfilePinnedHint")}
+                          </div>
+                        )}
+                        {!serviceOffline && status?.mihomo && !status.mihomo.running && (
+                          <div className="inline-hint warn">
+                            {t("rules.coreNotRunningHint")}
+                          </div>
+                        )}
+                        {!serviceOffline &&
+                          status?.mihomo &&
+                          !status.mihomo.has_profile &&
+                          ruleTargetSource === "" &&
+                          ruleMihomoTarget.trim() === "" && (
+                            <div className="inline-hint warn">
+                              {t("rules.noProfileAutoWarn")}
+                            </div>
+                          )}
+                      </>
+                    )}
+                  </section>
+
+                  <section className="rule-form-section">
+                    <div className="rule-form-section-title">
+                      {t("rules.stepProtectionTitle")}
+                    </div>
+                    <div className="rule-core-toggles-grid">
+                      <div className="rule-core-toggle-card">
+                        <div className="rule-core-toggle-label">
+                          <CpuIcon width={14} height={14} />
+                          <span>{t("rules.includeChildrenTitle")}</span>
+                          <HelpTooltip
+                            title={t("rules.includeChildrenTitle")}
+                            description={t("rules.includeChildrenDesc")}
+                          />
+                        </div>
+                        <ToggleSwitch
+                          size="sm"
+                          checked={includeChildren}
+                          disabled={formDisabled}
+                          onChange={setIncludeChildren}
+                          ariaLabel={t("rules.includeChildrenAria")}
+                        />
+                      </div>
+                      {actionType !== "direct" && (
+                        <div className="rule-core-toggle-card">
+                          <div className="rule-core-toggle-label">
+                            <ShieldIcon width={14} height={14} />
+                            <span>{t("rules.killSwitchTitle")}</span>
+                            <HelpTooltip
+                              title={t("rules.killSwitchTitle")}
+                              description={
+                                actionType === "block"
+                                  ? matchMode === "process_name" ||
+                                    isRuleFormProcessFilterActive ||
+                                    batchHasProcessName
+                                    ? t("rules.blockViaServiceTip")
+                                    : t("rules.killSwitchBlockAlwaysTip")
+                                  : t("rules.killSwitchDesc")
+                              }
+                            />
+                          </div>
+                          <ToggleSwitch
+                            size="sm"
+                            checked={actionType === "block" ? true : killSwitch}
+                            disabled={formDisabled || actionType === "block"}
+                            onChange={setKillSwitch}
+                            ariaLabel={t("rules.killSwitchAria")}
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {actionType !== "direct" &&
+                      killSwitch &&
+                      (matchMode === "process_name" ||
+                        isRuleFormProcessFilterActive ||
+                        batchHasProcessName) && (
+                        <div className="inline-hint warn">
+                          {matchMode === "process_name" || batchHasProcessName
+                            ? t("rules.processNameHint")
+                            : t("rules.pfRuntimeOnlyHint")}
+                        </div>
+                      )}
+                  </section>
                 </>
               )}
-            </section>
 
-            <section className="rule-form-section">
-              <div className="rule-form-section-title">
-                {t("rules.stepProtectionTitle")}
-              </div>
-              <div className="form-toggles">
-                <SettingRow
-                  icon={<CpuIcon />}
-                  iconTone="info"
-                  title={t("rules.includeChildrenTitle")}
-                  description={t("rules.includeChildrenDesc")}
-                  control={
-                    <ToggleSwitch
-                      checked={includeChildren}
-                      disabled={formDisabled}
-                      onChange={setIncludeChildren}
-                      ariaLabel={t("rules.includeChildrenAria")}
-                    />
-                  }
-                />
-                {actionType !== "direct" && (
-                  <SettingRow
-                    icon={<ShieldIcon />}
-                    iconTone="accent"
-                    title={t("rules.killSwitchTitle")}
-                    description={
-                      actionType === "block"
-                        ? matchMode === "process_name" || isRuleFormProcessFilterActive
-                          ? t("rules.blockViaServiceTip")
-                          : t("rules.killSwitchBlockAlwaysTip")
-                        : t("rules.killSwitchDesc")
-                    }
-                    control={
-                      <ToggleSwitch
-                        checked={actionType === "block" ? true : killSwitch}
-                        disabled={formDisabled || actionType === "block"}
-                        onChange={setKillSwitch}
-                        ariaLabel={t("rules.killSwitchAria")}
-                      />
-                    }
-                  />
-                )}
-              </div>
+              {ruleFormTab === "advanced" && (
+                <section className="rule-form-section">
+                  {!hasAnyAdvancedSection && (
+                    <EmptyState description={t("rules.advancedNoneForAction")} />
+                  )}
 
-              {actionType !== "direct" &&
-                killSwitch &&
-                (matchMode === "process_name" || isRuleFormProcessFilterActive) && (
-                  <div className="inline-hint warn">
-                    {matchMode === "process_name"
-                      ? t("rules.processNameHint")
-                      : t("rules.pfRuntimeOnlyHint")}
-                  </div>
-                )}
-
-              {actionType === "proxy" && (
+                  {actionType === "proxy" && (
                 <>
                   <div className="rule-adv-net">
                     <button
@@ -5019,18 +5569,23 @@ export function RulesPage({
                   })()}
                 </>
               )}
-            </section>
 
-            <div className="form-footer">
-              <Button
-                type="submit"
-                variant="primary"
-                disabled={formDisabled || targetPicking}
-              >
-                {t("rules.saveAndApply")}
-              </Button>
-            </div>
-          </form>
+                  {renderProcessFilterPanel()}
+
+                  {isBatchMode && (
+                    <div className="inline-hint">
+                      <InfoIcon
+                        width={14}
+                        height={14}
+                        style={{ verticalAlign: "middle", marginRight: 6 }}
+                      />
+                      {t("rules.advancedBatchPfNote")}
+                    </div>
+                  )}
+                </section>
+              )}
+            </form>
+          </Modal>
         );
       })()}
 
@@ -7095,6 +7650,42 @@ export function RulesPage({
             </Button>
           </>
         }
+        footer={
+          pickerMultiSelect ? (
+            <>
+              <div className="picker-footer-summary">
+                <span>
+                  {pickerDraftTargets.length > 0
+                    ? t("rules.pickerSelectedCount", {
+                        count: pickerDraftTargets.length,
+                      })
+                    : t("rules.pickerMultiHint")}
+                </span>
+                {pickerDraftTargets.length > 0 && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setPickerDraftTargets([])}
+                  >
+                    {t("rules.pickerClearSelection")}
+                  </Button>
+                )}
+              </div>
+              <div className="modal-footer-actions">
+                <Button onClick={closeAppPicker}>{t("common.cancel")}</Button>
+                <Button
+                  variant="primary"
+                  disabled={pickerDraftTargets.length === 0}
+                  onClick={handleConfirmMultiPick}
+                >
+                  {t("rules.pickerConfirmCount", {
+                    count: pickerDraftTargets.length,
+                  })}
+                </Button>
+              </div>
+            </>
+          ) : undefined
+        }
       >
         <div className="modal-toolbar picker-toolbar">
           <SubTabBar<"installed" | "processes">
@@ -7206,13 +7797,38 @@ export function RulesPage({
                     const isSharedExe = !isMsix && Boolean(aliasText);
                     const fullAliasTitle =
                       app.aliases && app.aliases.length > 0 ? app.aliases.join(" / ") : undefined;
+                    const batchTarget = toBatchTargetFromInstalledApp(app);
+                    const alreadyExists =
+                      pickerMultiSelect &&
+                      Boolean(batchTarget && existingRuleTargetKeySet.has(batchTarget.key));
+                    const isSelected =
+                      pickerMultiSelect &&
+                      Boolean(
+                        batchTarget &&
+                          pickerDraftTargets.some((t) => t.key === batchTarget.key),
+                      );
                     return (
                       <button
                         key={app.id}
                         type="button"
-                        className="process-picker-item"
+                        disabled={alreadyExists}
+                        aria-pressed={pickerMultiSelect ? isSelected : undefined}
+                        title={alreadyExists ? t("rules.pickerAlreadyExistsTip") : undefined}
+                        className={`process-picker-item${
+                          isSelected ? " is-selected" : ""
+                        }${alreadyExists ? " is-existing is-disabled" : ""}`}
                         onClick={() => handleSelectInstalledApp(app)}
                       >
+                        {pickerMultiSelect && (
+                          <span
+                            className={`process-picker-check${
+                              isSelected ? " is-checked" : ""
+                            }${alreadyExists ? " is-disabled" : ""}`}
+                            aria-hidden="true"
+                          >
+                            {isSelected && <CheckIcon width={11} height={11} />}
+                          </span>
+                        )}
                         <RuleAppIcon
                           lazy
                           matchMode={isMsix ? "package_family" : "executable_path"}
@@ -7226,6 +7842,11 @@ export function RulesPage({
                             <Badge tone={isMsix ? "accent" : "neutral"}>
                               {isMsix ? "MSIX" : t("rules.appPickerDesktopBadge")}
                             </Badge>
+                            {alreadyExists && (
+                              <Badge tone="neutral">
+                                {t("rules.pickerAlreadyExistsBadge")}
+                              </Badge>
+                            )}
                             {isSharedExe && (
                               <Badge tone="warn">
                                 {t("rules.appPickerSharedExeBadge")}
@@ -7298,17 +7919,36 @@ export function RulesPage({
                     pickerForFilterOnly,
                     instances.length,
                   );
-                  const rowDisabled = rowAction === "disabled_no_instances";
+                  const procBatchTarget = toBatchTargetFromProcess(proc);
+                  const alreadyExists =
+                    pickerMultiSelect &&
+                    existingRuleTargetKeySet.has(procBatchTarget.key);
+                  const isSelected =
+                    pickerMultiSelect &&
+                    pickerDraftTargets.some((t) => t.key === procBatchTarget.key);
+                  const rowDisabled =
+                    rowAction === "disabled_no_instances" || alreadyExists;
                   return (
                     <div key={proc.exe_path} className="process-picker-group">
                       <div className="process-picker-row">
                         <button
                           type="button"
-                          className={`process-picker-item${rowDisabled ? " is-disabled" : ""}`}
+                          aria-pressed={pickerMultiSelect ? isSelected : undefined}
+                          className={`process-picker-item${
+                            isSelected ? " is-selected" : ""
+                          }${alreadyExists ? " is-existing" : ""}${
+                            rowDisabled ? " is-disabled" : ""
+                          }`}
                           disabled={rowDisabled}
-                          title={rowDisabled ? t("rules.procPickerNoInstancesHint") : undefined}
+                          title={
+                            alreadyExists
+                              ? t("rules.pickerAlreadyExistsTip")
+                              : rowAction === "disabled_no_instances"
+                                ? t("rules.procPickerNoInstancesHint")
+                                : undefined
+                          }
                           onClick={() => {
-                            if (rowAction === "disabled_no_instances") {
+                            if (rowDisabled) {
                               return;
                             }
                             if (rowAction === "toggle_instances") {
@@ -7321,6 +7961,16 @@ export function RulesPage({
                             }
                           }}
                         >
+                          {pickerMultiSelect && (
+                            <span
+                              className={`process-picker-check${
+                                isSelected ? " is-checked" : ""
+                              }${alreadyExists ? " is-disabled" : ""}`}
+                              aria-hidden="true"
+                            >
+                              {isSelected && <CheckIcon width={11} height={11} />}
+                            </span>
+                          )}
                           <RuleAppIcon
                             lazy
                             matchMode="executable_path"
@@ -7334,6 +7984,11 @@ export function RulesPage({
                               <Badge tone="neutral" mono>
                                 PID {displayPid}
                               </Badge>
+                              {alreadyExists && (
+                                <Badge tone="neutral">
+                                  {t("rules.pickerAlreadyExistsBadge")}
+                                </Badge>
+                              )}
                               {proc.instance_count > 1 && (
                                 <Badge tone="info">
                                   {t("rules.procPickerInstances", { count: proc.instance_count })}

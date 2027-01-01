@@ -944,6 +944,12 @@ export interface RuleSaveResult {
   apply_error?: string | null;
 }
 
+export interface RulesBatchSaveResult {
+  persisted: boolean;
+  rules: AppRule[];
+  apply_error?: string | null;
+}
+
 export interface RuleDeleteResult {
   persisted: boolean;
   rule_id: string;
