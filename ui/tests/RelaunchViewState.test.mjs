@@ -58,6 +58,18 @@ describe("buildRelaunchViewState", () => {
     assert.deepEqual(
       buildRelaunchViewState({
         page: "proxies",
+        proxySubTab: "groups",
+        scrollTop: 0,
+      }),
+      {
+        page: "proxies",
+        proxy_sub_tab: "groups",
+      },
+    );
+
+    assert.deepEqual(
+      buildRelaunchViewState({
+        page: "proxies",
         proxySubTab: "providers",
         routingSubTab: "templates",
         logsSubTab: "mihomo",
@@ -150,6 +162,19 @@ describe("sanitizeRelaunchViewState", () => {
       "logs",
       "settings",
     ];
+    assert.deepEqual(
+      sanitizeRelaunchViewState({
+        page: "proxies",
+        proxy_sub_tab: "groups",
+        scroll_top: 120,
+      }),
+      {
+        page: "proxies",
+        proxy_sub_tab: "groups",
+        scroll_top: 120,
+      },
+    );
+
     for (const page of pages) {
       const cleaned = sanitizeRelaunchViewState({
         page,

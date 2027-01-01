@@ -96,7 +96,7 @@ import {
   type SelectOption,
 } from "../components/ui";
 
-export type ProxySubTab = "mihomo" | "providers" | "external";
+export type ProxySubTab = "mihomo" | "groups" | "providers" | "external";
 
 function isLoopbackHost(host: string): boolean {
   const cleaned = host.trim().replace(/^\[|\]$/g, "").toLowerCase();
@@ -842,6 +842,7 @@ export function ProxiesPage({
     setGroupTolerance(String(g.tolerance_ms ?? 50));
     setGroupStrategy(g.strategy ?? "consistent_hashing");
     onError(null);
+    onScrollTop();
   };
 
   const handleApplyRegionPresetGlobal = (pattern: string) => {
@@ -1225,12 +1226,58 @@ export function ProxiesPage({
     }
   };
 
+  const coreStoppedBanner =
+    !serviceOffline && status?.mihomo && !status.mihomo.running ? (
+      <Banner
+        tone="warn"
+        icon={<AlertIcon />}
+        title={t("proxies.coreStoppedTitle")}
+        description={t("proxies.coreStoppedHint")}
+        actions={
+          !status.mihomo.enabled ? (
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={adminBtnDisabled}
+              uacLocked={adminUac}
+              onUacElevate={onRelaunchAsAdmin}
+              title={adminTip}
+              onClick={() => void onSaveMihomoPatch({ enabled: true })}
+            >
+              {t("mihomoProxies.enableCoreBtn")}
+            </Button>
+          ) : undefined
+        }
+      />
+    ) : null;
+
   return (
     <>
       <PageHeader
         title={t("proxies.title")}
         actions={
-          proxySubTab === "external" ? (
+          proxySubTab === "groups" ? (
+            <Button
+              variant="primary"
+              disabled={serviceOffline}
+              onClick={() => {
+                if (groupEditorOpen && !editingGroup) {
+                  setShowGroupForm(false);
+                } else {
+                  resetGroupForm();
+                  setShowGroupForm(true);
+                  onScrollTop();
+                }
+              }}
+            >
+              <PlusIcon />
+              <span>
+                {groupEditorOpen && !editingGroup
+                  ? t("proxies.collapseForm")
+                  : t("customGroups.addBtn")}
+              </span>
+            </Button>
+          ) : proxySubTab === "external" ? (
             <Button
               variant="primary"
               disabled={serviceOffline}
@@ -1260,6 +1307,11 @@ export function ProxiesPage({
         onChange={onSubTabChange}
         tabs={[
           { value: "mihomo", label: t("proxies.tabMihomo") },
+          {
+            value: "groups",
+            label: t("proxies.tabCustomGroups"),
+            count: customProxyGroups.length,
+          },
           {
             value: "providers",
             label: t("proxies.tabProviders"),
@@ -1495,29 +1547,7 @@ export function ProxiesPage({
 
       {proxySubTab === "external" && (
         <>
-          {!serviceOffline && status?.mihomo && !status.mihomo.running && (
-            <Banner
-              tone="warn"
-              icon={<AlertIcon />}
-              title={t("proxies.coreStoppedTitle")}
-              description={t("proxies.coreStoppedHint")}
-              actions={
-                !status.mihomo.enabled ? (
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={adminBtnDisabled}
-                    uacLocked={adminUac}
-                    onUacElevate={onRelaunchAsAdmin}
-                    title={adminTip}
-                    onClick={() => void onSaveMihomoPatch({ enabled: true })}
-                  >
-                    {t("mihomoProxies.enableCoreBtn")}
-                  </Button>
-                ) : undefined
-              }
-            />
-          )}
+          {coreStoppedBanner}
 
           {proxyEditorOpen && (
             <form className="form-card" onSubmit={(e) => void handleSaveProxy(e)}>
@@ -2060,25 +2090,13 @@ export function ProxiesPage({
               })
             )}
           </SettingGroup>
+        </>
+      )}
 
-          <SettingGroup
-            title={t("customGroups.title")}
-            action={
-              !groupEditorOpen ? (
-                <Button
-                  size="sm"
-                  disabled={serviceOffline}
-                  onClick={() => {
-                    resetGroupForm();
-                    setShowGroupForm(true);
-                  }}
-                >
-                  <PlusIcon />
-                  <span>{t("customGroups.addBtn")}</span>
-                </Button>
-              ) : undefined
-            }
-          >
+      {proxySubTab === "groups" && (
+        <>
+          {coreStoppedBanner}
+          <SettingGroup title={t("customGroups.title")}>
             <div className="custom-group-subtitle">{t("customGroups.subtitle")}</div>
             {groupEditorOpen && (
               <form className="custom-group-form" onSubmit={handleSaveGroup}>

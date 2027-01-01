@@ -50,6 +50,7 @@ const ALLOWED_PAGES = new Set<NavPage>([
 
 const ALLOWED_PROXY_SUB_TABS = new Set<ProxySubTab>([
   "mihomo",
+  "groups",
   "providers",
   "external",
 ]);

@@ -1702,6 +1702,7 @@ const zhCN = {
   "dash.uptimeLabel": "运行时间",
 
   "proxies.tabMihomo": "内置内核策略组",
+  "proxies.tabCustomGroups": "自定义代理组",
   "proxies.tabProviders": "代理集合",
   "proxies.tabExternal": "独立代理服务器",
   "mihomoProxies.searchPlaceholder": "搜索策略组或节点名称…",
@@ -3932,6 +3933,7 @@ const zhTW: Record<TranslationKey, string> = {
   "dash.uptimeLabel": "執行時間",
 
   "proxies.tabMihomo": "內建核心策略群組",
+  "proxies.tabCustomGroups": "自訂代理群組",
   "proxies.tabProviders": "代理集合",
   "proxies.tabExternal": "獨立代理伺服器",
   "mihomoProxies.searchPlaceholder": "搜尋策略群組或節點名稱…",
@@ -6160,6 +6162,7 @@ const en: Record<TranslationKey, string> = {
   "dash.uptimeLabel": "Uptime",
 
   "proxies.tabMihomo": "Built-in Core Nodes",
+  "proxies.tabCustomGroups": "Custom Groups",
   "proxies.tabProviders": "Proxy Providers",
   "proxies.tabExternal": "Custom Servers",
   "mihomoProxies.searchPlaceholder": "Search groups or nodes...",
@@ -8388,6 +8391,7 @@ const ru: Record<TranslationKey, string> = {
   "dash.uptimeLabel": "Время работы",
 
   "proxies.tabMihomo": "Узлы встроенного ядра",
+  "proxies.tabCustomGroups": "Свои группы",
   "proxies.tabProviders": "Провайдеры прокси",
   "proxies.tabExternal": "Свои серверы",
   "mihomoProxies.searchPlaceholder": "Поиск групп или узлов...",
