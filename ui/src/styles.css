@@ -7508,8 +7508,8 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 .dash-metrics {
   display: grid;
   grid-template-columns:
-    minmax(0, 1fr) minmax(0, 1fr) minmax(0, 2.4fr) minmax(0, 1fr)
-    minmax(0, 1.2fr);
+    minmax(0, 0.9fr) minmax(0, 0.9fr) minmax(292px, 2.5fr) minmax(0, 1fr)
+    minmax(0, 1.1fr);
   margin: 16px 0 18px;
 }
 
@@ -7519,7 +7519,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   gap: 5px;
   min-width: 0;
   overflow-x: clip;
-  padding: 2px 18px;
+  padding: 2px 16px;
   border-left: 1px solid var(--border);
 }
 
@@ -7633,7 +7633,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   margin-left: auto;
 }
 
-@container dash-metrics (max-width: 930px) {
+@container dash-metrics (max-width: 740px) {
   .dash-metrics {
     grid-template-columns: repeat(4, minmax(0, 1fr));
     row-gap: 12px;
@@ -7648,7 +7648,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   }
 
   .dash-metric.is-wide + .dash-metric {
-    padding-left: 18px;
+    padding-left: 16px;
     border-left: 1px solid var(--border);
   }
 

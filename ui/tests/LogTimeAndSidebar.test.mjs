@@ -766,11 +766,15 @@ describe("styles.css regression checks for dated logs, collapsed sidebar, and UA
       css,
       /\.dash-metrics-wrap\s*\{[^}]*container-type:\s*inline-size;[^}]*container-name:\s*dash-metrics;/,
     );
+    assert.match(
+      css,
+      /\.dash-metrics\s*\{[^}]*minmax\(292px,\s*2\.5fr\)/,
+    );
     assert.match(css, /\.dash-metric\s*\{[^}]*overflow-x:\s*clip;/);
     assert.match(css, /\.dash-spark\s*\{[^}]*min-width:\s*0;/);
     assert.match(
       css,
-      /@container dash-metrics \(max-width:\s*930px\)\s*\{[\s\S]*?\.dash-metrics\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/,
+      /@container dash-metrics \(max-width:\s*740px\)\s*\{[\s\S]*?\.dash-metrics\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/,
     );
   });
 });
