@@ -122,6 +122,8 @@ pub fn is_shared_runtime_exe_name(name: &str) -> bool {
 pub const CUSTOM_PROXY_MIHOMO_PREFIX: &str = "antlane-custom-";
 pub const CROSS_PROFILE_NODE_PREFIX: &str = "antlane-xp-";
 pub const CROSS_PROFILE_NODE_KIND_PREFIX: &str = "antlane-xp-n-";
+pub const CROSS_PROFILE_PROVIDER_KIND_PREFIX: &str = "antlane-xp-p-";
+pub const CROSS_PROFILE_PROVIDER_NODE_PREFIX: &str = "antlane-xp-m-";
 pub const MAX_CUSTOM_LISTENERS: usize = 16;
 pub const CUSTOM_LISTENER_PREFIX: &str = "antlane-in-";
 pub const TRAFFIC_CUSTOM_LISTENER_PREFIX: &str = "__inbound__:";
@@ -290,6 +292,84 @@ pub fn parse_cross_profile_node_mihomo_name(name: &str) -> Option<(Uuid, String)
         return None;
     }
     Some((profile_id, node_name))
+}
+
+fn is_valid_cross_profile_raw_provider_name(provider_name: &str) -> bool {
+    if provider_name.trim().is_empty() || provider_name.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = provider_name.trim().to_ascii_lowercase();
+    !lower.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+        && !lower.starts_with(CROSS_PROFILE_NODE_PREFIX)
+        && !lower.starts_with("antlane-ks-")
+}
+
+/// Deterministic internal proxy-provider name injected into built-in mihomo's `runtime.yaml`
+/// for a `proxy-providers` entry referenced from a pinned subscription profile.
+pub fn cross_profile_provider_mihomo_name(profile_id: Uuid, provider_name: &str) -> Option<String> {
+    if !is_valid_cross_profile_raw_provider_name(provider_name) {
+        return None;
+    }
+    let encoded = base64url_encode_nopad(provider_name.as_bytes());
+    let candidate = format!(
+        "{CROSS_PROFILE_PROVIDER_KIND_PREFIX}{}-{encoded}",
+        profile_id.simple()
+    );
+    if candidate.chars().count() > 512 {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Parses an injected cross-profile provider name (`antlane-xp-p-<32-hex>-<base64url>`)
+/// back into `(profile_id, provider_name)`.
+pub fn parse_cross_profile_provider_mihomo_name(name: &str) -> Option<(Uuid, String)> {
+    let trimmed = name.trim();
+    if trimmed.chars().count() > 512 {
+        return None;
+    }
+    let rest = trimmed.strip_prefix(CROSS_PROFILE_PROVIDER_KIND_PREFIX)?;
+    if rest.len() <= 33 {
+        return None;
+    }
+    let (hex, tail) = rest.split_at_checked(32)?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let encoded = tail.strip_prefix('-')?;
+    let profile_id = Uuid::parse_str(hex).ok()?;
+    let decoded_bytes = base64url_decode_nopad(encoded)?;
+    let provider_name = String::from_utf8(decoded_bytes).ok()?;
+    if !is_valid_cross_profile_raw_provider_name(&provider_name) {
+        return None;
+    }
+    Some((profile_id, provider_name))
+}
+
+/// Prefix injected via `override.additional-prefix` onto nodes loaded from a pinned profile's
+/// `proxy-providers`, isolating them from active-profile nodes and other pinned profiles.
+pub fn cross_profile_provider_node_prefix(profile_id: Uuid) -> String {
+    format!("{CROSS_PROFILE_PROVIDER_NODE_PREFIX}{}-", profile_id.simple())
+}
+
+/// Parses an injected cross-profile provider node name (`antlane-xp-m-<32-hex>-<raw-name>`)
+/// back into `(profile_id, raw_name)`.
+pub fn parse_cross_profile_provider_node_mihomo_name(name: &str) -> Option<(Uuid, &str)> {
+    let trimmed = name.trim();
+    let rest = trimmed.strip_prefix(CROSS_PROFILE_PROVIDER_NODE_PREFIX)?;
+    if rest.len() <= 33 {
+        return None;
+    }
+    let (hex, tail) = rest.split_at_checked(32)?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let raw_name = tail.strip_prefix('-')?;
+    if raw_name.is_empty() || raw_name.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let profile_id = Uuid::parse_str(hex).ok()?;
+    Some((profile_id, raw_name))
 }
 
 /// Deterministic listener name injected into built-in mihomo's `runtime.yaml`
@@ -2878,7 +2958,7 @@ impl LoadBalanceStrategy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomProxyGroupSource {
     /// `None` = follow current active profile; `Some(uuid)` = pin specific subscription profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2889,6 +2969,20 @@ pub struct CustomProxyGroupSource {
     /// Optional RE2-compatible regex excluding matched node names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_filter: Option<String>,
+    /// Whether to also include matching `proxy-providers` from this source profile.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub include_providers: bool,
+}
+
+impl Default for CustomProxyGroupSource {
+    fn default() -> Self {
+        Self {
+            profile_id: None,
+            include_filter: None,
+            exclude_filter: None,
+            include_providers: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3056,6 +3150,10 @@ pub fn is_valid_package_family_name(pfn: &str) -> bool {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 #[cfg(test)]
@@ -4139,6 +4237,117 @@ mod tests {
         assert_eq!(parse_cross_profile_node_mihomo_name(&cjk_offset), None);
         let emoji_mid = format!("{CROSS_PROFILE_NODE_KIND_PREFIX}{}", "🏠".repeat(15));
         assert_eq!(parse_cross_profile_node_mihomo_name(&emoji_mid), None);
+    }
+
+    #[test]
+    fn cross_profile_provider_and_provider_node_names_round_trip_and_reject_invalid() {
+        let pid = Uuid::new_v4();
+        for raw in ["sub1", "香港集合", "Provider A/B (EU) 🚀", "feed-01"] {
+            let encoded = cross_profile_provider_mihomo_name(pid, raw)
+                .unwrap_or_else(|| panic!("failed to encode provider {raw:?}"));
+            assert!(is_cross_profile_mihomo_name(&encoded));
+            assert!(encoded.starts_with(CROSS_PROFILE_PROVIDER_KIND_PREFIX));
+            assert_eq!(
+                parse_cross_profile_provider_mihomo_name(&encoded),
+                Some((pid, raw.to_string()))
+            );
+            assert_eq!(
+                parse_cross_profile_provider_mihomo_name(&format!("  {encoded}  ")),
+                Some((pid, raw.to_string()))
+            );
+        }
+
+        // Reject invalid provider names
+        assert_eq!(cross_profile_provider_mihomo_name(pid, ""), None);
+        assert_eq!(cross_profile_provider_mihomo_name(pid, "   "), None);
+        assert_eq!(cross_profile_provider_mihomo_name(pid, "bad\nname"), None);
+        assert_eq!(cross_profile_provider_mihomo_name(pid, "antlane-custom-1"), None);
+        assert_eq!(cross_profile_provider_mihomo_name(pid, "antlane-xp-1"), None);
+        assert_eq!(cross_profile_provider_mihomo_name(pid, "antlane-ks-1"), None);
+        assert_eq!(cross_profile_provider_mihomo_name(pid, &"x".repeat(400)), None);
+
+        // Reject malformed encoded provider names
+        assert_eq!(parse_cross_profile_provider_mihomo_name(""), None);
+        assert_eq!(parse_cross_profile_provider_mihomo_name("sub1"), None);
+        assert_eq!(
+            parse_cross_profile_provider_mihomo_name(&format!(
+                "{CROSS_PROFILE_NODE_KIND_PREFIX}{}-c3ViMQ",
+                pid.simple()
+            )),
+            None
+        );
+        assert_eq!(
+            parse_cross_profile_provider_mihomo_name(&format!(
+                "{CROSS_PROFILE_PROVIDER_KIND_PREFIX}{}-c3ViMQ==",
+                pid.simple()
+            )),
+            None
+        );
+        assert_eq!(
+            parse_cross_profile_provider_mihomo_name(&format!(
+                "ANTLANE-XP-P-{}-YQ",
+                pid.simple()
+            )),
+            None
+        );
+        let cjk_mid = format!("{CROSS_PROFILE_PROVIDER_KIND_PREFIX}{}", "中文".repeat(20));
+        assert_eq!(parse_cross_profile_provider_mihomo_name(&cjk_mid), None);
+
+        // Provider node prefix & parser
+        let prefix = cross_profile_provider_node_prefix(pid);
+        assert_eq!(
+            prefix,
+            format!("{CROSS_PROFILE_PROVIDER_NODE_PREFIX}{}-", pid.simple())
+        );
+        assert!(is_cross_profile_mihomo_name(&format!("{prefix}HK-01")));
+        assert_eq!(
+            parse_cross_profile_provider_node_mihomo_name(&format!("{prefix}HK-01")),
+            Some((pid, "HK-01"))
+        );
+        assert_eq!(
+            parse_cross_profile_provider_node_mihomo_name(&format!("{prefix}香港-01")),
+            Some((pid, "香港-01"))
+        );
+        assert_eq!(parse_cross_profile_provider_node_mihomo_name(&prefix), None);
+        assert_eq!(
+            parse_cross_profile_provider_node_mihomo_name(&format!("{prefix}bad\nnode")),
+            None
+        );
+        assert_eq!(
+            parse_cross_profile_provider_node_mihomo_name(&format!(
+                "ANTLANE-XP-M-{}-HK-01",
+                pid.simple()
+            )),
+            None
+        );
+        let node_cjk_mid = format!("{CROSS_PROFILE_PROVIDER_NODE_PREFIX}{}", "中文".repeat(20));
+        assert_eq!(parse_cross_profile_provider_node_mihomo_name(&node_cjk_mid), None);
+    }
+
+    #[test]
+    fn custom_proxy_group_source_include_providers_serde_defaults() {
+        let def = CustomProxyGroupSource::default();
+        assert!(def.include_providers);
+
+        let omitted: CustomProxyGroupSource = serde_json::from_str("{}").unwrap();
+        assert!(omitted.include_providers);
+
+        let serialized_true = serde_json::to_string(&omitted).unwrap();
+        assert!(
+            !serialized_true.contains("include_providers"),
+            "default true should be skipped on serialize: {serialized_true}"
+        );
+
+        let false_src = CustomProxyGroupSource {
+            profile_id: None,
+            include_filter: Some("HK".into()),
+            exclude_filter: None,
+            include_providers: false,
+        };
+        let serialized_false = serde_json::to_string(&false_src).unwrap();
+        assert!(serialized_false.contains("\"include_providers\":false"));
+        let round_trip: CustomProxyGroupSource = serde_json::from_str(&serialized_false).unwrap();
+        assert!(!round_trip.include_providers);
     }
 
     #[test]

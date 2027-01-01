@@ -414,4 +414,146 @@ describe("custom proxy group dynamic sources helpers", () => {
     assert.equal(helpers.shouldShowLoadBalanceStrategyBadge("Selector", map.get("ActiveLB")), false);
     assert.equal(helpers.shouldShowLoadBalanceStrategyBadge("URLTest", map.get("ActiveLB")), false);
   });
+
+  it("parses and formats cross-profile proxy-provider and provider-node names", () => {
+    const pid = "11111111-2222-4333-8444-555555555555";
+    const hex = pid.replace(/-/g, "");
+    const profiles = [{ id: pid, name: "Airport B" }];
+
+    // base64url("香港集合") = "6aaZ5riv6ZuG5ZCI"
+    const encodedProv = `${types.CROSS_PROFILE_PROVIDER_KIND_PREFIX}${hex}-6aaZ5riv6ZuG5ZCI`;
+    assert.equal(types.isCrossProfileMihomoName(encodedProv), true);
+    assert.deepEqual(types.parseCrossProfileProviderMihomoName(encodedProv), {
+      profileId: pid,
+      providerName: "香港集合",
+    });
+    assert.deepEqual(types.formatCrossProfileProviderDisplay(encodedProv, profiles), {
+      profileName: "Airport B",
+      providerName: "香港集合",
+      display: "Airport B / 香港集合",
+    });
+
+    // Reject reserved prefix / malformed / node prefix
+    assert.equal(types.parseCrossProfileProviderMihomoName("sub1"), null);
+    assert.equal(
+      types.parseCrossProfileProviderMihomoName(`${types.CROSS_PROFILE_NODE_KIND_PREFIX}${hex}-c3ViMQ`),
+      null,
+    );
+    assert.equal(
+      types.parseCrossProfileProviderMihomoName(`${types.CROSS_PROFILE_PROVIDER_KIND_PREFIX}${hex}-c3ViMQ==`),
+      null,
+    );
+
+    // Provider node name (antlane-xp-m-<hex>-<raw>)
+    const provNode = `${types.CROSS_PROFILE_PROVIDER_NODE_PREFIX}${hex}-HK-01`;
+    assert.equal(types.isCrossProfileMihomoName(provNode), true);
+    assert.deepEqual(types.parseCrossProfileProviderNodeMihomoName(provNode), {
+      profileId: pid,
+      nodeName: "HK-01",
+    });
+    assert.equal(types.formatCrossProfileTargetDisplay(provNode, profiles), "Airport B / HK-01");
+    assert.equal(
+      types.parseCrossProfileProviderNodeMihomoName(`${types.CROSS_PROFILE_PROVIDER_NODE_PREFIX}${hex}-`),
+      null,
+    );
+    assert.equal(
+      types.parseCrossProfileProviderNodeMihomoName(`${types.CROSS_PROFILE_PROVIDER_NODE_PREFIX}${hex}-bad\nnode`),
+      null,
+    );
+  });
+
+  it("includes include_providers and provider_count in preview cache key and local preview", () => {
+    const pid = "11111111-1111-4111-8111-111111111111";
+    const profileBindableNodes = [
+      {
+        profile_id: pid,
+        profile_name: "SubA",
+        provider_count: 2,
+        nodes: [{ name: "HK-01", proxy_type: "ss" }],
+      },
+    ];
+    const baseKey = helpers.buildSourcesPreviewCacheKey({
+      members: [],
+      sources: [{ profile_id: pid, include_filter: "HK", include_providers: true }],
+      activeProfileId: null,
+      profileBindableNodes,
+      activeBindableNodes: [],
+    });
+    const omittedKey = helpers.buildSourcesPreviewCacheKey({
+      members: [],
+      sources: [{ profile_id: pid, include_filter: "HK" }],
+      activeProfileId: null,
+      profileBindableNodes,
+      activeBindableNodes: [],
+    });
+    const disabledKey = helpers.buildSourcesPreviewCacheKey({
+      members: [],
+      sources: [{ profile_id: pid, include_filter: "HK", include_providers: false }],
+      activeProfileId: null,
+      profileBindableNodes,
+      activeBindableNodes: [],
+    });
+    assert.equal(baseKey, omittedKey, "omitted include_providers should default to true");
+    assert.notEqual(baseKey, disabledKey, "toggling include_providers must change cache key");
+
+    const previewOn = helpers.previewDynamicSources({
+      sources: [{ profile_id: pid, include_filter: "JP", include_providers: true }],
+      staticMembers: [],
+      activeProfileLabel: "Active",
+      profileBindableNodes,
+    });
+    assert.equal(previewOn.totalUniqueDynamic, 0);
+    assert.equal(previewOn.totalProviderCount, 2);
+    assert.equal(previewOn.perSource[0].providerCount, 2);
+    assert.equal(previewOn.perSource[0].includeProviders, true);
+
+    const previewOff = helpers.previewDynamicSources({
+      sources: [{ profile_id: pid, include_filter: "JP", include_providers: false }],
+      staticMembers: [],
+      activeProfileLabel: "Active",
+      profileBindableNodes,
+    });
+    assert.equal(previewOff.totalProviderCount, 0);
+    assert.equal(previewOff.perSource[0].providerCount, 0);
+    assert.equal(previewOff.perSource[0].includeProviders, false);
+
+    // Group-wide MAX_CUSTOM_GROUP_PROVIDERS (32) cap across multiple sources
+    const subA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const subB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const capPreview = helpers.previewDynamicSources({
+      sources: [
+        { profile_id: subA, include_providers: true },
+        { profile_id: subB, include_providers: true },
+      ],
+      staticMembers: [],
+      activeProfileLabel: "Active",
+      profileBindableNodes: [
+        { profile_id: subA, profile_name: "SubA", provider_count: 20, nodes: [] },
+        { profile_id: subB, profile_name: "SubB", provider_count: 20, nodes: [] },
+      ],
+    });
+    assert.equal(capPreview.totalProviderCount, helpers.MAX_CUSTOM_GROUP_PROVIDERS);
+    assert.equal(capPreview.truncated, true);
+    assert.equal(capPreview.providersTruncated, true);
+    assert.equal(capPreview.membersTruncated, false);
+    assert.equal(capPreview.perSource[0].providerCount, 20);
+    assert.equal(capPreview.perSource[1].providerCount, 12);
+
+    // >256 static members sets membersTruncated only
+    const bigNodes = Array.from({ length: 260 }, (_, i) => ({
+      name: `HK-${i}`,
+      proxy_type: "ss",
+    }));
+    const memCapPreview = helpers.previewDynamicSources({
+      sources: [{ profile_id: subA, include_providers: false }],
+      staticMembers: [],
+      activeProfileLabel: "Active",
+      profileBindableNodes: [
+        { profile_id: subA, profile_name: "SubA", provider_count: 0, nodes: bigNodes },
+      ],
+    });
+    assert.equal(memCapPreview.truncated, true);
+    assert.equal(memCapPreview.membersTruncated, true);
+    assert.equal(memCapPreview.providersTruncated, false);
+  });
 });

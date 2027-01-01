@@ -38,10 +38,12 @@ import {
   PASSWORD_MASK,
   crossProfileNodeMihomoName,
   customProxyMihomoName,
+  formatCrossProfileProviderDisplay,
   formatCrossProfileTargetDisplay,
   formatProxyProtocolLabel,
   isCrossProfileMihomoName,
   parseCrossProfileNodeMihomoName,
+  parseCrossProfileProviderNodeMihomoName,
   parseCustomProxyMihomoName,
   type CustomProxyGroupConfig,
   type CustomProxyGroupRuntimeStatus,
@@ -278,12 +280,15 @@ export function ProxiesPage({
     const items = proxyProviders ?? [];
     const q = providerSearch.trim().toLowerCase();
     if (!q) return items;
-    return items.filter(
-      (item) =>
+    return items.filter((item) => {
+      const xp = formatCrossProfileProviderDisplay(item.name, mihomoProfiles);
+      return (
         item.name.toLowerCase().includes(q) ||
-        item.vehicle_type.toLowerCase().includes(q),
-    );
-  }, [proxyProviders, providerSearch]);
+        item.vehicle_type.toLowerCase().includes(q) ||
+        (xp ? xp.display.toLowerCase().includes(q) : false)
+      );
+    });
+  }, [proxyProviders, providerSearch, mihomoProfiles]);
   const updatableProxyProviderNames = useMemo(
     () =>
       (proxyProviders ?? [])
@@ -399,7 +404,10 @@ export function ProxiesPage({
         const found = proxies.find((item) => item.id.toLowerCase() === cid.toLowerCase());
         return found?.name ?? target;
       }
-      if (parseCrossProfileNodeMihomoName(target)) {
+      if (
+        parseCrossProfileNodeMihomoName(target) ||
+        parseCrossProfileProviderNodeMihomoName(target)
+      ) {
         return formatCrossProfileTargetDisplay(target, mihomoProfiles) ?? target;
       }
       return target;
@@ -605,6 +613,7 @@ export function ProxiesPage({
           profile_id: s.profile_id || null,
           include_filter: s.include_filter?.trim() || null,
           exclude_filter: s.exclude_filter?.trim() || null,
+          include_providers: s.include_providers ?? true,
         })),
       ),
     [groupSources],
@@ -697,14 +706,28 @@ export function ProxiesPage({
           includeError: entry.include_error ?? null,
           excludeError: entry.exclude_error ?? null,
           missingProfile: entry.missing_profile,
+          includeProviders: entry.include_providers ?? true,
+          providerCount: entry.provider_count ?? 0,
+          providerNames: entry.provider_names ?? [],
+          providerPreviewMatchedCount: entry.provider_preview_matched_count ?? 0,
+          providerPreviewNodes: entry.provider_preview_nodes ?? [],
+          providerWarnings: entry.provider_warnings ?? [],
         })),
         totalUniqueDynamic: activeBackendSourcesPreview.total_dynamic_count,
         rawDynamicMatchCount:
           activeBackendSourcesPreview.raw_dynamic_match_count ??
           activeBackendSourcesPreview.total_dynamic_count,
         totalUniqueCombined: activeBackendSourcesPreview.total_combined_count,
+        totalProviderCount: activeBackendSourcesPreview.total_provider_count ?? 0,
+        totalProviderPreviewCount:
+          activeBackendSourcesPreview.total_provider_preview_count ?? 0,
         combinedDisplayNodes: activeBackendSourcesPreview.all_dynamic_nodes,
         truncated: activeBackendSourcesPreview.truncated,
+        membersTruncated:
+          activeBackendSourcesPreview.members_truncated ??
+          activeBackendSourcesPreview.truncated,
+        providersTruncated:
+          activeBackendSourcesPreview.providers_truncated ?? false,
         hasErrors: activeBackendSourcesPreview.has_errors,
       };
     }
@@ -726,12 +749,26 @@ export function ProxiesPage({
     const existingKeys = new Set(
       groupSources.map((s) => (s.profile_id ? s.profile_id.toLowerCase() : "__active__")),
     );
-    const choices: Array<{ key: string; profileId: string | null; label: string }> = [];
+    const providerCountByProfileId = new Map<string, number>();
+    for (const entry of profileBindableNodes) {
+      providerCountByProfileId.set(
+        entry.profile_id.toLowerCase(),
+        entry.provider_count ?? 0,
+      );
+    }
+    const choices: Array<{
+      key: string;
+      profileId: string | null;
+      label: string;
+      providerCount: number;
+    }> = [];
     if (!existingKeys.has("__active__")) {
+      const activeId = status?.mihomo?.active_profile_id?.toLowerCase();
       choices.push({
         key: "__active__",
         profileId: null,
         label: t("customGroups.sourceActiveProfile"),
+        providerCount: activeId ? (providerCountByProfileId.get(activeId) ?? 0) : 0,
       });
     }
     for (const p of mihomoProfiles) {
@@ -741,10 +778,11 @@ export function ProxiesPage({
         key: p.id,
         profileId: p.id,
         label: p.name,
+        providerCount: providerCountByProfileId.get(k) ?? 0,
       });
     }
     return choices;
-  }, [groupSources, mihomoProfiles, t]);
+  }, [groupSources, mihomoProfiles, profileBindableNodes, status?.mihomo?.active_profile_id, t]);
 
   const batchFilteredMemberOptions = useMemo(() => {
     const base = groupMemberOptions.filter((o) => o.value !== "");
@@ -789,6 +827,7 @@ export function ProxiesPage({
         profile_id: s.profile_id ?? null,
         include_filter: s.include_filter ?? null,
         exclude_filter: s.exclude_filter ?? null,
+        include_providers: s.include_providers ?? true,
       })),
     );
     setShowSourcePicker(false);
@@ -812,6 +851,7 @@ export function ProxiesPage({
           profile_id: null,
           include_filter: pattern,
           exclude_filter: DEFAULT_EXCLUDE_INFO_FILTER,
+          include_providers: true,
         },
       ]);
       return;
@@ -870,6 +910,7 @@ export function ProxiesPage({
       profile_id: s.profile_id || null,
       include_filter: s.include_filter?.trim() || null,
       exclude_filter: s.exclude_filter?.trim() || null,
+      include_providers: s.include_providers ?? true,
     }));
     setSavingGroup(true);
     try {
@@ -1364,6 +1405,10 @@ export function ProxiesPage({
                     const totalBytes = subInfo?.total ?? null;
                     const expireSecs = subInfo?.expire ?? null;
 
+                    const xpDisplay = formatCrossProfileProviderDisplay(
+                      prov.name,
+                      mihomoProfiles,
+                    );
                     return (
                       <SettingRow
                         key={prov.name}
@@ -1371,7 +1416,12 @@ export function ProxiesPage({
                         iconTone={err ? "danger" : "accent"}
                         title={
                           <>
-                            <span>{prov.name}</span>
+                            <span>{xpDisplay ? xpDisplay.display : prov.name}</span>
+                            {xpDisplay && (
+                              <Badge tone="info">
+                                {t("providers.crossProfileBadge")}
+                              </Badge>
+                            )}
                             <Badge tone="neutral" mono>
                               {prov.vehicle_type}
                             </Badge>
@@ -2165,7 +2215,14 @@ export function ProxiesPage({
                                       );
                                     }}
                                   />
-                                  <span title={choice.label}>{choice.label}</span>
+                                  <span title={choice.label}>
+                                    {choice.label}
+                                    {choice.providerCount > 0
+                                      ? ` (${t("customGroups.sourcePickerProviderHint", {
+                                          count: choice.providerCount,
+                                        })})`
+                                      : ""}
+                                  </span>
                                 </label>
                               );
                             })}
@@ -2201,6 +2258,7 @@ export function ProxiesPage({
                                     profile_id: key === "__active__" ? null : key,
                                     include_filter: null,
                                     exclude_filter: DEFAULT_EXCLUDE_INFO_FILTER,
+                                    include_providers: true,
                                   }));
                                   setGroupSources((prev) => [...prev, ...toAdd]);
                                 }
@@ -2232,12 +2290,28 @@ export function ProxiesPage({
                     <div className="custom-group-source-list">
                       {groupSources.map((src, idx) => {
                         const prev = sourcesPreview.perSource[idx];
+                        const srcStaticCount = prev?.matchedCount ?? 0;
+                        const srcProvCount = prev?.providerCount ?? 0;
                         const badgeTone =
                           prev?.includeError || prev?.excludeError
                             ? "danger"
-                            : prev?.missingProfile || (prev?.matchedCount ?? 0) === 0
+                            : prev?.missingProfile || (srcStaticCount === 0 && srcProvCount === 0)
                               ? "warn"
                               : "accent";
+                        const badgeText = prev?.missingProfile
+                          ? t("customGroups.sourceMissingProfile")
+                          : srcProvCount > 0 && srcStaticCount > 0
+                            ? t("customGroups.sourceStaticAndProviderCount", {
+                                nodes: srcStaticCount,
+                                providers: srcProvCount,
+                              })
+                            : srcProvCount > 0
+                              ? t("customGroups.sourceProviderCount", {
+                                  count: srcProvCount,
+                                })
+                              : t("customGroups.sourceMatchedCount", {
+                                  count: srcStaticCount,
+                                });
                         return (
                           <div
                             key={`${src.profile_id ?? "__active__"}-${idx}`}
@@ -2248,13 +2322,7 @@ export function ProxiesPage({
                                 <Badge tone="info">
                                   {prev?.sourceLabel ?? t("customGroups.sourceActiveProfile")}
                                 </Badge>
-                                <Badge tone={badgeTone}>
-                                  {prev?.missingProfile
-                                    ? t("customGroups.sourceMissingProfile")
-                                    : t("customGroups.sourceMatchedCount", {
-                                        count: prev?.matchedCount ?? 0,
-                                      })}
-                                </Badge>
+                                <Badge tone={badgeTone}>{badgeText}</Badge>
                               </div>
                               <button
                                 type="button"
@@ -2268,6 +2336,25 @@ export function ProxiesPage({
                                 <XIcon width={14} height={14} />
                               </button>
                             </div>
+                            <label className="custom-group-source-provider-toggle">
+                              <input
+                                type="checkbox"
+                                checked={src.include_providers ?? true}
+                                onChange={(e) =>
+                                  setGroupSources((p) =>
+                                    p.map((item, i) =>
+                                      i === idx
+                                        ? {
+                                            ...item,
+                                            include_providers: e.target.checked,
+                                          }
+                                        : item,
+                                    ),
+                                  )
+                                }
+                              />
+                              <span>{t("customGroups.sourceIncludeProviders")}</span>
+                            </label>
                             <div className="custom-group-form-grid">
                               <div className="field">
                                 <label>{t("customGroups.sourceIncludeLabel")}</label>
@@ -2368,6 +2455,11 @@ export function ProxiesPage({
                                 </button>
                               ))}
                             </div>
+                            {prev?.providerWarnings && prev.providerWarnings.length > 0 && (
+                              <span className="custom-group-source-error">
+                                {prev.providerWarnings.join("；")}
+                              </span>
+                            )}
                           </div>
                         );
                       })}
@@ -2375,7 +2467,8 @@ export function ProxiesPage({
                       <div
                         className={`custom-group-preview-bar ${
                           sourcesPreview.hasErrors ||
-                          sourcesPreview.totalUniqueDynamic === 0 ||
+                          (sourcesPreview.totalUniqueDynamic === 0 &&
+                            sourcesPreview.totalProviderCount === 0) ||
                           sourcesPreview.truncated
                             ? "is-warn"
                             : ""
@@ -2388,9 +2481,20 @@ export function ProxiesPage({
                                   const detail = sourcesPreview.perSource
                                     .map(
                                       (s) =>
-                                        `${s.sourceLabel}: ${t("customGroups.sourceMatchedCount", {
-                                          count: s.matchedCount,
-                                        })}`,
+                                        `${s.sourceLabel}: ${
+                                          s.providerCount > 0 && s.matchedCount > 0
+                                            ? t("customGroups.sourceStaticAndProviderCount", {
+                                                nodes: s.matchedCount,
+                                                providers: s.providerCount,
+                                              })
+                                            : s.providerCount > 0
+                                              ? t("customGroups.sourceProviderCount", {
+                                                  count: s.providerCount,
+                                                })
+                                              : t("customGroups.sourceMatchedCount", {
+                                                  count: s.matchedCount,
+                                                })
+                                        }`,
                                     )
                                     .join("、");
                                   return sourcesPreview.rawDynamicMatchCount >
@@ -2409,14 +2513,25 @@ export function ProxiesPage({
                                 ? t("customGroups.sourcePreviewAllOverlap", {
                                     raw: sourcesPreview.rawDynamicMatchCount,
                                   })
-                                : t("customGroups.sourcePreviewSummaryEmpty")}
+                                : sourcesPreview.totalProviderCount > 0
+                                  ? t("customGroups.sourcePreviewProvidersSummary", {
+                                      count: sourcesPreview.totalProviderCount,
+                                    })
+                                  : t("customGroups.sourcePreviewSummaryEmpty")}
+                            {sourcesPreview.totalUniqueDynamic > 0 &&
+                            sourcesPreview.totalProviderCount > 0
+                              ? ` · ${t("customGroups.sourcePreviewProvidersSummary", {
+                                  count: sourcesPreview.totalProviderCount,
+                                })}`
+                              : ""}
                             {groupMembers.length > 0 && sourcesPreview.totalUniqueDynamic > 0
                               ? ` · ${t("customGroups.sourcePreviewCombined", {
                                   count: sourcesPreview.totalUniqueCombined,
                                 })}`
                               : ""}
                           </span>
-                          {sourcesPreview.combinedDisplayNodes.length > 0 && (
+                          {(sourcesPreview.combinedDisplayNodes.length > 0 ||
+                            sourcesPreview.totalProviderPreviewCount > 0) && (
                             <button
                               type="button"
                               className="custom-group-inline-link-btn"
@@ -2428,24 +2543,56 @@ export function ProxiesPage({
                             </button>
                           )}
                         </div>
-                        {sourcesPreview.truncated && (
+                        {sourcesPreview.membersTruncated && (
                           <span className="custom-group-source-error">
                             {t("customGroups.sourcePreviewTruncated")}
                           </span>
                         )}
+                        {sourcesPreview.providersTruncated && (
+                          <span className="custom-group-source-error">
+                            {t("customGroups.sourcePreviewProvidersTruncated")}
+                          </span>
+                        )}
                         {showSourcePreviewNodes &&
-                          sourcesPreview.combinedDisplayNodes.length > 0 && (
-                            <div className="custom-group-preview-nodes">
-                              {sourcesPreview.combinedDisplayNodes.map((dn) => (
-                                <span
-                                  key={dn}
-                                  className="custom-group-preview-node-tag"
-                                  title={dn}
-                                >
-                                  {dn}
-                                </span>
-                              ))}
-                            </div>
+                          (sourcesPreview.combinedDisplayNodes.length > 0 ||
+                            sourcesPreview.totalProviderPreviewCount > 0) && (
+                            <>
+                              {sourcesPreview.combinedDisplayNodes.length > 0 && (
+                                <div className="custom-group-preview-nodes">
+                                  {sourcesPreview.combinedDisplayNodes.map((dn) => (
+                                    <span
+                                      key={dn}
+                                      className="custom-group-preview-node-tag"
+                                      title={dn}
+                                    >
+                                      {dn}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                              {sourcesPreview.totalProviderPreviewCount > 0 && (
+                                <div className="custom-group-preview-provider-section">
+                                  <span className="custom-group-preview-provider-heading">
+                                    {t("customGroups.sourcePreviewProviderNodesHeading", {
+                                      count: sourcesPreview.totalProviderPreviewCount,
+                                    })}
+                                  </span>
+                                  <div className="custom-group-preview-nodes">
+                                    {sourcesPreview.perSource
+                                      .flatMap((s) => s.providerPreviewNodes)
+                                      .map((pn, pIdx) => (
+                                        <span
+                                          key={`${pn}-${pIdx}`}
+                                          className="custom-group-preview-node-tag"
+                                          title={pn}
+                                        >
+                                          {pn}
+                                        </span>
+                                      ))}
+                                  </div>
+                                </div>
+                              )}
+                            </>
                           )}
                       </div>
                     </div>
@@ -2795,6 +2942,22 @@ export function ProxiesPage({
                   degradedTips.length > 0 ? degradedTips.join(" | ") : undefined;
                 const sourceCount = g.sources?.length ?? 0;
                 const expandedCount = rt?.expanded_member_count;
+                const expandedProvCount = rt?.expanded_provider_count ?? 0;
+                const effectiveMemberCount =
+                  typeof expandedCount === "number" ? expandedCount : g.members.length;
+                const expandedSummary =
+                  expandedProvCount > 0 && effectiveMemberCount > 0
+                    ? t("customGroups.expandedNodeAndProviderCount", {
+                        nodes: effectiveMemberCount,
+                        providers: expandedProvCount,
+                      })
+                    : expandedProvCount > 0
+                      ? t("customGroups.expandedProviderCount", {
+                          count: expandedProvCount,
+                        })
+                      : t("customGroups.expandedCount", {
+                          count: effectiveMemberCount > 0 ? effectiveMemberCount : g.members.length,
+                        });
                 const iconTone =
                   rt?.state === "broken"
                     ? "danger"
@@ -2832,15 +2995,7 @@ export function ProxiesPage({
                     description={
                       <span>
                         {sourceCount > 0
-                          ? `${t("customGroups.sourceCount", { count: sourceCount })} · ${t(
-                              "customGroups.expandedCount",
-                              {
-                                count:
-                                  typeof expandedCount === "number" && expandedCount > 0
-                                    ? expandedCount
-                                    : g.members.length,
-                              },
-                            )}`
+                          ? `${t("customGroups.sourceCount", { count: sourceCount })} · ${expandedSummary}`
                           : t("customGroups.memberCount", { count: g.members.length })}
                         {live?.now
                           ? ` · ${t("customGroups.activeNow", {

@@ -6609,8 +6609,11 @@ impl AntlaneEngine {
                                 crate::mihomo::MAX_CUSTOM_GROUP_FILTER_CHARS
                             ));
                         }
-                        crate::mihomo::compile_custom_group_filter_regex(trimmed)
-                            .map_err(|e| anyhow!("{label}无效: {e}"))?;
+                        crate::mihomo::compile_custom_group_filter_regex_for_source(
+                            trimmed,
+                            src.include_providers,
+                        )
+                        .map_err(|e| anyhow!("{label}无效: {e}"))?;
                         *field = Some(trimmed.to_string());
                     }
                 }
@@ -6619,6 +6622,7 @@ impl AntlaneEngine {
                 src.profile_id,
                 src.include_filter.clone(),
                 src.exclude_filter.clone(),
+                src.include_providers,
             );
             if !seen_sources.insert(dedup_key) {
                 return Err(anyhow!("动态订阅来源不能重复"));
@@ -37973,6 +37977,7 @@ rules:
                 profile_id: Some(sub_id),
                 include_filter: Some("  (?i)香港|HK  ".into()),
                 exclude_filter: Some("   ".into()),
+                include_providers: true,
             }],
             interval_secs: Some(300),
             tolerance_ms: Some(50),
@@ -38023,6 +38028,7 @@ rules:
             profile_id: Some(sub_id),
             include_filter: Some("(?i)香港|HK".into()),
             exclude_filter: None,
+            include_providers: true,
         });
         assert!(engine.save_custom_proxy_group_for_caller(dup_src, true).await.is_err());
 
@@ -38033,6 +38039,7 @@ rules:
                 profile_id: Some(Uuid::new_v4()),
                 include_filter: None,
                 exclude_filter: None,
+                include_providers: true,
             })
             .collect();
         assert!(engine.save_custom_proxy_group_for_caller(too_many, true).await.is_err());
@@ -38077,6 +38084,7 @@ rules:
                     profile_id: Some(sub_src),
                     include_filter: Some("HK".into()),
                     exclude_filter: None,
+                    include_providers: true,
                 }],
                 interval_secs: None,
                 tolerance_ms: None,

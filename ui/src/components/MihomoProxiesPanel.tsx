@@ -31,6 +31,7 @@ import {
   formatCrossProfileTargetDisplay,
   isCrossProfileMihomoName,
   parseCrossProfileNodeMihomoName,
+  parseCrossProfileProviderNodeMihomoName,
   type CustomProxyGroupConfig,
   type LoadBalanceStrategy,
   type MihomoConfig,
@@ -189,7 +190,10 @@ export function MihomoProxiesPanel({
   const resolveDisplayNodeName = (memberName: string): string => {
     const custom = customProxyByMihomoName.get(memberName);
     if (custom) return custom.name;
-    if (parseCrossProfileNodeMihomoName(memberName)) {
+    if (
+      parseCrossProfileNodeMihomoName(memberName) ||
+      parseCrossProfileProviderNodeMihomoName(memberName)
+    ) {
       return formatCrossProfileTargetDisplay(memberName, profiles) ?? memberName;
     }
     return memberName;

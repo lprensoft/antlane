@@ -1052,7 +1052,12 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                         collect_unknown_object_keys(
                             sitem,
                             &format!("app_config.custom_proxy_groups[{idx}].sources[{sidx}]"),
-                            &["profile_id", "include_filter", "exclude_filter"],
+                            &[
+                                "profile_id",
+                                "include_filter",
+                                "exclude_filter",
+                                "include_providers",
+                            ],
                             &mut out,
                         );
                     }
@@ -7129,11 +7134,13 @@ mod tests {
                     profile_id: None,
                     include_filter: Some("(?i)香港|HK".into()),
                     exclude_filter: Some("过期|流量".into()),
+                    include_providers: true,
                 },
                 CustomProxyGroupSource {
                     profile_id: Some(sub_id),
                     include_filter: Some("(?i)港|HKG".into()),
                     exclude_filter: None,
+                    include_providers: false,
                 },
             ],
             interval_secs: Some(300),
