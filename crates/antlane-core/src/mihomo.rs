@@ -5549,21 +5549,71 @@ fn is_effective_proxy_outbound_inner(
     false
 }
 
+fn can_preserve_dns_strategy_in_root(
+    strategy: &DnsOutboundStrategy,
+    root: &Mapping,
+    cfg: &MihomoConfig,
+    broken_custom_group_names_ci: &HashSet<String>,
+) -> bool {
+    if cfg.mode == MihomoMode::Direct {
+        return false;
+    }
+    match strategy {
+        DnsOutboundStrategy::DirectOnly => false,
+        DnsOutboundStrategy::RespectRules => cfg.mode == MihomoMode::Global,
+        DnsOutboundStrategy::PinnedProxy(target) => {
+            cfg.mode == MihomoMode::Rule
+                && !target.trim().is_empty()
+                && !broken_custom_group_names_ci.contains(&target.trim().to_ascii_lowercase())
+                && (is_named_static_proxy(root, target) || is_named_static_group(root, target))
+        }
+    }
+}
+
 fn resolve_dns_strategy_with_incomplete_guard(
+    root: &Mapping,
+    cfg: &MihomoConfig,
+    broken_custom_group_names_ci: &HashSet<String>,
     current_strategy: Option<&DnsOutboundStrategy>,
     computed_strategy: Option<DnsOutboundStrategy>,
     group_selections_incomplete: bool,
 ) -> (Option<DnsOutboundStrategy>, bool) {
     if group_selections_incomplete
         && matches!(computed_strategy, Some(DnsOutboundStrategy::DirectOnly))
-        && matches!(
-            current_strategy,
-            Some(DnsOutboundStrategy::RespectRules | DnsOutboundStrategy::PinnedProxy(_))
-        )
     {
-        return (current_strategy.cloned(), true);
+        if let Some(prev) = current_strategy {
+            if can_preserve_dns_strategy_in_root(prev, root, cfg, broken_custom_group_names_ci) {
+                return (Some(prev.clone()), true);
+            }
+        }
     }
     (computed_strategy, false)
+}
+
+fn merge_incomplete_live_selections(
+    prev: &LiveProxySelections,
+    partial: &LiveProxySelections,
+) -> LiveProxySelections {
+    let mut merged = prev.clone();
+    for (k, v) in &partial.selected {
+        merged.selected.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &partial.members {
+        merged.members.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &partial.node_types {
+        merged.node_types.insert(k.clone(), v.clone());
+    }
+    for (prov, nodes) in &partial.provider_node_types {
+        let entry = merged.provider_node_types.entry(prov.clone()).or_default();
+        for (n, ty) in nodes {
+            entry.insert(n.clone(), ty.clone());
+        }
+    }
+    merged.provider_enrichment_incomplete =
+        merged.provider_enrichment_incomplete || partial.provider_enrichment_incomplete;
+    merged.group_selections_incomplete = true;
+    merged
 }
 
 #[cfg(test)]
@@ -9622,6 +9672,94 @@ fn build_runtime_yaml_inner_with_nrpt_and_sources(
     block_ipv6_on_proxy: bool,
     internal_socks_port: u16,
     internal_socks_pass: &str,
+    controller_port: u16,
+    controller_secret: &str,
+    internal_dns_port: Option<u16>,
+    has_geosite_db: bool,
+    geosite_dat_path: Option<&Path>,
+    has_geoip_db: bool,
+    rule_bindings: &[RuleTargetBinding],
+    kill_switch_rules: &[KillSwitchRulePolicy],
+    non_ks_allow_quic_auto: bool,
+    custom_proxies: &[ProxyServerConfig],
+    live_selections: &LiveProxySelections,
+    system_updater: &SystemUpdaterProxyConfig,
+    default_proxy_id: Option<Uuid>,
+    wsl_proxy: &WslProxyConfig,
+    wsl_listen_ips: &[String],
+    wsl_mixed_port_enabled: bool,
+    existing_wsl_port: Option<u16>,
+    existing_wsl_mixed_port: Option<u16>,
+    custom_listeners: &[CustomListenerConfig],
+    existing_target_ports: &HashMap<String, u16>,
+    existing_system_updater_port: Option<u16>,
+    existing_quic_rules_port: Option<u16>,
+    existing_ks_rules_port: Option<u16>,
+    existing_ks_quic_rules_port: Option<u16>,
+    existing_ks_target_ports: &HashMap<String, u16>,
+    split_direct_enabled: bool,
+    existing_split_direct_port: Option<u16>,
+    nrpt_snapshot: &crate::nrpt::NrptSnapshot,
+    cross_profile_proxies: &[Mapping],
+    custom_proxy_groups: &[CustomProxyGroupConfig],
+    expanded_group_sources: &HashMap<Uuid, ExpandedCustomGroupSources>,
+    lan_inbound_suppressed: bool,
+    used_ports: &mut HashSet<u16>,
+    alloc_port: impl FnMut(&HashSet<u16>) -> Result<u16>,
+) -> Result<BuiltRuntimeYaml> {
+    build_runtime_yaml_inner_with_nrpt_sources_and_prev_dns(
+        root,
+        has_profile,
+        cfg,
+        block_ipv6_on_proxy,
+        internal_socks_port,
+        internal_socks_pass,
+        controller_port,
+        controller_secret,
+        internal_dns_port,
+        has_geosite_db,
+        geosite_dat_path,
+        has_geoip_db,
+        rule_bindings,
+        kill_switch_rules,
+        non_ks_allow_quic_auto,
+        custom_proxies,
+        live_selections,
+        None,
+        system_updater,
+        default_proxy_id,
+        wsl_proxy,
+        wsl_listen_ips,
+        wsl_mixed_port_enabled,
+        existing_wsl_port,
+        existing_wsl_mixed_port,
+        custom_listeners,
+        existing_target_ports,
+        existing_system_updater_port,
+        existing_quic_rules_port,
+        existing_ks_rules_port,
+        existing_ks_quic_rules_port,
+        existing_ks_target_ports,
+        split_direct_enabled,
+        existing_split_direct_port,
+        nrpt_snapshot,
+        cross_profile_proxies,
+        custom_proxy_groups,
+        expanded_group_sources,
+        lan_inbound_suppressed,
+        used_ports,
+        alloc_port,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_yaml_inner_with_nrpt_sources_and_prev_dns(
+    root: &mut Mapping,
+    has_profile: bool,
+    cfg: &MihomoConfig,
+    block_ipv6_on_proxy: bool,
+    internal_socks_port: u16,
+    internal_socks_pass: &str,
     _controller_port: u16,
     _controller_secret: &str,
     internal_dns_port: Option<u16>,
@@ -9633,6 +9771,7 @@ fn build_runtime_yaml_inner_with_nrpt_and_sources(
     non_ks_allow_quic_auto: bool,
     custom_proxies: &[ProxyServerConfig],
     live_selections: &LiveProxySelections,
+    prev_dns_strategy: Option<&DnsOutboundStrategy>,
     system_updater: &SystemUpdaterProxyConfig,
     default_proxy_id: Option<Uuid>,
     wsl_proxy: &WslProxyConfig,
@@ -9684,7 +9823,7 @@ fn build_runtime_yaml_inner_with_nrpt_and_sources(
 
     let (dns_strategy, effective_nrpt_policies) =
         if let Some(dns_port) = internal_dns_port.filter(|_| cfg.dns.scope != DnsProxyScope::Off) {
-        let strategy = determine_dns_outbound_strategy_with_broken_groups(
+        let raw_strategy = determine_dns_outbound_strategy_with_broken_groups(
             root,
             cfg,
             rule_bindings,
@@ -9692,6 +9831,15 @@ fn build_runtime_yaml_inner_with_nrpt_and_sources(
             live_selections,
             &broken_custom_group_names_ci,
         );
+        let (effective_strategy, _) = resolve_dns_strategy_with_incomplete_guard(
+            root,
+            cfg,
+            &broken_custom_group_names_ci,
+            prev_dns_strategy,
+            Some(raw_strategy.clone()),
+            live_selections.group_selections_incomplete,
+        );
+        let strategy = effective_strategy.unwrap_or(raw_strategy);
         let hardened = build_hardened_dns_mapping(
             cfg,
             block_ipv6_on_proxy,
@@ -13256,17 +13404,24 @@ async fn resolve_target_live_selections(
         if let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok((name, kind, Ok(state_opt))) => {
-                    if let Some(state) = state_opt {
-                        *completed_queries += 1;
-                        if let Some(ty) = state.proxy_type {
-                            live.node_types.insert(name.clone(), ty);
-                        }
-                        if matches!(kind, FetchKind::Global | FetchKind::Group) {
-                            if let Some(now) = state.now {
-                                live.selected.insert(name.clone(), now);
+                    match state_opt {
+                        Some(state) => {
+                            *completed_queries += 1;
+                            if let Some(ty) = state.proxy_type {
+                                live.node_types.insert(name.clone(), ty);
                             }
-                            if !state.all.is_empty() {
-                                live.members.insert(name.clone(), state.all);
+                            if matches!(kind, FetchKind::Global | FetchKind::Group) {
+                                if let Some(now) = state.now {
+                                    live.selected.insert(name.clone(), now);
+                                }
+                                if !state.all.is_empty() {
+                                    live.members.insert(name.clone(), state.all);
+                                }
+                            }
+                        }
+                        None => {
+                            if matches!(kind, FetchKind::Global | FetchKind::Group) {
+                                live.group_selections_incomplete = true;
                             }
                         }
                     }
@@ -13381,6 +13536,8 @@ async fn collect_live_proxy_group_states(
                     }
                 }
             }
+        } else {
+            live.group_selections_incomplete = true;
         }
         if has_ks_rules {
             let mut checked = HashSet::new();
@@ -13565,6 +13722,7 @@ enum PerGroupLiveUpdate {
         ty_opt: Option<String>,
     },
     ProviderIncomplete,
+    GroupIncomplete,
     GroupError(anyhow::Error),
 }
 
@@ -13770,7 +13928,10 @@ async fn resolve_target_chain_and_providers_task(
             };
             let state = match state_res {
                 Ok(Some(s)) => s,
-                Ok(None) => continue,
+                Ok(None) => {
+                    let _ = tx.send(PerGroupLiveUpdate::GroupIncomplete);
+                    continue;
+                }
                 Err(e) => {
                     let _ = tx.send(PerGroupLiveUpdate::GroupError(e));
                     continue;
@@ -13931,7 +14092,9 @@ async fn resolve_target_chain_and_providers_task(
                             }
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        let _ = tx.send(PerGroupLiveUpdate::GroupIncomplete);
+                    }
                     Err(e) => {
                         let _ = tx.send(PerGroupLiveUpdate::GroupError(e));
                         continue;
@@ -14033,6 +14196,9 @@ async fn fetch_live_proxy_selections_by_groups_concurrent(
             }
             PerGroupLiveUpdate::ProviderIncomplete => {
                 live.provider_enrichment_incomplete = true;
+            }
+            PerGroupLiveUpdate::GroupIncomplete => {
+                live.group_selections_incomplete = true;
             }
             PerGroupLiveUpdate::GroupError(err) => {
                 live.group_selections_incomplete = true;
@@ -19123,6 +19289,7 @@ impl MihomoManager {
         existing_ks_quic_rules_port: Option<u16>,
         existing_ks_target_ports: &HashMap<String, u16>,
         live_override: Option<&LiveProxySelections>,
+        preserve_prev_dns_on_incomplete: bool,
     ) -> Result<GeneratedRuntimeYaml> {
         let (profile, has_profile) = self.read_effective_profile_yaml()?;
         let bindings = self.rule_bindings.read().unwrap().clone();
@@ -19196,7 +19363,12 @@ impl MihomoManager {
             );
         let (lan_suppressed_snapshot, lan_guard_reason_snapshot) =
             self.lan_guard_desired_snapshot();
-        let built = build_runtime_yaml_inner_with_nrpt_and_sources(
+        let prev_dns_strategy = if preserve_prev_dns_on_incomplete {
+            self.last_dns_strategy.read().unwrap().clone()
+        } else {
+            None
+        };
+        let built = build_runtime_yaml_inner_with_nrpt_sources_and_prev_dns(
             &mut root,
             has_profile,
             cfg,
@@ -19214,6 +19386,7 @@ impl MihomoManager {
             non_ks_allow_quic_auto,
             &custom_proxies,
             &selected_proxies,
+            prev_dns_strategy.as_ref(),
             &system_updater,
             default_proxy_id,
             &wsl_proxy,
@@ -20244,32 +20417,16 @@ impl MihomoManager {
             None
         };
         let (live_strategy, downgrade_suppressed) = resolve_dns_strategy_with_incomplete_guard(
+            &root,
+            cfg,
+            &broken_groups_ci,
             current_strategy.as_ref(),
             raw_live_strategy,
             live_selections.group_selections_incomplete,
         );
         let effective_live = if downgrade_suppressed {
             let prev = self.group_selections.read().unwrap().clone();
-            let mut merged = prev;
-            for (k, v) in &live_selections.selected {
-                merged.selected.insert(k.clone(), v.clone());
-            }
-            for (k, v) in &live_selections.members {
-                merged.members.insert(k.clone(), v.clone());
-            }
-            for (k, v) in &live_selections.node_types {
-                merged.node_types.insert(k.clone(), v.clone());
-            }
-            for (prov, nodes) in &live_selections.provider_node_types {
-                let entry = merged.provider_node_types.entry(prov.clone()).or_default();
-                for (n, ty) in nodes {
-                    entry.insert(n.clone(), ty.clone());
-                }
-            }
-            merged.provider_enrichment_incomplete =
-                merged.provider_enrichment_incomplete || live_selections.provider_enrichment_incomplete;
-            merged.group_selections_incomplete = true;
-            merged
+            merge_incomplete_live_selections(&prev, &live_selections)
         } else {
             *self.group_selections.write().unwrap() = live_selections.clone();
             live_selections.clone()
@@ -20325,6 +20482,7 @@ impl MihomoManager {
                 existing_ks_quic_rules_port,
                 existing_ks_target_ports,
                 Some(&effective_live),
+                true,
             )
             .await
         {
@@ -20496,6 +20654,7 @@ impl MihomoManager {
                 None,
                 &empty_ports,
                 None,
+                false,
             )
             .await
         {
@@ -21052,18 +21211,20 @@ impl MihomoManager {
 
         if !profile_changed {
             if let Some(live) = live_override {
-                *self.group_selections.write().unwrap() = live.clone();
-                if live.is_incomplete() {
+                let merged = if live.group_selections_incomplete {
+                    let prev = self.group_selections.read().unwrap().clone();
+                    merge_incomplete_live_selections(&prev, live)
+                } else {
+                    live.clone()
+                };
+                *self.group_selections.write().unwrap() = merged.clone();
+                if merged.is_incomplete() {
                     self.dns_alignment_pending.store(true, Ordering::Release);
                 }
             } else if let Ok((root, rule_bindings, custom_proxies, _broken_groups_ci)) =
                 self.load_effective_dns_root_mapping()
             {
-                {
-                    let mut guard = self.group_selections.write().unwrap();
-                    guard.provider_enrichment_incomplete = false;
-                    guard.group_selections_incomplete = false;
-                }
+                let prev_selections = self.group_selections.read().unwrap().clone();
                 self.provider_node_type_cache.write().unwrap().clear();
                 let ks_rules = self.kill_switch_rules.read().unwrap().clone();
                 if let Ok(live) = self
@@ -21079,7 +21240,16 @@ impl MihomoManager {
                     )
                     .await
                 {
-                    *self.group_selections.write().unwrap() = live;
+                    let is_incomplete = live.is_incomplete();
+                    let next_selections = if live.group_selections_incomplete {
+                        merge_incomplete_live_selections(&prev_selections, &live)
+                    } else {
+                        live
+                    };
+                    *self.group_selections.write().unwrap() = next_selections;
+                    if is_incomplete {
+                        self.dns_alignment_pending.store(true, Ordering::Release);
+                    }
                 }
             }
         }
@@ -21102,6 +21272,7 @@ impl MihomoManager {
                 cur_ks_quic_rules_port,
                 &prev_ks_target_ports,
                 effective_live_override,
+                !profile_changed,
             )
             .await
             .inspect_err(|e| {
@@ -26249,12 +26420,17 @@ impl MihomoManager {
                     .or_insert_with(|| ty_opt.clone());
             }
         }
+        if live.group_selections_incomplete && !instance_or_profile_changed {
+            live = merge_incomplete_live_selections(&prev_live, &live);
+            live.selected.insert(group.to_string(), proxy.to_string());
+        }
         *self.group_selections.write().unwrap() = live.clone();
         if live.is_incomplete() {
             self.dns_alignment_pending.store(true, Ordering::Release);
         }
 
-        let next_strategy = if dns_active {
+        let current_dns_strategy = self.last_dns_strategy.read().unwrap().clone();
+        let raw_next_strategy = if dns_active {
             Some(determine_dns_outbound_strategy_with_broken_groups(
                 &root,
                 &cfg,
@@ -26266,8 +26442,17 @@ impl MihomoManager {
         } else {
             None
         };
-        let current_dns_strategy = self.last_dns_strategy.read().unwrap().clone();
+        let (next_strategy, next_downgrade_suppressed) =
+            resolve_dns_strategy_with_incomplete_guard(
+                &root,
+                &cfg,
+                &broken_groups_ci,
+                current_dns_strategy.as_ref(),
+                raw_next_strategy,
+                live.group_selections_incomplete,
+            );
         let dns_changed = dns_active
+            && !next_downgrade_suppressed
             && (next_strategy != prev_strategy || next_strategy != current_dns_strategy);
 
         let current_strict_sig = *self.last_strict_yaml_signature.read().unwrap();
@@ -90476,30 +90661,420 @@ rules:
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(live.group_selections_incomplete);
+        let empty_broken = HashSet::new();
         assert_eq!(
             resolve_dns_strategy_with_incomplete_guard(
+                &root,
+                &cfg,
+                &empty_broken,
                 Some(&DnsOutboundStrategy::RespectRules),
                 Some(DnsOutboundStrategy::DirectOnly),
                 live.group_selections_incomplete,
             ),
             (Some(DnsOutboundStrategy::RespectRules), true)
         );
+        let rule_cfg = MihomoConfig {
+            enabled: true,
+            mode: MihomoMode::Rule,
+            ..MihomoConfig::default()
+        };
         assert_eq!(
             resolve_dns_strategy_with_incomplete_guard(
+                &root,
+                &rule_cfg,
+                &empty_broken,
                 Some(&DnsOutboundStrategy::PinnedProxy("LB".to_string())),
                 Some(DnsOutboundStrategy::DirectOnly),
                 live.group_selections_incomplete,
             ),
             (Some(DnsOutboundStrategy::PinnedProxy("LB".to_string())), true)
         );
+        // Stale target from another profile must NOT be preserved
+        assert_eq!(
+            resolve_dns_strategy_with_incomplete_guard(
+                &root,
+                &rule_cfg,
+                &empty_broken,
+                Some(&DnsOutboundStrategy::PinnedProxy("DeletedOldGroup".to_string())),
+                Some(DnsOutboundStrategy::DirectOnly),
+                live.group_selections_incomplete,
+            ),
+            (Some(DnsOutboundStrategy::DirectOnly), false)
+        );
+        // Direct mode must NOT preserve RespectRules
+        let direct_cfg = MihomoConfig {
+            enabled: true,
+            mode: MihomoMode::Direct,
+            ..MihomoConfig::default()
+        };
+        assert_eq!(
+            resolve_dns_strategy_with_incomplete_guard(
+                &root,
+                &direct_cfg,
+                &empty_broken,
+                Some(&DnsOutboundStrategy::RespectRules),
+                Some(DnsOutboundStrategy::DirectOnly),
+                live.group_selections_incomplete,
+            ),
+            (Some(DnsOutboundStrategy::DirectOnly), false)
+        );
         // Complete query IS allowed to transition to DirectOnly
         assert_eq!(
             resolve_dns_strategy_with_incomplete_guard(
+                &root,
+                &cfg,
+                &empty_broken,
                 Some(&DnsOutboundStrategy::RespectRules),
                 Some(DnsOutboundStrategy::DirectOnly),
                 false,
             ),
             (Some(DnsOutboundStrategy::DirectOnly), false)
+        );
+
+        // Case 3: Runtime YAML build with simultaneous IPv6 toggle + incomplete selections
+        // must preserve prev_dns_strategy and keep dns.respect-rules: true
+        for (mode, prev_strat, expected_strat) in [
+            (
+                MihomoMode::Global,
+                DnsOutboundStrategy::RespectRules,
+                DnsOutboundStrategy::RespectRules,
+            ),
+            (
+                MihomoMode::Rule,
+                DnsOutboundStrategy::PinnedProxy("LB".to_string()),
+                DnsOutboundStrategy::PinnedProxy("LB".to_string()),
+            ),
+        ] {
+            let mut root_copy = root.clone();
+            let dns_cfg = MihomoConfig {
+                enabled: true,
+                mode,
+                dns: MihomoDnsConfig {
+                    scope: DnsProxyScope::ControlledApps,
+                    ..MihomoDnsConfig::default()
+                },
+                ..MihomoConfig::default()
+            };
+            let mut used = HashSet::from([42001u16, 42002u16, 42053u16]);
+            let mut next_port = 42100u16;
+            let built = build_runtime_yaml_inner_with_nrpt_sources_and_prev_dns(
+                &mut root_copy,
+                true,
+                &dns_cfg,
+                false, // block_ipv6_on_proxy toggled from true -> false
+                42001,
+                "pass",
+                42002,
+                "secret",
+                Some(42053),
+                false,
+                None,
+                false,
+                &bindings,
+                &[],
+                false,
+                &[],
+                &live,
+                Some(&prev_strat),
+                &SystemUpdaterProxyConfig::default(),
+                None,
+                &WslProxyConfig::default(),
+                &[],
+                false,
+                None,
+                None,
+                &[],
+                &HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                &HashMap::new(),
+                false,
+                None,
+                &crate::nrpt::NrptSnapshot::default(),
+                &[],
+                &[],
+                &HashMap::new(),
+                false,
+                &mut used,
+                |_| {
+                    let p = next_port;
+                    next_port += 1;
+                    Ok(p)
+                },
+            )
+            .expect("YAML build with incomplete live selections must succeed");
+            assert_eq!(built.dns_strategy, Some(expected_strat));
+            let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+            assert_eq!(
+                parsed
+                    .get("dns")
+                    .and_then(Value::as_mapping)
+                    .and_then(|m| mapping_get_ci(m, "respect-rules"))
+                    .and_then(Value::as_bool),
+                Some(true),
+                "mode={mode:?}: respect-rules must remain true when IPv6 toggles during incomplete query"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn load_balance_expected_group_404_marks_incomplete_and_preserves_dns() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_404_controller(
+            not_found_name: &'static str,
+            global_now: &'static str,
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if path == "/proxies" {
+                            let mut body = String::with_capacity(8 * 1024 * 1024 + 64);
+                            body.push_str(r#"{"proxies":{"pad":""#);
+                            body.push_str(&"x".repeat(8 * 1024 * 1024 + 16));
+                            body.push_str(r#""}}"#);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                        let name = path.strip_prefix("/proxies/").unwrap_or("");
+                        if name == not_found_name {
+                            let body = r#"{"message":"Resource not found"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                        let body = match name {
+                            "GLOBAL" => serde_json::json!({
+                                "name": "GLOBAL",
+                                "type": "Selector",
+                                "now": global_now,
+                                "all": ["DIRECT", "LB", "Wrapper", "Local", "ProxySub", "DynNode"]
+                            })
+                            .to_string(),
+                            "Wrapper" => serde_json::json!({
+                                "name": "Wrapper",
+                                "type": "Selector",
+                                "now": "ProxySub",
+                                "all": ["ProxySub"]
+                            })
+                            .to_string(),
+                            "Local" => serde_json::json!({
+                                "name": "Local",
+                                "type": "Selector",
+                                "now": "DIRECT",
+                                "all": ["DIRECT"]
+                            })
+                            .to_string(),
+                            _ => serde_json::json!({
+                                "name": name,
+                                "type": "Shadowsocks"
+                            })
+                            .to_string(),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (port, handle)
+        }
+
+        let yaml = r#"
+proxies:
+  - name: "SubHK"
+    type: ss
+    server: 198.51.100.1
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "LB"
+    type: load-balance
+    strategy: round-robin
+    proxies:
+      - "Wrapper"
+      - "Local"
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    lazy: true
+  - name: "Wrapper"
+    type: select
+    proxies:
+      - "ProxySub"
+  - name: "ProxySub"
+    type: select
+    proxies:
+      - "DIRECT"
+      - "SubHK"
+  - name: "Local"
+    type: select
+    proxies:
+      - "DIRECT"
+rules:
+  - MATCH,DIRECT
+"#;
+        let root = serde_yaml::from_str::<Value>(yaml)
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .clone();
+        let bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: "LB".to_string(),
+        }];
+
+        // Expected group ProxySub returning HTTP 404 must mark group_selections_incomplete
+        let dir = std::env::temp_dir().join(format!("antlane-lb-404-{}", Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mgr = MihomoManager::new(&dir.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let (port, handle) = spawn_404_controller("ProxySub", "LB").await;
+        let cfg = MihomoConfig {
+            enabled: true,
+            mode: MihomoMode::Global,
+            dns: MihomoDnsConfig {
+                scope: DnsProxyScope::ControlledApps,
+                ..MihomoDnsConfig::default()
+            },
+            ..MihomoConfig::default()
+        };
+        let live = mgr
+            .fetch_live_proxy_selections_for_dns(
+                port,
+                "secret",
+                &cfg,
+                &root,
+                &bindings,
+                &[],
+                &[],
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("404 on expected group should return incomplete live selections");
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            live.group_selections_incomplete,
+            "HTTP 404 on expected group ProxySub must set group_selections_incomplete"
+        );
+        assert!(live.is_incomplete());
+
+        let mut root_copy = root.clone();
+        let mut used = HashSet::from([43001u16, 43002u16, 43053u16]);
+        let mut next_port = 43100u16;
+        let built = build_runtime_yaml_inner_with_nrpt_sources_and_prev_dns(
+            &mut root_copy,
+            true,
+            &cfg,
+            true,
+            43001,
+            "pass",
+            43002,
+            "secret",
+            Some(43053),
+            false,
+            None,
+            false,
+            &bindings,
+            &[],
+            false,
+            &[],
+            &live,
+            Some(&DnsOutboundStrategy::RespectRules),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &WslProxyConfig::default(),
+            &[],
+            false,
+            None,
+            None,
+            &[],
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            false,
+            None,
+            &crate::nrpt::NrptSnapshot::default(),
+            &[],
+            &[],
+            &HashMap::new(),
+            false,
+            &mut used,
+            |_| {
+                let p = next_port;
+                next_port += 1;
+                Ok(p)
+            },
+        )
+        .unwrap();
+        assert_eq!(built.dns_strategy, Some(DnsOutboundStrategy::RespectRules));
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        assert_eq!(
+            parsed
+                .get("dns")
+                .and_then(Value::as_mapping)
+                .and_then(|m| mapping_get_ci(m, "respect-rules"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // Non-group NodeType 404 must NOT mark group_selections_incomplete
+        let dir2 = std::env::temp_dir().join(format!("antlane-lb-404-node-{}", Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir2);
+        let mgr2 = MihomoManager::new(&dir2.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let (port2, handle2) = spawn_404_controller("DynNode", "DynNode").await;
+        let live2 = mgr2
+            .fetch_live_proxy_selections_for_dns(
+                port2,
+                "secret",
+                &cfg,
+                &root,
+                &bindings,
+                &[],
+                &[],
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("404 on node type lookup should still succeed");
+        handle2.abort();
+        let _ = std::fs::remove_dir_all(&dir2);
+        assert!(
+            !live2.group_selections_incomplete,
+            "HTTP 404 on non-group NodeType lookup must NOT mark group_selections_incomplete"
         );
     }
 }
