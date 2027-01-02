@@ -11142,23 +11142,6 @@ html[data-palette-texture="on"] :where(
   white-space: nowrap;
 }
 
-@media (max-width: 680px) {
-  .rule-outbound-grid,
-  .rule-core-toggles-grid,
-  .rule-target-scope-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .rule-target-scope-layout {
-    grid-template-columns: 1fr;
-    grid-template-areas:
-      "hosts-input"
-      "hosts-hint"
-      "right-controls"
-      "ports-hint";
-  }
-}
-
 .rule-target-scope-panel {
   display: flex;
   flex-direction: column;
@@ -11216,6 +11199,23 @@ html[data-palette-texture="on"] :where(
 .rule-target-scope-ports-hint {
   grid-area: ports-hint;
   margin-top: 0;
+}
+
+@media (max-width: 680px) {
+  .rule-outbound-grid,
+  .rule-core-toggles-grid,
+  .rule-target-scope-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .rule-target-scope-layout {
+    grid-template-columns: 1fr;
+    grid-template-areas:
+      "hosts-input"
+      "hosts-hint"
+      "right-controls"
+      "ports-hint";
+  }
 }
 
 .rule-target-scope-presets {
