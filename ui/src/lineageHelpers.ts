@@ -1,9 +1,17 @@
 import type { TranslationKey } from "./i18n";
 import {
+  hasActiveProcessFilter,
   isSharedRuntimeExeName,
   suggestProcessFilterFromInstance,
 } from "./processFilterHelpers";
+import {
+  normalizeFlowIpTarget,
+  normalizeSplitLaneDomainPattern,
+} from "./splitLaneHelpers";
 import type {
+  AppRule,
+  ConnectionEvent,
+  FlowTargetCriteria,
   LineageInheritanceSource,
   ProcessLineageNode,
   ProcessLineageSnapshot,
@@ -28,6 +36,8 @@ export interface FlattenedLineageNode {
 export interface PendingSplitLaneJump {
   ruleId: string;
   domain?: string;
+  ipTarget?: string;
+  port?: number;
   childProcess?: string;
   seq: number;
 }
@@ -40,12 +50,16 @@ export interface PendingRuleCreateJump {
   isSharedRuntime?: boolean;
   suggestedPattern?: string;
   suggestedCwd?: string;
+  targetScopeHost?: string;
+  targetScopePort?: number;
   seq: number;
 }
 
 export interface PendingRuleEditJump {
   ruleId: string;
   section?: "split_lanes" | "exit_guard" | "process_filter" | "target";
+  appendTargetScopeHost?: string;
+  appendTargetScopePort?: number;
   seq: number;
 }
 
@@ -332,4 +346,197 @@ export function buildChildSplitLaneDraftFromNode(
   const childProcess = node.name.trim();
   if (!childProcess) return null;
   return { ruleId, childProcess };
+}
+
+function normalizeExactConnectionDomain(raw?: string | null): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed || normalizeFlowIpTarget(trimmed)) return null;
+  const normalized = normalizeSplitLaneDomainPattern(trimmed);
+  if (!normalized || normalized.includes("+") || normalized.includes("*")) {
+    return null;
+  }
+  return normalized;
+}
+
+export function buildScopedRuleCreatePrefillFromConnection(
+  ev: Pick<ConnectionEvent, "process_path" | "process_name" | "domain_sni" | "dst_ip" | "dst_port">,
+): PendingRuleCreateJump | null {
+  const exePath = ev.process_path?.trim() ?? "";
+  const procName = ev.process_name?.trim() ?? "";
+  if (!exePath && !procName) return null;
+
+  const domain = normalizeExactConnectionDomain(ev.domain_sni);
+  if (domain) {
+    return {
+      ...buildRuleCreatePrefillFromNode({
+        exe_path: exePath,
+        name: procName,
+      }),
+      targetScopeHost: domain,
+      targetScopePort: undefined,
+    };
+  }
+
+  const ipTarget = ev.dst_ip ? normalizeFlowIpTarget(ev.dst_ip) : null;
+  if (ipTarget) {
+    return {
+      ...buildRuleCreatePrefillFromNode({
+        exe_path: exePath,
+        name: procName,
+      }),
+      targetScopeHost: ipTarget,
+      targetScopePort:
+        ev.dst_port > 0 && ev.dst_port <= 65535 ? ev.dst_port : undefined,
+    };
+  }
+
+  return null;
+}
+
+export function buildTargetSplitLaneJumpFromConnection(
+  ruleId: string,
+  ev: Pick<ConnectionEvent, "domain_sni" | "dst_ip" | "dst_port">,
+): PendingSplitLaneJump | null {
+  if (!ruleId) return null;
+  const domain = normalizeExactConnectionDomain(ev.domain_sni);
+  if (domain) {
+    return {
+      ruleId,
+      domain,
+      seq: Date.now(),
+    };
+  }
+  const ipTarget = ev.dst_ip ? normalizeFlowIpTarget(ev.dst_ip) : null;
+  if (ipTarget) {
+    return {
+      ruleId,
+      ipTarget,
+      port:
+        ev.dst_port > 0 && ev.dst_port <= 65535 ? ev.dst_port : undefined,
+      seq: Date.now(),
+    };
+  }
+  return null;
+}
+
+function normalizeExePathForMatch(raw: string): string {
+  return raw.trim().replace(/\//g, "\\").toLowerCase();
+}
+
+function extractExeBasenameForMatch(raw: string): string {
+  const norm = normalizeExePathForMatch(raw);
+  const idx = norm.lastIndexOf("\\");
+  return idx >= 0 ? norm.slice(idx + 1) : norm;
+}
+
+export function findExistingRuleForConnection(
+  ev: Pick<ConnectionEvent, "process_path" | "process_name">,
+  matchedRule: AppRule | null | undefined,
+  rules: readonly AppRule[] | undefined,
+): AppRule | null {
+  if (matchedRule && matchedRule.enabled) {
+    return matchedRule;
+  }
+  const exePath = normalizeExePathForMatch(ev.process_path ?? "");
+  const procName = extractExeBasenameForMatch(
+    ev.process_name?.trim() || ev.process_path || "",
+  );
+  if (!exePath && !procName) return null;
+  for (const r of rules ?? []) {
+    if (!r.enabled || hasActiveProcessFilter(r.process_filter)) {
+      continue;
+    }
+    if (
+      r.match_mode === "executable_path" &&
+      exePath &&
+      normalizeExePathForMatch(r.pattern) === exePath
+    ) {
+      return r;
+    }
+    if (
+      r.match_mode === "process_name" &&
+      procName &&
+      extractExeBasenameForMatch(r.pattern) === procName
+    ) {
+      return r;
+    }
+  }
+  return null;
+}
+
+export type AppendTargetScopeEvaluation =
+  | { status: "already_covered" }
+  | { status: "exact"; appendHost: string; appendPort?: number }
+  | { status: "semantic_conflict" };
+
+export function evaluateAppendTargetToScope(
+  scope: FlowTargetCriteria | null | undefined,
+  host: string,
+  port?: number,
+): AppendTargetScopeEvaluation {
+  const cleanHost = host.trim().toLowerCase();
+  if (!cleanHost) return { status: "semantic_conflict" };
+
+  const existingDomains = (scope?.domains ?? []).map((d) => d.trim().toLowerCase());
+  const existingIps = (scope?.ip_targets ?? []).map((ip) => ip.trim().toLowerCase());
+  const existingPresets = scope?.domain_presets ?? [];
+  const existingPorts = (scope?.ports ?? []).map((p) => p.trim()).filter(Boolean);
+  const existingHasHosts =
+    existingDomains.length > 0 || existingIps.length > 0 || existingPresets.length > 0;
+  const hostAlreadyListed =
+    existingDomains.includes(cleanHost) || existingIps.includes(cleanHost);
+  const portStr = port != null && port > 0 && port <= 65535 ? String(port) : null;
+
+  if (
+    hostAlreadyListed &&
+    (existingPorts.length === 0 || (portStr !== null && existingPorts.includes(portStr)))
+  ) {
+    return { status: "already_covered" };
+  }
+
+  if (existingHasHosts && existingPorts.length === 0 && portStr === null) {
+    return { status: "exact", appendHost: cleanHost };
+  }
+  if (
+    existingHasHosts &&
+    portStr !== null &&
+    existingPorts.length === 1 &&
+    existingPorts[0] === portStr
+  ) {
+    return { status: "exact", appendHost: cleanHost, appendPort: port };
+  }
+
+  return { status: "semantic_conflict" };
+}
+
+export function buildAppendTargetScopeEditJump(
+  rule: Pick<AppRule, "id" | "target_scope">,
+  ev: Pick<ConnectionEvent, "domain_sni" | "dst_ip" | "dst_port">,
+): PendingRuleEditJump | null {
+  if (!rule?.id) return null;
+  const domain = normalizeExactConnectionDomain(ev.domain_sni);
+  if (domain) {
+    const evalRes = evaluateAppendTargetToScope(rule.target_scope, domain, undefined);
+    if (evalRes.status !== "exact") return null;
+    return {
+      ruleId: rule.id,
+      appendTargetScopeHost: evalRes.appendHost,
+      appendTargetScopePort: undefined,
+      seq: Date.now(),
+    };
+  }
+  const ipTarget = ev.dst_ip ? normalizeFlowIpTarget(ev.dst_ip) : null;
+  if (ipTarget) {
+    const port =
+      ev.dst_port > 0 && ev.dst_port <= 65535 ? ev.dst_port : undefined;
+    const evalRes = evaluateAppendTargetToScope(rule.target_scope, ipTarget, port);
+    if (evalRes.status !== "exact") return null;
+    return {
+      ruleId: rule.id,
+      appendTargetScopeHost: evalRes.appendHost,
+      appendTargetScopePort: evalRes.appendPort,
+      seq: Date.now(),
+    };
+  }
+  return null;
 }

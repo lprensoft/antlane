@@ -1,6 +1,11 @@
 const MAX_TLS_RECORD_PAYLOAD_LEN: usize = 16384;
 const MAX_TLS_HANDSHAKE_RECORDS: usize = 16;
 pub const MAX_TLS_CLIENT_HELLO_SNIFF_LEN: usize = 5 + MAX_TLS_RECORD_PAYLOAD_LEN;
+pub const MAX_HTTP_HEADER_SNIFF_LEN: usize = 4096;
+
+const HTTP_REQUEST_METHODS: &[&[u8]] = &[
+    b"GET ", b"POST ", b"PUT ", b"DELETE ", b"HEAD ", b"OPTIONS ", b"PATCH ", b"CONNECT ",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SniffedHost {
@@ -386,34 +391,85 @@ fn extract_tls_sni_info_from_handshake(hs: &[u8]) -> Option<SniffedHost> {
     })
 }
 
-pub fn extract_http_host(buf: &[u8]) -> Option<String> {
-    const METHODS: &[&[u8]] = &[
-        b"GET ", b"POST ", b"PUT ", b"DELETE ", b"HEAD ", b"OPTIONS ", b"PATCH ", b"CONNECT ",
-    ];
-    if !METHODS.iter().any(|m| buf.starts_with(m)) {
+fn parse_http_connect_authority(line_bytes: &[u8]) -> Option<String> {
+    let after = line_bytes.strip_prefix(b"CONNECT ")?;
+    let line = std::str::from_utf8(after).ok()?;
+    let authority = line.split_whitespace().next()?;
+    parse_host_authority(authority)
+}
+
+fn parse_http_host_header(line_bytes: &[u8]) -> Option<String> {
+    let colon = line_bytes.iter().position(|&b| b == b':')?;
+    let name = std::str::from_utf8(&line_bytes[..colon]).ok()?;
+    if !name.trim().eq_ignore_ascii_case("host") {
         return None;
     }
-    let text = std::str::from_utf8(&buf[..buf.len().min(4096)]).ok()?;
-    let mut lines = text.split("\r\n");
-    let first_line = lines.next().unwrap_or("");
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("host") {
-                if let Some(host) = parse_host_authority(value.trim()) {
-                    return Some(host);
-                }
+    let value = std::str::from_utf8(&line_bytes[colon + 1..]).ok()?;
+    parse_host_authority(value.trim())
+}
+
+/// Returns true when `buf` starts with (or is a partial prefix of) an HTTP request method
+/// and the `\n`-terminated complete lines in the header block do not yet contain a valid
+/// `Host:` header line, a valid `CONNECT` request line, or the end-of-headers empty line.
+pub fn is_http_request_head_incomplete(buf: &[u8]) -> bool {
+    if buf.is_empty() || buf.len() >= MAX_HTTP_HEADER_SNIFF_LEN {
+        return false;
+    }
+    if HTTP_REQUEST_METHODS
+        .iter()
+        .any(|m| buf.len() < m.len() && m.starts_with(buf))
+    {
+        return true;
+    }
+    if !HTTP_REQUEST_METHODS.iter().any(|m| buf.starts_with(m)) {
+        return false;
+    }
+    let mut rest = &buf[..buf.len().min(MAX_HTTP_HEADER_SNIFF_LEN)];
+    let mut line_idx = 0usize;
+    while let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+        let line_bytes = rest[..nl_pos]
+            .strip_suffix(b"\r")
+            .unwrap_or(&rest[..nl_pos]);
+        rest = &rest[nl_pos + 1..];
+        if line_idx == 0 {
+            if parse_http_connect_authority(line_bytes).is_some() {
+                return false;
             }
+        } else if line_bytes.is_empty() {
+            return false;
+        } else if parse_http_host_header(line_bytes).is_some() {
+            return false;
         }
+        line_idx += 1;
     }
-    if let Some(rest) = first_line.strip_prefix("CONNECT ") {
-        if let Some(authority) = rest.split_whitespace().next() {
-            return parse_host_authority(authority);
+    true
+}
+
+/// Extracts a valid HTTP `Host` header (or `CONNECT` target authority) strictly from
+/// `\n`-terminated complete lines within the first `MAX_HTTP_HEADER_SNIFF_LEN` bytes,
+/// stopping at the blank header terminator line without running UTF-8 validation on body bytes.
+pub fn extract_http_host(buf: &[u8]) -> Option<String> {
+    if !HTTP_REQUEST_METHODS.iter().any(|m| buf.starts_with(m)) {
+        return None;
+    }
+    let mut rest = &buf[..buf.len().min(MAX_HTTP_HEADER_SNIFF_LEN)];
+    let mut first_line_bytes: Option<&[u8]> = None;
+    let mut line_idx = 0usize;
+    while let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+        let line_bytes = rest[..nl_pos]
+            .strip_suffix(b"\r")
+            .unwrap_or(&rest[..nl_pos]);
+        rest = &rest[nl_pos + 1..];
+        if line_idx == 0 {
+            first_line_bytes = Some(line_bytes);
+        } else if line_bytes.is_empty() {
+            break;
+        } else if let Some(host) = parse_http_host_header(line_bytes) {
+            return Some(host);
         }
+        line_idx += 1;
     }
-    None
+    first_line_bytes.and_then(parse_http_connect_authority)
 }
 
 fn parse_host_authority(host_raw: &str) -> Option<String> {
@@ -830,5 +886,61 @@ mod tests {
 
         assert!(is_tls_client_hello_incomplete(&wire[..MAX_TLS_CLIENT_HELLO_SNIFF_LEN]));
         assert!(!is_tls_client_hello_incomplete(&wire));
+    }
+
+    #[test]
+    fn http_request_head_completeness_handles_splits_headers_and_cap() {
+        assert!(!is_http_request_head_incomplete(b""));
+        assert!(!is_http_request_head_incomplete(b"SSH-2.0-OpenSSH_9.0\r\n"));
+
+        // Split HTTP method prefix
+        assert!(is_http_request_head_incomplete(b"GE"));
+        assert!(is_http_request_head_incomplete(b"CON"));
+        assert!(is_http_request_head_incomplete(b"GET "));
+
+        // Unterminated Host line must remain incomplete (never accept "api.op")
+        assert!(is_http_request_head_incomplete(b"GET / HTTP/1.1\r\nHost: api.op"));
+        assert!(!is_http_request_head_incomplete(
+            b"GET / HTTP/1.1\r\nHost: api.openai.com\r\n"
+        ));
+        assert!(!is_http_request_head_incomplete(
+            b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n"
+        ));
+
+        // Split across multiple header lines
+        assert!(is_http_request_head_incomplete(
+            b"GET / HTTP/1.1\r\nUser-Agent: curl\r\n"
+        ));
+        assert!(!is_http_request_head_incomplete(
+            b"GET / HTTP/1.1\r\nUser-Agent: curl\r\nHost: tracker.ads.example\r\n\r\n"
+        ));
+
+        // Complete header without Host stops immediately
+        assert!(!is_http_request_head_incomplete(b"GET / HTTP/1.1\r\n\r\n"));
+        assert!(!is_http_request_head_incomplete(b"GET / HTTP/1.1\n\n"));
+
+        // 4096-byte cap stops reading cleanly
+        let mut big = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+        big.resize(MAX_HTTP_HEADER_SNIFF_LEN, b'a');
+        assert!(!is_http_request_head_incomplete(&big));
+
+        // Unterminated Host fragment MUST return None (never "api.op")
+        assert_eq!(extract_http_host(b"GET / HTTP/1.1\r\nHost: api.op"), None);
+        assert!(is_http_request_head_incomplete(b"GET / HTTP/1.1\r\nHost: api.op"));
+
+        // Coalesced HTTP POST header + CRLFCRLF + non-UTF-8 binary body
+        let mut post_bin = b"POST /upload HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 4\r\n\r\n".to_vec();
+        post_bin.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x80]);
+        assert_eq!(
+            extract_http_host(&post_bin),
+            Some("api.example.com".to_string())
+        );
+        assert!(!is_http_request_head_incomplete(&post_bin));
+
+        // Missing Host with binary body after CRLFCRLF stops cleanly at empty line
+        let mut no_host_bin = b"POST /upload HTTP/1.1\r\nContent-Length: 4\r\n\r\n".to_vec();
+        no_host_bin.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x80]);
+        assert_eq!(extract_http_host(&no_host_bin), None);
+        assert!(!is_http_request_head_incomplete(&no_host_bin));
     }
 }

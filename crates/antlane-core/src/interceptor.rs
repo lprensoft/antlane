@@ -18,8 +18,8 @@ use crate::proxy_client::{
 };
 use crate::service_resolver::{ServicePidResolver, TcpEndpointHint};
 use crate::sniffer::{
-    is_known_ech_public_name, is_tls_client_hello_incomplete, normalize_and_validate_domain,
-    sniff_domain_info, tls_client_hello_expected_len, SniffedHost,
+    is_http_request_head_incomplete, is_known_ech_public_name, is_tls_client_hello_incomplete,
+    normalize_and_validate_domain, sniff_domain_info, tls_client_hello_expected_len, SniffedHost,
     MAX_TLS_CLIENT_HELLO_SNIFF_LEN,
 };
 use crate::traffic_stats::{FlowByteCounters, FlowProto, TrafficStatsCollector};
@@ -7074,6 +7074,59 @@ pub(crate) fn matches_rule_target_scope_with_domain(
     None
 }
 
+pub(crate) fn should_enter_pending_conditional_tcp_sniff(
+    state: &SharedInterceptorState,
+    cfg: &AppConfig,
+    rule: &AppRule,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    fake_ip_hit: bool,
+) -> bool {
+    if !rule.enabled || !rule.has_domain_target_scope() {
+        return false;
+    }
+    if !matches!(rule.action, RuleAction::Proxy { .. } | RuleAction::Block) {
+        return false;
+    }
+    if fake_ip_hit || matches!(dst_port, 53 | 853) || is_non_global_ipv4(dst_ip) {
+        return false;
+    }
+    if !rule
+        .target_scope
+        .as_ref()
+        .is_some_and(|s| s.matches_port(dst_port))
+    {
+        return false;
+    }
+    if state
+        .check_direct_bypass(
+            cfg,
+            rule.bypass_tailscale,
+            rule.bypass_lan_direct,
+            IpAddr::V4(dst_ip),
+            dst_port,
+        )
+        .is_some()
+    {
+        return false;
+    }
+    if let RuleAction::Proxy { proxy_id } = rule.action {
+        if let Some(proxy) = state.resolve_proxy_for_rule(
+            proxy_id,
+            rule.mihomo_target.as_deref(),
+            rule.id,
+            false,
+            rule.allow_quic,
+            cfg,
+        ) {
+            if state.is_proxy_endpoint(&proxy, dst_ip, dst_port) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub(crate) fn evaluate_rule_target_scope(
     state: &SharedInterceptorState,
     rule: &AppRule,
@@ -7717,6 +7770,7 @@ fn handle_ipv4_tcp_packet(
                         direct_dns_port: Some(dns_port),
                         is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
                         preset_id: match &resolved_opt {
                             Some(r) => r.preset_id,
@@ -7811,6 +7865,7 @@ fn handle_ipv4_tcp_packet(
                         direct_dns_port: None,
                         is_fake_ip_fallback: true,
                         is_conditional_direct_fake_ip: false,
+                        pending_conditional_sniff: false,
                         matched_scope_domain: state
                             .dns_ech_cache
                             .lookup_domain_for_ip(dst_ip),
@@ -7960,6 +8015,7 @@ fn handle_ipv4_tcp_packet(
                         direct_dns_port: None,
                         is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
                         preset_id: state.current_active_preset_id(),
                         process_creation_time: 0,
@@ -8027,6 +8083,7 @@ fn handle_ipv4_tcp_packet(
                                 direct_dns_port: None,
                                 is_fake_ip_fallback: !is_direct_fake_ip,
                                 is_conditional_direct_fake_ip: is_direct_fake_ip,
+                                pending_conditional_sniff: false,
                                 matched_scope_domain: state
                                     .dns_ech_cache
                                     .lookup_domain_for_ip(dst_ip),
@@ -8039,6 +8096,82 @@ fn handle_ipv4_tcp_packet(
                             },
                         );
                     }
+                } else if should_enter_pending_conditional_tcp_sniff(
+                    state,
+                    &cfg,
+                    &resolved.rule,
+                    dst_ip,
+                    dst_port,
+                    fake_ip_hit,
+                ) {
+                    let proxy_id = match resolved.rule.action {
+                        RuleAction::Proxy { proxy_id } => proxy_id,
+                        _ => Uuid::nil(),
+                    };
+                    let effective_rule_target = match resolved.rule.action {
+                        RuleAction::Proxy { .. } => state
+                            .exit_guard_failover_target(resolved.rule.id)
+                            .or_else(|| resolved.rule.mihomo_target.clone()),
+                        _ => None,
+                    };
+                    let upstream_fingerprint = match resolved.rule.action {
+                        RuleAction::Proxy { .. } => {
+                            SharedInterceptorState::custom_proxy_fingerprint_for_target(
+                                effective_rule_target.as_deref(),
+                                &cfg,
+                            )
+                        }
+                        _ => None,
+                    };
+                    let flow_id = state.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
+                    let orig_net = *addr.network();
+                    state
+                        .counters
+                        .total_connections
+                        .fetch_add(1, Ordering::Relaxed);
+                    return insert_and_reflect_ipv4_tcp_syn(
+                        pkt_slice,
+                        addr,
+                        relay_port,
+                        api,
+                        state,
+                        NatKey {
+                            client_ip: src_ip,
+                            client_port: src_port,
+                            orig_dst_ip: dst_ip,
+                        },
+                        NatFlowEntry {
+                            flow_id,
+                            orig_dst_port: dst_port,
+                            if_idx: orig_net.if_idx,
+                            sub_if_idx: orig_net.sub_if_idx,
+                            proxy_id,
+                            rule_id: resolved.rule.id,
+                            rule_name: resolved.rule.name.clone(),
+                            mihomo_target: effective_rule_target,
+                            upstream_fingerprint,
+                            rule_match_mode: resolved.rule.match_mode,
+                            rule_pattern: AppConfig::normalize_pattern(
+                                resolved.rule.match_mode,
+                                &resolved.rule.pattern,
+                            ),
+                            pid,
+                            process_name: resolved.exe_name.clone(),
+                            process_path: resolved.exe_path.clone(),
+                            root_process_name: resolved.root_process_name.clone(),
+                            direct_dns_port: None,
+                            is_fake_ip_fallback: false,
+                            is_conditional_direct_fake_ip: false,
+                            pending_conditional_sniff: true,
+                            matched_scope_domain: None,
+                            preset_id: resolved.preset_id,
+                            process_creation_time: resolved.creation_time,
+                            kill_switch: false,
+                            ks_strict_epoch: 0,
+                            created_at: Instant::now(),
+                            lifecycle: Arc::new(FlowLifecycleState::new()),
+                        },
+                    );
                 }
                 state.insert_tcp_bypass_for_pid(pid, bypass_key);
                 return PacketAction::ReinjectInPlace;
@@ -8380,6 +8513,7 @@ fn handle_ipv4_tcp_packet(
                     direct_dns_port: None,
                     is_fake_ip_fallback: false,
                     is_conditional_direct_fake_ip: false,
+                    pending_conditional_sniff: false,
                     matched_scope_domain: conditional_matched_domain,
                     preset_id: resolved.preset_id,
                     process_creation_time: resolved.creation_time,
@@ -12698,11 +12832,99 @@ async fn relay_bidirectional_with_half_close_timeout<A, B>(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct InitialSniffRead {
+pub(crate) struct InitialSniffRead {
     bytes_read: usize,
     peer_closed_before_data: bool,
     sniffed: Option<SniffedHost>,
     tls_client_hello_incomplete: bool,
+    http_request_head_incomplete: bool,
+}
+
+const PENDING_CONDITIONAL_INITIAL_SNIFF_TIMEOUT: Duration = Duration::from_millis(120);
+const PENDING_CONDITIONAL_INCOMPLETE_HEAD_TIMEOUT: Duration = Duration::from_secs(2);
+const PENDING_CONDITIONAL_PRECONNECT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) fn is_client_speaks_first_port(port: u16) -> bool {
+    matches!(port, 80 | 443 | 8080 | 8443)
+}
+
+pub(crate) enum PendingConditionalSniffOutcome<U> {
+    PeerClosedBeforeData,
+    Revoked,
+    ClientDataReady {
+        initial: InitialSniffRead,
+        preconnected_direct: Option<U>,
+    },
+    ServerSpokeFirst {
+        upstream: U,
+        server_banner: Vec<u8>,
+    },
+}
+
+async fn finish_initial_sniff_from_prefix<S: tokio::io::AsyncRead + Unpin>(
+    client_stream: &mut S,
+    first_buf: &mut [u8],
+    initial_len: usize,
+    read_timeout: Duration,
+) -> Result<InitialSniffRead> {
+    let mut first_len = initial_len;
+    let mut sniffed_info: Option<SniffedHost> = None;
+
+    let needs_more = first_len < first_buf.len()
+        && (tls_client_hello_expected_len(&first_buf[..first_len])
+            .is_some_and(|expected| first_len < expected)
+            || is_http_request_head_incomplete(&first_buf[..first_len]));
+
+    if needs_more {
+        let read_res = tokio::time::timeout(read_timeout, async {
+            loop {
+                if first_len >= first_buf.len() {
+                    break;
+                }
+                match client_stream.read(&mut first_buf[first_len..]).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        first_len += n;
+                        if let Some(expected) =
+                            tls_client_hello_expected_len(&first_buf[..first_len])
+                        {
+                            if first_len < expected {
+                                continue;
+                            }
+                            sniffed_info = sniff_domain_info(&first_buf[..first_len]);
+                            break;
+                        }
+                        if is_http_request_head_incomplete(&first_buf[..first_len]) {
+                            continue;
+                        }
+                        sniffed_info = sniff_domain_info(&first_buf[..first_len]);
+                        break;
+                    }
+                    Err(e) => return Err::<(), anyhow::Error>(e.into()),
+                }
+            }
+            Ok(())
+        })
+        .await;
+        if let Ok(Err(e)) = read_res {
+            return Err(e);
+        }
+    }
+
+    let tls_client_hello_incomplete =
+        first_len > 0 && is_tls_client_hello_incomplete(&first_buf[..first_len]);
+    let http_request_head_incomplete =
+        first_len > 0 && is_http_request_head_incomplete(&first_buf[..first_len]);
+    if first_len > 0 && sniffed_info.is_none() {
+        sniffed_info = sniff_domain_info(&first_buf[..first_len]);
+    }
+    Ok(InitialSniffRead {
+        bytes_read: first_len,
+        peer_closed_before_data: false,
+        sniffed: sniffed_info,
+        tls_client_hello_incomplete,
+        http_request_head_incomplete,
+    })
 }
 
 async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
@@ -12735,6 +12957,10 @@ async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
                         sniffed_info = sniff_domain_info(&first_buf[..first_len]);
                         break;
                     }
+                    if is_http_request_head_incomplete(&first_buf[..first_len]) {
+                        // Keep reading until HTTP method/Host line completes or headers end.
+                        continue;
+                    }
                     sniffed_info = sniff_domain_info(&first_buf[..first_len]);
                     break;
                 }
@@ -12747,6 +12973,8 @@ async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
 
     let tls_client_hello_incomplete =
         first_len > 0 && is_tls_client_hello_incomplete(&first_buf[..first_len]);
+    let http_request_head_incomplete =
+        first_len > 0 && is_http_request_head_incomplete(&first_buf[..first_len]);
     match read_res {
         Ok(Err(e)) => return Err(e),
         Ok(Ok(())) if peer_eof && first_len == 0 => {
@@ -12755,6 +12983,7 @@ async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
                 peer_closed_before_data: true,
                 sniffed: None,
                 tls_client_hello_incomplete: false,
+                http_request_head_incomplete: false,
             });
         }
         Ok(Ok(())) | Err(_) => {
@@ -12769,7 +12998,319 @@ async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
         peer_closed_before_data: false,
         sniffed: sniffed_info,
         tls_client_hello_incomplete,
+        http_request_head_incomplete,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_pending_conditional_sniff_head<C, U, FAuth>(
+    client_stream: &mut C,
+    first_buf: &mut [u8],
+    mut initial: InitialSniffRead,
+    preconnected_direct: Option<U>,
+    incomplete_head_timeout: Duration,
+    policy_rx: &mut tokio::sync::watch::Receiver<u64>,
+    is_still_authorized: &FAuth,
+) -> Result<PendingConditionalSniffOutcome<U>>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    FAuth: Fn() -> bool,
+{
+    if !initial.http_request_head_incomplete && !initial.tls_client_hello_incomplete {
+        return Ok(PendingConditionalSniffOutcome::ClientDataReady {
+            initial,
+            preconnected_direct,
+        });
+    }
+
+    let mut first_len = initial.bytes_read;
+    let deadline = tokio::time::sleep(incomplete_head_timeout);
+    tokio::pin!(deadline);
+
+    while first_len < first_buf.len() {
+        tokio::select! {
+            res = client_stream.read(&mut first_buf[first_len..]) => {
+                match res {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        first_len += n;
+                        if let Some(expected) =
+                            tls_client_hello_expected_len(&first_buf[..first_len])
+                        {
+                            if first_len >= expected {
+                                break;
+                            }
+                        } else if !is_http_request_head_incomplete(&first_buf[..first_len]) {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        drop(preconnected_direct);
+                        return Err(e.into());
+                    }
+                }
+            }
+            changed = policy_rx.changed() => {
+                if changed.is_err() || !is_still_authorized() {
+                    drop(preconnected_direct);
+                    return Ok(PendingConditionalSniffOutcome::Revoked);
+                }
+            }
+            _ = &mut deadline => {
+                break;
+            }
+        }
+    }
+
+    initial.bytes_read = first_len;
+    initial.tls_client_hello_incomplete =
+        first_len > 0 && is_tls_client_hello_incomplete(&first_buf[..first_len]);
+    initial.http_request_head_incomplete =
+        first_len > 0 && is_http_request_head_incomplete(&first_buf[..first_len]);
+    initial.sniffed = if first_len > 0 {
+        sniff_domain_info(&first_buf[..first_len])
+    } else {
+        None
+    };
+
+    Ok(PendingConditionalSniffOutcome::ClientDataReady {
+        initial,
+        preconnected_direct,
+    })
+}
+
+async fn wait_for_client_first_bytes_until_idle<C, U, FAuth>(
+    client_stream: &mut C,
+    first_buf: &mut [u8],
+    initial_sniff_timeout: Duration,
+    incomplete_head_timeout: Duration,
+    idle_sleep: std::pin::Pin<&mut tokio::time::Sleep>,
+    policy_rx: &mut tokio::sync::watch::Receiver<u64>,
+    is_still_authorized: &FAuth,
+) -> Result<PendingConditionalSniffOutcome<U>>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    FAuth: Fn() -> bool,
+{
+    let mut idle_sleep = idle_sleep;
+    loop {
+        tokio::select! {
+            res = client_stream.read(first_buf) => {
+                match res {
+                    Ok(0) => return Ok(PendingConditionalSniffOutcome::PeerClosedBeforeData),
+                    Ok(n) => {
+                        let finished = finish_initial_sniff_from_prefix(
+                            client_stream,
+                            first_buf,
+                            n,
+                            initial_sniff_timeout,
+                        )
+                        .await?;
+                        return complete_pending_conditional_sniff_head(
+                            client_stream,
+                            first_buf,
+                            finished,
+                            None,
+                            incomplete_head_timeout,
+                            policy_rx,
+                            is_still_authorized,
+                        )
+                        .await;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            changed = policy_rx.changed() => {
+                if changed.is_err() || !is_still_authorized() {
+                    return Ok(PendingConditionalSniffOutcome::Revoked);
+                }
+            }
+            _ = &mut idle_sleep => {
+                return Ok(PendingConditionalSniffOutcome::Revoked);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sniff_pending_conditional_client_or_probe_direct<C, U, FConnect, Fut, FAuth>(
+    client_stream: &mut C,
+    first_buf: &mut [u8],
+    dst_port: u16,
+    initial_sniff_timeout: Duration,
+    incomplete_head_timeout: Duration,
+    preconnect_idle_timeout: Duration,
+    policy_rx: &mut tokio::sync::watch::Receiver<u64>,
+    is_still_authorized: FAuth,
+    connect_direct: FConnect,
+) -> Result<PendingConditionalSniffOutcome<U>>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    FConnect: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<U>>,
+    FAuth: Fn() -> bool,
+{
+    let initial =
+        read_initial_sniff_payload(client_stream, first_buf, initial_sniff_timeout).await?;
+    if initial.peer_closed_before_data {
+        return Ok(PendingConditionalSniffOutcome::PeerClosedBeforeData);
+    }
+    if initial.bytes_read > 0 {
+        return complete_pending_conditional_sniff_head(
+            client_stream,
+            first_buf,
+            initial,
+            None,
+            incomplete_head_timeout,
+            policy_rx,
+            &is_still_authorized,
+        )
+        .await;
+    }
+    if !is_still_authorized() {
+        return Ok(PendingConditionalSniffOutcome::Revoked);
+    }
+
+    let idle_sleep = tokio::time::sleep(preconnect_idle_timeout);
+    tokio::pin!(idle_sleep);
+
+    if is_client_speaks_first_port(dst_port) {
+        return wait_for_client_first_bytes_until_idle(
+            client_stream,
+            first_buf,
+            initial_sniff_timeout,
+            incomplete_head_timeout,
+            idle_sleep,
+            policy_rx,
+            &is_still_authorized,
+        )
+        .await;
+    }
+
+    let mut upstream = {
+        let connect_fut = connect_direct();
+        tokio::pin!(connect_fut);
+        loop {
+            tokio::select! {
+                conn = &mut connect_fut => {
+                    match conn {
+                        Ok(u) => break u,
+                        Err(_probe_err) => {
+                            // Direct probe failed before the client sent anything; keep waiting
+                            // for client TLS/HTTP bytes so Proxy/Block rules still match.
+                            return wait_for_client_first_bytes_until_idle(
+                                client_stream,
+                                first_buf,
+                                initial_sniff_timeout,
+                                incomplete_head_timeout,
+                                idle_sleep,
+                                policy_rx,
+                                &is_still_authorized,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                res = client_stream.read(first_buf) => {
+                    match res {
+                        Ok(0) => return Ok(PendingConditionalSniffOutcome::PeerClosedBeforeData),
+                        Ok(n) => {
+                            let finished = finish_initial_sniff_from_prefix(
+                                client_stream,
+                                first_buf,
+                                n,
+                                initial_sniff_timeout,
+                            )
+                            .await?;
+                            return complete_pending_conditional_sniff_head(
+                                client_stream,
+                                first_buf,
+                                finished,
+                                None,
+                                incomplete_head_timeout,
+                                policy_rx,
+                                &is_still_authorized,
+                            )
+                            .await;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                changed = policy_rx.changed() => {
+                    if changed.is_err() || !is_still_authorized() {
+                        return Ok(PendingConditionalSniffOutcome::Revoked);
+                    }
+                }
+                _ = &mut idle_sleep => {
+                    return Ok(PendingConditionalSniffOutcome::Revoked);
+                }
+            }
+        }
+    };
+
+    let mut banner_buf = vec![0u8; 4096];
+    loop {
+        tokio::select! {
+            res = client_stream.read(first_buf) => {
+                match res {
+                    Ok(0) => return Ok(PendingConditionalSniffOutcome::PeerClosedBeforeData),
+                    Ok(n) => {
+                        let finished = finish_initial_sniff_from_prefix(
+                            client_stream,
+                            first_buf,
+                            n,
+                            initial_sniff_timeout,
+                        )
+                        .await?;
+                        return complete_pending_conditional_sniff_head(
+                            client_stream,
+                            first_buf,
+                            finished,
+                            Some(upstream),
+                            incomplete_head_timeout,
+                            policy_rx,
+                            &is_still_authorized,
+                        )
+                        .await;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            res = upstream.read(&mut banner_buf) => {
+                match res {
+                    Ok(0) | Err(_) => {
+                        drop(upstream);
+                        return wait_for_client_first_bytes_until_idle(
+                            client_stream,
+                            first_buf,
+                            initial_sniff_timeout,
+                            incomplete_head_timeout,
+                            idle_sleep,
+                            policy_rx,
+                            &is_still_authorized,
+                        )
+                        .await;
+                    }
+                    Ok(n) => {
+                        banner_buf.truncate(n);
+                        return Ok(PendingConditionalSniffOutcome::ServerSpokeFirst {
+                            upstream,
+                            server_banner: banner_buf,
+                        });
+                    }
+                }
+            }
+            changed = policy_rx.changed() => {
+                if changed.is_err() || !is_still_authorized() {
+                    return Ok(PendingConditionalSniffOutcome::Revoked);
+                }
+            }
+            _ = &mut idle_sleep => {
+                return Ok(PendingConditionalSniffOutcome::Revoked);
+            }
+        }
+    }
 }
 
 async fn handle_relayed_wsl_tcp(
@@ -13025,6 +13566,676 @@ async fn handle_relayed_wsl_tcp(
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) enum PendingConditionalTcpDecision {
+    Revoke,
+    Block {
+        rule_name: String,
+        matched_domain: Option<String>,
+    },
+    ExitGuardBlock {
+        rule_name: String,
+        reason: String,
+    },
+    ProxyError {
+        rule_name: String,
+        reason: String,
+    },
+    Proxy {
+        proxy: ProxyServerConfig,
+        rule_name: String,
+        effective_target: Option<String>,
+        upstream_fingerprint: Option<u64>,
+        matched_domain: Option<String>,
+    },
+    DirectNative {
+        rule_name: String,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_pending_conditional_tcp_flow_with_resolved(
+    state: &SharedInterceptorState,
+    cfg: &AppConfig,
+    flow: &NatFlowEntry,
+    orig_dst_ip: Ipv4Addr,
+    authoritative_domain: Option<&str>,
+    resolved_opt: Option<&ResolvedProcess>,
+    is_live_process: bool,
+) -> PendingConditionalTcpDecision {
+    if !cfg.engine_enabled {
+        return PendingConditionalTcpDecision::Revoke;
+    }
+    let rule = if let Some(resolved) = resolved_opt {
+        if resolved.rule.id != flow.rule_id
+            || !resolved.rule.enabled
+            || !resolved.rule.has_target_scope()
+        {
+            return PendingConditionalTcpDecision::Revoke;
+        }
+        &resolved.rule
+    } else if is_live_process {
+        return PendingConditionalTcpDecision::Revoke;
+    } else {
+        let Some(r) = cfg.rules.iter().find(|r| {
+            r.id == flow.rule_id
+                && r.enabled
+                && r.match_mode == flow.rule_match_mode
+                && AppConfig::normalize_pattern(r.match_mode, &r.pattern) == flow.rule_pattern
+                && r.has_target_scope()
+        }) else {
+            return PendingConditionalTcpDecision::Revoke;
+        };
+        r
+    };
+
+    let Some(matched_domain) = matches_rule_target_scope_with_domain(
+        state,
+        rule,
+        IpAddr::V4(orig_dst_ip),
+        flow.orig_dst_port,
+        authoritative_domain,
+    ) else {
+        return PendingConditionalTcpDecision::DirectNative {
+            rule_name: rule.name.clone(),
+        };
+    };
+
+    match &rule.action {
+        RuleAction::Block => PendingConditionalTcpDecision::Block {
+            rule_name: rule.name.clone(),
+            matched_domain,
+        },
+        RuleAction::Direct => PendingConditionalTcpDecision::DirectNative {
+            rule_name: rule.name.clone(),
+        },
+        RuleAction::Proxy { proxy_id } => {
+            if let Some(eg_reason) = state.exit_guard_block_reason(rule.id) {
+                return PendingConditionalTcpDecision::ExitGuardBlock {
+                    rule_name: rule.name.clone(),
+                    reason: eg_reason,
+                };
+            }
+            if state
+                .check_direct_bypass(
+                    cfg,
+                    rule.bypass_tailscale,
+                    rule.bypass_lan_direct,
+                    IpAddr::V4(orig_dst_ip),
+                    flow.orig_dst_port,
+                )
+                .is_some()
+            {
+                return PendingConditionalTcpDecision::DirectNative {
+                    rule_name: rule.name.clone(),
+                };
+            }
+            let Some(proxy) = state.resolve_proxy_for_rule(
+                *proxy_id,
+                rule.mihomo_target.as_deref(),
+                rule.id,
+                false,
+                rule.allow_quic,
+                cfg,
+            ) else {
+                return PendingConditionalTcpDecision::ProxyError {
+                    rule_name: rule.name.clone(),
+                    reason: "Configured upstream proxy not found".into(),
+                };
+            };
+            if state.is_proxy_endpoint(&proxy, orig_dst_ip, flow.orig_dst_port) {
+                return PendingConditionalTcpDecision::DirectNative {
+                    rule_name: rule.name.clone(),
+                };
+            }
+            let effective_target = state
+                .exit_guard_failover_target(rule.id)
+                .or_else(|| rule.mihomo_target.clone());
+            let upstream_fingerprint = SharedInterceptorState::custom_proxy_fingerprint_for_target(
+                effective_target.as_deref(),
+                cfg,
+            );
+            PendingConditionalTcpDecision::Proxy {
+                proxy,
+                rule_name: rule.name.clone(),
+                effective_target,
+                upstream_fingerprint,
+                matched_domain,
+            }
+        }
+    }
+}
+
+pub(crate) fn decide_pending_conditional_tcp_flow(
+    state: &SharedInterceptorState,
+    flow: &NatFlowEntry,
+    orig_dst_ip: Ipv4Addr,
+    authoritative_domain: Option<&str>,
+) -> PendingConditionalTcpDecision {
+    let cfg = state.config.read().unwrap().clone();
+    let resolved_opt = state.process_tree.resolve_pid(flow.pid);
+    let is_live =
+        resolved_opt.is_none() && crate::process_tree::query_live_process(flow.pid).is_some();
+    decide_pending_conditional_tcp_flow_with_resolved(
+        state,
+        &cfg,
+        flow,
+        orig_dst_ip,
+        authoritative_domain,
+        resolved_opt.as_ref(),
+        is_live,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_pending_conditional_direct_flow_still_authorized_with_resolved(
+    state: &SharedInterceptorState,
+    cfg: &AppConfig,
+    flow: &NatFlowEntry,
+    orig_dst_ip: Ipv4Addr,
+    authoritative_domain: Option<&str>,
+    resolved_opt: Option<&ResolvedProcess>,
+    is_live_process: bool,
+) -> bool {
+    if !cfg.engine_enabled {
+        return false;
+    }
+    let rule = if let Some(resolved) = resolved_opt {
+        if resolved.rule.id != flow.rule_id
+            || !resolved.rule.enabled
+            || !resolved.rule.has_target_scope()
+        {
+            return false;
+        }
+        &resolved.rule
+    } else if is_live_process {
+        return false;
+    } else {
+        let Some(r) = cfg.rules.iter().find(|r| {
+            r.id == flow.rule_id
+                && r.enabled
+                && r.match_mode == flow.rule_match_mode
+                && AppConfig::normalize_pattern(r.match_mode, &r.pattern) == flow.rule_pattern
+                && r.has_target_scope()
+        }) else {
+            return false;
+        };
+        r
+    };
+    matches_rule_target_scope_with_domain(
+        state,
+        rule,
+        IpAddr::V4(orig_dst_ip),
+        flow.orig_dst_port,
+        authoritative_domain.or(flow.matched_scope_domain.as_deref()),
+    )
+    .is_none()
+}
+
+pub(crate) fn is_pending_conditional_direct_flow_still_authorized(
+    state: &SharedInterceptorState,
+    flow: &NatFlowEntry,
+    orig_dst_ip: Ipv4Addr,
+    authoritative_domain: Option<&str>,
+) -> bool {
+    let cfg = state.config.read().unwrap().clone();
+    let resolved_opt = state.process_tree.resolve_pid(flow.pid);
+    let is_live =
+        resolved_opt.is_none() && crate::process_tree::query_live_process(flow.pid).is_some();
+    is_pending_conditional_direct_flow_still_authorized_with_resolved(
+        state,
+        &cfg,
+        flow,
+        orig_dst_ip,
+        authoritative_domain,
+        resolved_opt.as_ref(),
+        is_live,
+    )
+}
+
+async fn handle_pending_conditional_sniff_tcp_flow(
+    mut client_stream: TcpStream,
+    state: Arc<SharedInterceptorState>,
+    flow: NatFlowEntry,
+    orig_dst_ip: Ipv4Addr,
+    flow_guard: NatFlowCleanupGuard,
+) -> Result<()> {
+    let mut first_buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+    let mut policy_rx = state.policy_tx.subscribe();
+    let (initial, preconnected_direct) = match sniff_pending_conditional_client_or_probe_direct(
+        &mut client_stream,
+        &mut first_buf,
+        flow.orig_dst_port,
+        PENDING_CONDITIONAL_INITIAL_SNIFF_TIMEOUT,
+        PENDING_CONDITIONAL_INCOMPLETE_HEAD_TIMEOUT,
+        PENDING_CONDITIONAL_PRECONNECT_IDLE_TIMEOUT,
+        &mut policy_rx,
+        || is_tcp_flow_still_authorized(&state, &flow, orig_dst_ip),
+        || async {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                TcpStream::connect((orig_dst_ip, flow.orig_dst_port)),
+            )
+            .await
+            {
+                Ok(Ok(upstream)) => {
+                    configure_tcp_keepalive(&upstream);
+                    Ok(upstream)
+                }
+                Ok(Err(e)) => Err(e.into()),
+                Err(_) => Err(anyhow!(
+                    "Timed out connecting directly to {orig_dst_ip}:{}",
+                    flow.orig_dst_port
+                )),
+            }
+        },
+    )
+    .await?
+    {
+        PendingConditionalSniffOutcome::PeerClosedBeforeData
+        | PendingConditionalSniffOutcome::Revoked => return Ok(()),
+        PendingConditionalSniffOutcome::ServerSpokeFirst {
+            mut upstream,
+            server_banner,
+        } => {
+            if !is_pending_conditional_direct_flow_still_authorized(
+                &state,
+                &flow,
+                orig_dst_ip,
+                None,
+            ) {
+                return Ok(());
+            }
+            state.emit_event_with_meta(
+                flow.pid,
+                flow.process_name.clone(),
+                flow.process_path.clone(),
+                flow.root_process_name.clone(),
+                "TCP",
+                orig_dst_ip.to_string(),
+                flow.orig_dst_port,
+                None,
+                "DIRECT",
+                Some(flow.rule_name.clone()),
+                Some("Unmatched target scope direct fallback".into()),
+                ConnectionEventMeta {
+                    rule_id: Some(flow.rule_id),
+                    preset_id: flow.preset_id,
+                    process_creation_time: flow.process_creation_time,
+                    ..Default::default()
+                },
+            );
+            client_stream.write_all(&server_banner).await?;
+            let wait_revoked = async {
+                while policy_rx.changed().await.is_ok() {
+                    if !is_pending_conditional_direct_flow_still_authorized(
+                        &state,
+                        &flow,
+                        orig_dst_ip,
+                        None,
+                    ) {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = relay_bidirectional_with_half_close_timeout(&mut client_stream, &mut upstream, TCP_HALF_CLOSE_TIMEOUT) => {}
+                _ = wait_revoked => {
+                    debug!("Revoked active server-first pending-conditional direct TCP flow {} after policy update", flow.flow_id);
+                }
+            }
+            flow_guard.finish_with_delay(Duration::from_secs(3));
+            return Ok(());
+        }
+        PendingConditionalSniffOutcome::ClientDataReady {
+            initial,
+            preconnected_direct,
+        } => (initial, preconnected_direct),
+    };
+    let first_len = initial.bytes_read;
+    let sniffed_info = initial.sniffed;
+
+    let is_ech_pub = sniffed_info.as_ref().is_some_and(|s| {
+        (s.has_tls_ech_outer || initial.tls_client_hello_incomplete)
+            && state.dns_ech_cache.is_ech_public_name(&s.domain)
+    });
+    let dns_cached =
+        if is_fake_ip_v4(orig_dst_ip) || (is_ech_pub && !initial.tls_client_hello_incomplete) {
+            state.dns_ech_cache.lookup_domain_for_ip(orig_dst_ip)
+        } else {
+            None
+        };
+    let display_domain = resolve_relayed_tcp_target(
+        orig_dst_ip,
+        flow.orig_dst_port,
+        flow.proxy_id,
+        sniffed_info.as_ref(),
+        is_ech_pub,
+        initial.tls_client_hello_incomplete,
+        dns_cached.as_deref(),
+    )
+    .1;
+    let authoritative_domain = resolve_authoritative_tcp_domain(
+        orig_dst_ip,
+        sniffed_info.as_ref(),
+        is_ech_pub,
+        initial.tls_client_hello_incomplete,
+        dns_cached.as_deref(),
+        display_domain.as_deref(),
+    );
+
+    match decide_pending_conditional_tcp_flow(
+        &state,
+        &flow,
+        orig_dst_ip,
+        authoritative_domain.as_deref(),
+    ) {
+        PendingConditionalTcpDecision::Revoke => {
+            drop(preconnected_direct);
+            return Ok(());
+        }
+        PendingConditionalTcpDecision::Block {
+            rule_name,
+            matched_domain,
+        } => {
+            drop(preconnected_direct);
+            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            state.emit_event_with_meta(
+                flow.pid,
+                flow.process_name.clone(),
+                flow.process_path.clone(),
+                flow.root_process_name.clone(),
+                "TCP",
+                orig_dst_ip.to_string(),
+                flow.orig_dst_port,
+                matched_domain.or(display_domain),
+                "BLOCK",
+                Some(rule_name),
+                None,
+                ConnectionEventMeta {
+                    rule_id: Some(flow.rule_id),
+                    preset_id: flow.preset_id,
+                    process_creation_time: flow.process_creation_time,
+                    ..Default::default()
+                },
+            );
+            return Ok(());
+        }
+        PendingConditionalTcpDecision::ExitGuardBlock { rule_name, reason } => {
+            drop(preconnected_direct);
+            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            state.emit_exit_guard_block_event_rate_limited(
+                flow.pid,
+                flow.process_name.clone(),
+                flow.process_path.clone(),
+                flow.root_process_name.clone(),
+                "TCP",
+                orig_dst_ip.to_string(),
+                flow.orig_dst_port,
+                display_domain,
+                Some(rule_name),
+                reason,
+                ConnectionEventMeta {
+                    rule_id: Some(flow.rule_id),
+                    preset_id: flow.preset_id,
+                    process_creation_time: flow.process_creation_time,
+                    diagnostic_code: Some(ConnectionDiagnosticCode::ExitGuardTripped),
+                    ..Default::default()
+                },
+            );
+            return Ok(());
+        }
+        PendingConditionalTcpDecision::ProxyError { rule_name, reason } => {
+            drop(preconnected_direct);
+            state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
+            state.emit_event_with_meta(
+                flow.pid,
+                flow.process_name.clone(),
+                flow.process_path.clone(),
+                flow.root_process_name.clone(),
+                "TCP",
+                orig_dst_ip.to_string(),
+                flow.orig_dst_port,
+                display_domain,
+                "PROXY_ERROR",
+                Some(rule_name),
+                Some(reason.clone()),
+                ConnectionEventMeta {
+                    rule_id: Some(flow.rule_id),
+                    preset_id: flow.preset_id,
+                    process_creation_time: flow.process_creation_time,
+                    ..Default::default()
+                },
+            );
+            return Err(anyhow!(reason));
+        }
+        PendingConditionalTcpDecision::Proxy {
+            proxy,
+            rule_name,
+            effective_target,
+            upstream_fingerprint,
+            matched_domain,
+        } => {
+            drop(preconnected_direct);
+            let (target, _) = resolve_relayed_tcp_target(
+                orig_dst_ip,
+                flow.orig_dst_port,
+                proxy.id,
+                sniffed_info.as_ref(),
+                is_ech_pub,
+                initial.tls_client_hello_incomplete,
+                dns_cached.as_deref(),
+            );
+            let mut matched_flow = flow.clone();
+            matched_flow.pending_conditional_sniff = false;
+            matched_flow.proxy_id = proxy.id;
+            matched_flow.mihomo_target = effective_target.clone();
+            matched_flow.upstream_fingerprint = upstream_fingerprint;
+            matched_flow.matched_scope_domain =
+                matched_domain.or_else(|| authoritative_domain.clone());
+
+            let mut policy_rx = state.policy_tx.subscribe();
+            match connect_via_proxy(&proxy, &target, Duration::from_secs(10)).await {
+                Ok(mut upstream) => {
+                    if !is_relayed_tcp_flow_still_authorized(
+                        &state,
+                        &matched_flow,
+                        orig_dst_ip,
+                        authoritative_domain.as_deref(),
+                        None,
+                    ) {
+                        return Ok(());
+                    }
+                    let event_id = state.emit_event_with_meta(
+                        matched_flow.pid,
+                        matched_flow.process_name.clone(),
+                        matched_flow.process_path.clone(),
+                        matched_flow.root_process_name.clone(),
+                        "TCP",
+                        orig_dst_ip.to_string(),
+                        matched_flow.orig_dst_port,
+                        display_domain.clone(),
+                        "PROXY",
+                        Some(rule_name),
+                        None,
+                        ConnectionEventMeta {
+                            rule_id: Some(matched_flow.rule_id),
+                            preset_id: matched_flow.preset_id,
+                            process_creation_time: matched_flow.process_creation_time,
+                            ..Default::default()
+                        },
+                    );
+                    let local_port = upstream.local_addr().ok().map(|a| a.port());
+                    if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
+                        if let Some(port) = local_port.filter(|&p| p > 0) {
+                            state.event_sink.register_mihomo_flow_event(
+                                "tcp",
+                                port,
+                                proxy.port,
+                                event_id,
+                            );
+                        }
+                    }
+                    let (rule_key, t_rule_name) =
+                        traffic_rule_identity(matched_flow.rule_id, &matched_flow.rule_name);
+                    let app_key =
+                        traffic_app_key(&matched_flow.process_name, &matched_flow.process_path);
+                    let traffic_guard = state.traffic_stats.register_flow(
+                        FlowProto::Tcp,
+                        local_port,
+                        rule_key,
+                        t_rule_name,
+                        app_key,
+                        matched_flow.process_name.clone(),
+                        matched_flow.process_path.clone(),
+                        effective_target,
+                        matched_flow.kill_switch,
+                        display_domain.clone(),
+                    );
+                    if proxy.id != BUILTIN_MIHOMO_PROXY_ID {
+                        traffic_guard.mark_external_proxy(if proxy.name.trim().is_empty() {
+                            format!("{}:{}", proxy.host, proxy.port)
+                        } else {
+                            proxy.name.clone()
+                        });
+                    }
+                    if first_len > 0 {
+                        upstream.write_all(&first_buf[..first_len]).await?;
+                        traffic_guard.add_up(first_len as u64);
+                    }
+                    let mut counted_upstream =
+                        CountingStream::new(upstream, traffic_guard.counters());
+                    let wait_revoked = async {
+                        while policy_rx.changed().await.is_ok() {
+                            if !is_relayed_tcp_flow_still_authorized(
+                                &state,
+                                &matched_flow,
+                                orig_dst_ip,
+                                authoritative_domain.as_deref(),
+                                None,
+                            ) {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        _ = relay_bidirectional_with_half_close_timeout(&mut client_stream, &mut counted_upstream, TCP_HALF_CLOSE_TIMEOUT) => {}
+                        _ = wait_revoked => {
+                            debug!("Revoked active pending-conditional proxied TCP flow {} after policy/health update", matched_flow.flow_id);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
+                        state
+                            .counters
+                            .mihomo_proxy_connect_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    state.emit_event_with_meta(
+                        matched_flow.pid,
+                        matched_flow.process_name.clone(),
+                        matched_flow.process_path.clone(),
+                        matched_flow.root_process_name.clone(),
+                        "TCP",
+                        orig_dst_ip.to_string(),
+                        matched_flow.orig_dst_port,
+                        display_domain,
+                        "PROXY_ERROR",
+                        Some(rule_name),
+                        Some(e.to_string()),
+                        ConnectionEventMeta {
+                            rule_id: Some(matched_flow.rule_id),
+                            preset_id: matched_flow.preset_id,
+                            process_creation_time: matched_flow.process_creation_time,
+                            ..Default::default()
+                        },
+                    );
+                    return Err(e);
+                }
+            }
+        }
+        PendingConditionalTcpDecision::DirectNative { rule_name } => {
+            let mut upstream = match preconnected_direct {
+                Some(u) => u,
+                None => {
+                    match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        TcpStream::connect((orig_dst_ip, flow.orig_dst_port)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(u)) => {
+                            configure_tcp_keepalive(&u);
+                            u
+                        }
+                        Ok(Err(e)) => {
+                            return Err(e.into());
+                        }
+                        Err(_) => {
+                            return Err(anyhow!(
+                                "Timed out connecting directly to {orig_dst_ip}:{}",
+                                flow.orig_dst_port
+                            ));
+                        }
+                    }
+                }
+            };
+            if !is_pending_conditional_direct_flow_still_authorized(
+                &state,
+                &flow,
+                orig_dst_ip,
+                authoritative_domain.as_deref(),
+            ) {
+                return Ok(());
+            }
+            state.emit_event_with_meta(
+                flow.pid,
+                flow.process_name.clone(),
+                flow.process_path.clone(),
+                flow.root_process_name.clone(),
+                "TCP",
+                orig_dst_ip.to_string(),
+                flow.orig_dst_port,
+                display_domain,
+                "DIRECT",
+                Some(rule_name),
+                Some("Unmatched target scope direct fallback".into()),
+                ConnectionEventMeta {
+                    rule_id: Some(flow.rule_id),
+                    preset_id: flow.preset_id,
+                    process_creation_time: flow.process_creation_time,
+                    ..Default::default()
+                },
+            );
+            if first_len > 0 {
+                upstream.write_all(&first_buf[..first_len]).await?;
+            }
+            let wait_revoked = async {
+                while policy_rx.changed().await.is_ok() {
+                    if !is_pending_conditional_direct_flow_still_authorized(
+                        &state,
+                        &flow,
+                        orig_dst_ip,
+                        authoritative_domain.as_deref(),
+                    ) {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = relay_bidirectional_with_half_close_timeout(&mut client_stream, &mut upstream, TCP_HALF_CLOSE_TIMEOUT) => {}
+                _ = wait_revoked => {
+                    debug!("Revoked active pending-conditional direct TCP flow {} after policy update", flow.flow_id);
+                }
+            }
+        }
+    }
+
+    flow_guard.finish_with_delay(Duration::from_secs(3));
+    Ok(())
+}
+
 async fn handle_relayed_tcp(
     mut client_stream: TcpStream,
     peer_addr: SocketAddr,
@@ -13176,6 +14387,17 @@ async fn handle_relayed_tcp(
 
         flow_guard.finish_with_delay(Duration::from_secs(3));
         return Ok(());
+    }
+
+    if flow.pending_conditional_sniff {
+        return handle_pending_conditional_sniff_tcp_flow(
+            client_stream,
+            state,
+            flow,
+            orig_dst_ip,
+            flow_guard,
+        )
+        .await;
     }
 
     if let Some(eg_reason) = state.exit_guard_block_reason(flow.rule_id) {
@@ -14320,6 +15542,23 @@ fn is_tcp_flow_still_authorized_inner(
                 flow.matched_scope_domain.as_deref(),
             )
             .is_none();
+    }
+    if flow.pending_conditional_sniff {
+        if let Some(resolved) = state.process_tree.resolve_pid(flow.pid) {
+            return resolved.rule.id == flow.rule_id
+                && resolved.rule.enabled
+                && resolved.rule.has_target_scope();
+        }
+        if crate::process_tree::query_live_process(flow.pid).is_some() {
+            return false;
+        }
+        return cfg.rules.iter().any(|r| {
+            r.id == flow.rule_id
+                && r.enabled
+                && r.match_mode == flow.rule_match_mode
+                && AppConfig::normalize_pattern(r.match_mode, &r.pattern) == flow.rule_pattern
+                && r.has_target_scope()
+        });
     }
     if flow.direct_dns_port.is_some() {
         let resolved_opt = state.process_tree.resolve_pid(flow.pid);
@@ -15899,6 +17138,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -16088,6 +17328,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -16282,6 +17523,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -17126,6 +18368,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -18361,6 +19604,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -22419,6 +23663,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -22621,6 +23866,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -22707,6 +23953,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -22852,6 +24099,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -22995,6 +24243,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -24201,6 +25450,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -24328,6 +25578,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -24903,6 +26154,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -24930,6 +26182,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -28263,6 +29516,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -28537,6 +29791,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 0,
@@ -28871,6 +30126,7 @@ mod tests {
             direct_dns_port: Some(1053),
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 1000 + pid as u64,
@@ -29210,6 +30466,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: true,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 1000 + pid as u64,
@@ -29348,6 +30605,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: true,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: state.dns_ech_cache.lookup_domain_for_ip(fake_safe),
             preset_id: None,
             process_creation_time: 0,
@@ -29459,6 +30717,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 1,
@@ -29706,6 +30965,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: None,
             preset_id: None,
             process_creation_time: 1,
@@ -29904,6 +31164,7 @@ mod tests {
             direct_dns_port: None,
             is_fake_ip_fallback: false,
             is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
             matched_scope_domain: syn_matched,
             preset_id: None,
             process_creation_time: 0,
@@ -30043,5 +31304,1260 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn phase2b_should_enter_pending_conditional_tcp_sniff_gates() {
+        let state = make_forward_test_state();
+        let proxy_cfg = ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Mihomo".into(),
+            protocol: antlane_common::ProxyProtocol::Socks5,
+            host: "203.0.113.50".into(),
+            port: 10808,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        *state.mihomo_proxy.write().unwrap() = Some(proxy_cfg.clone());
+        let cfg = AppConfig {
+            engine_enabled: true,
+            proxies: vec![proxy_cfg],
+            ..AppConfig::default()
+        };
+        let domain_proxy_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "CondProxy".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: true,
+            bypass_lan_direct: true,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                domains: vec!["+.openai.com".into()],
+                ports: vec!["443".into()],
+                ..Default::default()
+            }),
+        };
+        let domain_block_rule = AppRule {
+            id: Uuid::new_v4(),
+            action: RuleAction::Block,
+            ..domain_proxy_rule.clone()
+        };
+        let ip_only_rule = AppRule {
+            id: Uuid::new_v4(),
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                ip_targets: vec!["1.1.1.1".into()],
+                ports: vec!["443".into()],
+                ..Default::default()
+            }),
+            ..domain_proxy_rule.clone()
+        };
+        let public_ip = Ipv4Addr::new(104, 18, 2, 3);
+
+        // Domain-scoped Proxy & Block on public IPv4 matching port -> true
+        assert!(should_enter_pending_conditional_tcp_sniff(
+            &state,
+            &cfg,
+            &domain_proxy_rule,
+            public_ip,
+            443,
+            false,
+        ));
+        assert!(should_enter_pending_conditional_tcp_sniff(
+            &state,
+            &cfg,
+            &domain_block_rule,
+            public_ip,
+            443,
+            false,
+        ));
+
+        // IP/port-only conditional rule -> false
+        assert!(!should_enter_pending_conditional_tcp_sniff(
+            &state,
+            &cfg,
+            &ip_only_rule,
+            public_ip,
+            443,
+            false,
+        ));
+
+        // Non-matching port -> false
+        assert!(!should_enter_pending_conditional_tcp_sniff(
+            &state,
+            &cfg,
+            &domain_proxy_rule,
+            public_ip,
+            22,
+            false,
+        ));
+
+        // Loopback, LAN, Fake-IP, ports 53/853 -> false
+        assert!(!should_enter_pending_conditional_tcp_sniff(
+            &state,
+            &cfg,
+            &domain_proxy_rule,
+            Ipv4Addr::new(127, 0, 0, 1),
+            443,
+            false,
+        ));
+        assert!(!should_enter_pending_conditional_tcp_sniff(
+            &state,
+            &cfg,
+            &domain_proxy_rule,
+            Ipv4Addr::new(192, 168, 1, 10),
+            443,
+            false,
+        ));
+        assert!(!should_enter_pending_conditional_tcp_sniff(
+            &state,
+            &cfg,
+            &domain_proxy_rule,
+            Ipv4Addr::new(198, 18, 0, 5),
+            443,
+            true,
+        ));
+        assert!(!should_enter_pending_conditional_tcp_sniff(
+            &state,
+            &cfg,
+            &domain_proxy_rule,
+            public_ip,
+            53,
+            false,
+        ));
+        assert!(!should_enter_pending_conditional_tcp_sniff(
+            &state,
+            &cfg,
+            &domain_proxy_rule,
+            public_ip,
+            853,
+            false,
+        ));
+
+        // Tailscale / LAN direct bypass match -> false
+        assert!(!should_enter_pending_conditional_tcp_sniff(
+            &state,
+            &cfg,
+            &domain_proxy_rule,
+            Ipv4Addr::new(100, 64, 0, 10),
+            443,
+            false,
+        ));
+        *state.compiled_lan_targets.write().unwrap() = vec![antlane_common::ParsedLanTarget {
+            network: antlane_common::LanNetworkSpec::V4 {
+                network: Ipv4Addr::new(104, 18, 2, 0),
+                prefix_len: 24,
+            },
+            port: antlane_common::LanPortSpec::Any,
+            is_explicit_host: false,
+            canonical: "104.18.2.0/24".into(),
+        }];
+        assert!(!should_enter_pending_conditional_tcp_sniff(
+            &state,
+            &cfg,
+            &domain_proxy_rule,
+            public_ip,
+            443,
+            false,
+        ));
+        state.compiled_lan_targets.write().unwrap().clear();
+
+        // Proxy endpoint IP:port -> false
+        assert!(!should_enter_pending_conditional_tcp_sniff(
+            &state,
+            &cfg,
+            &domain_proxy_rule,
+            Ipv4Addr::new(203, 0, 113, 50),
+            10808,
+            false,
+        ));
+    }
+
+    #[test]
+    fn phase2b_decide_pending_conditional_tcp_flow_routes_block_proxy_direct_and_revokes() {
+        let state = make_forward_test_state();
+        let make_resolved = |rule: AppRule, pid: u32| ResolvedProcess {
+            pid,
+            exe_path: r"C:\Apps\app.exe".into(),
+            exe_name: "app.exe".into(),
+            root_process_name: None,
+            root_pid: Some(pid),
+            root_process_path: None,
+            shim_name: None,
+            inheritance_source: antlane_common::LineageInheritanceSource::DirectMatch,
+            creation_time: 100,
+            preset_id: None,
+            rule,
+        };
+        let make_flow = |rule: &AppRule, proxy_id: Uuid, pid: u32| NatFlowEntry {
+            flow_id: 1,
+            orig_dst_port: 443,
+            if_idx: 0,
+            sub_if_idx: 0,
+            proxy_id,
+            rule_id: rule.id,
+            rule_name: rule.name.clone(),
+            mihomo_target: None,
+            upstream_fingerprint: None,
+            rule_match_mode: rule.match_mode,
+            rule_pattern: AppConfig::normalize_pattern(rule.match_mode, &rule.pattern),
+            pid,
+            process_name: "app.exe".into(),
+            process_path: r"C:\Apps\app.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: true,
+            matched_scope_domain: None,
+            preset_id: None,
+            process_creation_time: 100,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+
+        let public_ip = Ipv4Addr::new(104, 18, 2, 3);
+
+        // 1. Conditional Block with mihomo_proxy == None
+        *state.mihomo_proxy.write().unwrap() = None;
+        let block_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "BlockAds".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                domains: vec!["+.ads.example".into()],
+                ..Default::default()
+            }),
+        };
+        let cfg_block = AppConfig {
+            engine_enabled: true,
+            rules: vec![block_rule.clone()],
+            ..AppConfig::default()
+        };
+        let block_flow = make_flow(&block_rule, Uuid::nil(), 7001);
+        let block_resolved = make_resolved(block_rule.clone(), 7001);
+
+        assert!(matches!(
+            decide_pending_conditional_tcp_flow_with_resolved(
+                &state,
+                &cfg_block,
+                &block_flow,
+                public_ip,
+                Some("tracker.ads.example"),
+                Some(&block_resolved),
+                true,
+            ),
+            PendingConditionalTcpDecision::Block { matched_domain: Some(ref d), .. } if d == "tracker.ads.example"
+        ));
+        assert!(matches!(
+            decide_pending_conditional_tcp_flow_with_resolved(
+                &state,
+                &cfg_block,
+                &block_flow,
+                public_ip,
+                Some("safe.example"),
+                Some(&block_resolved),
+                true,
+            ),
+            PendingConditionalTcpDecision::DirectNative { .. }
+        ));
+        assert!(matches!(
+            decide_pending_conditional_tcp_flow_with_resolved(
+                &state,
+                &cfg_block,
+                &block_flow,
+                public_ip,
+                None,
+                Some(&block_resolved),
+                true,
+            ),
+            PendingConditionalTcpDecision::DirectNative { .. }
+        ));
+
+        // 2. Conditional Proxy
+        let proxy_cfg = ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Mihomo".into(),
+            protocol: antlane_common::ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 17890,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        *state.mihomo_proxy.write().unwrap() = Some(proxy_cfg.clone());
+        let proxy_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "ProxyOpenAI".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                domains: vec!["+.openai.com".into()],
+                ..Default::default()
+            }),
+        };
+        let cfg_proxy = AppConfig {
+            engine_enabled: true,
+            proxies: vec![proxy_cfg],
+            rules: vec![proxy_rule.clone()],
+            ..AppConfig::default()
+        };
+        let proxy_flow = make_flow(&proxy_rule, BUILTIN_MIHOMO_PROXY_ID, 7002);
+        let proxy_resolved = make_resolved(proxy_rule.clone(), 7002);
+
+        assert!(matches!(
+            decide_pending_conditional_tcp_flow_with_resolved(
+                &state,
+                &cfg_proxy,
+                &proxy_flow,
+                public_ip,
+                Some("api.openai.com"),
+                Some(&proxy_resolved),
+                true,
+            ),
+            PendingConditionalTcpDecision::Proxy { matched_domain: Some(ref d), .. } if d == "api.openai.com"
+        ));
+        assert!(matches!(
+            decide_pending_conditional_tcp_flow_with_resolved(
+                &state,
+                &cfg_proxy,
+                &proxy_flow,
+                public_ip,
+                Some("unrelated.com"),
+                Some(&proxy_resolved),
+                true,
+            ),
+            PendingConditionalTcpDecision::DirectNative { .. }
+        ));
+        assert!(matches!(
+            decide_pending_conditional_tcp_flow_with_resolved(
+                &state,
+                &cfg_proxy,
+                &proxy_flow,
+                public_ip,
+                None,
+                Some(&proxy_resolved),
+                true,
+            ),
+            PendingConditionalTcpDecision::DirectNative { .. }
+        ));
+
+        // 3. Live PID switched to higher-priority whole-app Block rule -> Revoke
+        let higher_block = AppRule {
+            id: Uuid::new_v4(),
+            name: "WholeAppBlock".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: r"C:\Apps\app.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: None,
+        };
+        let resolved_to_block = make_resolved(higher_block.clone(), 7002);
+        let cfg_with_block = AppConfig {
+            engine_enabled: true,
+            rules: vec![higher_block, proxy_rule],
+            ..AppConfig::default()
+        };
+        assert!(matches!(
+            decide_pending_conditional_tcp_flow_with_resolved(
+                &state,
+                &cfg_with_block,
+                &proxy_flow,
+                public_ip,
+                Some("api.openai.com"),
+                Some(&resolved_to_block),
+                true,
+            ),
+            PendingConditionalTcpDecision::Revoke
+        ));
+    }
+
+    #[test]
+    fn phase2b_pending_conditional_direct_auth_survives_cache_clear_and_revokes_on_edit_or_block() {
+        let state = make_forward_test_state();
+        let cond_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "CondProxy".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                domains: vec!["+.openai.com".into()],
+                ..Default::default()
+            }),
+        };
+        let cfg = AppConfig {
+            engine_enabled: true,
+            rules: vec![cond_rule.clone()],
+            ..AppConfig::default()
+        };
+        let flow = NatFlowEntry {
+            flow_id: 10,
+            orig_dst_port: 443,
+            if_idx: 0,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id: cond_rule.id,
+            rule_name: cond_rule.name.clone(),
+            mihomo_target: None,
+            upstream_fingerprint: None,
+            rule_match_mode: cond_rule.match_mode,
+            rule_pattern: "app.exe".into(),
+            pid: 8001,
+            process_name: "app.exe".into(),
+            process_path: r"C:\Apps\app.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: true,
+            matched_scope_domain: None,
+            preset_id: None,
+            process_creation_time: 100,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+        let resolved = ResolvedProcess {
+            pid: 8001,
+            exe_path: r"C:\Apps\app.exe".into(),
+            exe_name: "app.exe".into(),
+            root_process_name: None,
+            root_pid: Some(8001),
+            root_process_path: None,
+            shim_name: None,
+            inheritance_source: antlane_common::LineageInheritanceSource::DirectMatch,
+            creation_time: 100,
+            preset_id: None,
+            rule: cond_rule.clone(),
+        };
+        let public_ip = Ipv4Addr::new(104, 18, 2, 3);
+
+        // Unmatched DirectNative survives unrelated rule save + clear_caches()
+        state.clear_caches();
+        assert!(is_pending_conditional_direct_flow_still_authorized_with_resolved(
+            &state,
+            &cfg,
+            &flow,
+            public_ip,
+            Some("unrelated.com"),
+            Some(&resolved),
+            true,
+        ));
+
+        // Editing target_scope to include +.unrelated.com immediately revokes
+        let mut edited_rule = cond_rule.clone();
+        edited_rule.target_scope = Some(antlane_common::FlowTargetCriteria {
+            domains: vec!["+.openai.com".into(), "+.unrelated.com".into()],
+            ..Default::default()
+        });
+        let edited_resolved = ResolvedProcess {
+            rule: edited_rule.clone(),
+            ..resolved.clone()
+        };
+        let edited_cfg = AppConfig {
+            engine_enabled: true,
+            rules: vec![edited_rule],
+            ..AppConfig::default()
+        };
+        assert!(!is_pending_conditional_direct_flow_still_authorized_with_resolved(
+            &state,
+            &edited_cfg,
+            &flow,
+            public_ip,
+            Some("unrelated.com"),
+            Some(&edited_resolved),
+            true,
+        ));
+
+        // Adding higher-priority whole-app Block rule immediately revokes
+        let block_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "WholeBlock".into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: r"C:\Apps\app.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            action: RuleAction::Block,
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: None,
+        };
+        let block_resolved = ResolvedProcess {
+            rule: block_rule.clone(),
+            ..resolved
+        };
+        let block_cfg = AppConfig {
+            engine_enabled: true,
+            rules: vec![block_rule, cond_rule],
+            ..AppConfig::default()
+        };
+        assert!(!is_pending_conditional_direct_flow_still_authorized_with_resolved(
+            &state,
+            &block_cfg,
+            &flow,
+            public_ip,
+            Some("unrelated.com"),
+            Some(&block_resolved),
+            true,
+        ));
+    }
+
+    #[test]
+    fn phase2b_pending_conditional_matched_proxy_survives_cache_clear() {
+        let state = make_forward_test_state();
+        let proxy_cfg = ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Mihomo".into(),
+            protocol: antlane_common::ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 17890,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        *state.mihomo_proxy.write().unwrap() = Some(proxy_cfg.clone());
+        let cond_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "CondProxy".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                domains: vec!["+.openai.com".into()],
+                ..Default::default()
+            }),
+        };
+        *state.config.write().unwrap() = AppConfig {
+            engine_enabled: true,
+            proxies: vec![proxy_cfg],
+            rules: vec![cond_rule.clone()],
+            ..AppConfig::default()
+        };
+        let matched_flow = NatFlowEntry {
+            flow_id: 11,
+            orig_dst_port: 443,
+            if_idx: 0,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id: cond_rule.id,
+            rule_name: cond_rule.name.clone(),
+            mihomo_target: None,
+            upstream_fingerprint: None,
+            rule_match_mode: cond_rule.match_mode,
+            rule_pattern: "app.exe".into(),
+            pid: 9999999,
+            process_name: "app.exe".into(),
+            process_path: r"C:\Apps\app.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: false,
+            matched_scope_domain: Some("api.openai.com".into()),
+            preset_id: None,
+            process_creation_time: 100,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+
+        state.clear_caches();
+        assert!(is_relayed_tcp_flow_still_authorized(
+            &state,
+            &matched_flow,
+            Ipv4Addr::new(104, 18, 2, 3),
+            None,
+            None,
+        ));
+    }
+
+    #[tokio::test]
+    async fn phase2b_read_initial_sniff_payload_accumulates_segmented_http_requests() {
+        // 1. Split HTTP method ("GE" + "T / HTTP/1.1\r\nHost: api.openai.com\r\n\r\n")
+        let (mut client_w, mut server_r) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            client_w.write_all(b"GE").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            client_w
+                .write_all(b"T / HTTP/1.1\r\nHost: api.openai.com\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let res = read_initial_sniff_payload(&mut server_r, &mut buf, Duration::from_millis(500))
+            .await
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(
+            res.sniffed.as_ref().map(|s| s.domain.as_str()),
+            Some("api.openai.com")
+        );
+
+        // 2. Split mid-Host header ("api.op" + "enai.com\r\n\r\n")
+        let (mut client_w, mut server_r) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            client_w
+                .write_all(b"GET / HTTP/1.1\r\nHost: api.op")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            client_w.write_all(b"enai.com\r\n\r\n").await.unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let res = read_initial_sniff_payload(&mut server_r, &mut buf, Duration::from_millis(500))
+            .await
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(
+            res.sniffed.as_ref().map(|s| s.domain.as_str()),
+            Some("api.openai.com")
+        );
+
+        // 3. Split across multiple header lines
+        let (mut client_w, mut server_r) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            client_w
+                .write_all(b"GET / HTTP/1.1\r\nUser-Agent: curl\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            client_w
+                .write_all(b"Host: tracker.ads.example\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let res = read_initial_sniff_payload(&mut server_r, &mut buf, Duration::from_millis(500))
+            .await
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(
+            res.sniffed.as_ref().map(|s| s.domain.as_str()),
+            Some("tracker.ads.example")
+        );
+
+        // 4. Complete HTTP header without Host breaks immediately without waiting for timeout
+        let (mut client_w, mut server_r) = tokio::io::duplex(4096);
+        client_w.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let start = Instant::now();
+        let res = read_initial_sniff_payload(&mut server_r, &mut buf, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(res.sniffed, None);
+
+        // 5. 4096-byte header cap stops reading cleanly even without Host or CRLFCRLF
+        let (mut client_w, mut server_r) = tokio::io::duplex(8192);
+        let mut big = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+        big.resize(crate::sniffer::MAX_HTTP_HEADER_SNIFF_LEN, b'z');
+        client_w.write_all(&big).await.unwrap();
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let start = Instant::now();
+        let res = read_initial_sniff_payload(&mut server_r, &mut buf, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(res.bytes_read, crate::sniffer::MAX_HTTP_HEADER_SNIFF_LEN);
+        assert_eq!(res.sniffed, None);
+    }
+
+    #[tokio::test]
+    async fn phase2b_sniff_or_probe_direct_differentiates_preconnect_and_server_first() {
+        let build_hello = |sni: &str| -> Vec<u8> {
+            let name = sni.as_bytes();
+            let mut ext = Vec::new();
+            let list_len = (1 + 2 + name.len()) as u16;
+            ext.extend_from_slice(&0x0000u16.to_be_bytes());
+            ext.extend_from_slice(&(list_len + 2).to_be_bytes());
+            ext.extend_from_slice(&list_len.to_be_bytes());
+            ext.push(0x00);
+            ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            ext.extend_from_slice(name);
+
+            let mut body = Vec::new();
+            body.extend_from_slice(&[0x03, 0x03]);
+            body.extend_from_slice(&[0x11; 32]);
+            body.push(0x00);
+            body.extend_from_slice(&2u16.to_be_bytes());
+            body.extend_from_slice(&[0x13, 0x01]);
+            body.push(0x01);
+            body.push(0x00);
+            body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+            body.extend_from_slice(&ext);
+
+            let mut hs = vec![0x01];
+            let hs_len = body.len() as u32;
+            hs.push(((hs_len >> 16) & 0xFF) as u8);
+            hs.push(((hs_len >> 8) & 0xFF) as u8);
+            hs.push((hs_len & 0xFF) as u8);
+            hs.extend_from_slice(&body);
+
+            let mut rec = vec![0x16, 0x03, 0x01];
+            rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+            rec.extend_from_slice(&hs);
+            rec
+        };
+
+        // 1. Delayed TLS ClientHello after 200ms on port 443: NEVER calls connect_direct
+        let (mut client_w, mut client_r) = tokio::io::duplex(4096);
+        let connect_called = Arc::new(AtomicBool::new(false));
+        let connect_called_cb = Arc::clone(&connect_called);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let hello = build_hello("api.openai.com");
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            client_w.write_all(&hello).await.unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            443,
+            Duration::from_millis(60),
+            Duration::from_millis(500),
+            Duration::from_secs(2),
+            &mut rx,
+            || true,
+            || async move {
+                connect_called_cb.store(true, Ordering::Release);
+                let (u_a, _u_b) = tokio::io::duplex(1024);
+                Ok(u_a)
+            },
+        )
+        .await
+        .unwrap();
+        writer.await.unwrap();
+        assert!(!connect_called.load(Ordering::Acquire));
+        match outcome {
+            PendingConditionalSniffOutcome::ClientDataReady {
+                initial,
+                preconnected_direct,
+            } => {
+                assert!(preconnected_direct.is_none());
+                assert_eq!(
+                    initial.sniffed.as_ref().map(|s| s.domain.as_str()),
+                    Some("api.openai.com")
+                );
+            }
+            _ => panic!("expected ClientDataReady for delayed 443 ClientHello"),
+        }
+
+        // 2. Delayed TLS ClientHello after 200ms on port 9443: client speaks before silent server
+        let (mut client_w, mut client_r) = tokio::io::duplex(4096);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let hello = build_hello("tracker.ads.example");
+        let (server_hold, _server_peer) = tokio::io::duplex(1024);
+        let mut server_slot = Some(server_hold);
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            client_w.write_all(&hello).await.unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            9443,
+            Duration::from_millis(60),
+            Duration::from_millis(500),
+            Duration::from_secs(2),
+            &mut rx,
+            || true,
+            || async move { Ok(server_slot.take().unwrap()) },
+        )
+        .await
+        .unwrap();
+        writer.await.unwrap();
+        match outcome {
+            PendingConditionalSniffOutcome::ClientDataReady {
+                initial,
+                preconnected_direct,
+            } => {
+                assert!(preconnected_direct.is_some());
+                assert_eq!(
+                    initial.sniffed.as_ref().map(|s| s.domain.as_str()),
+                    Some("tracker.ads.example")
+                );
+            }
+            _ => panic!("expected ClientDataReady for delayed 9443 ClientHello"),
+        }
+
+        // 3. Server-speaks-first banner on port 22
+        let (_client_w, mut client_r) = tokio::io::duplex(4096);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let (upstream_relay, mut upstream_peer) = tokio::io::duplex(1024);
+        let banner_writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            upstream_peer
+                .write_all(b"SSH-2.0-OpenSSH_9.0\r\n")
+                .await
+                .unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            22,
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+            Duration::from_secs(2),
+            &mut rx,
+            || true,
+            || async move { Ok(upstream_relay) },
+        )
+        .await
+        .unwrap();
+        banner_writer.await.unwrap();
+        match outcome {
+            PendingConditionalSniffOutcome::ServerSpokeFirst { server_banner, .. } => {
+                assert_eq!(server_banner, b"SSH-2.0-OpenSSH_9.0\r\n");
+            }
+            _ => panic!("expected ServerSpokeFirst for SSH banner"),
+        }
+
+        // 4. Policy revocation while preconnect is idle on port 443
+        let (_client_w, mut client_r) = tokio::io::duplex(4096);
+        let (tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let authorized = Arc::new(AtomicBool::new(true));
+        let authorized_cb = Arc::clone(&authorized);
+        let revoker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            authorized.store(false, Ordering::Release);
+            let _ = tx.send(1);
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let start = Instant::now();
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            443,
+            Duration::from_millis(40),
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+            &mut rx,
+            || authorized_cb.load(Ordering::Acquire),
+            || async {
+                let (u_a, _u_b) = tokio::io::duplex(1024);
+                Ok(u_a)
+            },
+        )
+        .await
+        .unwrap();
+        revoker.await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(matches!(outcome, PendingConditionalSniffOutcome::Revoked));
+
+        // 5. Direct probe failure on port 9443 still waits for client first bytes
+        let (mut client_w, mut client_r) = tokio::io::duplex(4096);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let hello = build_hello("api.openai.com");
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client_w.write_all(&hello).await.unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            9443,
+            Duration::from_millis(25),
+            Duration::from_millis(500),
+            Duration::from_secs(2),
+            &mut rx,
+            || true,
+            || async { Err::<tokio::io::DuplexStream, _>(anyhow!("probe refused")) },
+        )
+        .await
+        .unwrap();
+        writer.await.unwrap();
+        match outcome {
+            PendingConditionalSniffOutcome::ClientDataReady {
+                initial,
+                preconnected_direct,
+            } => {
+                assert!(preconnected_direct.is_none());
+                assert_eq!(
+                    initial.sniffed.as_ref().map(|s| s.domain.as_str()),
+                    Some("api.openai.com")
+                );
+            }
+            _ => panic!("expected ClientDataReady after direct probe refusal on 9443"),
+        }
+
+        // 6. Timeout with unterminated HTTP Host fragment returns sniffed=None and http_request_head_incomplete=true
+        let (mut client_w, mut client_r) = tokio::io::duplex(4096);
+        client_w
+            .write_all(b"GET / HTTP/1.1\r\nHost: api.op")
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let res = read_initial_sniff_payload(&mut client_r, &mut buf, Duration::from_millis(40))
+            .await
+            .unwrap();
+        assert_eq!(res.sniffed, None);
+        assert!(res.http_request_head_incomplete);
+        drop(client_w);
+    }
+
+    #[tokio::test]
+    async fn phase2b_incomplete_head_continuation_completes_slow_http_and_tls_and_bounds_truncation() {
+        let build_hello = |sni: &str| -> Vec<u8> {
+            let name = sni.as_bytes();
+            let mut ext = Vec::new();
+            let list_len = (1 + 2 + name.len()) as u16;
+            ext.extend_from_slice(&0x0000u16.to_be_bytes());
+            ext.extend_from_slice(&(list_len + 2).to_be_bytes());
+            ext.extend_from_slice(&list_len.to_be_bytes());
+            ext.push(0x00);
+            ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            ext.extend_from_slice(name);
+
+            let mut body = Vec::new();
+            body.extend_from_slice(&[0x03, 0x03]);
+            body.extend_from_slice(&[0x22; 32]);
+            body.push(0x00);
+            body.extend_from_slice(&2u16.to_be_bytes());
+            body.extend_from_slice(&[0x13, 0x01]);
+            body.push(0x01);
+            body.push(0x00);
+            body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+            body.extend_from_slice(&ext);
+
+            let mut hs = vec![0x01];
+            let hs_len = body.len() as u32;
+            hs.push(((hs_len >> 16) & 0xFF) as u8);
+            hs.push(((hs_len >> 8) & 0xFF) as u8);
+            hs.push((hs_len & 0xFF) as u8);
+            hs.extend_from_slice(&body);
+
+            let mut rec = vec![0x16, 0x03, 0x01];
+            rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+            rec.extend_from_slice(&hs);
+            rec
+        };
+
+        let state = make_forward_test_state();
+        let proxy_cfg = ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Mihomo".into(),
+            protocol: antlane_common::ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 17890,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        *state.mihomo_proxy.write().unwrap() = Some(proxy_cfg.clone());
+        let proxy_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "ProxyOpenAI".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                domains: vec!["+.openai.com".into()],
+                ..Default::default()
+            }),
+        };
+        let cfg = AppConfig {
+            engine_enabled: true,
+            proxies: vec![proxy_cfg],
+            rules: vec![proxy_rule.clone()],
+            ..AppConfig::default()
+        };
+        let resolved = ResolvedProcess {
+            pid: 9001,
+            exe_path: r"C:\Apps\app.exe".into(),
+            exe_name: "app.exe".into(),
+            root_process_name: None,
+            root_pid: Some(9001),
+            root_process_path: None,
+            shim_name: None,
+            inheritance_source: antlane_common::LineageInheritanceSource::DirectMatch,
+            creation_time: 100,
+            preset_id: None,
+            rule: proxy_rule.clone(),
+        };
+        let flow = NatFlowEntry {
+            flow_id: 99,
+            orig_dst_port: 443,
+            if_idx: 0,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id: proxy_rule.id,
+            rule_name: proxy_rule.name.clone(),
+            mihomo_target: None,
+            upstream_fingerprint: None,
+            rule_match_mode: proxy_rule.match_mode,
+            rule_pattern: "app.exe".into(),
+            pid: 9001,
+            process_name: "app.exe".into(),
+            process_path: r"C:\Apps\app.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: true,
+            matched_scope_domain: None,
+            preset_id: None,
+            process_creation_time: 100,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+
+        // 1. Segmented HTTP header spanning past the 120ms initial timeout
+        let (mut client_w, mut client_r) = tokio::io::duplex(4096);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let writer = tokio::spawn(async move {
+            client_w
+                .write_all(b"GET / HTTP/1.1\r\nHost: api.op")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            client_w.write_all(b"enai.com\r\n\r\n").await.unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            80,
+            PENDING_CONDITIONAL_INITIAL_SNIFF_TIMEOUT,
+            Duration::from_millis(800),
+            Duration::from_secs(2),
+            &mut rx,
+            || true,
+            || async {
+                let (u_a, _u_b) = tokio::io::duplex(1024);
+                Ok(u_a)
+            },
+        )
+        .await
+        .unwrap();
+        writer.await.unwrap();
+        match outcome {
+            PendingConditionalSniffOutcome::ClientDataReady { initial, .. } => {
+                assert!(!initial.http_request_head_incomplete);
+                let dom = initial.sniffed.as_ref().map(|s| s.domain.as_str());
+                assert_eq!(dom, Some("api.openai.com"));
+                assert!(matches!(
+                    decide_pending_conditional_tcp_flow_with_resolved(
+                        &state,
+                        &cfg,
+                        &flow,
+                        Ipv4Addr::new(104, 18, 2, 3),
+                        dom,
+                        Some(&resolved),
+                        true,
+                    ),
+                    PendingConditionalTcpDecision::Proxy { .. }
+                ));
+            }
+            _ => panic!("expected ClientDataReady for slow segmented HTTP"),
+        }
+
+        // 2. Segmented TLS ClientHello spanning past the 120ms initial timeout
+        let (mut client_w, mut client_r) = tokio::io::duplex(4096);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let hello = build_hello("api.openai.com");
+        let writer = tokio::spawn(async move {
+            client_w.write_all(&hello[..16]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            client_w.write_all(&hello[16..]).await.unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            443,
+            PENDING_CONDITIONAL_INITIAL_SNIFF_TIMEOUT,
+            Duration::from_millis(800),
+            Duration::from_secs(2),
+            &mut rx,
+            || true,
+            || async {
+                let (u_a, _u_b) = tokio::io::duplex(1024);
+                Ok(u_a)
+            },
+        )
+        .await
+        .unwrap();
+        writer.await.unwrap();
+        match outcome {
+            PendingConditionalSniffOutcome::ClientDataReady { initial, .. } => {
+                assert!(!initial.tls_client_hello_incomplete);
+                let dom = initial.sniffed.as_ref().map(|s| s.domain.as_str());
+                assert_eq!(dom, Some("api.openai.com"));
+                assert!(matches!(
+                    decide_pending_conditional_tcp_flow_with_resolved(
+                        &state,
+                        &cfg,
+                        &flow,
+                        Ipv4Addr::new(104, 18, 2, 3),
+                        dom,
+                        Some(&resolved),
+                        true,
+                    ),
+                    PendingConditionalTcpDecision::Proxy { .. }
+                ));
+            }
+            _ => panic!("expected ClientDataReady for slow segmented TLS ClientHello"),
+        }
+
+        // 3. Permanently truncated HTTP Host times out after incomplete_head_timeout (never "api.op")
+        let (mut client_w, mut client_r) = tokio::io::duplex(4096);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        client_w
+            .write_all(b"GET / HTTP/1.1\r\nHost: api.op")
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let start = Instant::now();
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            80,
+            Duration::from_millis(40),
+            Duration::from_millis(120),
+            Duration::from_secs(2),
+            &mut rx,
+            || true,
+            || async {
+                let (u_a, _u_b) = tokio::io::duplex(1024);
+                Ok(u_a)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        match outcome {
+            PendingConditionalSniffOutcome::ClientDataReady { initial, .. } => {
+                assert_eq!(initial.sniffed, None);
+                assert!(initial.http_request_head_incomplete);
+            }
+            _ => panic!("expected ClientDataReady after bounded truncation timeout"),
+        }
+        drop(client_w);
     }
 }

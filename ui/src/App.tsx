@@ -68,6 +68,7 @@ import type {
   PendingRuleEditJump,
   PendingSplitLaneJump,
 } from "./lineageHelpers";
+import { canRuleUseSplitLanes } from "./splitLaneHelpers";
 import {
   buildMihomoSnapContextKey,
   buildMihomoSnapToken,
@@ -2901,12 +2902,28 @@ export default function App() {
     childProcess: string,
     sourcePresetId?: string | null,
   ) => {
-    if (!verifyActivePresetRule(targetRuleId, sourcePresetId)) return;
+    const rule = verifyActivePresetRule(targetRuleId, sourcePresetId);
+    if (!canRuleUseSplitLanes(rule)) {
+      return;
+    }
     setPendingSplitLaneJump({
       ruleId: targetRuleId,
       childProcess,
       seq: Date.now(),
     });
+    setRulesSubTab("apps");
+    setPage("rules");
+  };
+
+  const handleAddTargetToSplitLane = (
+    jump: PendingSplitLaneJump,
+    sourcePresetId?: string | null,
+  ) => {
+    const rule = verifyActivePresetRule(jump.ruleId, sourcePresetId);
+    if (!canRuleUseSplitLanes(rule)) {
+      return;
+    }
+    setPendingSplitLaneJump(jump);
     setRulesSubTab("apps");
     setPage("rules");
   };
@@ -4282,6 +4299,7 @@ export default function App() {
               onCreateRuleFromJump={handleCreateRuleFromJump}
               onEditRuleFromJump={handleEditRuleFromJump}
               onAddChildToSplitLane={handleAddChildToSplitLane}
+              onAddTargetToSplitLane={handleAddTargetToSplitLane}
               onAddDomainToSplitLane={handleAddTrafficDomainToSplitLane}
               onQuickAllowQuic={handleQuickAllowQuic}
               onQuickDisableBlockIpv6={handleQuickDisableBlockIpv6}

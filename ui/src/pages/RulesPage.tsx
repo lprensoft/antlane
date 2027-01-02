@@ -82,10 +82,11 @@ import {
   getRuleQuicUnsupportedReason,
   resolveFinalAllowQuicForRuleSave,
 } from "../connectionDiagnostics";
-import type {
-  PendingRuleCreateJump,
-  PendingRuleEditJump,
-  PendingSplitLaneJump,
+import {
+  evaluateAppendTargetToScope,
+  type PendingRuleCreateJump,
+  type PendingRuleEditJump,
+  type PendingSplitLaneJump,
 } from "../lineageHelpers";
 import {
   MAX_PROCESS_FILTER_CWD_PREFIXES,
@@ -109,6 +110,7 @@ import {
   formatSplitLaneTargetLabel,
   formatSplitLanesTooltip,
   hasActiveFlowTargetScope,
+  canRuleUseSplitLanes,
   parseAndValidateFlowTargetScope,
   parseSplitLaneTokens,
   reorderSplitLanes,
@@ -454,6 +456,7 @@ export function RulesPage({
   const [targetScopePresets, setTargetScopePresets] = useState<string[]>([]);
   const [targetScopePortsText, setTargetScopePortsText] = useState("");
   const [targetScopeFormError, setTargetScopeFormError] = useState<string | null>(null);
+  const [targetScopeAppendWarn, setTargetScopeAppendWarn] = useState<string | null>(null);
   const isTargetScopeActive =
     (actionType === "proxy" || actionType === "block") &&
     targetScopeMode === "matched";
@@ -1453,6 +1456,7 @@ export function RulesPage({
     setTargetScopePresets([]);
     setTargetScopePortsText("");
     setTargetScopeFormError(null);
+    setTargetScopeAppendWarn(null);
     setExitGuardDraft(createDefaultExitGuardDraft(null));
     setShowExitGuard(false);
     setExitGuardFallbackSource("");
@@ -2834,6 +2838,7 @@ export function RulesPage({
       setTargetScopePortsText("");
     }
     setTargetScopeFormError(null);
+    setTargetScopeAppendWarn(null);
     const existingPf = rule.process_filter
       ? normalizeProcessFilterArrays(rule.process_filter)
       : null;
@@ -2899,13 +2904,20 @@ export function RulesPage({
   useEffect(() => {
     if (!pendingSplitLaneJump || adminUnavailable) return;
     const targetRule = (status?.config?.rules ?? []).find(
-      (r) => r.id === pendingSplitLaneJump.ruleId && r.action.type === "proxy",
+      (r) =>
+        r.id === pendingSplitLaneJump.ruleId &&
+        canRuleUseSplitLanes(r),
     );
     if (!targetRule) {
       onConsumePendingSplitLaneJump?.();
       return;
     }
     const domain = pendingSplitLaneJump.domain?.trim() ?? "";
+    const ipTarget = pendingSplitLaneJump.ipTarget?.trim() ?? "";
+    const portText =
+      pendingSplitLaneJump.port && pendingSplitLaneJump.port > 0
+        ? String(pendingSplitLaneJump.port)
+        : "";
     const childProcess = pendingSplitLaneJump.childProcess?.trim() ?? "";
     handleEditRule(targetRule);
     setRuleFormTab("advanced");
@@ -2915,13 +2927,17 @@ export function RulesPage({
     setSplitLaneName(
       domain
         ? buildSplitLaneDraftNameForDomain(domain)
-        : childProcess
-          ? childProcess.replace(/\.exe$/i, "")
-          : "",
+        : ipTarget
+          ? `${ipTarget}${portText ? `:${portText}` : ""}`.slice(0, 48)
+          : childProcess
+            ? childProcess.replace(/\.exe$/i, "")
+            : "",
     );
     setSplitLaneEnabled(true);
     setSplitLaneChildProcsText(childProcess);
     setSplitLaneDomainsText(domain);
+    setSplitLaneIpTargetsText(ipTarget);
+    setSplitLanePortsText(portText);
     setSplitLanePresets([]);
     setSplitLanePreviewPresetId(null);
     setSplitLaneCombineMode("any");
@@ -2965,6 +2981,19 @@ export function RulesPage({
           : [],
       );
     }
+    if (pendingRuleCreateJump.targetScopeHost?.trim()) {
+      setTargetScopeMode("matched");
+      setTargetScopeHostsText(pendingRuleCreateJump.targetScopeHost.trim());
+      setTargetScopePortsText(
+        pendingRuleCreateJump.targetScopePort &&
+          pendingRuleCreateJump.targetScopePort > 0
+          ? String(pendingRuleCreateJump.targetScopePort)
+          : "",
+      );
+      setTargetScopePresets([]);
+      setKillSwitch(false);
+      setTargetScopeFormError(null);
+    }
     onScrollTop();
     onConsumePendingRuleCreateJump?.();
   }, [pendingRuleCreateJump?.seq]);
@@ -2981,7 +3010,36 @@ export function RulesPage({
     }
     onSubTabChange("apps");
     handleEditRule(targetRule);
-    if (pendingRuleEditJump.section === "split_lanes") {
+    if (pendingRuleEditJump.appendTargetScopeHost?.trim()) {
+      const evalRes = evaluateAppendTargetToScope(
+        targetRule.target_scope,
+        pendingRuleEditJump.appendTargetScopeHost.trim(),
+        pendingRuleEditJump.appendTargetScopePort,
+      );
+      setRuleFormTab("basic");
+      setTargetScopeFormError(null);
+      if (evalRes.status === "exact") {
+        const existingScope = targetRule.target_scope;
+        const existingHosts = [
+          ...(existingScope?.domains ?? []),
+          ...(existingScope?.ip_targets ?? []),
+        ];
+        const nextHostLower = evalRes.appendHost.toLowerCase();
+        if (!existingHosts.some((h) => h.trim().toLowerCase() === nextHostLower)) {
+          existingHosts.push(evalRes.appendHost);
+        }
+        setTargetScopeMode("matched");
+        setTargetScopeHostsText(existingHosts.join("\n"));
+        setTargetScopePortsText((existingScope?.ports ?? []).join(", "));
+        setTargetScopePresets(existingScope?.domain_presets ?? []);
+        setKillSwitch(false);
+        setTargetScopeAppendWarn(null);
+      } else if (evalRes.status === "semantic_conflict") {
+        setTargetScopeAppendWarn(t("rules.targetScopeAppendSemanticWarn"));
+      } else {
+        setTargetScopeAppendWarn(null);
+      }
+    } else if (pendingRuleEditJump.section === "split_lanes") {
       setRuleFormTab("advanced");
       setShowSplitLanes(true);
     } else if (pendingRuleEditJump.section === "exit_guard") {
@@ -4434,6 +4492,11 @@ export function RulesPage({
                                 </div>
                               </div>
                             </div>
+                            {targetScopeAppendWarn && (
+                              <div className="inline-hint warn">
+                                {targetScopeAppendWarn}
+                              </div>
+                            )}
                             {targetScopeFormError && (
                               <div className="inline-hint danger">
                                 {targetScopeFormError}
@@ -4442,6 +4505,28 @@ export function RulesPage({
                             <div className="inline-hint">
                               {t("rules.targetScopeUnmatchedHint")}
                             </div>
+                            {!editingRule &&
+                              !isBatchMode &&
+                              pattern.trim().length > 0 &&
+                              (status?.config?.rules ?? []).some((r) => {
+                                if (!r.enabled || hasActiveProcessFilter(r.process_filter)) {
+                                  return false;
+                                }
+                                if (r.match_mode !== matchMode) return false;
+                                const norm = (raw: string) => {
+                                  const s = raw.trim().replace(/\//g, "\\").toLowerCase();
+                                  if (matchMode === "process_name") {
+                                    const i = s.lastIndexOf("\\");
+                                    return i >= 0 ? s.slice(i + 1) : s;
+                                  }
+                                  return s;
+                                };
+                                return norm(r.pattern) === norm(pattern);
+                              }) && (
+                                <div className="inline-hint warn">
+                                  {t("rules.targetScopeShadowedRuleWarn")}
+                                </div>
+                              )}
                             {(targetScopePresets.length > 0 ||
                               /[a-z]/i.test(
                                 targetScopeHostsText
