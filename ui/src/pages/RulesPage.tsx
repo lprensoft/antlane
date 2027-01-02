@@ -11,6 +11,8 @@ import {
   buildCustomProxyGroupOptions,
   canSeedRuleTargetAsGroupMember,
   collectCustomProxyGroupReferenceInfo,
+  collectCustomProxyGroupReservedNames,
+  formatCustomProxyGroupCountSummary,
   suggestCustomProxyGroupName,
 } from "../customProxyGroupHelpers";
 import type { TranslationKey } from "../i18n";
@@ -4393,11 +4395,24 @@ export function RulesPage({
                                   const baseLabel = isBatchMode
                                     ? t("rules.customGroupBatchFallbackName")
                                     : deriveTargetDisplayName(ruleName, matchMode, pattern);
+                                  const reserved =
+                                    collectCustomProxyGroupReservedNames({
+                                      customProxyGroups,
+                                      customGroupStatuses:
+                                        status?.mihomo
+                                          ?.custom_proxy_group_statuses,
+                                      mihomoProxiesSnap,
+                                      activeProfileId:
+                                        status?.mihomo?.active_profile_id ??
+                                        null,
+                                      profileBindableNodes,
+                                    });
                                   const suggestedName = suggestCustomProxyGroupName({
                                     baseName: baseLabel,
                                     fallbackName: t("rules.customGroupFallbackName"),
                                     suffix: t("rules.customGroupDefaultSuffix"),
                                     existingGroups: customProxyGroups,
+                                    reservedNames: reserved.allTakenNamesCi,
                                   });
                                   const seededMembers =
                                     canSeedRuleTargetAsGroupMember(
@@ -4446,9 +4461,11 @@ export function RulesPage({
                                   : undefined;
                                 if (!matchedGroup) return null;
                                 const refInfo = collectCustomProxyGroupReferenceInfo({
+                                  groupId: matchedGroup.id,
                                   groupName: matchedGroup.name,
                                   config: status?.config,
                                   mihomoCustomRules: status?.mihomo?.config?.custom_rules,
+                                  backendRefs: status?.custom_proxy_group_refs,
                                   excludeRuleId: editingRule ? ruleId : null,
                                   excludeGroupId: matchedGroup.id,
                                 });
@@ -4484,15 +4501,12 @@ export function RulesPage({
                                       : matchedGroup.group_type === "load_balance"
                                         ? t("customGroups.typeLoadBalance")
                                         : t("customGroups.typeSelect");
-                                const srcCount = matchedGroup.sources?.length ?? 0;
-                                const memberCount =
-                                  typeof rt?.expanded_member_count === "number"
-                                    ? rt.expanded_member_count
-                                    : matchedGroup.members.length;
                                 const countSummary =
-                                  srcCount > 0
-                                    ? `${t("customGroups.sourceCount", { count: srcCount })} · ${t("customGroups.expandedCount", { count: memberCount })}`
-                                    : t("customGroups.memberCount", { count: matchedGroup.members.length });
+                                  formatCustomProxyGroupCountSummary({
+                                    group: matchedGroup,
+                                    runtimeStatus: rt,
+                                    t,
+                                  });
                                 const resolveNodeName = (target: string) => {
                                   const cid = parseCustomProxyMihomoName(target);
                                   if (cid) {
@@ -8837,44 +8851,48 @@ export function RulesPage({
         )}
       </Modal>
 
-      <CustomProxyGroupModal
-        open={customGroupModalOpen}
-        onClose={() => {
-          setCustomGroupModalOpen(false);
-          setCustomGroupModalEditing(null);
-          setCustomGroupModalDraft(null);
-        }}
-        entryMode="quick"
-        editingGroup={customGroupModalEditing}
-        initialDraft={customGroupModalDraft}
-        referenceInfo={
-          customGroupModalEditing
-            ? collectCustomProxyGroupReferenceInfo({
-                groupName: customGroupModalEditing.name,
-                config: status?.config,
-                mihomoCustomRules: status?.mihomo?.config?.custom_rules,
-                excludeRuleId: editingRule ? ruleId : null,
-                excludeGroupId: customGroupModalEditing.id,
-              })
-            : null
-        }
-        allowDuplicateAsNew={true}
-        status={status}
-        serviceOffline={serviceOffline}
-        mihomoProxiesSnap={mihomoProxiesSnap}
-        mihomoProfiles={profiles}
-        profileBindableNodes={profileBindableNodes}
-        t={t}
-        onSaved={async (savedGroup) => {
-          onProxyMutated?.();
-          await onRefreshStatus(true);
-          if (status?.mihomo?.running) {
-            await onRefreshMihomoProxies?.(true);
+      {customGroupModalOpen && (
+        <CustomProxyGroupModal
+          open={true}
+          onClose={() => {
+            setCustomGroupModalOpen(false);
+            setCustomGroupModalEditing(null);
+            setCustomGroupModalDraft(null);
+          }}
+          entryMode="quick"
+          editingGroup={customGroupModalEditing}
+          initialDraft={customGroupModalDraft}
+          referenceInfo={
+            customGroupModalEditing
+              ? collectCustomProxyGroupReferenceInfo({
+                  groupId: customGroupModalEditing.id,
+                  groupName: customGroupModalEditing.name,
+                  config: status?.config,
+                  mihomoCustomRules: status?.mihomo?.config?.custom_rules,
+                  backendRefs: status?.custom_proxy_group_refs,
+                  excludeRuleId: editingRule ? ruleId : null,
+                  excludeGroupId: customGroupModalEditing.id,
+                })
+              : null
           }
-          setRuleTargetSource("");
-          setRuleMihomoTarget(savedGroup.name);
-        }}
-      />
+          allowDuplicateAsNew={true}
+          status={status}
+          serviceOffline={serviceOffline}
+          mihomoProxiesSnap={mihomoProxiesSnap}
+          mihomoProfiles={profiles}
+          profileBindableNodes={profileBindableNodes}
+          t={t}
+          onSaved={async (savedGroup) => {
+            onProxyMutated?.();
+            await onRefreshStatus(true);
+            if (status?.mihomo?.running) {
+              await onRefreshMihomoProxies?.(true);
+            }
+            setRuleTargetSource("");
+            setRuleMihomoTarget(savedGroup.name);
+          }}
+        />
+      )}
     </>
   );
 }

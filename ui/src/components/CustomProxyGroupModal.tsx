@@ -16,6 +16,7 @@ import {
   applyBatchAdditionsWithLimit,
   buildCustomGroupMemberCatalog,
   buildSourcesPreviewCacheKey,
+  collectCustomProxyGroupReservedNames,
   mergeIncludeFilterPreset,
   previewDynamicSources,
   resolveAuthoritativeBackendPreview,
@@ -65,7 +66,11 @@ export interface CustomProxyGroupModalProps {
   entryMode: "quick" | "full";
   editingGroup: CustomProxyGroupConfig | null;
   initialDraft?: CustomProxyGroupModalDraft | null;
-  referenceInfo?: { totalCount: number; otherCount: number } | null;
+  referenceInfo?: {
+    totalCount: number;
+    otherCount: number;
+    otherPresetCount?: number;
+  } | null;
   allowDuplicateAsNew?: boolean;
   status: EngineStatus | null;
   serviceOffline: boolean;
@@ -170,17 +175,31 @@ export function CustomProxyGroupModal({
           : normalizedSources.length > 0 || iv !== 300 || tol !== 50,
       );
     } else {
+      const initialMembers = Array.from(
+        new Set(
+          (initialDraft?.members ?? []).filter((m) => m.trim().length > 0),
+        ),
+      ).slice(0, MAX_CUSTOM_GROUP_MANUAL_MEMBERS);
       setGroupId(crypto.randomUUID());
       setGroupName(initialDraft?.name ?? "");
       setGroupType(
         initialDraft?.groupType ?? (entryMode === "quick" ? "fallback" : "select"),
       );
-      setGroupMembers(
-        Array.from(new Set((initialDraft?.members ?? []).filter((m) => m.trim().length > 0))).slice(
-          0,
-          MAX_CUSTOM_GROUP_MANUAL_MEMBERS,
-        ),
-      );
+      setGroupMembers(initialMembers);
+      if (initialMembers.length > 0) {
+        const pinnedIds = new Set<string>();
+        for (const m of initialMembers) {
+          const xp = parseCrossProfileNodeMihomoName(m);
+          if (xp) pinnedIds.add(xp.profileId.toLowerCase());
+        }
+        if (
+          pinnedIds.size === 1 &&
+          initialMembers.every((m) => Boolean(parseCrossProfileNodeMihomoName(m)))
+        ) {
+          const [onlyPid] = Array.from(pinnedIds);
+          setSourceFilterKey(`profile:${onlyPid}`);
+        }
+      }
       setGroupSources([]);
       setGroupInterval("300");
       setGroupTolerance("50");
@@ -224,33 +243,65 @@ export function CustomProxyGroupModal({
     [proxies, mihomoProfiles],
   );
 
-  const memberCatalog = useMemo(
-    () =>
-      buildCustomGroupMemberCatalog({
-        proxies,
-        customProxyGroups,
-        excludeGroupId: isEditing ? groupId : null,
-        excludeGroupName: isEditing ? editingGroup?.name ?? null : null,
-        activeProfileId,
-        activeProfileLabel: t("customGroups.sourceActiveProfile"),
-        dedicatedGroupLabel: t("proxies.dialerProxySelfGroup"),
-        groupsGroupLabel: t("proxies.dialerProxyCustomGroupsGroup"),
-        allFilterLabel: t("customGroups.sourceFilterAll"),
-        mihomoProxiesSnap,
-        profileBindableNodes,
-      }),
-    [
+  const reservedNames = useMemo(() => {
+    if (!open) {
+      return {
+        customGroupNamesCi: new Set<string>(),
+        subscriptionNamesCi: new Set<string>(),
+        allTakenNamesCi: new Set<string>(),
+      };
+    }
+    return collectCustomProxyGroupReservedNames({
+      customProxyGroups,
+      customGroupStatuses: status?.mihomo?.custom_proxy_group_statuses,
+      excludeGroupId: isEditing ? groupId : null,
+      mihomoProxiesSnap,
+      activeProfileId,
+      profileBindableNodes,
+    });
+  }, [
+    open,
+    customProxyGroups,
+    status?.mihomo?.custom_proxy_group_statuses,
+    isEditing,
+    groupId,
+    mihomoProxiesSnap,
+    activeProfileId,
+    profileBindableNodes,
+  ]);
+
+  const memberCatalog = useMemo(() => {
+    if (!open) {
+      return { items: [], filters: [] };
+    }
+    return buildCustomGroupMemberCatalog({
       proxies,
       customProxyGroups,
-      isEditing,
-      groupId,
-      editingGroup?.name,
+      excludeGroupId: isEditing ? groupId : null,
+      excludeGroupName: isEditing ? editingGroup?.name ?? null : null,
       activeProfileId,
+      activeProfileLabel: t("customGroups.sourceActiveProfile"),
+      activePinnedTag: t("customGroups.sourcePinnedTag"),
+      dedicatedGroupLabel: t("proxies.dialerProxySelfGroup"),
+      groupsGroupLabel: t("proxies.dialerProxyCustomGroupsGroup"),
+      allFilterLabel: t("customGroups.sourceFilterAll"),
+      selectedMembers: groupMembers,
       mihomoProxiesSnap,
       profileBindableNodes,
-      t,
-    ],
-  );
+    });
+  }, [
+    open,
+    proxies,
+    customProxyGroups,
+    isEditing,
+    groupId,
+    editingGroup?.name,
+    activeProfileId,
+    groupMembers,
+    mihomoProxiesSnap,
+    profileBindableNodes,
+    t,
+  ]);
 
   const effectiveSourceFilterKey = useMemo(() => {
     if (
@@ -286,27 +337,41 @@ export function CustomProxyGroupModal({
   );
   const atMemberLimit = groupMembers.length >= MAX_CUSTOM_GROUP_MANUAL_MEMBERS;
 
-  const localSourcesPreview = useMemo(
-    () =>
-      previewDynamicSources({
-        sources: groupSources,
-        staticMembers: groupMembers,
-        activeProfileId,
-        activeProfileLabel: t("customGroups.sourceActiveProfile"),
-        profileBindableNodes,
-        mihomoProxiesSnap,
-        profiles: mihomoProfiles,
-      }),
-    [
-      groupSources,
-      groupMembers,
+  const localSourcesPreview = useMemo(() => {
+    if (!open || groupSources.length === 0) {
+      return {
+        perSource: [],
+        totalUniqueDynamic: 0,
+        rawDynamicMatchCount: 0,
+        totalUniqueCombined: 0,
+        totalProviderCount: 0,
+        totalProviderPreviewCount: 0,
+        combinedDisplayNodes: [],
+        truncated: false,
+        membersTruncated: false,
+        providersTruncated: false,
+        hasErrors: false,
+      };
+    }
+    return previewDynamicSources({
+      sources: groupSources,
+      staticMembers: groupMembers,
       activeProfileId,
+      activeProfileLabel: t("customGroups.sourceActiveProfile"),
       profileBindableNodes,
       mihomoProxiesSnap,
-      mihomoProfiles,
-      t,
-    ],
-  );
+      profiles: mihomoProfiles,
+    });
+  }, [
+    open,
+    groupSources,
+    groupMembers,
+    activeProfileId,
+    profileBindableNodes,
+    mihomoProxiesSnap,
+    mihomoProfiles,
+    t,
+  ]);
 
   const normalizedGroupSourcesKey = useMemo(
     () =>
@@ -538,6 +603,28 @@ export function CustomProxyGroupModal({
       setFormError(t("customGroups.nameRequiredErr"));
       return null;
     }
+    const lowerName = trimmedName.toLowerCase();
+    const isUnchangedExistingName = Boolean(
+      !override &&
+        isEditing &&
+        editingGroup &&
+        lowerName === editingGroup.name.trim().toLowerCase(),
+    );
+    if (!isUnchangedExistingName || !renameLocked) {
+      if (reservedNames.customGroupNamesCi.has(lowerName)) {
+        setFormError(t("customGroups.duplicateNameErr", { name: trimmedName }));
+        return null;
+      }
+      if (
+        !isUnchangedExistingName &&
+        reservedNames.subscriptionNamesCi.has(lowerName)
+      ) {
+        setFormError(
+          t("customGroups.nameConflictSubscriptionErr", { name: trimmedName }),
+        );
+        return null;
+      }
+    }
     if (groupMembers.length === 0 && groupSources.length === 0) {
       setFormError(t("customGroups.sourcesRequiredErr"));
       return null;
@@ -615,11 +702,14 @@ export function CustomProxyGroupModal({
   const handleDuplicateAsNew = async () => {
     if (!editingGroup || savingGroup || serviceOffline) return;
     setFormError(null);
+    const dupReserved = new Set(reservedNames.allTakenNamesCi);
+    dupReserved.add(editingGroup.name.trim().toLowerCase());
     const suggestedName = suggestCustomProxyGroupName({
       baseName: editingGroup.name,
       fallbackName: t("rules.customGroupFallbackName"),
       suffix: "",
       existingGroups: customProxyGroups,
+      reservedNames: dupReserved,
     });
     const payload = buildValidatedPayload({
       id: crypto.randomUUID(),
@@ -657,6 +747,10 @@ export function CustomProxyGroupModal({
     !isEditing && entryMode === "quick"
       ? t("customGroups.quickCreateSubtitle")
       : undefined;
+
+  if (!open) {
+    return null;
+  }
 
   return (
     <Modal
@@ -723,9 +817,14 @@ export function CustomProxyGroupModal({
       >
         {hasOtherReferences && referenceInfo && (
           <div className="inline-hint warn">
-            {t("customGroups.sharedEditNotice", {
-              count: referenceInfo.otherCount,
-            })}
+            {(referenceInfo.otherPresetCount ?? 0) > 0
+              ? t("customGroups.sharedEditNoticeWithPresets", {
+                  count: referenceInfo.otherCount,
+                  presets: referenceInfo.otherPresetCount ?? 0,
+                })
+              : t("customGroups.sharedEditNotice", {
+                  count: referenceInfo.otherCount,
+                })}
           </div>
         )}
 
@@ -886,9 +985,14 @@ export function CustomProxyGroupModal({
                       <span className="custom-group-check-item-name">
                         {item.label}
                       </span>
-                      {item.sublabel && (
+                      {(item.sublabel ||
+                        (effectiveSourceFilterKey === "all" && item.isPinned)) && (
                         <span className="custom-group-check-item-meta">
-                          {item.sublabel}
+                          {effectiveSourceFilterKey === "all" && item.isPinned
+                            ? [item.sourceLabel, item.sublabel]
+                                .filter(Boolean)
+                                .join(" · ")
+                            : item.sublabel}
                         </span>
                       )}
                     </span>

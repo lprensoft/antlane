@@ -25354,6 +25354,59 @@ impl MihomoManager {
         names
     }
 
+    pub fn active_profile_and_template_reserved_names_ci(&self) -> HashSet<String> {
+        let mut reserved = HashSet::new();
+        let collect_names = |yaml_str: &str, include_proxies: bool, out: &mut HashSet<String>| {
+            let Ok(doc) = serde_yaml::from_str::<Value>(yaml_str) else {
+                return;
+            };
+            let Some(root) = doc.as_mapping() else {
+                return;
+            };
+            if let Some(seq) = mapping_get_ci(root, "proxy-groups").and_then(Value::as_sequence) {
+                for item in seq {
+                    if let Some(name) = item
+                        .as_mapping()
+                        .and_then(|m| mapping_get_ci(m, "name"))
+                        .and_then(Value::as_str)
+                    {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() {
+                            out.insert(trimmed.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            if include_proxies {
+                if let Some(seq) = mapping_get_ci(root, "proxies").and_then(Value::as_sequence) {
+                    for item in seq {
+                        if let Some(name) = item
+                            .as_mapping()
+                            .and_then(|m| mapping_get_ci(m, "name"))
+                            .and_then(Value::as_str)
+                        {
+                            let trimmed = name.trim();
+                            if !trimmed.is_empty() {
+                                out.insert(trimmed.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let active_id = self.profiles.read().unwrap().active_profile_id;
+        if let Some(pid) = active_id {
+            if let Some(yaml) = read_profile_yaml_by_id(&self.home_dir, pid) {
+                collect_names(&yaml, true, &mut reserved);
+            }
+        }
+        if let Ok(Some((_, tpl_yaml))) = self.read_active_routing_template_yaml() {
+            collect_names(&tpl_yaml, false, &mut reserved);
+        }
+        reserved
+    }
+
     pub fn list_all_profile_bindable_nodes(&self) -> Vec<ProfileBindableNodesEntry> {
         let profiles: Vec<(Uuid, String)> = {
             let reg = self.profiles.read().unwrap();
@@ -95491,5 +95544,55 @@ proxy-providers:
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_profile_and_template_reserved_names_ci_collects_nodes_and_groups() {
+        let dir = std::env::temp_dir().join(format!("antlane-cpg-reserved-{}", Uuid::new_v4()));
+        let cfg_path = dir.join("config.json");
+        let home_dir = mihomo_home_dir(&cfg_path);
+        fs::create_dir_all(profiles_dir(&home_dir)).unwrap();
+        let prof_id = Uuid::new_v4();
+        let prof_yaml = r#"
+proxies:
+  - name: "HK Node 01"
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "Cursor Group"
+    type: select
+    proxies:
+      - "HK Node 01"
+"#;
+        fs::write(profile_file_path(&home_dir, prof_id), prof_yaml).unwrap();
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles = vec![MihomoProfile {
+                id: prof_id,
+                name: "SubA".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 0,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            }];
+            reg.active_profile_id = Some(prof_id);
+            save_registry(&home_dir, &reg).unwrap();
+        }
+
+        let reserved = mgr.active_profile_and_template_reserved_names_ci();
+        assert!(reserved.contains("hk node 01"));
+        assert!(reserved.contains("cursor group"));
+        assert!(!reserved.contains("nonexistent group"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

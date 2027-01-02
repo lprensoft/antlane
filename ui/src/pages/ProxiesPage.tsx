@@ -20,7 +20,10 @@ import {
   type ProviderQueueSnapshot,
 } from "../providerHelpers";
 import { getStatusPresetToken } from "../presetConflict";
-import { collectCustomProxyGroupReferenceInfo } from "../customProxyGroupHelpers";
+import {
+  collectCustomProxyGroupReferenceInfo,
+  formatCustomProxyGroupCountSummary,
+} from "../customProxyGroupHelpers";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
   PASSWORD_MASK,
@@ -1640,24 +1643,11 @@ export function ProxiesPage({
                 }
                 const degradedTip =
                   degradedTips.length > 0 ? degradedTips.join(" | ") : undefined;
-                const sourceCount = g.sources?.length ?? 0;
-                const expandedCount = rt?.expanded_member_count;
-                const expandedProvCount = rt?.expanded_provider_count ?? 0;
-                const effectiveMemberCount =
-                  typeof expandedCount === "number" ? expandedCount : g.members.length;
-                const expandedSummary =
-                  expandedProvCount > 0 && effectiveMemberCount > 0
-                    ? t("customGroups.expandedNodeAndProviderCount", {
-                        nodes: effectiveMemberCount,
-                        providers: expandedProvCount,
-                      })
-                    : expandedProvCount > 0
-                      ? t("customGroups.expandedProviderCount", {
-                          count: expandedProvCount,
-                        })
-                      : t("customGroups.expandedCount", {
-                          count: effectiveMemberCount > 0 ? effectiveMemberCount : g.members.length,
-                        });
+                const countSummary = formatCustomProxyGroupCountSummary({
+                  group: g,
+                  runtimeStatus: rt,
+                  t,
+                });
                 const iconTone =
                   rt?.state === "broken"
                     ? "danger"
@@ -1694,9 +1684,7 @@ export function ProxiesPage({
                     }
                     description={
                       <span>
-                        {sourceCount > 0
-                          ? `${t("customGroups.sourceCount", { count: sourceCount })} · ${expandedSummary}`
-                          : t("customGroups.memberCount", { count: g.members.length })}
+                        {countSummary}
                         {live?.now
                           ? ` · ${t("customGroups.activeNow", {
                               name: resolveDialerProxyLabel(live.now),
@@ -1792,39 +1780,43 @@ export function ProxiesPage({
         </>
       )}
 
-      <CustomProxyGroupModal
-        open={customGroupModalOpen}
-        onClose={() => {
-          setCustomGroupModalOpen(false);
-          setEditingCustomGroup(null);
-        }}
-        entryMode="full"
-        editingGroup={editingCustomGroup}
-        referenceInfo={
-          editingCustomGroup
-            ? collectCustomProxyGroupReferenceInfo({
-                groupName: editingCustomGroup.name,
-                config: status?.config,
-                mihomoCustomRules: status?.mihomo?.config?.custom_rules,
-                excludeGroupId: editingCustomGroup.id,
-              })
-            : null
-        }
-        allowDuplicateAsNew={false}
-        status={status}
-        serviceOffline={serviceOffline}
-        mihomoProxiesSnap={mihomoProxiesSnap}
-        mihomoProfiles={mihomoProfiles}
-        profileBindableNodes={profileBindableNodes}
-        t={t}
-        onSaved={async () => {
-          onProxyMutated?.();
-          await onRefreshStatus(true);
-          if (status?.mihomo?.running) {
-            await onRefreshMihomoProxies(true);
+      {customGroupModalOpen && (
+        <CustomProxyGroupModal
+          open={true}
+          onClose={() => {
+            setCustomGroupModalOpen(false);
+            setEditingCustomGroup(null);
+          }}
+          entryMode="full"
+          editingGroup={editingCustomGroup}
+          referenceInfo={
+            editingCustomGroup
+              ? collectCustomProxyGroupReferenceInfo({
+                  groupId: editingCustomGroup.id,
+                  groupName: editingCustomGroup.name,
+                  config: status?.config,
+                  mihomoCustomRules: status?.mihomo?.config?.custom_rules,
+                  backendRefs: status?.custom_proxy_group_refs,
+                  excludeGroupId: editingCustomGroup.id,
+                })
+              : null
           }
-        }}
-      />
+          allowDuplicateAsNew={false}
+          status={status}
+          serviceOffline={serviceOffline}
+          mihomoProxiesSnap={mihomoProxiesSnap}
+          mihomoProfiles={mihomoProfiles}
+          profileBindableNodes={profileBindableNodes}
+          t={t}
+          onSaved={async () => {
+            onProxyMutated?.();
+            await onRefreshStatus(true);
+            if (status?.mihomo?.running) {
+              await onRefreshMihomoProxies(true);
+            }
+          }}
+        />
+      )}
     </>
   );
 }

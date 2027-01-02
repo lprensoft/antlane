@@ -922,6 +922,16 @@ pub struct LiveAppLane {
     pub outbound_kind: Option<LiveLaneOutboundKind>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CustomProxyGroupReferenceSummary {
+    #[serde(default)]
+    pub total_count: usize,
+    #[serde(default)]
+    pub other_preset_count: usize,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub active_rule_ref_counts: HashMap<Uuid, usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub service_running: bool,
@@ -963,6 +973,8 @@ pub struct EngineStatus {
     pub privileged_proxy_ids: Vec<Uuid>,
     #[serde(default)]
     pub privileged_custom_proxy_group_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub custom_proxy_group_refs: HashMap<Uuid, CustomProxyGroupReferenceSummary>,
     #[serde(default)]
     pub custom_listener_auth_ids: Vec<Uuid>,
     #[serde(default)]
@@ -1066,6 +1078,10 @@ pub struct UserCustomProxyGroupInfo {
     pub strategy: Option<LoadBalanceStrategy>,
     #[serde(default)]
     pub privileged_bound: bool,
+    #[serde(default)]
+    pub reference_count: usize,
+    #[serde(default)]
+    pub other_preset_reference_count: usize,
 }
 
 /// Scoped built-in core status exposed to standard-user sessions.
@@ -1311,6 +1327,7 @@ impl EngineStatus {
             .collect();
 
         let mut privileged_custom_proxy_group_ids = Vec::new();
+        let mut custom_proxy_group_refs = HashMap::new();
         let custom_proxy_groups = u
             .custom_proxy_groups
             .into_iter()
@@ -1318,6 +1335,14 @@ impl EngineStatus {
                 if g.privileged_bound {
                     privileged_custom_proxy_group_ids.push(g.id);
                 }
+                custom_proxy_group_refs.insert(
+                    g.id,
+                    CustomProxyGroupReferenceSummary {
+                        total_count: g.reference_count,
+                        other_preset_count: g.other_preset_reference_count,
+                        active_rule_ref_counts: HashMap::new(),
+                    },
+                );
                 CustomProxyGroupConfig {
                     id: g.id,
                     name: g.name,
@@ -1388,6 +1413,7 @@ impl EngineStatus {
             total_blocked: Some(u.total_blocked),
             privileged_proxy_ids,
             privileged_custom_proxy_group_ids,
+            custom_proxy_group_refs,
             custom_listener_auth_ids,
             user_scoped: true,
             detected_default_gateways: Vec::new(),
