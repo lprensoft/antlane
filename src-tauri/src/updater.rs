@@ -395,19 +395,19 @@ fn build_http_client(proxy: Option<&UpdateProxySpec>) -> Result<reqwest::Client,
 fn proxy_service_offline_error(locale: crate::tray::AppLocale) -> String {
     match locale {
         crate::tray::AppLocale::ZhCn => {
-            "已开启使用代理更新，但后台服务未运行或暂时不可达。请先启动服务与代理，或关闭「使用代理更新」。"
+            "已开启「下载与更新使用代理」，但后台服务未运行或暂时不可达。请先启动服务与代理，或关闭「下载与更新使用代理」。"
                 .to_string()
         }
         crate::tray::AppLocale::ZhTw => {
-            "已開啟使用代理更新，但背景服務未運作或暫時無法連線。請先啟動服務與代理，或關閉「使用代理更新」。"
+            "已開啟「下載與更新使用代理」，但背景服務未運作或暫時無法連線。請先啟動服務與代理，或關閉「下載與更新使用代理」。"
                 .to_string()
         }
         crate::tray::AppLocale::En => {
-            "Update via Proxy is enabled, but the Antlane background service is offline or unreachable. Start the service and proxy, or disable \"Update via Proxy\"."
+            "\"Use Proxy for Downloads & Updates\" is enabled, but the Antlane background service is offline or unreachable. Start the service and proxy, or disable \"Use Proxy for Downloads & Updates\"."
                 .to_string()
         }
         crate::tray::AppLocale::Ru => {
-            "Включено обновление через прокси, но фоновая служба Antlane не запущена или недоступна. Запустите службу и прокси либо отключите «Обновлять через прокси»."
+            "Включена опция «Прокси для загрузок и обновлений», но фоновая служба Antlane не запущена или недоступна. Запустите службу и прокси либо отключите «Прокси для загрузок и обновлений»."
                 .to_string()
         }
     }
@@ -416,19 +416,19 @@ fn proxy_service_offline_error(locale: crate::tray::AppLocale) -> String {
 fn no_available_proxy_error(locale: crate::tray::AppLocale) -> String {
     match locale {
         crate::tray::AppLocale::ZhCn => {
-            "已开启使用代理更新，但当前无可用代理（内置代理内核未运行且未配置外部代理）。请先启动代理，或关闭「使用代理更新」。"
+            "已开启「下载与更新使用代理」，但当前无可用代理（内置代理内核未运行且未配置外部代理）。请先启动代理，或关闭「下载与更新使用代理」。"
                 .to_string()
         }
         crate::tray::AppLocale::ZhTw => {
-            "已開啟使用代理更新，但目前沒有可用代理（內建代理核心未運作且未設定外部代理）。請先啟動代理，或關閉「使用代理更新」。"
+            "已開啟「下載與更新使用代理」，但目前沒有可用代理（內建代理核心未運作且未設定外部代理）。請先啟動代理，或關閉「下載與更新使用代理」。"
                 .to_string()
         }
         crate::tray::AppLocale::En => {
-            "Update via Proxy is enabled, but no proxy is available (the built-in proxy core is not running and no external proxy is configured). Start a proxy or disable \"Update via Proxy\"."
+            "\"Use Proxy for Downloads & Updates\" is enabled, but no proxy is available (the built-in proxy core is not running and no external proxy is configured). Start a proxy or disable \"Use Proxy for Downloads & Updates\"."
                 .to_string()
         }
         crate::tray::AppLocale::Ru => {
-            "Включено обновление через прокси, но доступный прокси не найден (встроенное прокси-ядро не запущено и внешний прокси не настроен). Запустите прокси или отключите «Обновлять через прокси»."
+            "Включена опция «Прокси для загрузок и обновлений», но доступный прокси не найден (встроенное прокси-ядро не запущено и внешний прокси не настроен). Запустите прокси или отключите «Прокси для загрузок и обновлений»."
                 .to_string()
         }
     }
@@ -525,11 +525,11 @@ fn format_rate_limit_error(
                 .unwrap_or_else(|| "请稍后再试".to_string());
             if use_proxy {
                 format!(
-                    "GitHub API 请求频率受限（HTTP 403/429，{wait}）。当前出口代理节点可能被多人共用，请尝试切换其他代理节点，或关闭「使用代理更新」直连重试。"
+                    "GitHub API 请求频率受限（HTTP 403/429，{wait}）。当前出口代理节点可能被多人共用，请尝试切换其他代理节点，或关闭「下载与更新使用代理」直连重试。"
                 )
             } else {
                 format!(
-                    "GitHub API 请求频率受限（HTTP 403/429，{wait}）。请稍后再试，或开启「使用代理更新」切换出口 IP 重试。"
+                    "GitHub API 请求频率受限（HTTP 403/429，{wait}）。请稍后再试，或开启「下载与更新使用代理」切换出口 IP 重试。"
                 )
             }
         }
@@ -539,11 +539,11 @@ fn format_rate_limit_error(
                 .unwrap_or_else(|| "請稍後再試".to_string());
             if use_proxy {
                 format!(
-                    "GitHub API 請求頻率受限（HTTP 403/429，{wait}）。目前出口代理節點可能被多人共用，請嘗試切換其他代理節點，或關閉「使用代理更新」直連重試。"
+                    "GitHub API 請求頻率受限（HTTP 403/429，{wait}）。目前出口代理節點可能被多人共用，請嘗試切換其他代理節點，或關閉「下載與更新使用代理」直連重試。"
                 )
             } else {
                 format!(
-                    "GitHub API 請求頻率受限（HTTP 403/429，{wait}）。請稍後再試，或開啟「使用代理更新」切換出口 IP 重試。"
+                    "GitHub API 請求頻率受限（HTTP 403/429，{wait}）。請稍後再試，或開啟「下載與更新使用代理」切換出口 IP 重試。"
                 )
             }
         }
@@ -553,11 +553,11 @@ fn format_rate_limit_error(
                 .unwrap_or_else(|| "please retry later".to_string());
             if use_proxy {
                 format!(
-                    "GitHub API rate limit exceeded (HTTP 403/429, {wait}). Your current proxy exit node may be shared; try switching proxy nodes or disabling \"Update via Proxy\" to retry directly."
+                    "GitHub API rate limit exceeded (HTTP 403/429, {wait}). Your current proxy exit node may be shared; try switching proxy nodes or disabling \"Use Proxy for Downloads & Updates\" to retry directly."
                 )
             } else {
                 format!(
-                    "GitHub API rate limit exceeded (HTTP 403/429, {wait}). Please retry later or enable \"Update via Proxy\" to use a different exit IP."
+                    "GitHub API rate limit exceeded (HTTP 403/429, {wait}). Please retry later or enable \"Use Proxy for Downloads & Updates\" to use a different exit IP."
                 )
             }
         }
@@ -567,11 +567,11 @@ fn format_rate_limit_error(
                 .unwrap_or_else(|| "повторите попытку позже".to_string());
             if use_proxy {
                 format!(
-                    "Превышен лимит запросов GitHub API (HTTP 403/429, {wait}). Текущий узел прокси может использоваться совместно; попробуйте сменить узел или отключить «Обновлять через прокси»."
+                    "Превышен лимит запросов GitHub API (HTTP 403/429, {wait}). Текущий узел прокси может использоваться совместно; попробуйте сменить узел или отключить «Прокси для загрузок и обновлений»."
                 )
             } else {
                 format!(
-                    "Превышен лимит запросов GitHub API (HTTP 403/429, {wait}). Повторите позже или включите «Обновлять через прокси», чтобы использовать другой выходной IP."
+                    "Превышен лимит запросов GitHub API (HTTP 403/429, {wait}). Повторите позже или включите «Прокси для загрузок и обновлений», чтобы использовать другой выходной IP."
                 )
             }
         }
@@ -3265,17 +3265,32 @@ mod tests {
         let zh_proxy = format_rate_limit_error(crate::tray::AppLocale::ZhCn, true, Some(12));
         assert!(zh_proxy.contains("12 分钟"));
         assert!(zh_proxy.contains("切换其他代理节点"));
+        assert!(zh_proxy.contains("下载与更新使用代理"));
 
         let zh_direct = format_rate_limit_error(crate::tray::AppLocale::ZhCn, false, None);
-        assert!(zh_direct.contains("开启「使用代理更新」"));
+        assert!(zh_direct.contains("开启「下载与更新使用代理」"));
+
+        let zh_tw_direct = format_rate_limit_error(crate::tray::AppLocale::ZhTw, false, None);
+        assert!(zh_tw_direct.contains("「下載與更新使用代理」"));
 
         let en_proxy = format_rate_limit_error(crate::tray::AppLocale::En, true, Some(5));
         assert!(en_proxy.contains("~5 min"));
         assert!(en_proxy.contains("switching proxy nodes"));
+        assert!(en_proxy.contains("Use Proxy for Downloads & Updates"));
 
         let ru_direct = format_rate_limit_error(crate::tray::AppLocale::Ru, false, Some(7));
         assert!(ru_direct.contains("7 мин"));
-        assert!(ru_direct.contains("включите «Обновлять через прокси»"));
+        assert!(ru_direct.contains("включите «Прокси для загрузок и обновлений»"));
+
+        for (locale, expected) in [
+            (crate::tray::AppLocale::ZhCn, "下载与更新使用代理"),
+            (crate::tray::AppLocale::ZhTw, "下載與更新使用代理"),
+            (crate::tray::AppLocale::En, "Use Proxy for Downloads & Updates"),
+            (crate::tray::AppLocale::Ru, "Прокси для загрузок и обновлений"),
+        ] {
+            assert!(proxy_service_offline_error(locale).contains(expected));
+            assert!(no_available_proxy_error(locale).contains(expected));
+        }
     }
 
     #[test]

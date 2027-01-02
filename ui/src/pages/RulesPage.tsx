@@ -41,6 +41,7 @@ import {
   getStatusPresetToken,
   isPresetChangedConflict,
 } from "../presetConflict";
+import { computeMainMixedInboundState } from "../mixedInboundStatus";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
   MAX_BATCH_RULES,
@@ -891,94 +892,30 @@ export function RulesPage({
   };
 
   // --- Main Mixed Port helpers ---
-  const mainMixedEnabled = Boolean(status?.mihomo?.config.mixed_port_enabled);
-  const mainMixedPort = status?.mihomo?.config.mixed_port ?? 7897;
-  const mainMixedAllowLan = Boolean(status?.mihomo?.config.mixed_allow_lan);
-  const mainMixedCoreRunning = Boolean(
-    !serviceOffline && status?.mihomo && status.mihomo.running,
-  );
-  const mainMixedLanGuardActive = Boolean(
-    mainMixedCoreRunning && status?.mihomo?.lan_guard_active,
-  );
-  const mainMixedLanGuardReason = status?.mihomo?.lan_guard_reason ?? null;
-  const mainMixedLanGuardReasonText = mainMixedLanGuardReason
-    ? t(
-        mainMixedLanGuardReason === "public_network"
-          ? "automation.lanGuardReasonShortPublic"
-          : mainMixedLanGuardReason === "category_unavailable"
-            ? "automation.lanGuardReasonShortUnavailable"
-            : mainMixedLanGuardReason === "untrusted_network"
-              ? "automation.lanGuardReasonShortUntrusted"
-              : "automation.lanGuardReasonShortInitializing",
-      )
-    : t("automation.lanGuardReasonShortInitializing");
-  const mainMixedRuntimeActivePort =
-    mainMixedCoreRunning && (status?.mihomo?.mixed_port ?? 0) > 0
-      ? (status?.mihomo?.mixed_port ?? null)
-      : null;
-  const mainMixedRuntimePort = mainMixedRuntimeActivePort ?? mainMixedPort;
-  const mainMixedRuntimeListening = mainMixedRuntimeActivePort !== null;
-  const mainMixedRuntimeAddr = mainMixedRuntimeListening
-    ? status?.mihomo?.mixed_listen_addr?.trim() ||
-      `${mainMixedAllowLan && !mainMixedLanGuardActive ? "0.0.0.0" : "127.0.0.1"}:${mainMixedRuntimeActivePort}`
-    : null;
-  const mainMixedRuntimeIsLan = Boolean(
-    mainMixedRuntimeAddr?.startsWith("0.0.0.0:"),
-  );
-  const mainMixedExpectedAddr = mainMixedEnabled
-    ? `${mainMixedAllowLan && !mainMixedLanGuardActive ? "0.0.0.0" : "127.0.0.1"}:${mainMixedPort}`
-    : null;
-  const mainMixedClampedByGuard = Boolean(
-    mainMixedAllowLan && mainMixedLanGuardActive && !mainMixedRuntimeIsLan,
-  );
-  const mainMixedAddrLabel =
-    mainMixedRuntimeAddr ??
-    `${mainMixedAllowLan && !mainMixedLanGuardActive ? "0.0.0.0" : "127.0.0.1"}:${mainMixedPort}`;
-  const mainMixedConfigSyncing = Boolean(
-    mainMixedRuntimeListening &&
-      (!mainMixedEnabled || mainMixedRuntimeAddr !== mainMixedExpectedAddr),
-  );
-  const mainMixedStaleLanExposure = Boolean(
-    mainMixedConfigSyncing &&
-      mainMixedRuntimeIsLan &&
-      (!mainMixedEnabled || !mainMixedAllowLan || mainMixedLanGuardActive),
-  );
-  const mainMixedNotListening = Boolean(
-    mainMixedCoreRunning && mainMixedEnabled && !mainMixedRuntimeListening,
-  );
-  const mainMixedFirewallWarn = Boolean(
-    mainMixedCoreRunning &&
-      mainMixedEnabled &&
-      mainMixedAllowLan &&
-      !mainMixedLanGuardActive &&
-      !mainMixedConfigSyncing &&
-      !mainMixedNotListening &&
-      status?.mihomo?.mixed_firewall_rule_synced === false,
-  );
+  const mainMixed = computeMainMixedInboundState({
+    serviceOffline,
+    mihomo: status?.mihomo,
+  });
+  const mainMixedEnabled = mainMixed.enabled;
+  const mainMixedPort = mainMixed.port;
+  const mainMixedAllowLan = mainMixed.allowLan;
+  const mainMixedLanGuardReasonText = t(mainMixed.lanGuardReasonKey);
+  const mainMixedRuntimePort = mainMixed.runtimePort;
+  const mainMixedRuntimeAddr = mainMixed.runtimeAddr;
+  const mainMixedRuntimeIsLan = mainMixed.runtimeIsLan;
+  const mainMixedClampedByGuard = mainMixed.clampedByGuard;
+  const mainMixedAddrLabel = mainMixed.addrLabel;
+  const mainMixedConfigSyncing = mainMixed.configSyncing;
+  const mainMixedStaleLanExposure = mainMixed.staleLanExposure;
+  const mainMixedFirewallWarn = mainMixed.firewallWarn;
   const mainMixedToggleLocked =
     mainMixedAllowLan && !mainMixedEnabled && adminUnavailable;
   const mainMixedPortLocked = mainMixedAllowLan && adminUnavailable;
   const mainMixedUrl = `http://127.0.0.1:${mainMixedRuntimePort}`;
   const mainMixedEnvSnippet = `export http_proxy=http://127.0.0.1:${mainMixedRuntimePort} https_proxy=http://127.0.0.1:${mainMixedRuntimePort} all_proxy=socks5h://127.0.0.1:${mainMixedRuntimePort}`;
 
-  const mainMixedStateLabel = mainMixedConfigSyncing
-    ? t("rules.mixedStateDriftListening")
-    : mainMixedNotListening
-      ? t("rules.mixedStateNotListening")
-      : !mainMixedEnabled
-        ? t("rules.mixedStateDisabled")
-        : mainMixedCoreRunning
-          ? t("rules.mixedStateEnabled")
-          : t("rules.mixedStateCoreStopped");
-  const mainMixedStateTone = mainMixedStaleLanExposure
-    ? "danger"
-    : mainMixedConfigSyncing || mainMixedNotListening
-      ? "warn"
-      : !mainMixedEnabled
-        ? "neutral"
-        : mainMixedCoreRunning
-          ? "accent"
-          : "warn";
+  const mainMixedStateLabel = t(mainMixed.stateLabelKey);
+  const mainMixedStateTone = mainMixed.stateTone;
 
   const handleCopyMixedUrl = async () => {
     try {
@@ -6882,18 +6819,7 @@ export function RulesPage({
             <div className="rules-other-item">
               <SettingRow
                 icon={<GlobeIcon />}
-                iconTone={
-                  mainMixedStaleLanExposure
-                    ? "danger"
-                    : mainMixedConfigSyncing ||
-                        mainMixedNotListening ||
-                        mainMixedFirewallWarn ||
-                        (mainMixedEnabled && !mainMixedCoreRunning)
-                      ? "warn"
-                      : mainMixedEnabled
-                        ? "accent"
-                        : "neutral"
-                }
+                iconTone={mainMixed.iconTone}
                 title={
                   <span className="rules-other-row-title">
                     <span>{t("rules.mixedTitle")}</span>

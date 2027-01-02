@@ -9607,6 +9607,23 @@ impl AntlaneEngine {
         }
     }
 
+    /// Resolve a GitHub-scoped HTTP CONNECT bridge URL using the same proxy selection order as
+    /// app updates (running built-in Mihomo -> default standalone proxy -> first standalone proxy).
+    /// Fails closed when `use_proxy` is enabled and no eligible proxy is available.
+    async fn resolve_github_download_proxy_url(&self, use_proxy: bool) -> Result<Option<String>> {
+        if !use_proxy {
+            return Ok(None);
+        }
+        match self.open_update_github_proxy_bridge().await? {
+            Some((port, token, _proxy_name)) => {
+                Ok(Some(format!("http://antlane:{token}@127.0.0.1:{port}")))
+            }
+            None => Err(anyhow!(
+                "已开启「下载与更新使用代理」，但当前无可用代理（内置代理内核未运行且未配置外部代理）。请先启动代理，或在设置中关闭「下载与更新使用代理」。"
+            )),
+        }
+    }
+
     pub fn list_mihomo_profiles(&self) -> (Vec<MihomoProfile>, Option<Uuid>) {
         self.mihomo.list_profiles()
     }
@@ -10517,11 +10534,7 @@ impl AntlaneEngine {
     pub async fn update_geo_asset(&self, name: &str, use_proxy: bool) -> Result<Vec<GeoAssetInfo>> {
         self.ensure_config_writable()?;
         let block_ipv6 = self.state.config.read().unwrap().block_ipv6_on_proxy;
-        let proxy_url = if use_proxy {
-            self.resolve_subscription_proxy_url()
-        } else {
-            None
-        };
+        let proxy_url = self.resolve_github_download_proxy_url(use_proxy).await?;
         let res = self
             .mihomo
             .update_geo_asset(name, proxy_url.as_deref(), block_ipv6)
@@ -10538,11 +10551,7 @@ impl AntlaneEngine {
         channel: MihomoCoreChannel,
         use_proxy: bool,
     ) -> Result<MihomoCoreUpdateCheckResult> {
-        let proxy_url = if use_proxy {
-            self.resolve_subscription_proxy_url()
-        } else {
-            None
-        };
+        let proxy_url = self.resolve_github_download_proxy_url(use_proxy).await?;
         let bundled_version = self.mihomo.probe_bundled_version().await;
         let fetched =
             crate::mihomo_updater::check_mihomo_release(channel, proxy_url.as_deref()).await?;
@@ -10637,10 +10646,23 @@ impl AntlaneEngine {
         let eng = Arc::clone(self);
         tokio::spawn(async move {
             let _guard = CoreUpdateRunningGuard(Arc::clone(&eng.mihomo_core_update_running));
-            let proxy_url = if use_proxy {
-                eng.resolve_subscription_proxy_url()
-            } else {
-                None
+            let proxy_url = match eng.resolve_github_download_proxy_url(use_proxy).await {
+                Ok(url) => url,
+                Err(e) => {
+                    eng.set_mihomo_core_update_progress(MihomoCoreUpdateProgress {
+                        active: false,
+                        phase: MihomoCoreUpdatePhase::Failed,
+                        channel: Some(channel),
+                        target_version: None,
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        percent: None,
+                        message: None,
+                        error: Some(e.to_string()),
+                        updated_at_ms: now_unix_ms(),
+                    });
+                    return;
+                }
             };
             let _ = eng.mihomo.probe_bundled_version().await;
 
@@ -37748,6 +37770,145 @@ rules:
         tokio::time::sleep(Duration::from_millis(50)).await;
         accept_task.abort();
         assert!(!accepted.load(Ordering::SeqCst), "no direct TCP connection may be attempted!");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_github_download_proxy_url_unifies_direct_fail_closed_and_standalone_fallback() {
+        let tmp_dir = std::env::temp_dir().join(format!("antlane-gh-dl-proxy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        // 1. use_proxy = false => Ok(None) (explicit direct mode)
+        assert!(engine.resolve_github_download_proxy_url(false).await.unwrap().is_none());
+
+        // 2. use_proxy = true with no proxies and Mihomo offline => Err (fail closed)
+        let err = engine.resolve_github_download_proxy_url(true).await.unwrap_err();
+        assert!(err.to_string().contains("下载与更新使用代理"));
+
+        // 3. Only mihomo_node configured while Mihomo offline => still Err (fail closed)
+        let mihomo_node = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "NodeOnly".into(),
+            protocol: ProxyProtocol::MihomoNode,
+            host: "198.51.100.1".into(),
+            port: 443,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: true,
+            tls_server_name: None,
+            mihomo_type: Some("vless".into()),
+            mihomo_node_yaml: Some("name: NodeOnly\ntype: vless".into()),
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.proxies = vec![mihomo_node];
+            cfg.default_proxy_id = None;
+        }
+        assert!(engine.resolve_github_download_proxy_url(true).await.is_err());
+
+        // 4. Standalone HTTP proxy configured while Mihomo offline => Ok(Some(bridge URL with embedded Basic auth))
+        let standalone = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "ExternalHttp".into(),
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".into(),
+            port: 1,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.proxies.push(standalone.clone());
+            cfg.default_proxy_id = Some(standalone.id);
+        }
+        let proxy_url = engine
+            .resolve_github_download_proxy_url(true)
+            .await
+            .unwrap()
+            .expect("should return local GitHub bridge URL");
+        assert!(proxy_url.starts_with("http://antlane:"));
+        assert!(proxy_url.contains("@127.0.0.1:"));
+
+        // Verify reqwest::Proxy::all("http://user:pass@127.0.0.1:port") actually sends
+        // the URL-embedded Proxy-Authorization header on HTTP CONNECT requests.
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let fake_proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let fake_port = fake_proxy.local_addr().unwrap().port();
+            let capture = tokio::spawn(async move {
+                let (mut sock, _) = fake_proxy.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = sock
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    .await;
+                req
+            });
+            let parsed = reqwest::Url::parse(&proxy_url).expect("valid bridge proxy URL");
+            let test_proxy_url = format!(
+                "http://{}:{}@127.0.0.1:{fake_port}",
+                parsed.username(),
+                parsed.password().expect("embedded bridge token"),
+            );
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .proxy(reqwest::Proxy::all(&test_proxy_url).expect("valid proxy URL"))
+                .build()
+                .unwrap();
+            let _ = client.get("https://blocked.invalid/").send().await;
+            let captured_req = capture.await.unwrap();
+            let auth_line = captured_req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("proxy-authorization:"))
+                .expect("reqwest must send Proxy-Authorization header for URL-embedded creds");
+            assert!(
+                auth_line.to_ascii_lowercase().contains("basic "),
+                "expected Basic auth header, got: {auth_line}"
+            );
+
+            // Replay that exact Proxy-Authorization header against the real spawned bridge:
+            // unauthenticated CONNECT must get 407; authenticated CONNECT for disallowed host must get 403.
+            let bridge_port = parsed.port().expect("bridge port");
+            let send_connect = |extra_header: String| async move {
+                let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", bridge_port))
+                    .await
+                    .unwrap();
+                let raw = format!(
+                    "CONNECT blocked.invalid:443 HTTP/1.1\r\nHost: blocked.invalid:443\r\n{extra_header}\r\n"
+                );
+                sock.write_all(raw.as_bytes()).await.unwrap();
+                let mut buf = vec![0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap();
+                String::from_utf8_lossy(&buf[..n]).to_string()
+            };
+            let unauth_resp = send_connect(String::new()).await;
+            assert!(
+                unauth_resp.starts_with("HTTP/1.1 407 "),
+                "expected 407 without auth, got: {unauth_resp}"
+            );
+            let auth_header_with_crlf = format!("{}\r\n", auth_line.trim());
+            let auth_resp = send_connect(auth_header_with_crlf).await;
+            assert!(
+                auth_resp.starts_with("HTTP/1.1 403 "),
+                "expected 403 after valid Basic auth for disallowed host, got: {auth_resp}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

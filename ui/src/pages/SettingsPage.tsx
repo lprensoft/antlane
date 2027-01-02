@@ -7,6 +7,7 @@ import {
   isStandardUserAdminLocked,
 } from "../adminTooltip";
 import { getWinDivertErrorHintKey } from "../windivertHints";
+import { computeMainMixedInboundState } from "../mixedInboundStatus";
 import {
   formatDnsNameserverPolicyInput,
   parseDnsNameserverPolicyInput,
@@ -1869,61 +1870,11 @@ export function SettingsPage({
           }
         />
         {(() => {
-          const mixedEnabled = Boolean(status?.mihomo?.config.mixed_port_enabled);
-          const mixedAllowLan = Boolean(status?.mihomo?.config.mixed_allow_lan);
-          const mixedPort = status?.mihomo?.config.mixed_port ?? 7897;
-          const mixedCoreRunning = Boolean(!userUnavailable && status?.mihomo?.running);
-          const mixedLanGuardActive = Boolean(
-            mixedCoreRunning && status?.mihomo?.lan_guard_active,
-          );
-          const mixedLanGuardReason = status?.mihomo?.lan_guard_reason ?? null;
-          const mixedLanGuardReasonText = mixedLanGuardReason
-            ? t(
-                mixedLanGuardReason === "public_network"
-                  ? "automation.lanGuardReasonShortPublic"
-                  : mixedLanGuardReason === "category_unavailable"
-                    ? "automation.lanGuardReasonShortUnavailable"
-                    : mixedLanGuardReason === "untrusted_network"
-                      ? "automation.lanGuardReasonShortUntrusted"
-                      : "automation.lanGuardReasonShortInitializing",
-              )
-            : t("automation.lanGuardReasonShortInitializing");
-          const mixedRuntimeActivePort =
-            mixedCoreRunning && (status?.mihomo?.mixed_port ?? 0) > 0
-              ? (status?.mihomo?.mixed_port ?? null)
-              : null;
-          const mixedRuntimeListening = mixedRuntimeActivePort !== null;
-          const mixedRuntimeAddr = mixedRuntimeListening
-            ? status?.mihomo?.mixed_listen_addr?.trim() ||
-              `${mixedAllowLan && !mixedLanGuardActive ? "0.0.0.0" : "127.0.0.1"}:${mixedRuntimeActivePort}`
-            : null;
-          const mixedRuntimeIsLan = Boolean(
-            mixedRuntimeAddr?.startsWith("0.0.0.0:"),
-          );
-          const expectedMixedAddr = mixedEnabled
-            ? `${mixedAllowLan && !mixedLanGuardActive ? "0.0.0.0" : "127.0.0.1"}:${mixedPort}`
-            : null;
-          const mixedClampedByGuard = Boolean(
-            mixedAllowLan && mixedLanGuardActive && !mixedRuntimeIsLan,
-          );
-          const mixedSyncing = Boolean(
-            mixedRuntimeListening &&
-              (!mixedEnabled || mixedRuntimeAddr !== expectedMixedAddr),
-          );
-          const mixedStaleLanExposure = Boolean(
-            mixedSyncing &&
-              mixedRuntimeIsLan &&
-              (!mixedEnabled || !mixedAllowLan || mixedLanGuardActive),
-          );
-          const mixedFwWarn = Boolean(
-            mixedCoreRunning &&
-              mixedEnabled &&
-              mixedAllowLan &&
-              !mixedLanGuardActive &&
-              !mixedSyncing &&
-              mixedRuntimeListening &&
-              status?.mihomo?.mixed_firewall_rule_synced === false,
-          );
+          const mainMixed = computeMainMixedInboundState({
+            serviceOffline: userUnavailable,
+            mihomo: status?.mihomo,
+          });
+          const mixedLanGuardReasonText = t(mainMixed.lanGuardReasonKey);
           const enabledCustomListenersCount = (
             status?.config.custom_listeners ?? []
           ).filter((c) => c.enabled).length;
@@ -1931,38 +1882,39 @@ export function SettingsPage({
             <SettingRow
               icon={<GlobeIcon />}
               iconTone={
-                mixedStaleLanExposure
-                  ? "danger"
-                  : mixedSyncing || mixedClampedByGuard || mixedFwWarn
-                    ? "warn"
-                    : mixedEnabled || enabledCustomListenersCount > 0
-                      ? "accent"
-                      : "neutral"
+                mainMixed.iconTone !== "neutral"
+                  ? mainMixed.iconTone
+                  : enabledCustomListenersCount > 0
+                    ? "accent"
+                    : "neutral"
               }
               title={
                 <span className="rules-other-row-title">
                   <span>{t("settings.mihomoInboundsSummaryTitle")}</span>
-                  {mixedEnabled || mixedRuntimeListening ? (
+                  {mainMixed.enabled || mainMixed.runtimeListening ? (
                     <>
                       <Badge
-                        tone={mixedStaleLanExposure ? "danger" : "neutral"}
+                        tone={mainMixed.staleLanExposure ? "danger" : "neutral"}
                         mono
                       >
-                        {mixedRuntimeAddr ?? expectedMixedAddr}
+                        {mainMixed.addrLabel}
                       </Badge>
-                      {(mixedAllowLan || mixedRuntimeIsLan) &&
-                        !mixedClampedByGuard && (
+                      {(mainMixed.allowLan || mainMixed.runtimeIsLan) &&
+                        !mainMixed.clampedByGuard && (
                           <Badge
-                            tone={mixedStaleLanExposure ? "danger" : "warn"}
+                            tone={mainMixed.staleLanExposure ? "danger" : "warn"}
                           >
                             {t("settings.mihomoMixedLanBadge")}
                           </Badge>
                         )}
-                      {mixedClampedByGuard && (
+                      {mainMixed.clampedByGuard && (
                         <Badge tone="warn" title={mixedLanGuardReasonText}>
                           {t("automation.lanGuardActiveBadge")}
                         </Badge>
                       )}
+                      <Badge tone={mainMixed.stateTone}>
+                        {t(mainMixed.stateLabelKey)}
+                      </Badge>
                     </>
                   ) : (
                     <Badge tone="neutral">
@@ -1981,33 +1933,34 @@ export function SettingsPage({
               description={
                 <>
                   <div>{t("settings.mihomoInboundsSummaryDesc")}</div>
-                  {mixedClampedByGuard && (
+                  {mainMixed.clampedByGuard && (
                     <div className="setting-hint-warn">
                       {t("automation.lanGuardClampedHint", {
                         reason: mixedLanGuardReasonText,
                       })}
                     </div>
                   )}
-                  {mixedSyncing && mixedRuntimeAddr && (
+                  {mainMixed.configSyncing && mainMixed.runtimeAddr && (
                     <div className="setting-hint-warn">
                       {t(
-                        mixedStaleLanExposure
+                        mainMixed.staleLanExposure
                           ? "rules.mixedDriftLanWarn"
                           : "rules.mixedDriftGenericWarn",
-                        { addr: mixedRuntimeAddr },
+                        { addr: mainMixed.runtimeAddr },
                       )}
                     </div>
                   )}
-                  {mixedFwWarn && (
+                  {mainMixed.firewallWarn && (
                     <div className="setting-hint-warn">
                       {t("settings.mihomoMixedFwWarn")}
                     </div>
                   )}
-                  {mixedFwWarn && status?.mihomo?.mixed_firewall_error && (
-                    <div className="setting-hint-muted">
-                      {status.mihomo.mixed_firewall_error}
-                    </div>
-                  )}
+                  {mainMixed.firewallWarn &&
+                    status?.mihomo?.mixed_firewall_error && (
+                      <div className="setting-hint-muted">
+                        {status.mihomo.mixed_firewall_error}
+                      </div>
+                    )}
                 </>
               }
               control={
