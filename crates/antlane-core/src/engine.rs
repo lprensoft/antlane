@@ -6888,7 +6888,7 @@ impl AntlaneEngine {
             let is_create_or_rename = existing
                 .map_or(true, |prev_g| !prev_g.name.eq_ignore_ascii_case(&group.name));
             if is_create_or_rename {
-                let reserved = self.mihomo.active_profile_and_template_reserved_names_ci();
+                let reserved = self.mihomo.active_profile_and_template_reserved_names_ci()?;
                 if reserved.contains(&group.name.to_ascii_lowercase()) {
                     return Err(anyhow!(
                         "自定义代理组名称「{}」与当前订阅或路由模板中的节点/策略组冲突，请更换名称",

@@ -25349,24 +25349,20 @@ impl MihomoManager {
         names
     }
 
-    pub fn active_profile_and_template_reserved_names_ci(&self) -> HashSet<String> {
-        let effective_yaml = match self.read_effective_profile_yaml() {
-            Ok((yaml_opt, _)) => yaml_opt,
-            Err(_) => self.read_profile_yaml().ok().flatten(),
-        };
+    pub fn active_profile_and_template_reserved_names_ci(&self) -> Result<HashSet<String>> {
+        let (effective_yaml, _) = self.read_effective_profile_yaml()?;
         let Some(yaml_str) = effective_yaml else {
-            return HashSet::new();
+            return Ok(HashSet::new());
         };
-        let Ok(mut doc) = serde_yaml::from_str::<Value>(&yaml_str) else {
-            return HashSet::new();
-        };
-        let _ = apply_yaml_merge_recursive(&mut doc);
-        let Some(root) = doc.as_mapping() else {
-            return HashSet::new();
-        };
+        let mut doc = serde_yaml::from_str::<Value>(&yaml_str)
+            .map_err(|e| anyhow!("无法解析当前订阅/路由模板 YAML 以校验名称冲突: {e}"))?;
+        apply_yaml_merge_recursive(&mut doc)?;
+        let root = doc
+            .as_mapping()
+            .ok_or_else(|| anyhow!("当前订阅/路由模板 YAML 根节点不是有效的映射对象"))?;
         let (mut groups_ci, proxies_ci) = extract_root_proxy_and_group_names_ci(root);
         groups_ci.extend(proxies_ci);
-        groups_ci
+        Ok(groups_ci)
     }
 
     pub fn list_all_profile_bindable_nodes(&self) -> Vec<ProfileBindableNodesEntry> {
@@ -95543,6 +95539,9 @@ proxy-groups:
 "#;
         fs::write(profile_file_path(&home_dir, prof_id), prof_yaml).unwrap();
         let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        // No active profile/template returns Ok(empty)
+        assert!(mgr.active_profile_and_template_reserved_names_ci().unwrap().is_empty());
+
         {
             let mut reg = mgr.profiles.write().unwrap();
             reg.profiles = vec![MihomoProfile {
@@ -95563,7 +95562,7 @@ proxy-groups:
         }
 
         // Without routing template: normal string, merge-key inherited group, and unquoted numeric scalar all detected
-        let reserved = mgr.active_profile_and_template_reserved_names_ci();
+        let reserved = mgr.active_profile_and_template_reserved_names_ci().unwrap();
         assert!(reserved.contains("hk node 01"));
         assert!(reserved.contains("normal"));
         assert!(reserved.contains("cursor group"));
@@ -95588,12 +95587,25 @@ proxy-groups:
             save_template_registry(&home_dir, &tpl_reg).unwrap();
         }
 
-        let reserved_with_tpl = mgr.active_profile_and_template_reserved_names_ci();
+        let reserved_with_tpl = mgr.active_profile_and_template_reserved_names_ci().unwrap();
         assert!(reserved_with_tpl.contains("hk node 01"));
         assert!(reserved_with_tpl.contains("123"));
         assert!(reserved_with_tpl.contains("templategroup"));
         assert!(!reserved_with_tpl.contains("normal"));
         assert!(!reserved_with_tpl.contains("cursor group"));
+
+        // Invalid YAML must return Err rather than silently returning an empty set
+        {
+            let mut tpl_reg = mgr.routing_templates.write().unwrap();
+            tpl_reg.active_template_id = None;
+            save_template_registry(&home_dir, &tpl_reg).unwrap();
+        }
+        fs::write(profile_file_path(&home_dir, prof_id), "proxy-groups: [unclosed").unwrap();
+        assert!(mgr.active_profile_and_template_reserved_names_ci().is_err());
+
+        // Missing active profile file must return Err
+        fs::remove_file(profile_file_path(&home_dir, prof_id)).unwrap();
+        assert!(mgr.active_profile_and_template_reserved_names_ci().is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
