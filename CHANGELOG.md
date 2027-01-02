@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [1.11.0] - 2027-01-02
+
+### 中文说明
+
+#### 新增
+
+- **按目标域名/IP/端口生效的条件规则与副通道增强**（[#18](https://github.com/lprensoft/antlane/issues/18)）：应用规则现可限定生效的域名、IP/网段、端口或快捷预设，仅对命中的目标走代理或拦截，其余流量自动直连（未开启透明 DNS 时也会自动识别常见连接的域名）；在「连接日志」中可直接一键新建条件规则，或将目标快速追加到已有规则与副通道。副通道分流同步支持按 IP/网段、端口匹配及拦截动作（含 IPv6）。
+- **应用规则改为弹窗编辑并支持批量添加**（[#18](https://github.com/lprensoft/antlane/issues/18)）：规则编辑器升级为「基础 / 高级」双页签弹窗，界面更清爽；支持多选应用/进程或一次粘贴多行进程名，一次性批量创建最多 64 条独立规则。
+- **在应用规则中直接多选节点建组**：在规则出站目标旁新增「多选节点」按钮，可跨订阅勾选节点并快速创建可复用的自定义代理组，支持查看共用数量、随时调整节点或另存为新组。
+- **自定义代理组支持跨订阅引入节点集合**：自定义代理组的动态筛选现可勾选纳入其他订阅中的节点集合（`proxy-providers`），支持提前预览节点并标注跨订阅来源。
+- **查看当前版本更新日志**：已是最新版本时，可在「设置 → 版本与更新」点击「更新日志」，直接查看当前版本的更新说明。
+
+#### 变更
+
+- **精简设置页并统一「下载与更新使用代理」开关**：
+  - 将设置页中重复的 Mixed 端口与局域网开关合并为一行「本地代理入口」状态摘要与跳转入口（清晰显示监听中、内核未运行、未监听等状态），并移除已在侧边栏、仪表盘/代理页和订阅页提供的权限切换、代理模式与本地 YAML 导入项。
+  - 将应用更新、Mihomo 内核更新/修复、CLI 补全与 Geo 数据库下载统一归口至「版本与更新 → 下载与更新使用代理」（内置内核未运行时自动回退至已配置的独立外部代理；无可用代理时明确提示而不再静默直连）。
+  - **升级提示**：该开关沿用原默认值「关闭」，此前未开启过「使用代理更新」的用户升级后，Geo 数据库与内核更新将默认直连；如需走代理下载，请在「设置 → 版本与更新」中手动开启。
+- **自定义代理组独立为专属子页签**：将自定义代理组移至「代理 → 自定义代理组」独立页签管理，窄窗口下排版更清晰，提权切换后也能保留当前页签与编辑进度。
+- **实时通道中心图标与标题栏按钮改用图标字体**：统一使用内置矢量图标字体渲染，高分屏下更清晰，并与各外观主题更契合。
+
+---
+
+### English
+
+#### Added
+
+- **Target-Scoped App Rules & Split-Lane Enhancements** ([#18](https://github.com/lprensoft/antlane/issues/18)): App Rules can now apply only to matching domains, IPs/CIDRs, ports, or presets, letting unmatched traffic go direct automatically (even without transparent DNS, domains are detected automatically for common connections). **Connection Logs** also adds one-click actions to create a scoped rule or append a target to an existing rule or Split-Lane. Split-Lanes now support IP/CIDR and port matching as well as the **Block** action (including IPv6).
+- **Modal Rule Editor & Batch Rule Creation** ([#18](https://github.com/lprensoft/antlane/issues/18)): Moves the App Rule editor into a cleaner **Basic / Advanced** modal and supports multi-selecting apps/processes or pasting multiline process names to create up to 64 independent rules at once.
+- **Quick Multi-Node Group Creation in App Rules**: Adds a **Select multiple nodes** button next to the rule outbound selector to pick nodes across subscriptions and create a reusable custom proxy group on the spot, with shared usage counts, quick node editing, and **Save as New Group**.
+- **Cross-Profile Proxy Providers in Custom Proxy Groups**: Dynamic sources for custom proxy groups can now include `proxy-providers` from other subscriptions, with node previews and cross-profile labels.
+- **View Current Version Release Notes**: When already up to date, click **Changelog** under **Settings → Version & Updates** to read the release notes for the installed version.
+
+#### Changed
+
+- **Streamlined Settings & Unified "Use Proxy for Downloads & Updates" Toggle**:
+  - Replaces the duplicate Mixed Port and Allow LAN rows in **Settings** with a single **Local Proxy Inbounds** status summary and shortcut (clearly showing listening, core-stopped, and not-listening states), and removes redundant **UI Privilege Mode**, **Proxy Mode**, and **Local YAML Profile** rows already available in the sidebar, Dashboard/Proxies, and Profiles pages.
+  - Combines proxy download settings for app updates, Mihomo core updates/repairs, CLI launcher repairs, and Geo databases into **Settings → Version & Updates → Use Proxy for Downloads & Updates** (falling back to configured standalone proxies when the built-in core is stopped, and showing a clear error instead of silently connecting directly when no proxy is available).
+  - **Upgrade note**: This unified toggle keeps the previous global default (`off`). If you had not enabled **Update via Proxy** before upgrading, Geo database and Mihomo core updates will now connect directly until you turn on **Use Proxy for Downloads & Updates**.
+- **Dedicated "Custom Groups" Sub-Tab**: Moves custom proxy groups to a dedicated **Proxies → Custom Groups** sub-tab with better narrow-window layout and preserved tab/draft state across privilege relaunches.
+- **Icon Font for Live Lanes Hub Mark & Title Bar Buttons**: Switches the Dashboard **Live Lanes** hub logo and custom title bar buttons to the bundled icon font for sharper HiDPI rendering and theme matching.
+
 ## [1.10.0] - 2027-01-01
 
 ### 中文说明
