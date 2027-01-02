@@ -14,12 +14,14 @@ const esbuild = require("esbuild");
 
 let tmpDir;
 let helpers;
+let lineageHelpers;
 let ruleFormHelpers;
 let types;
 
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-target-scope-test-"));
   const helpersOut = path.join(tmpDir, "splitLaneHelpers.cjs");
+  const lineageHelpersOut = path.join(tmpDir, "lineageHelpers.cjs");
   const ruleFormHelpersOut = path.join(tmpDir, "ruleFormHelpers.cjs");
   const typesOut = path.join(tmpDir, "types.cjs");
   await esbuild.build({
@@ -28,6 +30,13 @@ before(async () => {
     platform: "node",
     format: "cjs",
     outfile: helpersOut,
+  });
+  await esbuild.build({
+    entryPoints: [path.join(uiRoot, "src/lineageHelpers.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile: lineageHelpersOut,
   });
   await esbuild.build({
     entryPoints: [path.join(uiRoot, "src/ruleFormHelpers.ts")],
@@ -44,6 +53,7 @@ before(async () => {
     outfile: typesOut,
   });
   helpers = require(helpersOut);
+  lineageHelpers = require(lineageHelpersOut);
   ruleFormHelpers = require(ruleFormHelpersOut);
   types = require(typesOut);
 });
@@ -226,6 +236,8 @@ describe("conditional target scope & split-lane IP/port/block helpers", () => {
       "rules.splitLaneErrMaxIps",
       "rules.splitLaneErrInvalidPort",
       "rules.splitLaneErrMaxPorts",
+      "conn.quick.createScopedRule",
+      "conn.quick.addTargetToSplitLane",
     ];
     for (const key of keys) {
       const escaped = key.replace(/\./g, "\\.");
@@ -239,6 +251,12 @@ describe("conditional target scope & split-lane IP/port/block helpers", () => {
         assert.doesNotMatch(value, /\.\.\./, `half-width ellipsis in ${zhEntry}`);
         assert.doesNotMatch(value, /'/, `half-width single quote in ${zhEntry}`);
       }
+    }
+    const dnsOffMatches =
+      i18nSource.match(/"rules\.targetScopeDnsOffWarn":\s*"[^"]*"/g) ?? [];
+    assert.equal(dnsOffMatches.length, 4);
+    for (const entry of dnsOffMatches) {
+      assert.match(entry, /IPv4 TCP/, `expected updated Phase 2B guidance in ${entry}`);
     }
   });
 
@@ -331,5 +349,87 @@ describe("conditional target scope & split-lane IP/port/block helpers", () => {
     assert.deepEqual(batch[1].target_scope.domains, ["+.openai.com"]);
     assert.deepEqual(batch[1].target_scope.ip_targets, ["10.0.0.0/8"]);
     assert.deepEqual(batch[1].target_scope.ports, ["443"]);
+  });
+
+  it("builds Phase 2B scoped-rule and target split-lane prefills from connection events", () => {
+    const domainPrefill = lineageHelpers.buildScopedRuleCreatePrefillFromConnection({
+      process_path: "C:\\Apps\\app.exe",
+      process_name: "app.exe",
+      domain_sni: "API.OPENAI.COM.",
+      dst_ip: "104.18.2.3",
+      dst_port: 443,
+    });
+    assert.ok(domainPrefill);
+    assert.equal(domainPrefill.exePath, "C:\\Apps\\app.exe");
+    assert.equal(domainPrefill.targetScopeHost, "api.openai.com");
+    assert.equal(domainPrefill.targetScopePort, undefined);
+
+    const ipPrefill = lineageHelpers.buildScopedRuleCreatePrefillFromConnection({
+      process_path: "C:\\Apps\\app.exe",
+      process_name: "app.exe",
+      domain_sni: null,
+      dst_ip: "1.2.3.4",
+      dst_port: 8443,
+    });
+    assert.ok(ipPrefill);
+    assert.equal(ipPrefill.targetScopeHost, "1.2.3.4");
+    assert.equal(ipPrefill.targetScopePort, 8443);
+
+    assert.equal(
+      lineageHelpers.buildScopedRuleCreatePrefillFromConnection({
+        process_path: "",
+        process_name: "",
+        domain_sni: "example.com",
+        dst_ip: "1.2.3.4",
+        dst_port: 443,
+      }),
+      null,
+    );
+    assert.equal(
+      lineageHelpers.buildScopedRuleCreatePrefillFromConnection({
+        process_path: "C:\\Apps\\app.exe",
+        process_name: "app.exe",
+        domain_sni: "",
+        dst_ip: "",
+        dst_port: 443,
+      }),
+      null,
+    );
+
+    const domainLane = lineageHelpers.buildTargetSplitLaneJumpFromConnection("rule-1", {
+      domain_sni: "api.openai.com",
+      dst_ip: "104.18.2.3",
+      dst_port: 443,
+    });
+    assert.ok(domainLane);
+    assert.equal(domainLane.ruleId, "rule-1");
+    assert.equal(domainLane.domain, "api.openai.com");
+    assert.equal(domainLane.ipTarget, undefined);
+
+    const ipLane = lineageHelpers.buildTargetSplitLaneJumpFromConnection("rule-1", {
+      domain_sni: null,
+      dst_ip: "203.0.113.10",
+      dst_port: 9000,
+    });
+    assert.ok(ipLane);
+    assert.equal(ipLane.ruleId, "rule-1");
+    assert.equal(ipLane.domain, undefined);
+    assert.equal(ipLane.ipTarget, "203.0.113.10");
+    assert.equal(ipLane.port, 9000);
+  });
+
+  it("wires Phase 2B quick actions in ConnectionsPage.tsx and guards split-lane jumps in RulesPage.tsx", () => {
+    const connSrc = fs.readFileSync(path.join(uiRoot, "src/pages/ConnectionsPage.tsx"), "utf8");
+    assert.match(connSrc, /conn\.quick\.createScopedRule/);
+    assert.match(connSrc, /conn\.quick\.addTargetToSplitLane/);
+    assert.match(connSrc, /buildScopedRuleCreatePrefillFromConnection/);
+    assert.match(connSrc, /buildTargetSplitLaneJumpFromConnection/);
+    assert.match(connSrc, /!hasActiveFlowTargetScope\(detail\.matchedRule\.target_scope\)/);
+
+    const rulesSrc = fs.readFileSync(path.join(uiRoot, "src/pages/RulesPage.tsx"), "utf8");
+    assert.match(rulesSrc, /pendingRuleCreateJump\.targetScopeHost/);
+    assert.match(rulesSrc, /!hasActiveFlowTargetScope\(r\.target_scope\)/);
+    assert.match(rulesSrc, /setSplitLaneIpTargetsText\(ipTarget\)/);
+    assert.match(rulesSrc, /setSplitLanePortsText\(portText\)/);
   });
 });

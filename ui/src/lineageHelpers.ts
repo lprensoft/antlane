@@ -3,7 +3,12 @@ import {
   isSharedRuntimeExeName,
   suggestProcessFilterFromInstance,
 } from "./processFilterHelpers";
+import {
+  normalizeFlowIpTarget,
+  normalizeSplitLaneDomainPattern,
+} from "./splitLaneHelpers";
 import type {
+  ConnectionEvent,
   LineageInheritanceSource,
   ProcessLineageNode,
   ProcessLineageSnapshot,
@@ -28,6 +33,8 @@ export interface FlattenedLineageNode {
 export interface PendingSplitLaneJump {
   ruleId: string;
   domain?: string;
+  ipTarget?: string;
+  port?: number;
   childProcess?: string;
   seq: number;
 }
@@ -40,6 +47,8 @@ export interface PendingRuleCreateJump {
   isSharedRuntime?: boolean;
   suggestedPattern?: string;
   suggestedCwd?: string;
+  targetScopeHost?: string;
+  targetScopePort?: number;
   seq: number;
 }
 
@@ -332,4 +341,75 @@ export function buildChildSplitLaneDraftFromNode(
   const childProcess = node.name.trim();
   if (!childProcess) return null;
   return { ruleId, childProcess };
+}
+
+function normalizeExactConnectionDomain(raw?: string | null): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed || normalizeFlowIpTarget(trimmed)) return null;
+  const normalized = normalizeSplitLaneDomainPattern(trimmed);
+  if (!normalized || normalized.includes("+") || normalized.includes("*")) {
+    return null;
+  }
+  return normalized;
+}
+
+export function buildScopedRuleCreatePrefillFromConnection(
+  ev: Pick<ConnectionEvent, "process_path" | "process_name" | "domain_sni" | "dst_ip" | "dst_port">,
+): PendingRuleCreateJump | null {
+  const exePath = ev.process_path?.trim() ?? "";
+  const procName = ev.process_name?.trim() ?? "";
+  if (!exePath && !procName) return null;
+
+  const domain = normalizeExactConnectionDomain(ev.domain_sni);
+  if (domain) {
+    return {
+      ...buildRuleCreatePrefillFromNode({
+        exe_path: exePath,
+        name: procName,
+      }),
+      targetScopeHost: domain,
+      targetScopePort: undefined,
+    };
+  }
+
+  const ipTarget = ev.dst_ip ? normalizeFlowIpTarget(ev.dst_ip) : null;
+  if (ipTarget) {
+    return {
+      ...buildRuleCreatePrefillFromNode({
+        exe_path: exePath,
+        name: procName,
+      }),
+      targetScopeHost: ipTarget,
+      targetScopePort:
+        ev.dst_port > 0 && ev.dst_port <= 65535 ? ev.dst_port : undefined,
+    };
+  }
+
+  return null;
+}
+
+export function buildTargetSplitLaneJumpFromConnection(
+  ruleId: string,
+  ev: Pick<ConnectionEvent, "domain_sni" | "dst_ip" | "dst_port">,
+): PendingSplitLaneJump | null {
+  if (!ruleId) return null;
+  const domain = normalizeExactConnectionDomain(ev.domain_sni);
+  if (domain) {
+    return {
+      ruleId,
+      domain,
+      seq: Date.now(),
+    };
+  }
+  const ipTarget = ev.dst_ip ? normalizeFlowIpTarget(ev.dst_ip) : null;
+  if (ipTarget) {
+    return {
+      ruleId,
+      ipTarget,
+      port:
+        ev.dst_port > 0 && ev.dst_port <= 65535 ? ev.dst_port : undefined,
+      seq: Date.now(),
+    };
+  }
+  return null;
 }

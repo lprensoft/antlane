@@ -2899,13 +2899,21 @@ export function RulesPage({
   useEffect(() => {
     if (!pendingSplitLaneJump || adminUnavailable) return;
     const targetRule = (status?.config?.rules ?? []).find(
-      (r) => r.id === pendingSplitLaneJump.ruleId && r.action.type === "proxy",
+      (r) =>
+        r.id === pendingSplitLaneJump.ruleId &&
+        r.action.type === "proxy" &&
+        !hasActiveFlowTargetScope(r.target_scope),
     );
     if (!targetRule) {
       onConsumePendingSplitLaneJump?.();
       return;
     }
     const domain = pendingSplitLaneJump.domain?.trim() ?? "";
+    const ipTarget = pendingSplitLaneJump.ipTarget?.trim() ?? "";
+    const portText =
+      pendingSplitLaneJump.port && pendingSplitLaneJump.port > 0
+        ? String(pendingSplitLaneJump.port)
+        : "";
     const childProcess = pendingSplitLaneJump.childProcess?.trim() ?? "";
     handleEditRule(targetRule);
     setRuleFormTab("advanced");
@@ -2915,13 +2923,17 @@ export function RulesPage({
     setSplitLaneName(
       domain
         ? buildSplitLaneDraftNameForDomain(domain)
-        : childProcess
-          ? childProcess.replace(/\.exe$/i, "")
-          : "",
+        : ipTarget
+          ? `${ipTarget}${portText ? `:${portText}` : ""}`.slice(0, 48)
+          : childProcess
+            ? childProcess.replace(/\.exe$/i, "")
+            : "",
     );
     setSplitLaneEnabled(true);
     setSplitLaneChildProcsText(childProcess);
     setSplitLaneDomainsText(domain);
+    setSplitLaneIpTargetsText(ipTarget);
+    setSplitLanePortsText(portText);
     setSplitLanePresets([]);
     setSplitLanePreviewPresetId(null);
     setSplitLaneCombineMode("any");
@@ -2964,6 +2976,19 @@ export function RulesPage({
           ? [pendingRuleCreateJump.suggestedCwd]
           : [],
       );
+    }
+    if (pendingRuleCreateJump.targetScopeHost?.trim()) {
+      setTargetScopeMode("matched");
+      setTargetScopeHostsText(pendingRuleCreateJump.targetScopeHost.trim());
+      setTargetScopePortsText(
+        pendingRuleCreateJump.targetScopePort &&
+          pendingRuleCreateJump.targetScopePort > 0
+          ? String(pendingRuleCreateJump.targetScopePort)
+          : "",
+      );
+      setTargetScopePresets([]);
+      setKillSwitch(false);
+      setTargetScopeFormError(null);
     }
     onScrollTop();
     onConsumePendingRuleCreateJump?.();

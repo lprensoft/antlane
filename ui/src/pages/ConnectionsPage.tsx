@@ -31,12 +31,16 @@ import {
 } from "../connectionDiagnostics";
 import {
   buildRuleCreatePrefillFromNode,
+  buildScopedRuleCreatePrefillFromConnection,
+  buildTargetSplitLaneJumpFromConnection,
   getInheritanceLabelKey,
   type PendingConnLogFilter,
   type PendingLineageFocus,
   type PendingRuleCreateJump,
   type PendingRuleEditJump,
+  type PendingSplitLaneJump,
 } from "../lineageHelpers";
+import { hasActiveFlowTargetScope } from "../splitLaneHelpers";
 import type { ConnectionsSubTab } from "../relaunchViewState";
 import { GlobeIcon, InfoIcon, ServerIcon, ShieldIcon, TrashIcon } from "../components/Icons";
 import { ProcessLineagePanel } from "../components/ProcessLineagePanel";
@@ -319,6 +323,10 @@ interface ConnectionsPageProps {
     childProcess: string,
     sourcePresetId?: string | null,
   ) => void;
+  onAddTargetToSplitLane?: (
+    jump: PendingSplitLaneJump,
+    sourcePresetId?: string | null,
+  ) => void;
   onAddDomainToSplitLane?: (ruleId: string, domain: string) => void;
   onQuickAllowQuic?: (ruleId: string, sourcePresetId: string) => Promise<void>;
   onQuickDisableBlockIpv6?: () => Promise<void>;
@@ -358,6 +366,7 @@ export function ConnectionsPage({
   onCreateRuleFromJump,
   onEditRuleFromJump,
   onAddChildToSplitLane,
+  onAddTargetToSplitLane,
   onAddDomainToSplitLane,
   onQuickAllowQuic,
   onQuickDisableBlockIpv6,
@@ -1429,6 +1438,27 @@ export function ConnectionsPage({
                     {t("conn.quick.createRule")}
                   </Button>
                 )}
+                {(() => {
+                  const scopedPrefill = onCreateRuleFromJump
+                    ? buildScopedRuleCreatePrefillFromConnection(detail.ev)
+                    : null;
+                  if (!scopedPrefill || !onCreateRuleFromJump) return null;
+                  return (
+                    <Button
+                      size="sm"
+                      disabled={adminLocked ? relaunchingAdmin : false}
+                      uacLocked={adminLocked}
+                      onUacElevate={onRelaunchAsAdmin}
+                      title={adminTip}
+                      onClick={() => {
+                        setSelectedLogRow(null);
+                        onCreateRuleFromJump(scopedPrefill);
+                      }}
+                    >
+                      {t("conn.quick.createScopedRule")}
+                    </Button>
+                  );
+                })()}
                 {detail.ev.root_process_path &&
                   detail.ev.root_process_name &&
                   onCreateRuleFromJump && (
@@ -1470,6 +1500,7 @@ export function ConnectionsPage({
                 {detail.matchedRule &&
                   detail.ev.preset_id &&
                   detail.matchedRule.action.type === "proxy" &&
+                  !hasActiveFlowTargetScope(detail.matchedRule.target_scope) &&
                   detail.ev.root_process_name &&
                   detail.ev.root_process_name.toLowerCase() !==
                     detail.ev.process_name.toLowerCase() &&
@@ -1491,6 +1522,38 @@ export function ConnectionsPage({
                       {t("conn.quick.addToSplitLane")}
                     </Button>
                   )}
+                {(() => {
+                  if (
+                    !detail.matchedRule ||
+                    !detail.ev.preset_id ||
+                    detail.matchedRule.action.type !== "proxy" ||
+                    hasActiveFlowTargetScope(detail.matchedRule.target_scope) ||
+                    !onAddTargetToSplitLane
+                  ) {
+                    return null;
+                  }
+                  const targetJump = buildTargetSplitLaneJumpFromConnection(
+                    detail.matchedRule.id,
+                    detail.ev,
+                  );
+                  if (!targetJump) return null;
+                  return (
+                    <Button
+                      size="sm"
+                      disabled={adminLocked ? relaunchingAdmin : false}
+                      uacLocked={adminLocked}
+                      onUacElevate={onRelaunchAsAdmin}
+                      title={adminTip}
+                      onClick={() => {
+                        const pid = detail.ev.preset_id!;
+                        setSelectedLogRow(null);
+                        onAddTargetToSplitLane(targetJump, pid);
+                      }}
+                    >
+                      {t("conn.quick.addTargetToSplitLane")}
+                    </Button>
+                  );
+                })()}
                 {detail.ev.pid > 0 && (
                   <Button
                     size="sm"
