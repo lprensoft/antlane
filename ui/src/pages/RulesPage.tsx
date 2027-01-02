@@ -4422,12 +4422,12 @@ export function RulesPage({
                         />
                         {targetScopeMode === "matched" && (
                           <div className="rule-target-scope-panel">
-                            <div className="rule-target-scope-grid">
-                              <div className="field">
+                            <div className="rule-target-scope-layout">
+                              <div className="field rule-target-scope-hosts-field">
                                 <label>{t("rules.targetScopeHostsLabel")}</label>
                                 <textarea
-                                  className="input mono"
-                                  rows={3}
+                                  className="input mono rule-target-scope-hosts-textarea"
+                                  rows={5}
                                   disabled={formDisabled}
                                   value={targetScopeHostsText}
                                   placeholder={t("rules.targetScopeHostsPlaceholder")}
@@ -4436,44 +4436,46 @@ export function RulesPage({
                                     setTargetScopeFormError(null);
                                   }}
                                 />
-                                <div className="inline-hint">
-                                  {t("rules.targetScopeHostsHint")}
-                                </div>
                               </div>
-                              <div className="field">
-                                <label>{t("rules.targetScopePresetsLabel")}</label>
-                                <div className="rule-target-scope-presets">
-                                  {SPLIT_LANE_DOMAIN_PRESETS.map((preset) => {
-                                    const active = targetScopePresets.includes(preset.id);
-                                    const presetLabel =
-                                      preset.id === "dev_packages"
-                                        ? t("rules.splitLanePresetDevPackages")
-                                        : preset.id === "github_assets"
-                                          ? t("rules.splitLanePresetGithubAssets")
-                                          : preset.id === "ai_model_hubs"
-                                            ? t("rules.splitLanePresetAiModelHubs")
-                                            : t("rules.splitLanePresetIdeExtensions");
-                                    return (
-                                      <button
-                                        key={preset.id}
-                                        type="button"
-                                        className={`rule-target-scope-chip${active ? " is-active" : ""}`}
-                                        disabled={formDisabled}
-                                        onClick={() => {
-                                          setTargetScopePresets((cur) =>
-                                            cur.includes(preset.id)
-                                              ? cur.filter((id) => id !== preset.id)
-                                              : [...cur, preset.id],
-                                          );
-                                          setTargetScopeFormError(null);
-                                        }}
-                                      >
-                                        {presetLabel}
-                                      </button>
-                                    );
-                                  })}
+                              <div className="inline-hint rule-target-scope-hosts-hint">
+                                {t("rules.targetScopeHostsHint")}
+                              </div>
+                              <div className="rule-target-scope-right-col">
+                                <div className="field">
+                                  <label>{t("rules.targetScopePresetsLabel")}</label>
+                                  <div className="rule-target-scope-presets">
+                                    {SPLIT_LANE_DOMAIN_PRESETS.map((preset) => {
+                                      const active = targetScopePresets.includes(preset.id);
+                                      const presetLabel =
+                                        preset.id === "dev_packages"
+                                          ? t("rules.splitLanePresetDevPackages")
+                                          : preset.id === "github_assets"
+                                            ? t("rules.splitLanePresetGithubAssets")
+                                            : preset.id === "ai_model_hubs"
+                                              ? t("rules.splitLanePresetAiModelHubs")
+                                              : t("rules.splitLanePresetIdeExtensions");
+                                      return (
+                                        <button
+                                          key={preset.id}
+                                          type="button"
+                                          className={`rule-target-scope-chip${active ? " is-active" : ""}`}
+                                          disabled={formDisabled}
+                                          onClick={() => {
+                                            setTargetScopePresets((cur) =>
+                                              cur.includes(preset.id)
+                                                ? cur.filter((id) => id !== preset.id)
+                                                : [...cur, preset.id],
+                                            );
+                                            setTargetScopeFormError(null);
+                                          }}
+                                        >
+                                          {presetLabel}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
                                 </div>
-                                <div className="field" style={{ marginTop: 8 }}>
+                                <div className="field">
                                   <label>{t("rules.targetScopePortsLabel")}</label>
                                   <input
                                     type="text"
@@ -4486,10 +4488,10 @@ export function RulesPage({
                                       setTargetScopeFormError(null);
                                     }}
                                   />
-                                  <div className="inline-hint">
-                                    {t("rules.targetScopePortsHint")}
-                                  </div>
                                 </div>
+                              </div>
+                              <div className="inline-hint rule-target-scope-ports-hint">
+                                {t("rules.targetScopePortsHint")}
                               </div>
                             </div>
                             {targetScopeAppendWarn && (
