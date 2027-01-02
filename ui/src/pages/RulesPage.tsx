@@ -82,10 +82,11 @@ import {
   getRuleQuicUnsupportedReason,
   resolveFinalAllowQuicForRuleSave,
 } from "../connectionDiagnostics";
-import type {
-  PendingRuleCreateJump,
-  PendingRuleEditJump,
-  PendingSplitLaneJump,
+import {
+  evaluateAppendTargetToScope,
+  type PendingRuleCreateJump,
+  type PendingRuleEditJump,
+  type PendingSplitLaneJump,
 } from "../lineageHelpers";
 import {
   MAX_PROCESS_FILTER_CWD_PREFIXES,
@@ -455,6 +456,7 @@ export function RulesPage({
   const [targetScopePresets, setTargetScopePresets] = useState<string[]>([]);
   const [targetScopePortsText, setTargetScopePortsText] = useState("");
   const [targetScopeFormError, setTargetScopeFormError] = useState<string | null>(null);
+  const [targetScopeAppendWarn, setTargetScopeAppendWarn] = useState<string | null>(null);
   const isTargetScopeActive =
     (actionType === "proxy" || actionType === "block") &&
     targetScopeMode === "matched";
@@ -1454,6 +1456,7 @@ export function RulesPage({
     setTargetScopePresets([]);
     setTargetScopePortsText("");
     setTargetScopeFormError(null);
+    setTargetScopeAppendWarn(null);
     setExitGuardDraft(createDefaultExitGuardDraft(null));
     setShowExitGuard(false);
     setExitGuardFallbackSource("");
@@ -2835,6 +2838,7 @@ export function RulesPage({
       setTargetScopePortsText("");
     }
     setTargetScopeFormError(null);
+    setTargetScopeAppendWarn(null);
     const existingPf = rule.process_filter
       ? normalizeProcessFilterArrays(rule.process_filter)
       : null;
@@ -3007,33 +3011,34 @@ export function RulesPage({
     onSubTabChange("apps");
     handleEditRule(targetRule);
     if (pendingRuleEditJump.appendTargetScopeHost?.trim()) {
-      const existingScope = targetRule.target_scope;
-      const existingHosts = [
-        ...(existingScope?.domains ?? []),
-        ...(existingScope?.ip_targets ?? []),
-      ];
-      const nextHost = pendingRuleEditJump.appendTargetScopeHost.trim();
-      const nextHostLower = nextHost.toLowerCase();
-      if (!existingHosts.some((h) => h.trim().toLowerCase() === nextHostLower)) {
-        existingHosts.push(nextHost);
-      }
-      const existingPorts = [...(existingScope?.ports ?? [])];
-      if (
-        pendingRuleEditJump.appendTargetScopePort &&
-        pendingRuleEditJump.appendTargetScopePort > 0
-      ) {
-        const nextPort = String(pendingRuleEditJump.appendTargetScopePort);
-        if (!existingPorts.some((p) => p.trim() === nextPort)) {
-          existingPorts.push(nextPort);
-        }
-      }
+      const evalRes = evaluateAppendTargetToScope(
+        targetRule.target_scope,
+        pendingRuleEditJump.appendTargetScopeHost.trim(),
+        pendingRuleEditJump.appendTargetScopePort,
+      );
       setRuleFormTab("basic");
-      setTargetScopeMode("matched");
-      setTargetScopeHostsText(existingHosts.join("\n"));
-      setTargetScopePortsText(existingPorts.join(", "));
-      setTargetScopePresets(existingScope?.domain_presets ?? []);
-      setKillSwitch(false);
       setTargetScopeFormError(null);
+      if (evalRes.status === "exact") {
+        const existingScope = targetRule.target_scope;
+        const existingHosts = [
+          ...(existingScope?.domains ?? []),
+          ...(existingScope?.ip_targets ?? []),
+        ];
+        const nextHostLower = evalRes.appendHost.toLowerCase();
+        if (!existingHosts.some((h) => h.trim().toLowerCase() === nextHostLower)) {
+          existingHosts.push(evalRes.appendHost);
+        }
+        setTargetScopeMode("matched");
+        setTargetScopeHostsText(existingHosts.join("\n"));
+        setTargetScopePortsText((existingScope?.ports ?? []).join(", "));
+        setTargetScopePresets(existingScope?.domain_presets ?? []);
+        setKillSwitch(false);
+        setTargetScopeAppendWarn(null);
+      } else if (evalRes.status === "semantic_conflict") {
+        setTargetScopeAppendWarn(t("rules.targetScopeAppendSemanticWarn"));
+      } else {
+        setTargetScopeAppendWarn(null);
+      }
     } else if (pendingRuleEditJump.section === "split_lanes") {
       setRuleFormTab("advanced");
       setShowSplitLanes(true);
@@ -4487,6 +4492,11 @@ export function RulesPage({
                                 </div>
                               </div>
                             </div>
+                            {targetScopeAppendWarn && (
+                              <div className="inline-hint warn">
+                                {targetScopeAppendWarn}
+                              </div>
+                            )}
                             {targetScopeFormError && (
                               <div className="inline-hint danger">
                                 {targetScopeFormError}

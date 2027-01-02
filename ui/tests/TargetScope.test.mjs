@@ -250,6 +250,7 @@ describe("conditional target scope & split-lane IP/port/block helpers", () => {
       "conn.quick.addTargetToSplitLane",
       "conn.quick.addTargetToExistingScope",
       "rules.targetScopeShadowedRuleWarn",
+      "rules.targetScopeAppendSemanticWarn",
     ];
     for (const key of keys) {
       const escaped = key.replace(/\./g, "\\.");
@@ -453,6 +454,8 @@ describe("conditional target scope & split-lane IP/port/block helpers", () => {
     assert.match(rulesSrc, /pendingRuleCreateJump\.targetScopeHost/);
     assert.match(rulesSrc, /canRuleUseSplitLanes\(r\)/);
     assert.match(rulesSrc, /pendingRuleEditJump\.appendTargetScopeHost/);
+    assert.match(rulesSrc, /evaluateAppendTargetToScope/);
+    assert.match(rulesSrc, /rules\.targetScopeAppendSemanticWarn/);
     assert.match(rulesSrc, /rules\.targetScopeShadowedRuleWarn/);
     assert.match(rulesSrc, /setSplitLaneIpTargetsText\(ipTarget\)/);
     assert.match(rulesSrc, /setSplitLanePortsText\(portText\)/);
@@ -550,8 +553,73 @@ describe("conditional target scope & split-lane IP/port/block helpers", () => {
       null,
     );
 
-    // buildAppendTargetScopeEditJump prefers exact domain without port, else IP + port
-    const appendDom = lineageHelpers.buildAppendTargetScopeEditJump("rule-scoped", {
+    // evaluateAppendTargetToScope & buildAppendTargetScopeEditJump exact host×port guard
+    assert.deepEqual(
+      lineageHelpers.evaluateAppendTargetToScope(
+        { domains: ["api.openai.com"] },
+        "new.example.com",
+        undefined,
+      ),
+      { status: "exact", appendHost: "new.example.com" },
+    );
+    assert.deepEqual(
+      lineageHelpers.evaluateAppendTargetToScope(
+        { domains: ["api.openai.com"] },
+        "API.OPENAI.COM",
+        undefined,
+      ),
+      { status: "already_covered" },
+    );
+    assert.deepEqual(
+      lineageHelpers.evaluateAppendTargetToScope(
+        { ip_targets: ["1.1.1.1"], ports: ["443"] },
+        "1.1.1.1",
+        443,
+      ),
+      { status: "already_covered" },
+    );
+    assert.deepEqual(
+      lineageHelpers.evaluateAppendTargetToScope(
+        { ip_targets: ["1.1.1.1"], ports: ["443"] },
+        "2.2.2.2",
+        443,
+      ),
+      { status: "exact", appendHost: "2.2.2.2" },
+    );
+    assert.deepEqual(
+      lineageHelpers.evaluateAppendTargetToScope(
+        { ip_targets: ["1.1.1.1"], ports: ["443"] },
+        "2.2.2.2",
+        8443,
+      ),
+      { status: "semantic_conflict" },
+    );
+    assert.deepEqual(
+      lineageHelpers.evaluateAppendTargetToScope(
+        { domains: ["api.openai.com"] },
+        "2.2.2.2",
+        8443,
+      ),
+      { status: "semantic_conflict" },
+    );
+    assert.deepEqual(
+      lineageHelpers.evaluateAppendTargetToScope(
+        { ports: ["443"] },
+        "2.2.2.2",
+        443,
+      ),
+      { status: "semantic_conflict" },
+    );
+    assert.deepEqual(
+      lineageHelpers.evaluateAppendTargetToScope(
+        { ip_targets: ["1.1.1.1"], ports: ["443", "8443"] },
+        "2.2.2.2",
+        443,
+      ),
+      { status: "semantic_conflict" },
+    );
+
+    const appendDom = lineageHelpers.buildAppendTargetScopeEditJump(scopedProxyRule, {
       domain_sni: "NEW.EXAMPLE.COM.",
       dst_ip: "1.2.3.4",
       dst_port: 443,
@@ -560,12 +628,35 @@ describe("conditional target scope & split-lane IP/port/block helpers", () => {
     assert.equal(appendDom.appendTargetScopeHost, "new.example.com");
     assert.equal(appendDom.appendTargetScopePort, undefined);
 
-    const appendIp = lineageHelpers.buildAppendTargetScopeEditJump("rule-scoped", {
+    assert.equal(
+      lineageHelpers.buildAppendTargetScopeEditJump(scopedProxyRule, {
+        domain_sni: null,
+        dst_ip: "203.0.113.5",
+        dst_port: 8443,
+      }),
+      null,
+    );
+
+    const ipPortRule = {
+      ...scopedProxyRule,
+      id: "rule-ip-port",
+      target_scope: { ip_targets: ["1.1.1.1"], ports: ["443"] },
+    };
+    const appendSamePort = lineageHelpers.buildAppendTargetScopeEditJump(ipPortRule, {
       domain_sni: null,
       dst_ip: "203.0.113.5",
-      dst_port: 8443,
+      dst_port: 443,
     });
-    assert.equal(appendIp.appendTargetScopeHost, "203.0.113.5");
-    assert.equal(appendIp.appendTargetScopePort, 8443);
+    assert.equal(appendSamePort.ruleId, "rule-ip-port");
+    assert.equal(appendSamePort.appendTargetScopeHost, "203.0.113.5");
+    assert.equal(appendSamePort.appendTargetScopePort, undefined);
+    assert.equal(
+      lineageHelpers.buildAppendTargetScopeEditJump(ipPortRule, {
+        domain_sni: null,
+        dst_ip: "203.0.113.5",
+        dst_port: 8443,
+      }),
+      null,
+    );
   });
 });

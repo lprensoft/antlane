@@ -391,9 +391,26 @@ fn extract_tls_sni_info_from_handshake(hs: &[u8]) -> Option<SniffedHost> {
     })
 }
 
+fn parse_http_connect_authority(line_bytes: &[u8]) -> Option<String> {
+    let after = line_bytes.strip_prefix(b"CONNECT ")?;
+    let line = std::str::from_utf8(after).ok()?;
+    let authority = line.split_whitespace().next()?;
+    parse_host_authority(authority)
+}
+
+fn parse_http_host_header(line_bytes: &[u8]) -> Option<String> {
+    let colon = line_bytes.iter().position(|&b| b == b':')?;
+    let name = std::str::from_utf8(&line_bytes[..colon]).ok()?;
+    if !name.trim().eq_ignore_ascii_case("host") {
+        return None;
+    }
+    let value = std::str::from_utf8(&line_bytes[colon + 1..]).ok()?;
+    parse_host_authority(value.trim())
+}
+
 /// Returns true when `buf` starts with (or is a partial prefix of) an HTTP request method
-/// and the request head does not yet contain a complete `Host:` header line, a valid
-/// complete `CONNECT` request line, or the end-of-headers terminator (`\r\n\r\n` / `\n\n`).
+/// and the `\n`-terminated complete lines in the header block do not yet contain a valid
+/// `Host:` header line, a valid `CONNECT` request line, or the end-of-headers empty line.
 pub fn is_http_request_head_incomplete(buf: &[u8]) -> bool {
     if buf.is_empty() || buf.len() >= MAX_HTTP_HEADER_SNIFF_LEN {
         return false;
@@ -407,62 +424,52 @@ pub fn is_http_request_head_incomplete(buf: &[u8]) -> bool {
     if !HTTP_REQUEST_METHODS.iter().any(|m| buf.starts_with(m)) {
         return false;
     }
-    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n") {
-        return false;
-    }
-    let Ok(text) = std::str::from_utf8(buf) else {
-        return false;
-    };
-    let mut rest = text;
+    let mut rest = &buf[..buf.len().min(MAX_HTTP_HEADER_SNIFF_LEN)];
     let mut line_idx = 0usize;
-    while let Some(nl_pos) = rest.find('\n') {
-        let line = rest[..nl_pos].strip_suffix('\r').unwrap_or(&rest[..nl_pos]);
+    while let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+        let line_bytes = rest[..nl_pos]
+            .strip_suffix(b"\r")
+            .unwrap_or(&rest[..nl_pos]);
         rest = &rest[nl_pos + 1..];
         if line_idx == 0 {
-            if let Some(after_connect) = line.strip_prefix("CONNECT ") {
-                if let Some(authority) = after_connect.split_whitespace().next() {
-                    if parse_host_authority(authority).is_some() {
-                        return false;
-                    }
-                }
-            }
-        } else if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("host")
-                && parse_host_authority(value.trim()).is_some()
-            {
+            if parse_http_connect_authority(line_bytes).is_some() {
                 return false;
             }
+        } else if line_bytes.is_empty() {
+            return false;
+        } else if parse_http_host_header(line_bytes).is_some() {
+            return false;
         }
         line_idx += 1;
     }
     true
 }
 
+/// Extracts a valid HTTP `Host` header (or `CONNECT` target authority) strictly from
+/// `\n`-terminated complete lines within the first `MAX_HTTP_HEADER_SNIFF_LEN` bytes,
+/// stopping at the blank header terminator line without running UTF-8 validation on body bytes.
 pub fn extract_http_host(buf: &[u8]) -> Option<String> {
     if !HTTP_REQUEST_METHODS.iter().any(|m| buf.starts_with(m)) {
         return None;
     }
-    let text = std::str::from_utf8(&buf[..buf.len().min(MAX_HTTP_HEADER_SNIFF_LEN)]).ok()?;
-    let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
-    let first_line = lines.next().unwrap_or("");
-    for line in lines {
-        if line.is_empty() {
+    let mut rest = &buf[..buf.len().min(MAX_HTTP_HEADER_SNIFF_LEN)];
+    let mut first_line_bytes: Option<&[u8]> = None;
+    let mut line_idx = 0usize;
+    while let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+        let line_bytes = rest[..nl_pos]
+            .strip_suffix(b"\r")
+            .unwrap_or(&rest[..nl_pos]);
+        rest = &rest[nl_pos + 1..];
+        if line_idx == 0 {
+            first_line_bytes = Some(line_bytes);
+        } else if line_bytes.is_empty() {
             break;
+        } else if let Some(host) = parse_http_host_header(line_bytes) {
+            return Some(host);
         }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("host") {
-                if let Some(host) = parse_host_authority(value.trim()) {
-                    return Some(host);
-                }
-            }
-        }
+        line_idx += 1;
     }
-    if let Some(rest) = first_line.strip_prefix("CONNECT ") {
-        if let Some(authority) = rest.split_whitespace().next() {
-            return parse_host_authority(authority);
-        }
-    }
-    None
+    first_line_bytes.and_then(parse_http_connect_authority)
 }
 
 fn parse_host_authority(host_raw: &str) -> Option<String> {
@@ -916,5 +923,24 @@ mod tests {
         let mut big = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
         big.resize(MAX_HTTP_HEADER_SNIFF_LEN, b'a');
         assert!(!is_http_request_head_incomplete(&big));
+
+        // Unterminated Host fragment MUST return None (never "api.op")
+        assert_eq!(extract_http_host(b"GET / HTTP/1.1\r\nHost: api.op"), None);
+        assert!(is_http_request_head_incomplete(b"GET / HTTP/1.1\r\nHost: api.op"));
+
+        // Coalesced HTTP POST header + CRLFCRLF + non-UTF-8 binary body
+        let mut post_bin = b"POST /upload HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 4\r\n\r\n".to_vec();
+        post_bin.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x80]);
+        assert_eq!(
+            extract_http_host(&post_bin),
+            Some("api.example.com".to_string())
+        );
+        assert!(!is_http_request_head_incomplete(&post_bin));
+
+        // Missing Host with binary body after CRLFCRLF stops cleanly at empty line
+        let mut no_host_bin = b"POST /upload HTTP/1.1\r\nContent-Length: 4\r\n\r\n".to_vec();
+        no_host_bin.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x80]);
+        assert_eq!(extract_http_host(&no_host_bin), None);
+        assert!(!is_http_request_head_incomplete(&no_host_bin));
     }
 }

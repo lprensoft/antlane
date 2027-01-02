@@ -1476,7 +1476,7 @@ export function ConnectionsPage({
                     onEditRuleFromJump
                   ) {
                     const appendJump = buildAppendTargetScopeEditJump(
-                      existingAppRule.id,
+                      existingAppRule,
                       detail.ev,
                     );
                     const presetId = detail.ev.preset_id ?? status?.active_preset_id;

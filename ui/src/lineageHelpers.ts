@@ -11,6 +11,7 @@ import {
 import type {
   AppRule,
   ConnectionEvent,
+  FlowTargetCriteria,
   LineageInheritanceSource,
   ProcessLineageNode,
   ProcessLineageSnapshot,
@@ -463,27 +464,77 @@ export function findExistingRuleForConnection(
   return null;
 }
 
+export type AppendTargetScopeEvaluation =
+  | { status: "already_covered" }
+  | { status: "exact"; appendHost: string; appendPort?: number }
+  | { status: "semantic_conflict" };
+
+export function evaluateAppendTargetToScope(
+  scope: FlowTargetCriteria | null | undefined,
+  host: string,
+  port?: number,
+): AppendTargetScopeEvaluation {
+  const cleanHost = host.trim().toLowerCase();
+  if (!cleanHost) return { status: "semantic_conflict" };
+
+  const existingDomains = (scope?.domains ?? []).map((d) => d.trim().toLowerCase());
+  const existingIps = (scope?.ip_targets ?? []).map((ip) => ip.trim().toLowerCase());
+  const existingPresets = scope?.domain_presets ?? [];
+  const existingPorts = (scope?.ports ?? []).map((p) => p.trim()).filter(Boolean);
+  const existingHasHosts =
+    existingDomains.length > 0 || existingIps.length > 0 || existingPresets.length > 0;
+  const hostAlreadyListed =
+    existingDomains.includes(cleanHost) || existingIps.includes(cleanHost);
+  const portStr = port != null && port > 0 && port <= 65535 ? String(port) : null;
+
+  if (
+    hostAlreadyListed &&
+    (existingPorts.length === 0 || (portStr !== null && existingPorts.includes(portStr)))
+  ) {
+    return { status: "already_covered" };
+  }
+
+  if (existingHasHosts && existingPorts.length === 0 && portStr === null) {
+    return { status: "exact", appendHost: cleanHost };
+  }
+  if (
+    existingHasHosts &&
+    portStr !== null &&
+    existingPorts.length === 1 &&
+    existingPorts[0] === portStr
+  ) {
+    return { status: "exact", appendHost: cleanHost };
+  }
+
+  return { status: "semantic_conflict" };
+}
+
 export function buildAppendTargetScopeEditJump(
-  ruleId: string,
+  rule: Pick<AppRule, "id" | "target_scope">,
   ev: Pick<ConnectionEvent, "domain_sni" | "dst_ip" | "dst_port">,
 ): PendingRuleEditJump | null {
-  if (!ruleId) return null;
+  if (!rule?.id) return null;
   const domain = normalizeExactConnectionDomain(ev.domain_sni);
   if (domain) {
+    const evalRes = evaluateAppendTargetToScope(rule.target_scope, domain, undefined);
+    if (evalRes.status !== "exact") return null;
     return {
-      ruleId,
-      appendTargetScopeHost: domain,
+      ruleId: rule.id,
+      appendTargetScopeHost: evalRes.appendHost,
       appendTargetScopePort: undefined,
       seq: Date.now(),
     };
   }
   const ipTarget = ev.dst_ip ? normalizeFlowIpTarget(ev.dst_ip) : null;
   if (ipTarget) {
+    const port =
+      ev.dst_port > 0 && ev.dst_port <= 65535 ? ev.dst_port : undefined;
+    const evalRes = evaluateAppendTargetToScope(rule.target_scope, ipTarget, port);
+    if (evalRes.status !== "exact") return null;
     return {
-      ruleId,
-      appendTargetScopeHost: ipTarget,
-      appendTargetScopePort:
-        ev.dst_port > 0 && ev.dst_port <= 65535 ? ev.dst_port : undefined,
+      ruleId: rule.id,
+      appendTargetScopeHost: evalRes.appendHost,
+      appendTargetScopePort: evalRes.appendPort,
       seq: Date.now(),
     };
   }

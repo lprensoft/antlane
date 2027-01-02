@@ -12837,6 +12837,7 @@ pub(crate) struct InitialSniffRead {
     peer_closed_before_data: bool,
     sniffed: Option<SniffedHost>,
     tls_client_hello_incomplete: bool,
+    http_request_head_incomplete: bool,
 }
 
 const PENDING_CONDITIONAL_INITIAL_SNIFF_TIMEOUT: Duration = Duration::from_millis(120);
@@ -12911,6 +12912,8 @@ async fn finish_initial_sniff_from_prefix<S: tokio::io::AsyncRead + Unpin>(
 
     let tls_client_hello_incomplete =
         first_len > 0 && is_tls_client_hello_incomplete(&first_buf[..first_len]);
+    let http_request_head_incomplete =
+        first_len > 0 && is_http_request_head_incomplete(&first_buf[..first_len]);
     if first_len > 0 && sniffed_info.is_none() {
         sniffed_info = sniff_domain_info(&first_buf[..first_len]);
     }
@@ -12919,6 +12922,7 @@ async fn finish_initial_sniff_from_prefix<S: tokio::io::AsyncRead + Unpin>(
         peer_closed_before_data: false,
         sniffed: sniffed_info,
         tls_client_hello_incomplete,
+        http_request_head_incomplete,
     })
 }
 
@@ -12968,6 +12972,8 @@ async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
 
     let tls_client_hello_incomplete =
         first_len > 0 && is_tls_client_hello_incomplete(&first_buf[..first_len]);
+    let http_request_head_incomplete =
+        first_len > 0 && is_http_request_head_incomplete(&first_buf[..first_len]);
     match read_res {
         Ok(Err(e)) => return Err(e),
         Ok(Ok(())) if peer_eof && first_len == 0 => {
@@ -12976,6 +12982,7 @@ async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
                 peer_closed_before_data: true,
                 sniffed: None,
                 tls_client_hello_incomplete: false,
+                http_request_head_incomplete: false,
             });
         }
         Ok(Ok(())) | Err(_) => {
@@ -12990,7 +12997,54 @@ async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
         peer_closed_before_data: false,
         sniffed: sniffed_info,
         tls_client_hello_incomplete,
+        http_request_head_incomplete,
     })
+}
+
+async fn wait_for_client_first_bytes_until_idle<C, U, FAuth>(
+    client_stream: &mut C,
+    first_buf: &mut [u8],
+    initial_sniff_timeout: Duration,
+    idle_sleep: std::pin::Pin<&mut tokio::time::Sleep>,
+    policy_rx: &mut tokio::sync::watch::Receiver<u64>,
+    is_still_authorized: &FAuth,
+) -> Result<PendingConditionalSniffOutcome<U>>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    FAuth: Fn() -> bool,
+{
+    let mut idle_sleep = idle_sleep;
+    loop {
+        tokio::select! {
+            res = client_stream.read(first_buf) => {
+                match res {
+                    Ok(0) => return Ok(PendingConditionalSniffOutcome::PeerClosedBeforeData),
+                    Ok(n) => {
+                        let finished = finish_initial_sniff_from_prefix(
+                            client_stream,
+                            first_buf,
+                            n,
+                            initial_sniff_timeout,
+                        )
+                        .await?;
+                        return Ok(PendingConditionalSniffOutcome::ClientDataReady {
+                            initial: finished,
+                            preconnected_direct: None,
+                        });
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            changed = policy_rx.changed() => {
+                if changed.is_err() || !is_still_authorized() {
+                    return Ok(PendingConditionalSniffOutcome::Revoked);
+                }
+            }
+            _ = &mut idle_sleep => {
+                return Ok(PendingConditionalSniffOutcome::Revoked);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -13030,37 +13084,15 @@ where
     tokio::pin!(idle_sleep);
 
     if is_client_speaks_first_port(dst_port) {
-        loop {
-            tokio::select! {
-                res = client_stream.read(first_buf) => {
-                    match res {
-                        Ok(0) => return Ok(PendingConditionalSniffOutcome::PeerClosedBeforeData),
-                        Ok(n) => {
-                            let finished = finish_initial_sniff_from_prefix(
-                                client_stream,
-                                first_buf,
-                                n,
-                                initial_sniff_timeout,
-                            )
-                            .await?;
-                            return Ok(PendingConditionalSniffOutcome::ClientDataReady {
-                                initial: finished,
-                                preconnected_direct: None,
-                            });
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                changed = policy_rx.changed() => {
-                    if changed.is_err() || !is_still_authorized() {
-                        return Ok(PendingConditionalSniffOutcome::Revoked);
-                    }
-                }
-                _ = &mut idle_sleep => {
-                    return Ok(PendingConditionalSniffOutcome::Revoked);
-                }
-            }
-        }
+        return wait_for_client_first_bytes_until_idle(
+            client_stream,
+            first_buf,
+            initial_sniff_timeout,
+            idle_sleep,
+            policy_rx,
+            &is_still_authorized,
+        )
+        .await;
     }
 
     let mut upstream = {
@@ -13071,7 +13103,19 @@ where
                 conn = &mut connect_fut => {
                     match conn {
                         Ok(u) => break u,
-                        Err(e) => return Err(e),
+                        Err(_probe_err) => {
+                            // Direct probe failed before the client sent anything; keep waiting
+                            // for client TLS/HTTP bytes so Proxy/Block rules still match.
+                            return wait_for_client_first_bytes_until_idle(
+                                client_stream,
+                                first_buf,
+                                initial_sniff_timeout,
+                                idle_sleep,
+                                policy_rx,
+                                &is_still_authorized,
+                            )
+                            .await;
+                        }
                     }
                 }
                 res = client_stream.read(first_buf) => {
@@ -13129,7 +13173,18 @@ where
             }
             res = upstream.read(&mut banner_buf) => {
                 match res {
-                    Ok(0) => return Ok(PendingConditionalSniffOutcome::PeerClosedBeforeData),
+                    Ok(0) | Err(_) => {
+                        drop(upstream);
+                        return wait_for_client_first_bytes_until_idle(
+                            client_stream,
+                            first_buf,
+                            initial_sniff_timeout,
+                            idle_sleep,
+                            policy_rx,
+                            &is_still_authorized,
+                        )
+                        .await;
+                    }
                     Ok(n) => {
                         banner_buf.truncate(n);
                         return Ok(PendingConditionalSniffOutcome::ServerSpokeFirst {
@@ -13137,7 +13192,6 @@ where
                             server_banner: banner_buf,
                         });
                     }
-                    Err(e) => return Err(e.into()),
                 }
             }
             changed = policy_rx.changed() => {
@@ -13768,11 +13822,15 @@ async fn handle_pending_conditional_sniff_tcp_flow(
         orig_dst_ip,
         authoritative_domain.as_deref(),
     ) {
-        PendingConditionalTcpDecision::Revoke => return Ok(()),
+        PendingConditionalTcpDecision::Revoke => {
+            drop(preconnected_direct);
+            return Ok(());
+        }
         PendingConditionalTcpDecision::Block {
             rule_name,
             matched_domain,
         } => {
+            drop(preconnected_direct);
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
             state.emit_event_with_meta(
                 flow.pid,
@@ -13796,6 +13854,7 @@ async fn handle_pending_conditional_sniff_tcp_flow(
             return Ok(());
         }
         PendingConditionalTcpDecision::ExitGuardBlock { rule_name, reason } => {
+            drop(preconnected_direct);
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
             state.emit_exit_guard_block_event_rate_limited(
                 flow.pid,
@@ -13819,6 +13878,7 @@ async fn handle_pending_conditional_sniff_tcp_flow(
             return Ok(());
         }
         PendingConditionalTcpDecision::ProxyError { rule_name, reason } => {
+            drop(preconnected_direct);
             state.counters.total_blocked.fetch_add(1, Ordering::Relaxed);
             state.emit_event_with_meta(
                 flow.pid,
@@ -13848,6 +13908,7 @@ async fn handle_pending_conditional_sniff_tcp_flow(
             upstream_fingerprint,
             matched_domain,
         } => {
+            drop(preconnected_direct);
             let (target, _) = resolve_relayed_tcp_target(
                 orig_dst_ip,
                 flow.orig_dst_port,
@@ -32074,5 +32135,55 @@ mod tests {
         revoker.await.unwrap();
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(matches!(outcome, PendingConditionalSniffOutcome::Revoked));
+
+        // 5. Direct probe failure on port 9443 still waits for client first bytes
+        let (mut client_w, mut client_r) = tokio::io::duplex(4096);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let hello = build_hello("api.openai.com");
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client_w.write_all(&hello).await.unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            9443,
+            Duration::from_millis(25),
+            Duration::from_secs(2),
+            &mut rx,
+            || true,
+            || async { Err::<tokio::io::DuplexStream, _>(anyhow!("probe refused")) },
+        )
+        .await
+        .unwrap();
+        writer.await.unwrap();
+        match outcome {
+            PendingConditionalSniffOutcome::ClientDataReady {
+                initial,
+                preconnected_direct,
+            } => {
+                assert!(preconnected_direct.is_none());
+                assert_eq!(
+                    initial.sniffed.as_ref().map(|s| s.domain.as_str()),
+                    Some("api.openai.com")
+                );
+            }
+            _ => panic!("expected ClientDataReady after direct probe refusal on 9443"),
+        }
+
+        // 6. Timeout with unterminated HTTP Host fragment returns sniffed=None and http_request_head_incomplete=true
+        let (mut client_w, mut client_r) = tokio::io::duplex(4096);
+        client_w
+            .write_all(b"GET / HTTP/1.1\r\nHost: api.op")
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let res = read_initial_sniff_payload(&mut client_r, &mut buf, Duration::from_millis(40))
+            .await
+            .unwrap();
+        assert_eq!(res.sniffed, None);
+        assert!(res.http_request_head_incomplete);
+        drop(client_w);
     }
 }
