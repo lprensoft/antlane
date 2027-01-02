@@ -62,14 +62,14 @@ Running AI IDEs, Coding Agents (Cursor, Claude Desktop, VS Code, or CLI tools), 
 
 ## Key Features
 
-- **Zero-MITM Per-App Transparent Proxy**: Uses WinDivert 2.2 to capture TCP/UDP for matched apps (`.exe`, folder prefix, MSIX `PackageFamily`, or shared-runtime cmdline/CWD filters) with no system proxy edits, no TUN adapter, and no root certificates.
+- **Zero-MITM Per-App Transparent Proxy**: Uses WinDivert 2.2 to capture TCP/UDP for matched apps (`.exe`, folder prefix, MSIX `PackageFamily`, shared-runtime filters, target-scoped domain/IP/port rules, and batch creation) with no system proxy edits, no TUN adapter, and no root certificates.
 - **Full-Chain Subprocess Inheritance & CLI Shims**: Propagates rules across `cmd`, `powershell`, MCP servers, Git, and helpers via process-tree & nested Job Object lineage; includes `antlane run` ephemeral sessions and `antlane shim` transparent command shims for `claude`, `codex`, `git`, and more.
 - **Persistent Kernel Kill Switch**: Installs Windows Filtering Platform (WFP) persistent block rules so traffic fails closed across crashes, forced kills, and OS reboots — zero real-IP leaks.
 - **Transparent DNS, QUIC Control & 3-Layer IPv6 Protection**: Intercepts DNS without changing adapter settings (`Redir-Host` / `Fake-IP` + Windows NRPT sync), blocks DoT/DoQ, drops QUIC by default with per-rule opt-in, and blocks IPv6 leaks across 3 synchronized layers.
-- **Built-in Core, Multi-Presets & Network Automation**: Supervises the mihomo core (subscriptions, 7 share-link protocols, cross-profile static nodes, multi-protocol standalone proxies, dialer-proxy chaining, and custom proxy groups), independent presets, Wi-Fi / gateway / VPN / network-category auto-switching, and LAN Exposure Guard.
-- **Per-App Split-Lane, Direct Bypass & WSL 2 Proxy**: Route heavy traffic per app (child processes, domains, or built-in presets) to secondary targets or authenticated local `DIRECT`; includes a WSL 2 mixed proxy channel and Tailscale / LAN allowlists.
+- **Built-in Core, Multi-Presets & Network Automation**: Supervises the mihomo core (subscriptions, 7 share-link protocols, cross-profile static nodes, multi-protocol standalone proxies, dialer-proxy chaining, and custom proxy groups with dynamic cross-profile filtering and load-balancing), independent presets, Wi-Fi / gateway / VPN / network-category auto-switching, and LAN Exposure Guard.
+- **Per-App Split-Lane, Direct Bypass & WSL 2 Proxy**: Route or block traffic per app (child processes, domains, IPs/ports, or built-in presets) via secondary targets or authenticated local `DIRECT`; includes a WSL 2 mixed proxy channel and Tailscale / LAN allowlists.
 - **AI Exit Guard & Visual Diagnostics**: Multi-source exit IP purity and ChatGPT / Claude / Gemini probes with continuous guardrails (alert, block, or failover); live channel map, one-click connection diagnostics, process lineage tree, and 65-day traffic stats.
-- **Lightweight Native UI & Hardened Security**: Rust + Tauri v2 + Windows 11 Mica backdrop, tray Lightweight Mode, 3-tier named pipe isolation, DPAPI credential encryption, single-file encrypted backup/restore, and safe auto-updates.
+- **Lightweight Native UI & Hardened Security**: Rust + Tauri v2 + Windows 11 Mica backdrop, built-in & custom theme packs, tray Lightweight Mode, 3-tier named pipe isolation, DPAPI credential encryption, single-file encrypted backup/restore, and safe auto-updates.
 
 > For full capability details, limits, and security guarantees, see [Full Features](./docs/en/features.md) and the [Security Guide](./docs/en/security.md).
 

@@ -1,5 +1,5 @@
 <p>
-  <a href="../../README.en.md">← Back to README</a> · <strong>Full Features</strong> · <a href="./cli.md">CLI Guide</a> · <a href="./security.md">Security</a> · <a href="./building.md">Architecture &amp; Build</a> · <a href="../features.md">简体中文</a>
+  <a href="../../README.en.md">← Back to README</a> · <strong>Full Features</strong> · <a href="./themes.md">Themes</a> · <a href="./cli.md">CLI Guide</a> · <a href="./security.md">Security</a> · <a href="./building.md">Architecture &amp; Build</a> · <a href="../features.md">简体中文</a>
 </p>
 
 # Antlane Full Feature & Capability Reference
@@ -32,7 +32,9 @@ This document provides the complete reference for Antlane's capabilities, limits
   - **Folder Prefix**: matches executables under a specified folder.
   - **MSIX Package Family (`PackageFamily`)**: survives `WindowsApps` folder updates across app upgrades while keeping rules and WFP locks active.
   - **Process Name**: matches by executable image name.
-- Supports `Proxy`, `Block`, or `Direct` actions and a searchable proxy / group selector.
+- Supports `Proxy`, `Block`, or `Direct` actions, a searchable proxy / group selector, and a **Select multiple nodes** shortcut (pick nodes across subscriptions to create or reuse a shared custom proxy group).
+- Uses a **Basic / Advanced dual-tab modal** rule editor and supports multi-selecting apps/processes or pasting multiline process names to create up to **64** independent rules at once.
+- **Target-Scoped Conditional Rules**: `Proxy` / `Block` rules can match only specified domains, IPs/CIDRs, IP ranges, wildcards, ports, or presets, letting unmatched traffic go direct automatically (using automatic TLS SNI / HTTP Host detection for common connections when transparent DNS is off; conditional rules do not install image-level persistent WFP Kill Switch locks).
 - Includes split **Installed Apps** (enumerating MSIX and classic desktop apps with icons) and **Running Processes** pickers.
 - Automatically resolves browsed `.lnk` shortcuts (blocking indirect shell launchers), `.msix` / `.msixbundle` packages, and `AppExecLink` execution aliases with smart rule-name autofill.
 - Includes the **Windows App Update Channel Proxy (MSIX / AppInstaller)** with unprivileged outbound route protection.
@@ -41,9 +43,9 @@ This document provides the complete reference for Antlane's capabilities, limits
 - Configure up to **16** priority-ordered split-lane exceptions per proxy rule.
 - Route heavy traffic by:
   - Derivative child process name
-  - Custom domain patterns (exact, `+.` suffix, `*.` single-level wildcard)
+  - Custom domain patterns (exact, `+.` suffix, `*.` single-level wildcard), IPs/CIDRs/ranges, and port ranges
   - **4** inspectable built-in heavy-traffic presets: Dev Package Managers, GitHub Releases & Assets, AI Model Hubs, IDE Marketplaces & Updates
-- Secondary targets support: proxy groups / nodes, cross-profile static nodes, standalone proxies, built-in auto-routing, or a dedicated authenticated local `DIRECT` listener (without punching WFP firewall holes).
+- Secondary targets support: proxy groups / nodes, cross-profile static nodes, standalone proxies, built-in auto-routing, **Block** (including IPv6 flows), or a dedicated authenticated local `DIRECT` listener (without punching WFP firewall holes).
 - Strictly enforces the never-direct port `53` / `853` redline and Kill Switch fail-closed protection for unmatched traffic and offline states.
 
 ### 1.6 Fine-Grained Process Filtering for Shared Runtimes (Cmdline / CWD)
@@ -81,7 +83,7 @@ This document provides the complete reference for Antlane's capabilities, limits
 ### 2.1 Managed Built-in Core, Online Updates & Custom Rename
 - Supervised inside `antlane-service.exe` with Windows Job Object isolation, automatic crash backoff recovery, and anti-deadlock self-exemption.
 - Supports `Rule` / `Global` / `Direct` modes, an enabled-by-default **Unified Delay Test (`unified-delay`)** toggle, and an optional local `Mixed` (HTTP + SOCKS5) port.
-- **Allow LAN** toggle automatically syncs Windows Firewall inbound rules and surfaces sync drift.
+- Default `Mixed` port and **Allow LAN** are managed centrally under **App Rules → Local Inbounds** (automatically syncing Windows Firewall inbound rules and surfacing sync drift); **Settings → Built-in Proxy Core** keeps a single runtime status summary row with a shortcut button clearly distinguishing listening, core-stopped, not-listening, and drift states.
 - Administrators can check, download, and install managed Stable / Alpha core updates via **Settings → Built-in Proxy Core** (with SHA-256 verification, pre-swap config validation, automatic rollback, crash recovery, and one-click reset to the bundled binary, isolated from custom external binaries).
 - Supports customizing the `mihomo.exe` executable name (automatically synced across updates).
 
@@ -108,7 +110,7 @@ This document provides the complete reference for Antlane's capabilities, limits
 - Cross-profile bindings automatically inject the node and rewrite static `dialer-proxy` chains up to **8 hops**, isolate injected nodes from proxy groups, and fail closed even without Kill Switch when missing to prevent IP jumps (inherited by TCP/UDP and child processes).
 - Add custom **SOCKS5** (TCP + UDP ASSOCIATE + username/password auth) and **HTTP CONNECT** servers with **TLS 1.2+ transport encryption** (strict OS cert verification, optional HTTP custom SNI, and non-loopback plaintext credential warnings), or use **multi-protocol import mode** accepting a single share URI (`vless://`, `vmess://`, `ss://`, `trojan://`, `hysteria2://` / `hy2://`, `tuic://`, `socks5://` / `socks://`) or single-node Clash/Mihomo YAML (VLESS, VMess, Shadowsocks, SSR, Trojan, Hysteria, Hysteria2, TUIC, SOCKS5, HTTP, AnyTLS, WireGuard) with automatic stripping of local file-path and reserved fields and encrypted storage, uniformly managed by the built-in core with live latency probes and periodic health checks.
 - Configure optional **upstream relay (`dialer-proxy`)** chaining on standalone proxies to hop outbound traffic through another standalone proxy, custom proxy group, subscription group, or cross-profile node via the built-in core (up to **8 hops**, with cycle detection, fail-closed broken-chain protection, and core-only relay delay testing).
-- Manage lightweight **custom proxy groups** combining standalone proxies, subscription nodes/groups, and cross-profile nodes in order into `select`, `fallback`, or `url-test` groups (60–3600 s interval, 0–1000 ms tolerance, reusing the configured delay test URL). Targetable by `dialer-proxy` relays, app rules, and routing rules, integrated with the live core proxy panel for switching and delay testing, surfacing degraded/broken fail-closed states, enforcing standard-user read-only protection on admin-bound groups, and persisting across presets and encrypted backups.
+- Manage lightweight **custom proxy groups** in the dedicated **Proxies → Custom Groups** sub-tab supporting `select`, `fallback`, `url-test` (60–3600 s interval, 0–1000 ms tolerance, reusing the configured delay test URL), and `load-balance` (Consistent Hashing, Round Robin, Sticky Sessions). Combine static members or dynamic subscription sources (including include/exclude regexes and cross-profile `proxy-providers` with node previews), or create/reuse shared groups via **Select multiple nodes** right inside App Rules. Targetable by `dialer-proxy` relays, app rules, and routing rules, integrated with the live core proxy panel for switching and delay testing, surfacing degraded/broken fail-closed states, enforcing standard-user read-only protection on admin-bound groups, and persisting across presets and encrypted backups.
 
 ### 2.6 Manual Provider Updates, Group Collapse & Routing Templates
 - View and manually refresh external `proxy-providers` (**Proxies → Proxy Providers**) and `rule-providers` (**Routing Rules → Rule Providers**) individually or in batches (serialized with profile/generation checks, system-updater privilege enforcement, and post-update DNS / Kill Switch realignment).
@@ -133,14 +135,14 @@ This document provides the complete reference for Antlane's capabilities, limits
 ### 4.1 Native Desktop Stack & 11 Full Views
 - Built with **Rust + Tauri v2 + React 19** with native **Windows 11 Mica backdrop** (automatically falling back to a solid background on Windows 10).
 - 11 full views: **Dashboard, App Rules, Routing Rules, Proxies, Subscriptions, Presets, Automation, Connection Logs, Traffic Stats, System Logs, Settings**, with a collapsible and resizable sidebar (`232–360px`, reserving at least `668px` for the workspace) and configurable content width (**Narrow** `1000px` / **Medium** `1200px` default / **Wide** full width) persisted across sessions.
-- Icon segmented **Light / Dark / System** theme switcher and automatic **简体中文 / 繁體中文 / English / Русский** localization.
+- **Light / Dark / System** mode switcher, built-in theme palettes (Default, Atelier, Spring Festival, New Year's Eve) plus declarative custom theme packs (`.antlane-theme.json`, see [Themes Guide](./themes.md)), unified bundled icon font, and automatic **简体中文 / 繁體中文 / English / Русский** localization.
 - Offline Twemoji country flag font, rounded-rectangle badge styling, and **custom themed global rounded-rectangle tooltips** (with keyboard focus accessibility, `Escape` dismissal, and scroll-out occlusion).
 - Extracts `.exe` and theme-matched **MSIX** icons (resolving light/dark variants and adapting low-contrast icons).
 
 ### 4.2 Dashboard & Live Lanes
 - Symmetrical **Preset** and **Automation** top-row quick cards, compact header status pill, and an **Exit Guard** alert banner (jumping straight to affected rules on block or failover).
 - Real-time **Active Connections** and **Active Apps** counters (degrading cleanly to `-` when core polling is unavailable).
-- **Live Lanes**: interactive "app → Antlane → outcome" flow map for active transparent-proxy apps and WSL 2 breaking down active connections by actual destination (proxied, direct, and blocked), highlighting all active output lanes on hover with detailed splits, alongside per-rule exit details, Exit Guard status, and real-time Kill Switch block states.
+- **Live Lanes**: in administrator mode, automatically detects active TCP apps routing through local inbounds (even without configured rules), displaying the "app → Antlane → outcome" flow with a theme-adaptive monochrome icon-font hub mark, breaking down active connections by actual destination (proxied, direct, and blocked), highlighting all active output lanes on hover with detailed splits, alongside per-rule exit details, Exit Guard status, and real-time Kill Switch block states.
 - Compact 3-column metric strip (Proxies / Rules / Subscriptions), live throughput, memory usage, and Core/Mode/Mixed/Guard status (clicking Built-in Core, IPv6 Guard, or Transparent DNS rows jumps directly to **Settings**).
 
 ### 4.3 Exit IP Purity & AI Exit Guard
@@ -153,7 +155,7 @@ This document provides the complete reference for Antlane's capabilities, limits
 - Tracks lineage, `SNI / Host`, built-in core actual outbound, proxy chain, and matched routing rule, direct bypasses, QUIC fallbacks, custom local inbound listeners, and **WSL Proxy** connections.
 - Supports Include/Exclude search, verdict filters, repeated-entry collapsing (`×N`), and a detail modal.
 - **Connection Diagnostics & One-Click Actions**: automatically identifies QUIC fallbacks, unsupported upstream UDP, IPv6 leak / DNS redirect / strict-session blocks, Kill Switch core-offline or `DIRECT` blocks, stale targets, Exit Guard blocks, upstream errors, DNS fail-closed, and unmatched direct traffic.
-- Offers one-click fixes: Allow QUIC, Disable IPv6 Block, Start Built-in Core, Edit Rule / Rebind Target, Accept Baseline, Pause Guard 30m, Create Rule, or Open Settings (safely read-only for cross-preset/legacy entries).
+- Offers one-click fixes: Allow QUIC, Disable IPv6 Block, Start Built-in Core, Edit Rule / Rebind Target, Accept Baseline, Pause Guard 30m, Create Scoped Rule, Append Target to Existing Rule / Split-Lane, or Open Settings (safely read-only for cross-preset/legacy entries).
 
 ### 4.5 Connection Logs: Process Lineage Tree (Admin Only)
 - Displays up to **128** live process trees / **512** nodes with scope filters (Controlled / CLI & Shims / All Active), an active-only toggle, live refresh, and search.
@@ -169,6 +171,6 @@ This document provides the complete reference for Antlane's capabilities, limits
 ### 4.7 Lightweight Mode, Tray, Native Toast Alerts & Safe Auto-Updater
 - **Lightweight Mode**: enabled by default; unloads WebView2 on close to stay resident in the tray. Supports Launch at Startup and single-instance window wake.
 - **Windows Native Toast Alerts**: delivers real-time alerts for AI Exit Guard alerts, failovers, blocks, and recoveries even when the main window is closed in Lightweight Mode (compatible with both installer and portable builds, with a **Settings** toggle and test button).
-- **Two-Tier Privileges**: **Standard User Mode** allows safe management of subscriptions, nodes, modes, routing, Mixed port, authorized preset switching, and sanitized monitoring views; Administrators can **drop back to Standard User Mode in one click** from the sidebar switcher, Settings, or tray.
+- **Two-Tier Privileges**: **Standard User Mode** allows safe management of subscriptions, nodes, modes, routing, Mixed port, authorized preset switching, and sanitized monitoring views; Administrators can **drop back to Standard User Mode in one click** from the sidebar switcher or tray.
 - **Expanded System Tray**: exposes engine toggle, **Presets** quick-switch submenu, mode switch, `Mixed` toggle (with a `LAN` badge when LAN access is enabled), copy local proxy address, **Local Inbounds** submenu (one-click copy URL and jump to management), active subscription/node shortcuts, and a **compact multi-line hover tooltip** with dynamic UTF-16 preset name budgeting.
-- **Safe Auto-Updater**: silently checks GitHub Releases on startup (with an opt-in Beta channel), displays cumulative multi-release notes, offers an optional **Update via Proxy** toggle (direct by default; when enabled, routes through the running built-in proxy core or a configured external proxy), uses a static release manifest, zero-API-quota GitHub web fallback, and `ETag` conditional caching (avoiding `api.github.com` HTTP 403 rate limits on shared proxy nodes or carrier NAT IPs across both app and built-in core updates), verifies `SHA256SUMS.txt` and driver hashes, preserves persistent WFP Kill Switch rules across restarts, and automatically syncs the Windows Installed Apps version entry.
+- **Safe Auto-Updater**: silently checks GitHub Releases on startup (with an opt-in Beta channel), displays cumulative multi-release notes, and lets you click **Changelog** when already up to date to read the current version's notes. A unified **Use Proxy for Downloads & Updates** toggle under **Settings → Version & Updates** (off by default) governs app updates, built-in Mihomo core updates/repairs, CLI launcher repairs, and Geo database downloads—falling back to configured standalone proxies when the built-in core is stopped, and failing closed with localized errors when no proxy is available. Uses a static release manifest, zero-API-quota GitHub web fallback, and `ETag` conditional caching, verifies `SHA256SUMS.txt` and driver hashes, preserves persistent WFP Kill Switch rules across restarts, and automatically syncs the Windows Installed Apps version entry.

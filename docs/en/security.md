@@ -79,8 +79,8 @@ This document details Antlane's kernel-level leak protection, DNS / QUIC / IPv6 
   - **`AntlaneStatus`**: minimal read-only status pipe rejecting remote clients.
 - Validates command-line quoting, NTFS owner/DACL, and reparse points before registering or starting `AntlaneService`, automatically disabling legacy services in unprotected paths.
 
-### 3.2 Shared-Runtime Non-WFP Boundary
-- Rules with active command-line or working-directory (CWD) filters on shared runtimes (`node.exe`, `python.exe`, `pwsh.exe`, etc.) apply dynamically at runtime only and **do not install image-level persistent WFP Kill Switch filters**, preventing accidental blocking of unrelated scripts sharing the runtime.
+### 3.2 Shared-Runtime & Conditional-Rule Non-WFP Boundary
+- Rules with active command-line or working-directory (CWD) filters on shared runtimes (`node.exe`, `python.exe`, `pwsh.exe`, etc.)—as well as target-scoped conditional rules limited to specified domains, IPs, or ports—apply dynamically at runtime only and **do not install image-level persistent WFP Kill Switch filters**, preventing accidental blocking of unrelated scripts or unmatched direct traffic.
 - For strict fail-closed protection on npm / script-wrapped CLIs, note that `antlane shim` has strict mode **off by default**: use `antlane shim add <name> --strict` (or enable strict mode in **App Rules → CLI Shims**) or `antlane run --fail-closed` to bind the service-owned `KILL_ON_JOB_CLOSE` Job Object (see the [CLI Guide](./cli.md)).
 
 ### 3.3 LAN Exposure Guard
