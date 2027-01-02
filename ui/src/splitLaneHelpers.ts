@@ -6,6 +6,7 @@ import {
   SPLIT_DIRECT_LISTENER_NAME,
   formatCrossProfileTargetDisplay,
   parseCustomProxyMihomoName,
+  type AppRule,
   type AppSplitLaneRule,
   type FlowTargetCriteria,
   type SplitLaneCombineMode,
@@ -570,6 +571,16 @@ export function hasActiveFlowTargetScope(scope?: FlowTargetCriteria | null): boo
     (scope.domain_presets?.length ?? 0) > 0 ||
     (scope.ip_targets?.length ?? 0) > 0 ||
     (scope.ports?.length ?? 0) > 0
+  );
+}
+
+export function canRuleUseSplitLanes(
+  rule: Pick<AppRule, "action" | "target_scope"> | null | undefined,
+): boolean {
+  return Boolean(
+    rule &&
+      rule.action.type === "proxy" &&
+      !hasActiveFlowTargetScope(rule.target_scope),
   );
 }
 

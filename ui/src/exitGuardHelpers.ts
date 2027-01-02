@@ -1,4 +1,5 @@
 import type { TranslationKey } from "./i18n";
+import { canRuleUseSplitLanes } from "./splitLaneHelpers";
 import {
   TRAFFIC_OTHER_DOMAINS_KEY,
   TRAFFIC_UNRESOLVED_DOMAIN_KEY,
@@ -316,10 +317,10 @@ export function canAddTrafficDomainToSplitLane(opts: {
     return null;
   }
   const rule = (opts.rules ?? []).find((r) => r.id === opts.ruleKey);
-  if (!rule || rule.action.type !== "proxy") {
+  if (!canRuleUseSplitLanes(rule)) {
     return null;
   }
-  return rule;
+  return rule!;
 }
 
 export function buildSplitLaneDraftNameForDomain(domain: string): string {

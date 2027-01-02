@@ -18,8 +18,8 @@ use crate::proxy_client::{
 };
 use crate::service_resolver::{ServicePidResolver, TcpEndpointHint};
 use crate::sniffer::{
-    is_known_ech_public_name, is_tls_client_hello_incomplete, normalize_and_validate_domain,
-    sniff_domain_info, tls_client_hello_expected_len, SniffedHost,
+    is_http_request_head_incomplete, is_known_ech_public_name, is_tls_client_hello_incomplete,
+    normalize_and_validate_domain, sniff_domain_info, tls_client_hello_expected_len, SniffedHost,
     MAX_TLS_CLIENT_HELLO_SNIFF_LEN,
 };
 use crate::traffic_stats::{FlowByteCounters, FlowProto, TrafficStatsCollector};
@@ -12832,11 +12832,94 @@ async fn relay_bidirectional_with_half_close_timeout<A, B>(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct InitialSniffRead {
+pub(crate) struct InitialSniffRead {
     bytes_read: usize,
     peer_closed_before_data: bool,
     sniffed: Option<SniffedHost>,
     tls_client_hello_incomplete: bool,
+}
+
+const PENDING_CONDITIONAL_INITIAL_SNIFF_TIMEOUT: Duration = Duration::from_millis(120);
+const PENDING_CONDITIONAL_PRECONNECT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) fn is_client_speaks_first_port(port: u16) -> bool {
+    matches!(port, 80 | 443 | 8080 | 8443)
+}
+
+pub(crate) enum PendingConditionalSniffOutcome<U> {
+    PeerClosedBeforeData,
+    Revoked,
+    ClientDataReady {
+        initial: InitialSniffRead,
+        preconnected_direct: Option<U>,
+    },
+    ServerSpokeFirst {
+        upstream: U,
+        server_banner: Vec<u8>,
+    },
+}
+
+async fn finish_initial_sniff_from_prefix<S: tokio::io::AsyncRead + Unpin>(
+    client_stream: &mut S,
+    first_buf: &mut [u8],
+    initial_len: usize,
+    read_timeout: Duration,
+) -> Result<InitialSniffRead> {
+    let mut first_len = initial_len;
+    let mut sniffed_info: Option<SniffedHost> = None;
+
+    let needs_more = first_len < first_buf.len()
+        && (tls_client_hello_expected_len(&first_buf[..first_len])
+            .is_some_and(|expected| first_len < expected)
+            || is_http_request_head_incomplete(&first_buf[..first_len]));
+
+    if needs_more {
+        let read_res = tokio::time::timeout(read_timeout, async {
+            loop {
+                if first_len >= first_buf.len() {
+                    break;
+                }
+                match client_stream.read(&mut first_buf[first_len..]).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        first_len += n;
+                        if let Some(expected) =
+                            tls_client_hello_expected_len(&first_buf[..first_len])
+                        {
+                            if first_len < expected {
+                                continue;
+                            }
+                            sniffed_info = sniff_domain_info(&first_buf[..first_len]);
+                            break;
+                        }
+                        if is_http_request_head_incomplete(&first_buf[..first_len]) {
+                            continue;
+                        }
+                        sniffed_info = sniff_domain_info(&first_buf[..first_len]);
+                        break;
+                    }
+                    Err(e) => return Err::<(), anyhow::Error>(e.into()),
+                }
+            }
+            Ok(())
+        })
+        .await;
+        if let Ok(Err(e)) = read_res {
+            return Err(e);
+        }
+    }
+
+    let tls_client_hello_incomplete =
+        first_len > 0 && is_tls_client_hello_incomplete(&first_buf[..first_len]);
+    if first_len > 0 && sniffed_info.is_none() {
+        sniffed_info = sniff_domain_info(&first_buf[..first_len]);
+    }
+    Ok(InitialSniffRead {
+        bytes_read: first_len,
+        peer_closed_before_data: false,
+        sniffed: sniffed_info,
+        tls_client_hello_incomplete,
+    })
 }
 
 async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
@@ -12868,6 +12951,10 @@ async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
                         }
                         sniffed_info = sniff_domain_info(&first_buf[..first_len]);
                         break;
+                    }
+                    if is_http_request_head_incomplete(&first_buf[..first_len]) {
+                        // Keep reading until HTTP method/Host line completes or headers end.
+                        continue;
                     }
                     sniffed_info = sniff_domain_info(&first_buf[..first_len]);
                     break;
@@ -12904,6 +12991,165 @@ async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
         sniffed: sniffed_info,
         tls_client_hello_incomplete,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sniff_pending_conditional_client_or_probe_direct<C, U, FConnect, Fut, FAuth>(
+    client_stream: &mut C,
+    first_buf: &mut [u8],
+    dst_port: u16,
+    initial_sniff_timeout: Duration,
+    preconnect_idle_timeout: Duration,
+    policy_rx: &mut tokio::sync::watch::Receiver<u64>,
+    is_still_authorized: FAuth,
+    connect_direct: FConnect,
+) -> Result<PendingConditionalSniffOutcome<U>>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    FConnect: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<U>>,
+    FAuth: Fn() -> bool,
+{
+    let initial =
+        read_initial_sniff_payload(client_stream, first_buf, initial_sniff_timeout).await?;
+    if initial.peer_closed_before_data {
+        return Ok(PendingConditionalSniffOutcome::PeerClosedBeforeData);
+    }
+    if initial.bytes_read > 0 {
+        return Ok(PendingConditionalSniffOutcome::ClientDataReady {
+            initial,
+            preconnected_direct: None,
+        });
+    }
+    if !is_still_authorized() {
+        return Ok(PendingConditionalSniffOutcome::Revoked);
+    }
+
+    let idle_sleep = tokio::time::sleep(preconnect_idle_timeout);
+    tokio::pin!(idle_sleep);
+
+    if is_client_speaks_first_port(dst_port) {
+        loop {
+            tokio::select! {
+                res = client_stream.read(first_buf) => {
+                    match res {
+                        Ok(0) => return Ok(PendingConditionalSniffOutcome::PeerClosedBeforeData),
+                        Ok(n) => {
+                            let finished = finish_initial_sniff_from_prefix(
+                                client_stream,
+                                first_buf,
+                                n,
+                                initial_sniff_timeout,
+                            )
+                            .await?;
+                            return Ok(PendingConditionalSniffOutcome::ClientDataReady {
+                                initial: finished,
+                                preconnected_direct: None,
+                            });
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                changed = policy_rx.changed() => {
+                    if changed.is_err() || !is_still_authorized() {
+                        return Ok(PendingConditionalSniffOutcome::Revoked);
+                    }
+                }
+                _ = &mut idle_sleep => {
+                    return Ok(PendingConditionalSniffOutcome::Revoked);
+                }
+            }
+        }
+    }
+
+    let mut upstream = {
+        let connect_fut = connect_direct();
+        tokio::pin!(connect_fut);
+        loop {
+            tokio::select! {
+                conn = &mut connect_fut => {
+                    match conn {
+                        Ok(u) => break u,
+                        Err(e) => return Err(e),
+                    }
+                }
+                res = client_stream.read(first_buf) => {
+                    match res {
+                        Ok(0) => return Ok(PendingConditionalSniffOutcome::PeerClosedBeforeData),
+                        Ok(n) => {
+                            let finished = finish_initial_sniff_from_prefix(
+                                client_stream,
+                                first_buf,
+                                n,
+                                initial_sniff_timeout,
+                            )
+                            .await?;
+                            return Ok(PendingConditionalSniffOutcome::ClientDataReady {
+                                initial: finished,
+                                preconnected_direct: None,
+                            });
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                changed = policy_rx.changed() => {
+                    if changed.is_err() || !is_still_authorized() {
+                        return Ok(PendingConditionalSniffOutcome::Revoked);
+                    }
+                }
+                _ = &mut idle_sleep => {
+                    return Ok(PendingConditionalSniffOutcome::Revoked);
+                }
+            }
+        }
+    };
+
+    let mut banner_buf = vec![0u8; 4096];
+    loop {
+        tokio::select! {
+            res = client_stream.read(first_buf) => {
+                match res {
+                    Ok(0) => return Ok(PendingConditionalSniffOutcome::PeerClosedBeforeData),
+                    Ok(n) => {
+                        let finished = finish_initial_sniff_from_prefix(
+                            client_stream,
+                            first_buf,
+                            n,
+                            initial_sniff_timeout,
+                        )
+                        .await?;
+                        return Ok(PendingConditionalSniffOutcome::ClientDataReady {
+                            initial: finished,
+                            preconnected_direct: Some(upstream),
+                        });
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            res = upstream.read(&mut banner_buf) => {
+                match res {
+                    Ok(0) => return Ok(PendingConditionalSniffOutcome::PeerClosedBeforeData),
+                    Ok(n) => {
+                        banner_buf.truncate(n);
+                        return Ok(PendingConditionalSniffOutcome::ServerSpokeFirst {
+                            upstream,
+                            server_banner: banner_buf,
+                        });
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            changed = policy_rx.changed() => {
+                if changed.is_err() || !is_still_authorized() {
+                    return Ok(PendingConditionalSniffOutcome::Revoked);
+                }
+            }
+            _ = &mut idle_sleep => {
+                return Ok(PendingConditionalSniffOutcome::Revoked);
+            }
+        }
+    }
 }
 
 async fn handle_relayed_wsl_tcp(
@@ -13394,12 +13640,96 @@ async fn handle_pending_conditional_sniff_tcp_flow(
     flow_guard: NatFlowCleanupGuard,
 ) -> Result<()> {
     let mut first_buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
-    let initial =
-        read_initial_sniff_payload(&mut client_stream, &mut first_buf, Duration::from_millis(120))
-            .await?;
-    if initial.peer_closed_before_data {
-        return Ok(());
-    }
+    let mut policy_rx = state.policy_tx.subscribe();
+    let (initial, preconnected_direct) = match sniff_pending_conditional_client_or_probe_direct(
+        &mut client_stream,
+        &mut first_buf,
+        flow.orig_dst_port,
+        PENDING_CONDITIONAL_INITIAL_SNIFF_TIMEOUT,
+        PENDING_CONDITIONAL_PRECONNECT_IDLE_TIMEOUT,
+        &mut policy_rx,
+        || is_tcp_flow_still_authorized(&state, &flow, orig_dst_ip),
+        || async {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                TcpStream::connect((orig_dst_ip, flow.orig_dst_port)),
+            )
+            .await
+            {
+                Ok(Ok(upstream)) => {
+                    configure_tcp_keepalive(&upstream);
+                    Ok(upstream)
+                }
+                Ok(Err(e)) => Err(e.into()),
+                Err(_) => Err(anyhow!(
+                    "Timed out connecting directly to {orig_dst_ip}:{}",
+                    flow.orig_dst_port
+                )),
+            }
+        },
+    )
+    .await?
+    {
+        PendingConditionalSniffOutcome::PeerClosedBeforeData
+        | PendingConditionalSniffOutcome::Revoked => return Ok(()),
+        PendingConditionalSniffOutcome::ServerSpokeFirst {
+            mut upstream,
+            server_banner,
+        } => {
+            if !is_pending_conditional_direct_flow_still_authorized(
+                &state,
+                &flow,
+                orig_dst_ip,
+                None,
+            ) {
+                return Ok(());
+            }
+            state.emit_event_with_meta(
+                flow.pid,
+                flow.process_name.clone(),
+                flow.process_path.clone(),
+                flow.root_process_name.clone(),
+                "TCP",
+                orig_dst_ip.to_string(),
+                flow.orig_dst_port,
+                None,
+                "DIRECT",
+                Some(flow.rule_name.clone()),
+                Some("Unmatched target scope direct fallback".into()),
+                ConnectionEventMeta {
+                    rule_id: Some(flow.rule_id),
+                    preset_id: flow.preset_id,
+                    process_creation_time: flow.process_creation_time,
+                    ..Default::default()
+                },
+            );
+            client_stream.write_all(&server_banner).await?;
+            let wait_revoked = async {
+                while policy_rx.changed().await.is_ok() {
+                    if !is_pending_conditional_direct_flow_still_authorized(
+                        &state,
+                        &flow,
+                        orig_dst_ip,
+                        None,
+                    ) {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = relay_bidirectional_with_half_close_timeout(&mut client_stream, &mut upstream, TCP_HALF_CLOSE_TIMEOUT) => {}
+                _ = wait_revoked => {
+                    debug!("Revoked active server-first pending-conditional direct TCP flow {} after policy update", flow.flow_id);
+                }
+            }
+            flow_guard.finish_with_delay(Duration::from_secs(3));
+            return Ok(());
+        }
+        PendingConditionalSniffOutcome::ClientDataReady {
+            initial,
+            preconnected_direct,
+        } => (initial, preconnected_direct),
+    };
     let first_len = initial.bytes_read;
     let sniffed_info = initial.sniffed;
 
@@ -13657,72 +13987,77 @@ async fn handle_pending_conditional_sniff_tcp_flow(
             }
         }
         PendingConditionalTcpDecision::DirectNative { rule_name } => {
-            let mut policy_rx = state.policy_tx.subscribe();
-            match tokio::time::timeout(
-                Duration::from_secs(10),
-                TcpStream::connect((orig_dst_ip, flow.orig_dst_port)),
-            )
-            .await
-            {
-                Ok(Ok(mut upstream)) => {
-                    configure_tcp_keepalive(&upstream);
+            let mut upstream = match preconnected_direct {
+                Some(u) => u,
+                None => {
+                    match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        TcpStream::connect((orig_dst_ip, flow.orig_dst_port)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(u)) => {
+                            configure_tcp_keepalive(&u);
+                            u
+                        }
+                        Ok(Err(e)) => {
+                            return Err(e.into());
+                        }
+                        Err(_) => {
+                            return Err(anyhow!(
+                                "Timed out connecting directly to {orig_dst_ip}:{}",
+                                flow.orig_dst_port
+                            ));
+                        }
+                    }
+                }
+            };
+            if !is_pending_conditional_direct_flow_still_authorized(
+                &state,
+                &flow,
+                orig_dst_ip,
+                authoritative_domain.as_deref(),
+            ) {
+                return Ok(());
+            }
+            state.emit_event_with_meta(
+                flow.pid,
+                flow.process_name.clone(),
+                flow.process_path.clone(),
+                flow.root_process_name.clone(),
+                "TCP",
+                orig_dst_ip.to_string(),
+                flow.orig_dst_port,
+                display_domain,
+                "DIRECT",
+                Some(rule_name),
+                Some("Unmatched target scope direct fallback".into()),
+                ConnectionEventMeta {
+                    rule_id: Some(flow.rule_id),
+                    preset_id: flow.preset_id,
+                    process_creation_time: flow.process_creation_time,
+                    ..Default::default()
+                },
+            );
+            if first_len > 0 {
+                upstream.write_all(&first_buf[..first_len]).await?;
+            }
+            let wait_revoked = async {
+                while policy_rx.changed().await.is_ok() {
                     if !is_pending_conditional_direct_flow_still_authorized(
                         &state,
                         &flow,
                         orig_dst_ip,
                         authoritative_domain.as_deref(),
                     ) {
-                        return Ok(());
-                    }
-                    state.emit_event_with_meta(
-                        flow.pid,
-                        flow.process_name.clone(),
-                        flow.process_path.clone(),
-                        flow.root_process_name.clone(),
-                        "TCP",
-                        orig_dst_ip.to_string(),
-                        flow.orig_dst_port,
-                        display_domain,
-                        "DIRECT",
-                        Some(rule_name),
-                        Some("Unmatched target scope direct fallback".into()),
-                        ConnectionEventMeta {
-                            rule_id: Some(flow.rule_id),
-                            preset_id: flow.preset_id,
-                            process_creation_time: flow.process_creation_time,
-                            ..Default::default()
-                        },
-                    );
-                    if first_len > 0 {
-                        upstream.write_all(&first_buf[..first_len]).await?;
-                    }
-                    let wait_revoked = async {
-                        while policy_rx.changed().await.is_ok() {
-                            if !is_pending_conditional_direct_flow_still_authorized(
-                                &state,
-                                &flow,
-                                orig_dst_ip,
-                                authoritative_domain.as_deref(),
-                            ) {
-                                break;
-                            }
-                        }
-                    };
-                    tokio::select! {
-                        _ = relay_bidirectional_with_half_close_timeout(&mut client_stream, &mut upstream, TCP_HALF_CLOSE_TIMEOUT) => {}
-                        _ = wait_revoked => {
-                            debug!("Revoked active pending-conditional direct TCP flow {} after policy update", flow.flow_id);
-                        }
+                        break;
                     }
                 }
-                Ok(Err(e)) => {
-                    return Err(e.into());
-                }
-                Err(_) => {
-                    return Err(anyhow!(
-                        "Timed out connecting directly to {orig_dst_ip}:{}",
-                        flow.orig_dst_port
-                    ));
+            };
+            tokio::select! {
+                _ = relay_bidirectional_with_half_close_timeout(&mut client_stream, &mut upstream, TCP_HALF_CLOSE_TIMEOUT) => {}
+                _ = wait_revoked => {
+                    debug!("Revoked active pending-conditional direct TCP flow {} after policy update", flow.flow_id);
                 }
             }
         }
@@ -31466,5 +31801,278 @@ mod tests {
             None,
             None,
         ));
+    }
+
+    #[tokio::test]
+    async fn phase2b_read_initial_sniff_payload_accumulates_segmented_http_requests() {
+        // 1. Split HTTP method ("GE" + "T / HTTP/1.1\r\nHost: api.openai.com\r\n\r\n")
+        let (mut client_w, mut server_r) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            client_w.write_all(b"GE").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            client_w
+                .write_all(b"T / HTTP/1.1\r\nHost: api.openai.com\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let res = read_initial_sniff_payload(&mut server_r, &mut buf, Duration::from_millis(500))
+            .await
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(
+            res.sniffed.as_ref().map(|s| s.domain.as_str()),
+            Some("api.openai.com")
+        );
+
+        // 2. Split mid-Host header ("api.op" + "enai.com\r\n\r\n")
+        let (mut client_w, mut server_r) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            client_w
+                .write_all(b"GET / HTTP/1.1\r\nHost: api.op")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            client_w.write_all(b"enai.com\r\n\r\n").await.unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let res = read_initial_sniff_payload(&mut server_r, &mut buf, Duration::from_millis(500))
+            .await
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(
+            res.sniffed.as_ref().map(|s| s.domain.as_str()),
+            Some("api.openai.com")
+        );
+
+        // 3. Split across multiple header lines
+        let (mut client_w, mut server_r) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            client_w
+                .write_all(b"GET / HTTP/1.1\r\nUser-Agent: curl\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            client_w
+                .write_all(b"Host: tracker.ads.example\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let res = read_initial_sniff_payload(&mut server_r, &mut buf, Duration::from_millis(500))
+            .await
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(
+            res.sniffed.as_ref().map(|s| s.domain.as_str()),
+            Some("tracker.ads.example")
+        );
+
+        // 4. Complete HTTP header without Host breaks immediately without waiting for timeout
+        let (mut client_w, mut server_r) = tokio::io::duplex(4096);
+        client_w.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let start = Instant::now();
+        let res = read_initial_sniff_payload(&mut server_r, &mut buf, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(res.sniffed, None);
+
+        // 5. 4096-byte header cap stops reading cleanly even without Host or CRLFCRLF
+        let (mut client_w, mut server_r) = tokio::io::duplex(8192);
+        let mut big = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+        big.resize(crate::sniffer::MAX_HTTP_HEADER_SNIFF_LEN, b'z');
+        client_w.write_all(&big).await.unwrap();
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let start = Instant::now();
+        let res = read_initial_sniff_payload(&mut server_r, &mut buf, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(res.bytes_read, crate::sniffer::MAX_HTTP_HEADER_SNIFF_LEN);
+        assert_eq!(res.sniffed, None);
+    }
+
+    #[tokio::test]
+    async fn phase2b_sniff_or_probe_direct_differentiates_preconnect_and_server_first() {
+        let build_hello = |sni: &str| -> Vec<u8> {
+            let name = sni.as_bytes();
+            let mut ext = Vec::new();
+            let list_len = (1 + 2 + name.len()) as u16;
+            ext.extend_from_slice(&0x0000u16.to_be_bytes());
+            ext.extend_from_slice(&(list_len + 2).to_be_bytes());
+            ext.extend_from_slice(&list_len.to_be_bytes());
+            ext.push(0x00);
+            ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            ext.extend_from_slice(name);
+
+            let mut body = Vec::new();
+            body.extend_from_slice(&[0x03, 0x03]);
+            body.extend_from_slice(&[0x11; 32]);
+            body.push(0x00);
+            body.extend_from_slice(&2u16.to_be_bytes());
+            body.extend_from_slice(&[0x13, 0x01]);
+            body.push(0x01);
+            body.push(0x00);
+            body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+            body.extend_from_slice(&ext);
+
+            let mut hs = vec![0x01];
+            let hs_len = body.len() as u32;
+            hs.push(((hs_len >> 16) & 0xFF) as u8);
+            hs.push(((hs_len >> 8) & 0xFF) as u8);
+            hs.push((hs_len & 0xFF) as u8);
+            hs.extend_from_slice(&body);
+
+            let mut rec = vec![0x16, 0x03, 0x01];
+            rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+            rec.extend_from_slice(&hs);
+            rec
+        };
+
+        // 1. Delayed TLS ClientHello after 200ms on port 443: NEVER calls connect_direct
+        let (mut client_w, mut client_r) = tokio::io::duplex(4096);
+        let connect_called = Arc::new(AtomicBool::new(false));
+        let connect_called_cb = Arc::clone(&connect_called);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let hello = build_hello("api.openai.com");
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            client_w.write_all(&hello).await.unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            443,
+            Duration::from_millis(60),
+            Duration::from_secs(2),
+            &mut rx,
+            || true,
+            || async move {
+                connect_called_cb.store(true, Ordering::Release);
+                let (u_a, _u_b) = tokio::io::duplex(1024);
+                Ok(u_a)
+            },
+        )
+        .await
+        .unwrap();
+        writer.await.unwrap();
+        assert!(!connect_called.load(Ordering::Acquire));
+        match outcome {
+            PendingConditionalSniffOutcome::ClientDataReady {
+                initial,
+                preconnected_direct,
+            } => {
+                assert!(preconnected_direct.is_none());
+                assert_eq!(
+                    initial.sniffed.as_ref().map(|s| s.domain.as_str()),
+                    Some("api.openai.com")
+                );
+            }
+            _ => panic!("expected ClientDataReady for delayed 443 ClientHello"),
+        }
+
+        // 2. Delayed TLS ClientHello after 200ms on port 9443: client speaks before silent server
+        let (mut client_w, mut client_r) = tokio::io::duplex(4096);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let hello = build_hello("tracker.ads.example");
+        let (server_hold, _server_peer) = tokio::io::duplex(1024);
+        let mut server_slot = Some(server_hold);
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            client_w.write_all(&hello).await.unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            9443,
+            Duration::from_millis(60),
+            Duration::from_secs(2),
+            &mut rx,
+            || true,
+            || async move { Ok(server_slot.take().unwrap()) },
+        )
+        .await
+        .unwrap();
+        writer.await.unwrap();
+        match outcome {
+            PendingConditionalSniffOutcome::ClientDataReady {
+                initial,
+                preconnected_direct,
+            } => {
+                assert!(preconnected_direct.is_some());
+                assert_eq!(
+                    initial.sniffed.as_ref().map(|s| s.domain.as_str()),
+                    Some("tracker.ads.example")
+                );
+            }
+            _ => panic!("expected ClientDataReady for delayed 9443 ClientHello"),
+        }
+
+        // 3. Server-speaks-first banner on port 22
+        let (_client_w, mut client_r) = tokio::io::duplex(4096);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let (upstream_relay, mut upstream_peer) = tokio::io::duplex(1024);
+        let banner_writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            upstream_peer
+                .write_all(b"SSH-2.0-OpenSSH_9.0\r\n")
+                .await
+                .unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            22,
+            Duration::from_millis(50),
+            Duration::from_secs(2),
+            &mut rx,
+            || true,
+            || async move { Ok(upstream_relay) },
+        )
+        .await
+        .unwrap();
+        banner_writer.await.unwrap();
+        match outcome {
+            PendingConditionalSniffOutcome::ServerSpokeFirst { server_banner, .. } => {
+                assert_eq!(server_banner, b"SSH-2.0-OpenSSH_9.0\r\n");
+            }
+            _ => panic!("expected ServerSpokeFirst for SSH banner"),
+        }
+
+        // 4. Policy revocation while preconnect is idle on port 443
+        let (_client_w, mut client_r) = tokio::io::duplex(4096);
+        let (tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let authorized = Arc::new(AtomicBool::new(true));
+        let authorized_cb = Arc::clone(&authorized);
+        let revoker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            authorized.store(false, Ordering::Release);
+            let _ = tx.send(1);
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let start = Instant::now();
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            443,
+            Duration::from_millis(40),
+            Duration::from_secs(5),
+            &mut rx,
+            || authorized_cb.load(Ordering::Acquire),
+            || async {
+                let (u_a, _u_b) = tokio::io::duplex(1024);
+                Ok(u_a)
+            },
+        )
+        .await
+        .unwrap();
+        revoker.await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(matches!(outcome, PendingConditionalSniffOutcome::Revoked));
     }
 }

@@ -30,9 +30,11 @@ import {
   type ConnectionQuickAction,
 } from "../connectionDiagnostics";
 import {
+  buildAppendTargetScopeEditJump,
   buildRuleCreatePrefillFromNode,
   buildScopedRuleCreatePrefillFromConnection,
   buildTargetSplitLaneJumpFromConnection,
+  findExistingRuleForConnection,
   getInheritanceLabelKey,
   type PendingConnLogFilter,
   type PendingLineageFocus,
@@ -40,7 +42,10 @@ import {
   type PendingRuleEditJump,
   type PendingSplitLaneJump,
 } from "../lineageHelpers";
-import { hasActiveFlowTargetScope } from "../splitLaneHelpers";
+import {
+  canRuleUseSplitLanes,
+  hasActiveFlowTargetScope,
+} from "../splitLaneHelpers";
 import type { ConnectionsSubTab } from "../relaunchViewState";
 import { GlobeIcon, InfoIcon, ServerIcon, ShieldIcon, TrashIcon } from "../components/Icons";
 import { ProcessLineagePanel } from "../components/ProcessLineagePanel";
@@ -781,6 +786,7 @@ export function ConnectionsPage({
       {subTab === "lineage" ? (
         <ProcessLineagePanel
           status={status}
+          rules={status?.config?.rules}
           serviceOffline={serviceOffline}
           adminLocked={adminLocked}
           relaunchingAdmin={relaunchingAdmin}
@@ -1439,25 +1445,59 @@ export function ConnectionsPage({
                   </Button>
                 )}
                 {(() => {
-                  const scopedPrefill = onCreateRuleFromJump
-                    ? buildScopedRuleCreatePrefillFromConnection(detail.ev)
-                    : null;
-                  if (!scopedPrefill || !onCreateRuleFromJump) return null;
-                  return (
-                    <Button
-                      size="sm"
-                      disabled={adminLocked ? relaunchingAdmin : false}
-                      uacLocked={adminLocked}
-                      onUacElevate={onRelaunchAsAdmin}
-                      title={adminTip}
-                      onClick={() => {
-                        setSelectedLogRow(null);
-                        onCreateRuleFromJump(scopedPrefill);
-                      }}
-                    >
-                      {t("conn.quick.createScopedRule")}
-                    </Button>
+                  const existingAppRule = findExistingRuleForConnection(
+                    detail.ev,
+                    detail.matchedRule,
+                    status?.config?.rules,
                   );
+                  if (!existingAppRule) {
+                    const scopedPrefill = onCreateRuleFromJump
+                      ? buildScopedRuleCreatePrefillFromConnection(detail.ev)
+                      : null;
+                    if (!scopedPrefill || !onCreateRuleFromJump) return null;
+                    return (
+                      <Button
+                        size="sm"
+                        disabled={adminLocked ? relaunchingAdmin : false}
+                        uacLocked={adminLocked}
+                        onUacElevate={onRelaunchAsAdmin}
+                        title={adminTip}
+                        onClick={() => {
+                          setSelectedLogRow(null);
+                          onCreateRuleFromJump(scopedPrefill);
+                        }}
+                      >
+                        {t("conn.quick.createScopedRule")}
+                      </Button>
+                    );
+                  }
+                  if (
+                    hasActiveFlowTargetScope(existingAppRule.target_scope) &&
+                    onEditRuleFromJump
+                  ) {
+                    const appendJump = buildAppendTargetScopeEditJump(
+                      existingAppRule.id,
+                      detail.ev,
+                    );
+                    const presetId = detail.ev.preset_id ?? status?.active_preset_id;
+                    if (!appendJump || !presetId) return null;
+                    return (
+                      <Button
+                        size="sm"
+                        disabled={adminLocked ? relaunchingAdmin : false}
+                        uacLocked={adminLocked}
+                        onUacElevate={onRelaunchAsAdmin}
+                        title={adminTip}
+                        onClick={() => {
+                          setSelectedLogRow(null);
+                          onEditRuleFromJump(appendJump, presetId);
+                        }}
+                      >
+                        {t("conn.quick.addTargetToExistingScope")}
+                      </Button>
+                    );
+                  }
+                  return null;
                 })()}
                 {detail.ev.root_process_path &&
                   detail.ev.root_process_name &&
@@ -1499,8 +1539,7 @@ export function ConnectionsPage({
                 )}
                 {detail.matchedRule &&
                   detail.ev.preset_id &&
-                  detail.matchedRule.action.type === "proxy" &&
-                  !hasActiveFlowTargetScope(detail.matchedRule.target_scope) &&
+                  canRuleUseSplitLanes(detail.matchedRule) &&
                   detail.ev.root_process_name &&
                   detail.ev.root_process_name.toLowerCase() !==
                     detail.ev.process_name.toLowerCase() &&
@@ -1526,8 +1565,7 @@ export function ConnectionsPage({
                   if (
                     !detail.matchedRule ||
                     !detail.ev.preset_id ||
-                    detail.matchedRule.action.type !== "proxy" ||
-                    hasActiveFlowTargetScope(detail.matchedRule.target_scope) ||
+                    !canRuleUseSplitLanes(detail.matchedRule) ||
                     !onAddTargetToSplitLane
                   ) {
                     return null;

@@ -1,6 +1,11 @@
 const MAX_TLS_RECORD_PAYLOAD_LEN: usize = 16384;
 const MAX_TLS_HANDSHAKE_RECORDS: usize = 16;
 pub const MAX_TLS_CLIENT_HELLO_SNIFF_LEN: usize = 5 + MAX_TLS_RECORD_PAYLOAD_LEN;
+pub const MAX_HTTP_HEADER_SNIFF_LEN: usize = 4096;
+
+const HTTP_REQUEST_METHODS: &[&[u8]] = &[
+    b"GET ", b"POST ", b"PUT ", b"DELETE ", b"HEAD ", b"OPTIONS ", b"PATCH ", b"CONNECT ",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SniffedHost {
@@ -386,15 +391,59 @@ fn extract_tls_sni_info_from_handshake(hs: &[u8]) -> Option<SniffedHost> {
     })
 }
 
+/// Returns true when `buf` starts with (or is a partial prefix of) an HTTP request method
+/// and the request head does not yet contain a complete `Host:` header line, a valid
+/// complete `CONNECT` request line, or the end-of-headers terminator (`\r\n\r\n` / `\n\n`).
+pub fn is_http_request_head_incomplete(buf: &[u8]) -> bool {
+    if buf.is_empty() || buf.len() >= MAX_HTTP_HEADER_SNIFF_LEN {
+        return false;
+    }
+    if HTTP_REQUEST_METHODS
+        .iter()
+        .any(|m| buf.len() < m.len() && m.starts_with(buf))
+    {
+        return true;
+    }
+    if !HTTP_REQUEST_METHODS.iter().any(|m| buf.starts_with(m)) {
+        return false;
+    }
+    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n") {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(buf) else {
+        return false;
+    };
+    let mut rest = text;
+    let mut line_idx = 0usize;
+    while let Some(nl_pos) = rest.find('\n') {
+        let line = rest[..nl_pos].strip_suffix('\r').unwrap_or(&rest[..nl_pos]);
+        rest = &rest[nl_pos + 1..];
+        if line_idx == 0 {
+            if let Some(after_connect) = line.strip_prefix("CONNECT ") {
+                if let Some(authority) = after_connect.split_whitespace().next() {
+                    if parse_host_authority(authority).is_some() {
+                        return false;
+                    }
+                }
+            }
+        } else if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("host")
+                && parse_host_authority(value.trim()).is_some()
+            {
+                return false;
+            }
+        }
+        line_idx += 1;
+    }
+    true
+}
+
 pub fn extract_http_host(buf: &[u8]) -> Option<String> {
-    const METHODS: &[&[u8]] = &[
-        b"GET ", b"POST ", b"PUT ", b"DELETE ", b"HEAD ", b"OPTIONS ", b"PATCH ", b"CONNECT ",
-    ];
-    if !METHODS.iter().any(|m| buf.starts_with(m)) {
+    if !HTTP_REQUEST_METHODS.iter().any(|m| buf.starts_with(m)) {
         return None;
     }
-    let text = std::str::from_utf8(&buf[..buf.len().min(4096)]).ok()?;
-    let mut lines = text.split("\r\n");
+    let text = std::str::from_utf8(&buf[..buf.len().min(MAX_HTTP_HEADER_SNIFF_LEN)]).ok()?;
+    let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
     let first_line = lines.next().unwrap_or("");
     for line in lines {
         if line.is_empty() {
@@ -830,5 +879,42 @@ mod tests {
 
         assert!(is_tls_client_hello_incomplete(&wire[..MAX_TLS_CLIENT_HELLO_SNIFF_LEN]));
         assert!(!is_tls_client_hello_incomplete(&wire));
+    }
+
+    #[test]
+    fn http_request_head_completeness_handles_splits_headers_and_cap() {
+        assert!(!is_http_request_head_incomplete(b""));
+        assert!(!is_http_request_head_incomplete(b"SSH-2.0-OpenSSH_9.0\r\n"));
+
+        // Split HTTP method prefix
+        assert!(is_http_request_head_incomplete(b"GE"));
+        assert!(is_http_request_head_incomplete(b"CON"));
+        assert!(is_http_request_head_incomplete(b"GET "));
+
+        // Unterminated Host line must remain incomplete (never accept "api.op")
+        assert!(is_http_request_head_incomplete(b"GET / HTTP/1.1\r\nHost: api.op"));
+        assert!(!is_http_request_head_incomplete(
+            b"GET / HTTP/1.1\r\nHost: api.openai.com\r\n"
+        ));
+        assert!(!is_http_request_head_incomplete(
+            b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n"
+        ));
+
+        // Split across multiple header lines
+        assert!(is_http_request_head_incomplete(
+            b"GET / HTTP/1.1\r\nUser-Agent: curl\r\n"
+        ));
+        assert!(!is_http_request_head_incomplete(
+            b"GET / HTTP/1.1\r\nUser-Agent: curl\r\nHost: tracker.ads.example\r\n\r\n"
+        ));
+
+        // Complete header without Host stops immediately
+        assert!(!is_http_request_head_incomplete(b"GET / HTTP/1.1\r\n\r\n"));
+        assert!(!is_http_request_head_incomplete(b"GET / HTTP/1.1\n\n"));
+
+        // 4096-byte cap stops reading cleanly
+        let mut big = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+        big.resize(MAX_HTTP_HEADER_SNIFF_LEN, b'a');
+        assert!(!is_http_request_head_incomplete(&big));
     }
 }

@@ -14,6 +14,7 @@ const esbuild = require("esbuild");
 
 let tmpDir;
 let helpers;
+let exitGuardHelpers;
 let lineageHelpers;
 let ruleFormHelpers;
 let types;
@@ -21,6 +22,7 @@ let types;
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-target-scope-test-"));
   const helpersOut = path.join(tmpDir, "splitLaneHelpers.cjs");
+  const exitGuardHelpersOut = path.join(tmpDir, "exitGuardHelpers.cjs");
   const lineageHelpersOut = path.join(tmpDir, "lineageHelpers.cjs");
   const ruleFormHelpersOut = path.join(tmpDir, "ruleFormHelpers.cjs");
   const typesOut = path.join(tmpDir, "types.cjs");
@@ -30,6 +32,13 @@ before(async () => {
     platform: "node",
     format: "cjs",
     outfile: helpersOut,
+  });
+  await esbuild.build({
+    entryPoints: [path.join(uiRoot, "src/exitGuardHelpers.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile: exitGuardHelpersOut,
   });
   await esbuild.build({
     entryPoints: [path.join(uiRoot, "src/lineageHelpers.ts")],
@@ -53,6 +62,7 @@ before(async () => {
     outfile: typesOut,
   });
   helpers = require(helpersOut);
+  exitGuardHelpers = require(exitGuardHelpersOut);
   lineageHelpers = require(lineageHelpersOut);
   ruleFormHelpers = require(ruleFormHelpersOut);
   types = require(typesOut);
@@ -238,6 +248,8 @@ describe("conditional target scope & split-lane IP/port/block helpers", () => {
       "rules.splitLaneErrMaxPorts",
       "conn.quick.createScopedRule",
       "conn.quick.addTargetToSplitLane",
+      "conn.quick.addTargetToExistingScope",
+      "rules.targetScopeShadowedRuleWarn",
     ];
     for (const key of keys) {
       const escaped = key.replace(/\./g, "\\.");
@@ -424,12 +436,136 @@ describe("conditional target scope & split-lane IP/port/block helpers", () => {
     assert.match(connSrc, /conn\.quick\.addTargetToSplitLane/);
     assert.match(connSrc, /buildScopedRuleCreatePrefillFromConnection/);
     assert.match(connSrc, /buildTargetSplitLaneJumpFromConnection/);
-    assert.match(connSrc, /!hasActiveFlowTargetScope\(detail\.matchedRule\.target_scope\)/);
+    assert.match(connSrc, /findExistingRuleForConnection/);
+    assert.match(connSrc, /buildAppendTargetScopeEditJump/);
+    assert.match(connSrc, /conn\.quick\.addTargetToExistingScope/);
+    assert.match(connSrc, /canRuleUseSplitLanes\(detail\.matchedRule\)/);
+    assert.match(connSrc, /rules=\{status\?\.config\?\.rules\}/);
+
+    const lineageSrc = fs.readFileSync(
+      path.join(uiRoot, "src/components/ProcessLineagePanel.tsx"),
+      "utf8",
+    );
+    assert.match(lineageSrc, /canRuleUseSplitLanes\(selectedTreeRule\)/);
+    assert.match(lineageSrc, /selectedTreeCanSplitLane/);
 
     const rulesSrc = fs.readFileSync(path.join(uiRoot, "src/pages/RulesPage.tsx"), "utf8");
     assert.match(rulesSrc, /pendingRuleCreateJump\.targetScopeHost/);
-    assert.match(rulesSrc, /!hasActiveFlowTargetScope\(r\.target_scope\)/);
+    assert.match(rulesSrc, /canRuleUseSplitLanes\(r\)/);
+    assert.match(rulesSrc, /pendingRuleEditJump\.appendTargetScopeHost/);
+    assert.match(rulesSrc, /rules\.targetScopeShadowedRuleWarn/);
     assert.match(rulesSrc, /setSplitLaneIpTargetsText\(ipTarget\)/);
     assert.match(rulesSrc, /setSplitLanePortsText\(portText\)/);
+  });
+
+  it("unifies split-lane eligibility and prevents shadowed scoped rules", () => {
+    const wholeProxyRule = {
+      id: "rule-whole",
+      name: "WholeProxy",
+      enabled: true,
+      match_mode: "executable_path",
+      pattern: "C:/Apps/app.exe",
+      action: { type: "proxy", proxy_id: types.BUILTIN_MIHOMO_PROXY_ID },
+      target_scope: null,
+      process_filter: null,
+    };
+    const scopedProxyRule = {
+      id: "rule-scoped",
+      name: "ScopedProxy",
+      enabled: true,
+      match_mode: "process_name",
+      pattern: "other.exe",
+      action: { type: "proxy", proxy_id: types.BUILTIN_MIHOMO_PROXY_ID },
+      target_scope: { domains: ["+.openai.com"] },
+      process_filter: null,
+    };
+    const blockRule = {
+      id: "rule-block",
+      name: "Block",
+      enabled: true,
+      match_mode: "process_name",
+      pattern: "blocked.exe",
+      action: { type: "block" },
+      target_scope: null,
+      process_filter: null,
+    };
+    const filteredRule = {
+      id: "rule-filtered",
+      name: "Filtered",
+      enabled: true,
+      match_mode: "process_name",
+      pattern: "node.exe",
+      action: { type: "proxy", proxy_id: types.BUILTIN_MIHOMO_PROXY_ID },
+      target_scope: null,
+      process_filter: { cmdline_patterns: ["my-cli"] },
+    };
+
+    assert.equal(helpers.canRuleUseSplitLanes(wholeProxyRule), true);
+    assert.equal(helpers.canRuleUseSplitLanes(scopedProxyRule), false);
+    assert.equal(helpers.canRuleUseSplitLanes(blockRule), false);
+    assert.equal(helpers.canRuleUseSplitLanes(null), false);
+
+    assert.equal(
+      exitGuardHelpers.canAddTrafficDomainToSplitLane({
+        isElevated: true,
+        ruleKey: "rule-whole",
+        domain: "api.example.com",
+        rules: [wholeProxyRule, scopedProxyRule],
+      })?.id,
+      "rule-whole",
+    );
+    assert.equal(
+      exitGuardHelpers.canAddTrafficDomainToSplitLane({
+        isElevated: true,
+        ruleKey: "rule-scoped",
+        domain: "api.example.com",
+        rules: [wholeProxyRule, scopedProxyRule],
+      }),
+      null,
+    );
+
+    // findExistingRuleForConnection matches enabled matchedRule, exe path, or process name; skips process_filter
+    assert.equal(
+      lineageHelpers.findExistingRuleForConnection(
+        { process_path: "c:\\apps\\app.exe", process_name: "app.exe" },
+        null,
+        [wholeProxyRule, scopedProxyRule, filteredRule],
+      )?.id,
+      "rule-whole",
+    );
+    assert.equal(
+      lineageHelpers.findExistingRuleForConnection(
+        { process_path: "C:\\Tools\\other.exe", process_name: "OTHER.EXE" },
+        null,
+        [wholeProxyRule, scopedProxyRule, filteredRule],
+      )?.id,
+      "rule-scoped",
+    );
+    assert.equal(
+      lineageHelpers.findExistingRuleForConnection(
+        { process_path: "C:\\Node\\node.exe", process_name: "node.exe" },
+        null,
+        [filteredRule],
+      ),
+      null,
+    );
+
+    // buildAppendTargetScopeEditJump prefers exact domain without port, else IP + port
+    const appendDom = lineageHelpers.buildAppendTargetScopeEditJump("rule-scoped", {
+      domain_sni: "NEW.EXAMPLE.COM.",
+      dst_ip: "1.2.3.4",
+      dst_port: 443,
+    });
+    assert.equal(appendDom.ruleId, "rule-scoped");
+    assert.equal(appendDom.appendTargetScopeHost, "new.example.com");
+    assert.equal(appendDom.appendTargetScopePort, undefined);
+
+    const appendIp = lineageHelpers.buildAppendTargetScopeEditJump("rule-scoped", {
+      domain_sni: null,
+      dst_ip: "203.0.113.5",
+      dst_port: 8443,
+    });
+    assert.equal(appendIp.appendTargetScopeHost, "203.0.113.5");
+    assert.equal(appendIp.appendTargetScopePort, 8443);
   });
 });

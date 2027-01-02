@@ -16,7 +16,9 @@ import {
   type PendingLineageFocus,
   type PendingRuleCreateJump,
 } from "../lineageHelpers";
+import { canRuleUseSplitLanes } from "../splitLaneHelpers";
 import type {
+  AppRule,
   EngineStatus,
   ProcessLineageNode,
   ProcessLineageSnapshot,
@@ -127,6 +129,7 @@ export function createLineagePollScheduler<T>(opts: {
 
 export interface ProcessLineagePanelProps {
   status: EngineStatus | null;
+  rules?: AppRule[];
   serviceOffline: boolean;
   adminLocked: boolean;
   relaunchingAdmin: boolean;
@@ -171,6 +174,7 @@ function treeKindLabelKey(kind: ProcessLineageTree["kind"]): TranslationKey {
 
 export function ProcessLineagePanel({
   status,
+  rules,
   serviceOffline,
   adminLocked,
   relaunchingAdmin,
@@ -400,8 +404,14 @@ export function ProcessLineagePanel({
 
   const selectedTree = selectedItem?.tree ?? null;
   const selectedNode = selectedItem?.node ?? null;
+  const selectedTreeRule = selectedTree?.rule_id
+    ? (rules ?? status?.config?.rules ?? []).find(
+        (r) => r.id === selectedTree.rule_id,
+      )
+    : undefined;
+  const selectedTreeCanSplitLane = canRuleUseSplitLanes(selectedTreeRule);
   const childSplitDraft =
-    selectedNode && selectedTree
+    selectedNode && selectedTree && selectedTreeCanSplitLane
       ? buildChildSplitLaneDraftFromNode(selectedNode, selectedTree)
       : null;
 
@@ -733,7 +743,7 @@ export function ProcessLineagePanel({
                             </button>
                             {selectedTree.kind === "app_rule" &&
                               selectedTree.rule_id &&
-                              selectedTree.effective_action === "proxy" &&
+                              selectedTreeCanSplitLane &&
                               onAddDomainToSplitLane && (
                                 <button
                                   type="button"

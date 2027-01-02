@@ -109,6 +109,7 @@ import {
   formatSplitLaneTargetLabel,
   formatSplitLanesTooltip,
   hasActiveFlowTargetScope,
+  canRuleUseSplitLanes,
   parseAndValidateFlowTargetScope,
   parseSplitLaneTokens,
   reorderSplitLanes,
@@ -2901,8 +2902,7 @@ export function RulesPage({
     const targetRule = (status?.config?.rules ?? []).find(
       (r) =>
         r.id === pendingSplitLaneJump.ruleId &&
-        r.action.type === "proxy" &&
-        !hasActiveFlowTargetScope(r.target_scope),
+        canRuleUseSplitLanes(r),
     );
     if (!targetRule) {
       onConsumePendingSplitLaneJump?.();
@@ -3006,7 +3006,35 @@ export function RulesPage({
     }
     onSubTabChange("apps");
     handleEditRule(targetRule);
-    if (pendingRuleEditJump.section === "split_lanes") {
+    if (pendingRuleEditJump.appendTargetScopeHost?.trim()) {
+      const existingScope = targetRule.target_scope;
+      const existingHosts = [
+        ...(existingScope?.domains ?? []),
+        ...(existingScope?.ip_targets ?? []),
+      ];
+      const nextHost = pendingRuleEditJump.appendTargetScopeHost.trim();
+      const nextHostLower = nextHost.toLowerCase();
+      if (!existingHosts.some((h) => h.trim().toLowerCase() === nextHostLower)) {
+        existingHosts.push(nextHost);
+      }
+      const existingPorts = [...(existingScope?.ports ?? [])];
+      if (
+        pendingRuleEditJump.appendTargetScopePort &&
+        pendingRuleEditJump.appendTargetScopePort > 0
+      ) {
+        const nextPort = String(pendingRuleEditJump.appendTargetScopePort);
+        if (!existingPorts.some((p) => p.trim() === nextPort)) {
+          existingPorts.push(nextPort);
+        }
+      }
+      setRuleFormTab("basic");
+      setTargetScopeMode("matched");
+      setTargetScopeHostsText(existingHosts.join("\n"));
+      setTargetScopePortsText(existingPorts.join(", "));
+      setTargetScopePresets(existingScope?.domain_presets ?? []);
+      setKillSwitch(false);
+      setTargetScopeFormError(null);
+    } else if (pendingRuleEditJump.section === "split_lanes") {
       setRuleFormTab("advanced");
       setShowSplitLanes(true);
     } else if (pendingRuleEditJump.section === "exit_guard") {
@@ -4467,6 +4495,28 @@ export function RulesPage({
                             <div className="inline-hint">
                               {t("rules.targetScopeUnmatchedHint")}
                             </div>
+                            {!editingRule &&
+                              !isBatchMode &&
+                              pattern.trim().length > 0 &&
+                              (status?.config?.rules ?? []).some((r) => {
+                                if (!r.enabled || hasActiveProcessFilter(r.process_filter)) {
+                                  return false;
+                                }
+                                if (r.match_mode !== matchMode) return false;
+                                const norm = (raw: string) => {
+                                  const s = raw.trim().replace(/\//g, "\\").toLowerCase();
+                                  if (matchMode === "process_name") {
+                                    const i = s.lastIndexOf("\\");
+                                    return i >= 0 ? s.slice(i + 1) : s;
+                                  }
+                                  return s;
+                                };
+                                return norm(r.pattern) === norm(pattern);
+                              }) && (
+                                <div className="inline-hint warn">
+                                  {t("rules.targetScopeShadowedRuleWarn")}
+                                </div>
+                              )}
                             {(targetScopePresets.length > 0 ||
                               /[a-z]/i.test(
                                 targetScopeHostsText

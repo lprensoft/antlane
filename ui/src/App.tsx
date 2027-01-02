@@ -68,7 +68,7 @@ import type {
   PendingRuleEditJump,
   PendingSplitLaneJump,
 } from "./lineageHelpers";
-import { hasActiveFlowTargetScope } from "./splitLaneHelpers";
+import { canRuleUseSplitLanes } from "./splitLaneHelpers";
 import {
   buildMihomoSnapContextKey,
   buildMihomoSnapToken,
@@ -2903,7 +2903,7 @@ export default function App() {
     sourcePresetId?: string | null,
   ) => {
     const rule = verifyActivePresetRule(targetRuleId, sourcePresetId);
-    if (!rule || rule.action.type !== "proxy" || hasActiveFlowTargetScope(rule.target_scope)) {
+    if (!canRuleUseSplitLanes(rule)) {
       return;
     }
     setPendingSplitLaneJump({
@@ -2920,7 +2920,7 @@ export default function App() {
     sourcePresetId?: string | null,
   ) => {
     const rule = verifyActivePresetRule(jump.ruleId, sourcePresetId);
-    if (!rule || rule.action.type !== "proxy" || hasActiveFlowTargetScope(rule.target_scope)) {
+    if (!canRuleUseSplitLanes(rule)) {
       return;
     }
     setPendingSplitLaneJump(jump);

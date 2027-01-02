@@ -1,5 +1,6 @@
 import type { TranslationKey } from "./i18n";
 import {
+  hasActiveProcessFilter,
   isSharedRuntimeExeName,
   suggestProcessFilterFromInstance,
 } from "./processFilterHelpers";
@@ -8,6 +9,7 @@ import {
   normalizeSplitLaneDomainPattern,
 } from "./splitLaneHelpers";
 import type {
+  AppRule,
   ConnectionEvent,
   LineageInheritanceSource,
   ProcessLineageNode,
@@ -55,6 +57,8 @@ export interface PendingRuleCreateJump {
 export interface PendingRuleEditJump {
   ruleId: string;
   section?: "split_lanes" | "exit_guard" | "process_filter" | "target";
+  appendTargetScopeHost?: string;
+  appendTargetScopePort?: number;
   seq: number;
 }
 
@@ -407,6 +411,78 @@ export function buildTargetSplitLaneJumpFromConnection(
       ruleId,
       ipTarget,
       port:
+        ev.dst_port > 0 && ev.dst_port <= 65535 ? ev.dst_port : undefined,
+      seq: Date.now(),
+    };
+  }
+  return null;
+}
+
+function normalizeExePathForMatch(raw: string): string {
+  return raw.trim().replace(/\//g, "\\").toLowerCase();
+}
+
+function extractExeBasenameForMatch(raw: string): string {
+  const norm = normalizeExePathForMatch(raw);
+  const idx = norm.lastIndexOf("\\");
+  return idx >= 0 ? norm.slice(idx + 1) : norm;
+}
+
+export function findExistingRuleForConnection(
+  ev: Pick<ConnectionEvent, "process_path" | "process_name">,
+  matchedRule: AppRule | null | undefined,
+  rules: readonly AppRule[] | undefined,
+): AppRule | null {
+  if (matchedRule && matchedRule.enabled) {
+    return matchedRule;
+  }
+  const exePath = normalizeExePathForMatch(ev.process_path ?? "");
+  const procName = extractExeBasenameForMatch(
+    ev.process_name?.trim() || ev.process_path || "",
+  );
+  if (!exePath && !procName) return null;
+  for (const r of rules ?? []) {
+    if (!r.enabled || hasActiveProcessFilter(r.process_filter)) {
+      continue;
+    }
+    if (
+      r.match_mode === "executable_path" &&
+      exePath &&
+      normalizeExePathForMatch(r.pattern) === exePath
+    ) {
+      return r;
+    }
+    if (
+      r.match_mode === "process_name" &&
+      procName &&
+      extractExeBasenameForMatch(r.pattern) === procName
+    ) {
+      return r;
+    }
+  }
+  return null;
+}
+
+export function buildAppendTargetScopeEditJump(
+  ruleId: string,
+  ev: Pick<ConnectionEvent, "domain_sni" | "dst_ip" | "dst_port">,
+): PendingRuleEditJump | null {
+  if (!ruleId) return null;
+  const domain = normalizeExactConnectionDomain(ev.domain_sni);
+  if (domain) {
+    return {
+      ruleId,
+      appendTargetScopeHost: domain,
+      appendTargetScopePort: undefined,
+      seq: Date.now(),
+    };
+  }
+  const ipTarget = ev.dst_ip ? normalizeFlowIpTarget(ev.dst_ip) : null;
+  if (ipTarget) {
+    return {
+      ruleId,
+      appendTargetScopeHost: ipTarget,
+      appendTargetScopePort:
         ev.dst_port > 0 && ev.dst_port <= 65535 ? ev.dst_port : undefined,
       seq: Date.now(),
     };
