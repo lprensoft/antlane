@@ -6,11 +6,6 @@ import {
   getAdminRequiredTooltip,
   isStandardUserAdminLocked,
 } from "../adminTooltip";
-import {
-  formatPresetConflictError,
-  getStatusPresetToken,
-  isPresetChangedConflict,
-} from "../presetConflict";
 import { getWinDivertErrorHintKey } from "../windivertHints";
 import {
   formatDnsNameserverPolicyInput,
@@ -32,7 +27,6 @@ import {
   type MihomoConfig,
   type MihomoDnsConfig,
   type MihomoLogLevel,
-  type MihomoMode,
   type MihomoProxiesSnapshot,
   type PickedBackupFile,
   type SystemUpdaterProxyConfig,
@@ -63,7 +57,6 @@ import {
   PaletteIcon,
   PowerIcon,
   RefreshIcon,
-  RulesIcon,
   ServerIcon,
   ShieldIcon,
   SunIcon,
@@ -281,9 +274,7 @@ interface SettingsPageProps {
   controlUnavailable: boolean;
   isElevated: boolean | null;
   relaunchingAdmin: boolean;
-  relaunchingStandard: boolean;
   onRelaunchAsAdmin: () => void;
-  onRelaunchAsStandardUser: () => void;
   isStartingService: boolean;
   windowsServiceState: WindowsServiceState | null;
   serviceOpPending: "install" | "uninstall" | null;
@@ -321,7 +312,6 @@ interface SettingsPageProps {
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshStatus: (force?: boolean) => Promise<void>;
   onSaveMihomoPatch: (patch: Partial<MihomoConfig>) => Promise<boolean>;
-  onSetMihomoMode: (mode: MihomoMode) => Promise<void>;
   onReloadMihomo: () => Promise<void>;
   onChangeMihomoLogLevel: (level: MihomoLogLevel) => Promise<void>;
   onToggleEngine: () => Promise<void>;
@@ -354,9 +344,7 @@ export function SettingsPage({
   controlUnavailable,
   isElevated,
   relaunchingAdmin,
-  relaunchingStandard,
   onRelaunchAsAdmin,
-  onRelaunchAsStandardUser,
   isStartingService,
   windowsServiceState,
   serviceOpPending,
@@ -394,7 +382,6 @@ export function SettingsPage({
   t,
   onRefreshStatus,
   onSaveMihomoPatch,
-  onSetMihomoMode,
   onReloadMihomo,
   onChangeMihomoLogLevel,
   onToggleEngine,
@@ -428,8 +415,6 @@ export function SettingsPage({
     useState<SettingsFocusTarget | null>(null);
   const scrollRafRef = useRef<number | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
-  const mihomoPortDirtyRef = useRef(false);
-  const [mihomoMixedPortInput, setMihomoMixedPortInput] = useState("7897");
   const delayTestUrlDirtyRef = useRef(false);
   const [delayTestUrlMode, setDelayTestUrlMode] = useState<DelayTestUrlMode>("gstatic");
   const [delayTestUrlInput, setDelayTestUrlInput] = useState(DELAY_TEST_PRESET_GSTATIC);
@@ -455,7 +440,6 @@ export function SettingsPage({
   const [dnsNameserverPolicyInput, setDnsNameserverPolicyInput] = useState("");
 
   const [geoAssets, setGeoAssets] = useState<GeoAssetInfo[]>([]);
-  const [geoUseProxy, setGeoUseProxy] = useState(true);
   const [updatingGeoName, setUpdatingGeoName] = useState<string | null>(null);
   const [geoNotice, setGeoNotice] = useState<string | null>(null);
 
@@ -502,12 +486,6 @@ export function SettingsPage({
       setExportMode("encrypted");
     }
   }, [showExportModal, controlUnavailable, exportMode]);
-
-  useEffect(() => {
-    if (!mihomoPortDirtyRef.current && status?.mihomo?.config.mixed_port) {
-      setMihomoMixedPortInput(String(status.mihomo.config.mixed_port));
-    }
-  }, [status?.mihomo?.config.mixed_port]);
 
   useEffect(() => {
     if (delayTestUrlDirtyRef.current) return;
@@ -589,28 +567,6 @@ export function SettingsPage({
 
   const currentDnsConfig = (): MihomoDnsConfig =>
     status?.mihomo?.config.dns ?? DEFAULT_MIHOMO_DNS_CONFIG;
-
-  const handleImportMihomoYaml = async () => {
-    onError(null);
-    setMihomoPending(true);
-    try {
-      const imported = await api.pickAndImportMihomoYaml(
-        getStatusPresetToken(status),
-      );
-      if (imported) {
-        await onRefreshStatus(true);
-      }
-    } catch (e) {
-      if (isPresetChangedConflict(e)) {
-        onError(formatPresetConflictError(e, t));
-        await onRefreshStatus(true);
-      } else {
-        onError(String(e));
-      }
-    } finally {
-      setMihomoPending(false);
-    }
-  };
 
   const handlePickCustomMihomoBinary = async () => {
     onError(null);
@@ -742,16 +698,6 @@ export function SettingsPage({
     }
   };
 
-  const handleApplyMihomoMixedPort = async () => {
-    const parsed = Number(mihomoMixedPortInput.trim());
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-      onError(t("settings.mihomoErrInvalidMixedPort"));
-      return;
-    }
-    mihomoPortDirtyRef.current = false;
-    await onSaveMihomoPatch({ mixed_port: parsed });
-  };
-
   const restorePersistedDelayTestUrl = () => {
     const raw = status?.mihomo?.config.delay_test_url ?? DELAY_TEST_PRESET_GSTATIC;
     const effective = raw.trim() || DELAY_TEST_PRESET_GSTATIC;
@@ -828,7 +774,7 @@ export function SettingsPage({
     setGeoNotice(null);
     setUpdatingGeoName(name);
     try {
-      const updated = await api.updateGeoAsset(name, geoUseProxy);
+      const updated = await api.updateGeoAsset(name, updateUseProxy);
       setGeoAssets(updated);
       setGeoNotice(t("settings.geoUpdatedNotice"));
       await onRefreshStatus(true);
@@ -1070,7 +1016,6 @@ export function SettingsPage({
         pickedBackup.json_content,
         pickedBackup.info.encrypted ? decryptPass : null,
       );
-      mihomoPortDirtyRef.current = false;
       const uiPrefWarn = await onBackupRestored(result);
       const postRestoreAlertCodes = new Set([
         "wfp_sync_failed",
@@ -1132,50 +1077,6 @@ export function SettingsPage({
       <PageHeader title={t("settings.title")} />
 
       <SettingGroup title={t("settings.appearance")}>
-        {isElevated !== null && (
-          <SettingRow
-            icon={<ShieldIcon />}
-            iconTone={isElevated ? "warn" : "info"}
-            title={
-              <>
-                <span>{t("settings.privilegeTitle")}</span>
-                <Badge tone={isElevated ? "warn" : "info"}>
-                  {isElevated ? t("sidebar.modeAdmin") : t("sidebar.modeStandard")}
-                </Badge>
-              </>
-            }
-            description={
-              isElevated
-                ? t("settings.privilegeAdminDesc")
-                : t("settings.privilegeStandardDesc")
-            }
-            control={
-              isElevated ? (
-                <Button
-                  size="sm"
-                  disabled={relaunchingStandard}
-                  onClick={onRelaunchAsStandardUser}
-                >
-                  {relaunchingStandard
-                    ? t("settings.returningStandardBtn")
-                    : t("settings.returnStandardBtn")}
-                </Button>
-              ) : (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  showUacShield
-                  disabled={relaunchingAdmin}
-                  onClick={onRelaunchAsAdmin}
-                >
-                  {relaunchingAdmin
-                    ? t("banner.relaunchingAdminBtn")
-                    : t("banner.relaunchAdminBtn")}
-                </Button>
-              )
-            }
-          />
-        )}
         <SettingRow
           icon={<MonitorIcon />}
           iconTone={autostartEnabled ? "accent" : "neutral"}
@@ -1821,46 +1722,6 @@ export function SettingsPage({
           }
         />
         <SettingRow
-          icon={<RulesIcon />}
-          iconTone="info"
-          title={t("settings.mihomoModeTitle")}
-          description={t("settings.mihomoModeDesc")}
-          control={
-            <SegmentedControl<MihomoMode>
-              ariaLabel={t("settings.mihomoModeAria")}
-              disabled={userUnavailable || !status || mihomoPending}
-              value={status?.mihomo?.config.mode ?? "rule"}
-              onChange={(mode) => void onSetMihomoMode(mode)}
-              options={[
-                { value: "rule", label: t("mihomo.modeRuleShort") },
-                { value: "global", label: t("mihomo.modeGlobalShort") },
-                { value: "direct", label: t("mihomo.modeDirectShort") },
-              ]}
-            />
-          }
-        />
-        <SettingRow
-          icon={<FileIcon />}
-          iconTone={status?.mihomo?.has_profile ? "accent" : "neutral"}
-          title={t("settings.mihomoProfileTitle")}
-          description={
-            status?.mihomo?.active_profile_name
-              ? t("settings.mihomoProfileActive", {
-                  name: status.mihomo.active_profile_name,
-                })
-              : t("settings.mihomoProfileNone")
-          }
-          control={
-            <Button
-              size="sm"
-              disabled={userUnavailable || mihomoPending}
-              onClick={() => void handleImportMihomoYaml()}
-            >
-              <span>{t("settings.mihomoImportYamlBtn")}</span>
-            </Button>
-          }
-        />
-        <SettingRow
           icon={<CpuIcon />}
           iconTone={
             activeCoreMissing || bundledSourceMissing || coreRecoveryPending
@@ -2063,209 +1924,98 @@ export function SettingsPage({
               mixedRuntimeListening &&
               status?.mihomo?.mixed_firewall_rule_synced === false,
           );
-          const mixedPortLocked = mixedAllowLan && controlUnavailable;
-          const mixedToggleLocked = mixedAllowLan && !mixedEnabled && controlUnavailable;
+          const enabledCustomListenersCount = (
+            status?.config.custom_listeners ?? []
+          ).filter((c) => c.enabled).length;
           return (
-            <>
-              <SettingRow
-                icon={<GlobeIcon />}
-                iconTone={
-                  mixedStaleLanExposure
-                    ? "danger"
-                    : mixedSyncing
-                      ? "warn"
-                      : mixedEnabled
-                        ? "accent"
-                        : "neutral"
-                }
-                title={
-                  <span className="rules-other-row-title">
-                    <span>{t("settings.mihomoMixedTitle")}</span>
-                    {(mixedAllowLan || mixedRuntimeIsLan) && (
-                      <Badge tone={mixedStaleLanExposure ? "danger" : "warn"}>
-                        {t("settings.mihomoMixedLanBadge")}
-                      </Badge>
-                    )}
-                  </span>
-                }
-                description={
-                  <>
-                    <div>{t("settings.mihomoMixedDesc")}</div>
-                    {mixedSyncing && mixedRuntimeAddr && (
-                      <div className="setting-hint-warn">
-                        {t(
-                          mixedStaleLanExposure
-                            ? "rules.mixedDriftLanWarn"
-                            : "rules.mixedDriftGenericWarn",
-                          { addr: mixedRuntimeAddr },
-                        )}
-                      </div>
-                    )}
-                  </>
-                }
-                control={
-                  <div className="mihomo-mixed-controls">
-                    <input
-                      type="number"
-                      min={1}
-                      max={65535}
-                      className="input is-sm mono mihomo-port-input"
-                      disabled={userUnavailable || mihomoPending || mixedPortLocked}
-                      title={
-                        adminLocked && mixedPortLocked
-                          ? t("settings.mihomoMixedPortLanAdminTip")
-                          : undefined
-                      }
-                      value={mihomoMixedPortInput}
-                      onChange={(e) => {
-                        mihomoPortDirtyRef.current = true;
-                        setMihomoMixedPortInput(e.target.value);
-                      }}
-                    />
-                    <Button
-                      size="sm"
-                      disabled={
-                        userUnavailable ||
-                        mihomoPending ||
-                        (mixedPortLocked && !(uacLock && !relaunchingAdmin))
-                      }
-                      uacLocked={uacLock && mixedPortLocked}
-                      onUacElevate={onRelaunchAsAdmin}
-                      title={
-                        adminLocked && mixedPortLocked
-                          ? t("settings.mihomoMixedPortLanAdminTip")
-                          : undefined
-                      }
-                      onClick={() => void handleApplyMihomoMixedPort()}
-                    >
-                      <span>{t("settings.mihomoMixedSaveBtn")}</span>
-                    </Button>
-                    <Button
-                      size="sm"
-                      onClick={onGoInbounds}
-                    >
-                      <span>{t("settings.mihomoManageInboundsBtn")}</span>
-                    </Button>
-                    <ToggleSwitch
-                      checked={mixedEnabled}
-                      disabled={
-                        userUnavailable ||
-                        !status ||
-                        mihomoPending ||
-                        (mixedToggleLocked && !(uacLock && !relaunchingAdmin))
-                      }
-                      uacLocked={uacLock && mixedToggleLocked}
-                      onUacElevate={onRelaunchAsAdmin}
-                      title={
-                        adminLocked && mixedToggleLocked
-                          ? t("settings.mihomoMixedPortLanAdminTip")
-                          : undefined
-                      }
-                      onChange={(next) => {
-                        if (!next) {
-                          mihomoPortDirtyRef.current = false;
-                          void onSaveMihomoPatch({ mixed_port_enabled: false });
-                          return;
-                        }
-                        if (mixedAllowLan) {
-                          void onSaveMihomoPatch({ mixed_port_enabled: true });
-                          return;
-                        }
-                        const parsed = Number(mihomoMixedPortInput.trim());
-                        const port =
-                          Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535
-                            ? parsed
-                            : 7897;
-                        mihomoPortDirtyRef.current = false;
-                        void onSaveMihomoPatch({
-                          mixed_port_enabled: true,
-                          mixed_port: port,
-                        });
-                      }}
-                      ariaLabel={t("settings.mihomoMixedAria")}
-                    />
-                  </div>
-                }
-              />
-              <SettingRow
-                icon={<ServerIcon />}
-                iconTone={
-                  mixedStaleLanExposure
-                    ? "danger"
-                    : mixedAllowLan
-                      ? "warn"
+            <SettingRow
+              icon={<GlobeIcon />}
+              iconTone={
+                mixedStaleLanExposure
+                  ? "danger"
+                  : mixedSyncing || mixedClampedByGuard || mixedFwWarn
+                    ? "warn"
+                    : mixedEnabled || enabledCustomListenersCount > 0
+                      ? "accent"
                       : "neutral"
-                }
-                title={
-                  <span className="rules-other-row-title">
-                    <span>{t("settings.mihomoMixedAllowLanTitle")}</span>
-                    {mixedStaleLanExposure && mixedRuntimeAddr ? (
-                      <Badge tone="danger" mono>
-                        {mixedRuntimeAddr}
+              }
+              title={
+                <span className="rules-other-row-title">
+                  <span>{t("settings.mihomoInboundsSummaryTitle")}</span>
+                  {mixedEnabled || mixedRuntimeListening ? (
+                    <>
+                      <Badge
+                        tone={mixedStaleLanExposure ? "danger" : "neutral"}
+                        mono
+                      >
+                        {mixedRuntimeAddr ?? expectedMixedAddr}
                       </Badge>
-                    ) : mixedClampedByGuard ? (
-                      <>
-                        <Badge tone="neutral" mono>
-                          {mixedRuntimeAddr ?? `127.0.0.1:${mixedPort}`}
-                        </Badge>
+                      {(mixedAllowLan || mixedRuntimeIsLan) &&
+                        !mixedClampedByGuard && (
+                          <Badge
+                            tone={mixedStaleLanExposure ? "danger" : "warn"}
+                          >
+                            {t("settings.mihomoMixedLanBadge")}
+                          </Badge>
+                        )}
+                      {mixedClampedByGuard && (
                         <Badge tone="warn" title={mixedLanGuardReasonText}>
                           {t("automation.lanGuardActiveBadge")}
                         </Badge>
-                      </>
-                    ) : mixedAllowLan ? (
-                      <Badge tone="neutral" mono>
-                        0.0.0.0:{mixedPort}
-                      </Badge>
-                    ) : null}
-                  </span>
-                }
-                description={
-                  <>
-                    <div>{t("settings.mihomoMixedAllowLanDesc")}</div>
-                    {mixedClampedByGuard && (
-                      <div className="setting-hint-warn">
-                        {t("automation.lanGuardClampedHint", {
-                          reason: mixedLanGuardReasonText,
-                        })}
-                      </div>
-                    )}
-                    {mixedSyncing && mixedRuntimeAddr && (
-                      <div className="setting-hint-warn">
-                        {t(
-                          mixedStaleLanExposure
-                            ? "rules.mixedDriftLanWarn"
-                            : "rules.mixedDriftGenericWarn",
-                          { addr: mixedRuntimeAddr },
-                        )}
-                      </div>
-                    )}
-                    {mixedFwWarn && (
-                      <div className="setting-hint-warn">
-                        {t("settings.mihomoMixedFwWarn")}
-                      </div>
-                    )}
-                    {mixedFwWarn && status?.mihomo?.mixed_firewall_error && (
-                      <div className="setting-hint-muted">
-                        {status.mihomo.mixed_firewall_error}
-                      </div>
-                    )}
-                  </>
-                }
-                control={
-                  <ToggleSwitch
-                    checked={mixedAllowLan}
-                    disabled={adminControlDisabled || !status || mihomoPending}
-                    uacLocked={uacLock}
-                    onUacElevate={onRelaunchAsAdmin}
-                    title={adminTip}
-                    onChange={(next) =>
-                      void onSaveMihomoPatch({ mixed_allow_lan: next })
-                    }
-                    ariaLabel={t("settings.mihomoMixedAllowLanAria")}
-                  />
-                }
-              />
-            </>
+                      )}
+                    </>
+                  ) : (
+                    <Badge tone="neutral">
+                      {t("rules.mixedStateDisabled")}
+                    </Badge>
+                  )}
+                  {enabledCustomListenersCount > 0 && (
+                    <Badge tone="info">
+                      {t("settings.mihomoInboundsCustomBadge", {
+                        count: enabledCustomListenersCount,
+                      })}
+                    </Badge>
+                  )}
+                </span>
+              }
+              description={
+                <>
+                  <div>{t("settings.mihomoInboundsSummaryDesc")}</div>
+                  {mixedClampedByGuard && (
+                    <div className="setting-hint-warn">
+                      {t("automation.lanGuardClampedHint", {
+                        reason: mixedLanGuardReasonText,
+                      })}
+                    </div>
+                  )}
+                  {mixedSyncing && mixedRuntimeAddr && (
+                    <div className="setting-hint-warn">
+                      {t(
+                        mixedStaleLanExposure
+                          ? "rules.mixedDriftLanWarn"
+                          : "rules.mixedDriftGenericWarn",
+                        { addr: mixedRuntimeAddr },
+                      )}
+                    </div>
+                  )}
+                  {mixedFwWarn && (
+                    <div className="setting-hint-warn">
+                      {t("settings.mihomoMixedFwWarn")}
+                    </div>
+                  )}
+                  {mixedFwWarn && status?.mihomo?.mixed_firewall_error && (
+                    <div className="setting-hint-muted">
+                      {status.mihomo.mixed_firewall_error}
+                    </div>
+                  )}
+                </>
+              }
+              control={
+                <Button size="sm" onClick={onGoInbounds}>
+                  <span>{t("settings.mihomoManageInboundsBtn")}</span>
+                </Button>
+              }
+            />
           );
         })()}
         <SettingRow
@@ -2731,20 +2481,6 @@ export function SettingsPage({
             <span>{geoNotice}</span>
           </div>
         )}
-        <SettingRow
-          icon={<GlobeIcon />}
-          iconTone={geoUseProxy ? "accent" : "neutral"}
-          title={t("settings.geoUseProxyTitle")}
-          description={t("settings.geoUseProxyDesc")}
-          control={
-            <ToggleSwitch
-              checked={geoUseProxy}
-              disabled={userUnavailable || Boolean(updatingGeoName)}
-              onChange={setGeoUseProxy}
-              ariaLabel={t("settings.geoUseProxyTitle")}
-            />
-          }
-        />
         <div className="geo-assets-grid">
           {(geoAssets.length > 0
             ? geoAssets
@@ -3682,6 +3418,7 @@ export function SettingsPage({
         relaunchingAdmin={relaunchingAdmin}
         mihomoPending={mihomoPending}
         updateRunning={updateRunning}
+        updateUseProxy={updateUseProxy}
         onRelaunchAsAdmin={onRelaunchAsAdmin}
         onRefreshStatus={onRefreshStatus}
         onRepairBundledMihomo={handleRepairBundledMihomo}

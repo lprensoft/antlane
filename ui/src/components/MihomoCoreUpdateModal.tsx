@@ -36,7 +36,6 @@ import {
   Button,
   Modal,
   SegmentedControl,
-  ToggleSwitch,
 } from "./ui";
 
 function formatBytesMb(bytes: number): string {
@@ -101,6 +100,7 @@ interface MihomoCoreUpdateModalProps {
   relaunchingAdmin: boolean;
   mihomoPending?: boolean;
   updateRunning?: boolean;
+  updateUseProxy?: boolean;
   onRelaunchAsAdmin: () => void;
   onRefreshStatus: (force?: boolean) => Promise<void>;
   onRepairBundledMihomo?: () => Promise<void>;
@@ -118,13 +118,13 @@ export function MihomoCoreUpdateModal({
   relaunchingAdmin,
   mihomoPending = false,
   updateRunning = false,
+  updateUseProxy = false,
   onRelaunchAsAdmin,
   onRefreshStatus,
   onRepairBundledMihomo,
   t,
 }: MihomoCoreUpdateModalProps) {
   const [channel, setChannel] = useState<MihomoCoreChannel>("stable");
-  const [useProxy, setUseProxy] = useState(true);
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState<string | null>(null);
   const [checkResult, setCheckResult] =
@@ -191,13 +191,13 @@ export function MihomoCoreUpdateModal({
         prevActiveRef.current = currentProg.active;
         if (currentProg.active && currentProg.channel) {
           setChannel(currentProg.channel);
-          void runCheck(currentProg.channel, useProxy);
+          void runCheck(currentProg.channel, updateUseProxy);
           return;
         }
       } catch {
         // Ignore progress sync error outside Tauri or transient IPC hiccup
       }
-      void runCheck(initialChannel, useProxy);
+      void runCheck(initialChannel, updateUseProxy);
     })();
     // Only run initialization when modal transitions to open.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -225,7 +225,7 @@ export function MihomoCoreUpdateModal({
                 next.target_version ?? activeCheckResult?.latest_version ?? "",
             }),
           );
-          void runCheck(channel, useProxy);
+          void runCheck(channel, updateUseProxy);
         } else if (next.phase === "failed") {
           setActionError(next.error ?? t("mihomoCore.updateFailedGeneric"));
           await onRefreshStatus(true);
@@ -248,7 +248,7 @@ export function MihomoCoreUpdateModal({
     onRefreshStatus,
     runCheck,
     t,
-    useProxy,
+    updateUseProxy,
   ]);
 
   useEffect(() => {
@@ -272,7 +272,7 @@ export function MihomoCoreUpdateModal({
     setCheckError(null);
     setDoneNotice(null);
     setActionError(null);
-    void runCheck(nextChannel, useProxy);
+    void runCheck(nextChannel, updateUseProxy);
   };
 
   const handleStartUpdate = async () => {
@@ -290,7 +290,7 @@ export function MihomoCoreUpdateModal({
     try {
       const started = await api.startMihomoCoreUpdate(
         channel,
-        useProxy,
+        updateUseProxy,
         pinnedTarget,
       );
       setProgress(started);
@@ -304,7 +304,7 @@ export function MihomoCoreUpdateModal({
               version: started.target_version ?? pinnedTarget.version,
             }),
           );
-          void runCheck(channel, useProxy);
+          void runCheck(channel, updateUseProxy);
         } else if (started.phase === "failed") {
           setActionError(started.error ?? t("mihomoCore.updateFailedGeneric"));
         }
@@ -326,7 +326,7 @@ export function MihomoCoreUpdateModal({
       setCheckResult(null);
       await onRefreshStatus(true);
       setDoneNotice(t("mihomoCore.resetSuccess"));
-      void runCheck(channel, useProxy);
+      void runCheck(channel, updateUseProxy);
     } catch (e) {
       setActionError(String(e));
     } finally {
@@ -576,7 +576,7 @@ export function MihomoCoreUpdateModal({
               <Button
                 size="sm"
                 disabled={busy || checking}
-                onClick={() => void runCheck(channel, useProxy)}
+                onClick={() => void runCheck(channel, updateUseProxy)}
               >
                 <RefreshIcon />
                 <span>
@@ -594,28 +594,6 @@ export function MihomoCoreUpdateModal({
               <span>{t("mihomoCore.alphaWarningHint")}</span>
             </div>
           )}
-
-          <div className="mihomo-core-control-row">
-            <div className="mihomo-core-proxy-text">
-              <span className="mihomo-core-control-label">
-                {t("mihomoCore.useProxyLabel")}
-              </span>
-              <span className="mihomo-core-control-desc">
-                {t("mihomoCore.useProxyDesc")}
-              </span>
-            </div>
-            <ToggleSwitch
-              checked={useProxy}
-              disabled={busy || checking}
-              onChange={(next) => {
-                setUseProxy(next);
-                setCheckResult(null);
-                setCheckError(null);
-                void runCheck(channel, next);
-              }}
-              ariaLabel={t("mihomoCore.useProxyLabel")}
-            />
-          </div>
         </div>
 
         {doneNotice && (

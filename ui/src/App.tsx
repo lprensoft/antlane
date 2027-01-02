@@ -4370,9 +4370,7 @@ export default function App() {
               controlUnavailable={adminUnavailable}
               isElevated={isElevated}
               relaunchingAdmin={relaunchingAdmin}
-              relaunchingStandard={relaunchingStandard}
               onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
-              onRelaunchAsStandardUser={() => void handleRelaunchAsStandardUser()}
               isStartingService={isStartingService}
               windowsServiceState={windowsServiceState}
               serviceOpPending={serviceOpPending}
@@ -4410,7 +4408,6 @@ export default function App() {
               t={t}
               onRefreshStatus={refreshStatus}
               onSaveMihomoPatch={saveMihomoConfigPatch}
-              onSetMihomoMode={handleSetMihomoMode}
               onReloadMihomo={handleReloadMihomo}
               onChangeMihomoLogLevel={handleChangeMihomoLogLevel}
               onToggleEngine={handleToggleEngine}

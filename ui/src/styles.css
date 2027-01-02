@@ -3515,16 +3515,6 @@ tbody tr:hover td {
   flex-shrink: 0;
 }
 
-.mihomo-mixed-controls {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.mihomo-port-input {
-  width: 88px;
-}
-
 .mihomo-delay-url-controls {
   display: flex;
   flex-direction: column;
@@ -4483,13 +4473,6 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-}
-
-.mihomo-core-proxy-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
 }
 
 .mihomo-core-control-label {

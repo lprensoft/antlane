@@ -351,6 +351,11 @@ describe("mihomoCoreUpdateHelpers", () => {
       "mihomoCore.sourceManagedAlpha",
       "mihomoCore.updateNowBtn",
       "mihomoCore.resetBundledBtn",
+      "settings.updateUseProxyTitle",
+      "settings.updateUseProxyDesc",
+      "settings.mihomoInboundsSummaryTitle",
+      "settings.mihomoInboundsSummaryDesc",
+      "settings.mihomoInboundsCustomBadge",
     ];
     for (const locale of ["zh-CN", "zh-TW", "en", "ru"]) {
       for (const key of keys) {
@@ -360,5 +365,46 @@ describe("mihomoCoreUpdateHelpers", () => {
         assert.notEqual(text, key, `${locale}:${key} should not fall back to raw key`);
       }
     }
+  });
+
+  it("removes duplicate settings controls and shares updateUseProxy across Geo and core updates", () => {
+    const settingsSrc = fs.readFileSync(
+      path.join(uiRoot, "src/pages/SettingsPage.tsx"),
+      "utf8",
+    );
+    const modalSrc = fs.readFileSync(
+      path.join(uiRoot, "src/components/MihomoCoreUpdateModal.tsx"),
+      "utf8",
+    );
+
+    // Duplicate rows removed from SettingsPage
+    for (const removedKey of [
+      "settings.privilegeTitle",
+      "settings.mihomoModeTitle",
+      "settings.mihomoProfileTitle",
+      "settings.geoUseProxyTitle",
+      "settings.mihomoMixedAllowLanTitle",
+    ]) {
+      assert.equal(
+        settingsSrc.includes(removedKey),
+        false,
+        `SettingsPage should no longer render ${removedKey}`,
+      );
+    }
+
+    // Consolidated inbounds summary row present
+    assert.equal(settingsSrc.includes("settings.mihomoInboundsSummaryTitle"), true);
+    assert.equal(settingsSrc.includes("settings.mihomoManageInboundsBtn"), true);
+
+    // Unified updateUseProxy wired into Geo and MihomoCoreUpdateModal
+    assert.match(settingsSrc, /api\.updateGeoAsset\(name,\s*updateUseProxy\)/);
+    assert.match(settingsSrc, /updateUseProxy=\{updateUseProxy\}/);
+    assert.equal(modalSrc.includes("useState(true)"), false);
+    assert.equal(modalSrc.includes("mihomoCore.useProxyLabel"), false);
+    assert.match(modalSrc, /updateUseProxy\?:\s*boolean/);
+    assert.match(
+      modalSrc,
+      /api\.startMihomoCoreUpdate\(\s*channel,\s*updateUseProxy,\s*pinnedTarget,?\s*\)/,
+    );
   });
 });
