@@ -11267,3 +11267,188 @@ html[data-palette-texture="on"] :where(
   background: color-mix(in srgb, var(--info, var(--accent)) 12%, transparent);
   color: var(--info, var(--accent));
 }
+
+/* Shared Custom Proxy Group Modal & Rules Multi-Node Trigger */
+.rule-target-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rule-target-label-row label {
+  margin: 0;
+}
+
+.rule-multi-node-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.rule-multi-node-trigger:hover:not(:disabled) {
+  border-color: var(--accent-border, var(--accent));
+  background: var(--accent-soft, color-mix(in srgb, var(--accent) 10%, var(--surface)));
+}
+
+.rule-multi-node-trigger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.rule-selected-group-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface) 75%, var(--bg));
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.rule-selected-group-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.rule-selected-group-now {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+.custom-group-modal {
+  width: min(720px, 100%);
+  max-height: min(720px, calc(100vh - var(--titlebar-height) - 40px));
+}
+
+.custom-group-modal-body {
+  padding: 16px 18px;
+}
+
+.custom-group-modal-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.custom-group-picker-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--surface) 60%, var(--bg));
+}
+
+.custom-group-source-filter-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.custom-group-source-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.custom-group-source-filter-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.custom-group-source-filter-chip.is-active {
+  border-color: var(--accent-border, var(--accent));
+  background: var(--accent-soft, color-mix(in srgb, var(--accent) 12%, var(--surface)));
+  color: var(--accent);
+}
+
+.custom-group-source-filter-count {
+  font-size: 10.5px;
+  opacity: 0.78;
+}
+
+.custom-group-check-grid.is-modal {
+  max-height: 220px;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+}
+
+.custom-group-check-item.is-checked {
+  border-color: var(--accent-border, var(--accent));
+  background: var(--accent-soft, color-mix(in srgb, var(--accent) 10%, var(--surface)));
+}
+
+.custom-group-check-item-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.custom-group-check-item-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.custom-group-check-item-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.custom-group-selected-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.custom-group-member-list.is-scrollable {
+  margin-top: 0;
+  max-height: 168px;
+  overflow-y: auto;
+}
+
+.custom-group-adv-body {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
