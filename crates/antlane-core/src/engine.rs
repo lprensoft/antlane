@@ -17,6 +17,8 @@ use crate::mihomo::{
 };
 pub use crate::mihomo::validate_standard_user_mihomo_config_change;
 use crate::mihomo_profiles::now_unix_ms;
+
+const DOWNLOAD_PROXY_UNAVAILABLE_CODE: &str = "DOWNLOAD_PROXY_UNAVAILABLE";
 use crate::nat_table::NatTable;
 use crate::presets::{
     automation_config_path, check_optimistic_concurrency, clear_pending_selection_auth,
@@ -9619,7 +9621,7 @@ impl AntlaneEngine {
                 Ok(Some(format!("http://antlane:{token}@127.0.0.1:{port}")))
             }
             None => Err(anyhow!(
-                "已开启「下载与更新使用代理」，但当前无可用代理（内置代理内核未运行且未配置外部代理）。请先启动代理，或在设置中关闭「下载与更新使用代理」。"
+                "{DOWNLOAD_PROXY_UNAVAILABLE_CODE}: Use Proxy for Downloads & Updates is enabled, but no proxy is available."
             )),
         }
     }
@@ -37785,7 +37787,7 @@ rules:
 
         // 2. use_proxy = true with no proxies and Mihomo offline => Err (fail closed)
         let err = engine.resolve_github_download_proxy_url(true).await.unwrap_err();
-        assert!(err.to_string().contains("下载与更新使用代理"));
+        assert!(err.to_string().contains(DOWNLOAD_PROXY_UNAVAILABLE_CODE));
 
         // 3. Only mihomo_node configured while Mihomo offline => still Err (fail closed)
         let mihomo_node = ProxyServerConfig {

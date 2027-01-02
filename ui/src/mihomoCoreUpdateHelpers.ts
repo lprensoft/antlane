@@ -1,13 +1,26 @@
-import type {
-  EngineStatus,
-  MihomoCoreChannel,
-  MihomoCoreSource,
-  MihomoCoreUpdateCheckResult,
-  MihomoCoreUpdateTarget,
-  MihomoManagedCoreInfo,
+import type { TranslationKey } from "./i18n";
+import {
+  DOWNLOAD_PROXY_UNAVAILABLE,
+  type EngineStatus,
+  type MihomoCoreChannel,
+  type MihomoCoreSource,
+  type MihomoCoreUpdateCheckResult,
+  type MihomoCoreUpdateTarget,
+  type MihomoManagedCoreInfo,
 } from "./types";
 
 export const MAX_CONSECUTIVE_POLL_ERRORS = 10;
+
+export function formatDownloadProxyError(
+  err: unknown,
+  t: (key: TranslationKey) => string,
+): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes(DOWNLOAD_PROXY_UNAVAILABLE)) {
+    return t("settings.downloadProxyUnavailableError");
+  }
+  return raw;
+}
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 

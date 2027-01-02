@@ -21,6 +21,7 @@ let canSubmitCoreUpdate;
 let advancePollFailureCount;
 let computeCoreMissingStates;
 let resolveModalCurrentCoreState;
+let formatDownloadProxyError;
 let translate;
 
 before(async () => {
@@ -38,6 +39,7 @@ before(async () => {
           advancePollFailureCount,
           computeCoreMissingStates,
           resolveModalCurrentCoreState,
+          formatDownloadProxyError,
         } from "./src/mihomoCoreUpdateHelpers.ts";
         export { translate } from "./src/i18n.ts";
       `,
@@ -74,6 +76,7 @@ before(async () => {
   advancePollFailureCount = mod.advancePollFailureCount;
   computeCoreMissingStates = mod.computeCoreMissingStates;
   resolveModalCurrentCoreState = mod.resolveModalCurrentCoreState;
+  formatDownloadProxyError = mod.formatDownloadProxyError;
   translate = mod.translate;
 });
 
@@ -353,6 +356,7 @@ describe("mihomoCoreUpdateHelpers", () => {
       "mihomoCore.resetBundledBtn",
       "settings.updateUseProxyTitle",
       "settings.updateUseProxyDesc",
+      "settings.downloadProxyUnavailableError",
       "settings.mihomoInboundsSummaryTitle",
       "settings.mihomoInboundsSummaryDesc",
       "settings.mihomoInboundsCustomBadge",
@@ -406,5 +410,22 @@ describe("mihomoCoreUpdateHelpers", () => {
       modalSrc,
       /api\.startMihomoCoreUpdate\(\s*channel,\s*updateUseProxy,\s*pinnedTarget,?\s*\)/,
     );
+  });
+
+  it("localizes DOWNLOAD_PROXY_UNAVAILABLE across all 4 locales and passes through other errors", () => {
+    for (const locale of ["zh-CN", "zh-TW", "en", "ru"]) {
+      const t = (key) => translate(locale, key);
+      assert.equal(
+        formatDownloadProxyError(
+          "DOWNLOAD_PROXY_UNAVAILABLE: no proxy available",
+          t,
+        ),
+        translate(locale, "settings.downloadProxyUnavailableError"),
+      );
+      assert.equal(
+        formatDownloadProxyError(new Error("timeout"), t),
+        "timeout",
+      );
+    }
   });
 });

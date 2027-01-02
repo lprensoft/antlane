@@ -9,6 +9,7 @@ export const MAX_PRESET_NAME_CHARS = 80;
 export const PRESET_CHANGED_CONFLICT = "PRESET_CHANGED_CONFLICT";
 export const PENDING_RECOVERY_REQUIRED = "PENDING_RECOVERY_REQUIRED";
 export const WIFI_PERMISSION_REQUIRED = "wifi_permission_required";
+export const DOWNLOAD_PROXY_UNAVAILABLE = "DOWNLOAD_PROXY_UNAVAILABLE";
 
 export const CUSTOM_PROXY_MIHOMO_PREFIX = "antlane-custom-";
 export const CROSS_PROFILE_NODE_PREFIX = "antlane-xp-";

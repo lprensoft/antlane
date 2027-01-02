@@ -195,6 +195,42 @@ describe("computeMainMixedInboundState", () => {
     assert.equal(state.staleLanExposure, false);
   });
 
+  it("does not report clampedByGuard when listener is disabled or not listening", () => {
+    const disabledState = computeMainMixedInboundState({
+      serviceOffline: false,
+      mihomo: makeMihomo(
+        {
+          running: true,
+          mixed_port: null,
+          mixed_listen_addr: null,
+          lan_guard_active: true,
+          lan_guard_reason: "public_network",
+        },
+        { mixed_port_enabled: false, mixed_allow_lan: true },
+      ),
+    });
+    assert.equal(disabledState.stateKind, "disabled");
+    assert.equal(disabledState.clampedByGuard, false);
+    assert.equal(disabledState.iconTone, "neutral");
+
+    const notListeningState = computeMainMixedInboundState({
+      serviceOffline: false,
+      mihomo: makeMihomo(
+        {
+          running: true,
+          mixed_port: null,
+          mixed_listen_addr: null,
+          lan_guard_active: true,
+          lan_guard_reason: "public_network",
+        },
+        { mixed_port_enabled: true, mixed_allow_lan: true },
+      ),
+    });
+    assert.equal(notListeningState.stateKind, "not_listening");
+    assert.equal(notListeningState.clampedByGuard, false);
+    assert.equal(notListeningState.iconTone, "warn");
+  });
+
   it("is shared by both RulesPage and SettingsPage", () => {
     const rulesSrc = fs.readFileSync(
       path.join(uiRoot, "src/pages/RulesPage.tsx"),

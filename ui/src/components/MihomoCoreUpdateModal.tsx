@@ -9,6 +9,7 @@ import {
   advancePollFailureCount,
   buildCoreUpdateTarget,
   canSubmitCoreUpdate,
+  formatDownloadProxyError,
   getActiveCheckResult,
   resolveModalCurrentCoreState,
 } from "../mihomoCoreUpdateHelpers";
@@ -157,7 +158,7 @@ export function MihomoCoreUpdateModal({
       } catch (e) {
         if (!openRef.current || seq !== checkSeqRef.current) return;
         setCheckResult(null);
-        setCheckError(String(e));
+        setCheckError(formatDownloadProxyError(e, t));
       } finally {
         if (seq === checkSeqRef.current) {
           setChecking(false);
@@ -227,7 +228,11 @@ export function MihomoCoreUpdateModal({
           );
           void runCheck(channel, updateUseProxy);
         } else if (next.phase === "failed") {
-          setActionError(next.error ?? t("mihomoCore.updateFailedGeneric"));
+          setActionError(
+            next.error
+              ? formatDownloadProxyError(next.error, t)
+              : t("mihomoCore.updateFailedGeneric"),
+          );
           await onRefreshStatus(true);
         }
       }
@@ -306,11 +311,15 @@ export function MihomoCoreUpdateModal({
           );
           void runCheck(channel, updateUseProxy);
         } else if (started.phase === "failed") {
-          setActionError(started.error ?? t("mihomoCore.updateFailedGeneric"));
+          setActionError(
+            started.error
+              ? formatDownloadProxyError(started.error, t)
+              : t("mihomoCore.updateFailedGeneric"),
+          );
         }
       }
     } catch (e) {
-      setActionError(String(e));
+      setActionError(formatDownloadProxyError(e, t));
     } finally {
       setStartPending(false);
     }

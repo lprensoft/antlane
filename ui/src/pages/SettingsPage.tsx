@@ -40,7 +40,10 @@ import type { WorkspaceWidthMode } from "../workspaceWidth";
 import { BUILTIN_THEME_PALETTES, type CustomThemesLoadState } from "../theme";
 import { MihomoCoreUpdateModal } from "../components/MihomoCoreUpdateModal";
 import { ThemeManagerModal } from "../components/ThemeManagerModal";
-import { computeCoreMissingStates } from "../mihomoCoreUpdateHelpers";
+import {
+  computeCoreMissingStates,
+  formatDownloadProxyError,
+} from "../mihomoCoreUpdateHelpers";
 import { canShowCurrentChangelogButton } from "../updateModalHelpers";
 import {
   AlertIcon,
@@ -780,7 +783,7 @@ export function SettingsPage({
       setGeoNotice(t("settings.geoUpdatedNotice"));
       await onRefreshStatus(true);
     } catch (e) {
-      onError(String(e));
+      onError(formatDownloadProxyError(e, t));
     } finally {
       setUpdatingGeoName(null);
     }

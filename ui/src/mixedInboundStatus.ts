@@ -76,7 +76,9 @@ export function computeMainMixedInboundState(params: {
     : null;
   const runtimeIsLan = Boolean(runtimeAddr?.startsWith("0.0.0.0:"));
   const expectedAddr = enabled ? `${configuredHost}:${port}` : null;
-  const clampedByGuard = Boolean(allowLan && lanGuardActive && !runtimeIsLan);
+  const clampedByGuard = Boolean(
+    runtimeListening && allowLan && lanGuardActive && !runtimeIsLan,
+  );
   const addrLabel = runtimeAddr ?? `${configuredHost}:${port}`;
 
   const configSyncing = Boolean(
