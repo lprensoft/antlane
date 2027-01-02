@@ -165,7 +165,7 @@ export function MihomoCoreUpdateModal({
         }
       }
     },
-    [],
+    [t],
   );
 
   useEffect(() => {
