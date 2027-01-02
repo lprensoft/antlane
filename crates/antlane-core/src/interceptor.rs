@@ -12841,6 +12841,7 @@ pub(crate) struct InitialSniffRead {
 }
 
 const PENDING_CONDITIONAL_INITIAL_SNIFF_TIMEOUT: Duration = Duration::from_millis(120);
+const PENDING_CONDITIONAL_INCOMPLETE_HEAD_TIMEOUT: Duration = Duration::from_secs(2);
 const PENDING_CONDITIONAL_PRECONNECT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn is_client_speaks_first_port(port: u16) -> bool {
@@ -13001,10 +13002,88 @@ async fn read_initial_sniff_payload<S: tokio::io::AsyncRead + Unpin>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn complete_pending_conditional_sniff_head<C, U, FAuth>(
+    client_stream: &mut C,
+    first_buf: &mut [u8],
+    mut initial: InitialSniffRead,
+    preconnected_direct: Option<U>,
+    incomplete_head_timeout: Duration,
+    policy_rx: &mut tokio::sync::watch::Receiver<u64>,
+    is_still_authorized: &FAuth,
+) -> Result<PendingConditionalSniffOutcome<U>>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    FAuth: Fn() -> bool,
+{
+    if !initial.http_request_head_incomplete && !initial.tls_client_hello_incomplete {
+        return Ok(PendingConditionalSniffOutcome::ClientDataReady {
+            initial,
+            preconnected_direct,
+        });
+    }
+
+    let mut first_len = initial.bytes_read;
+    let deadline = tokio::time::sleep(incomplete_head_timeout);
+    tokio::pin!(deadline);
+
+    while first_len < first_buf.len() {
+        tokio::select! {
+            res = client_stream.read(&mut first_buf[first_len..]) => {
+                match res {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        first_len += n;
+                        if let Some(expected) =
+                            tls_client_hello_expected_len(&first_buf[..first_len])
+                        {
+                            if first_len >= expected {
+                                break;
+                            }
+                        } else if !is_http_request_head_incomplete(&first_buf[..first_len]) {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        drop(preconnected_direct);
+                        return Err(e.into());
+                    }
+                }
+            }
+            changed = policy_rx.changed() => {
+                if changed.is_err() || !is_still_authorized() {
+                    drop(preconnected_direct);
+                    return Ok(PendingConditionalSniffOutcome::Revoked);
+                }
+            }
+            _ = &mut deadline => {
+                break;
+            }
+        }
+    }
+
+    initial.bytes_read = first_len;
+    initial.tls_client_hello_incomplete =
+        first_len > 0 && is_tls_client_hello_incomplete(&first_buf[..first_len]);
+    initial.http_request_head_incomplete =
+        first_len > 0 && is_http_request_head_incomplete(&first_buf[..first_len]);
+    initial.sniffed = if first_len > 0 {
+        sniff_domain_info(&first_buf[..first_len])
+    } else {
+        None
+    };
+
+    Ok(PendingConditionalSniffOutcome::ClientDataReady {
+        initial,
+        preconnected_direct,
+    })
+}
+
 async fn wait_for_client_first_bytes_until_idle<C, U, FAuth>(
     client_stream: &mut C,
     first_buf: &mut [u8],
     initial_sniff_timeout: Duration,
+    incomplete_head_timeout: Duration,
     idle_sleep: std::pin::Pin<&mut tokio::time::Sleep>,
     policy_rx: &mut tokio::sync::watch::Receiver<u64>,
     is_still_authorized: &FAuth,
@@ -13027,10 +13106,16 @@ where
                             initial_sniff_timeout,
                         )
                         .await?;
-                        return Ok(PendingConditionalSniffOutcome::ClientDataReady {
-                            initial: finished,
-                            preconnected_direct: None,
-                        });
+                        return complete_pending_conditional_sniff_head(
+                            client_stream,
+                            first_buf,
+                            finished,
+                            None,
+                            incomplete_head_timeout,
+                            policy_rx,
+                            is_still_authorized,
+                        )
+                        .await;
                     }
                     Err(e) => return Err(e.into()),
                 }
@@ -13053,6 +13138,7 @@ async fn sniff_pending_conditional_client_or_probe_direct<C, U, FConnect, Fut, F
     first_buf: &mut [u8],
     dst_port: u16,
     initial_sniff_timeout: Duration,
+    incomplete_head_timeout: Duration,
     preconnect_idle_timeout: Duration,
     policy_rx: &mut tokio::sync::watch::Receiver<u64>,
     is_still_authorized: FAuth,
@@ -13071,10 +13157,16 @@ where
         return Ok(PendingConditionalSniffOutcome::PeerClosedBeforeData);
     }
     if initial.bytes_read > 0 {
-        return Ok(PendingConditionalSniffOutcome::ClientDataReady {
+        return complete_pending_conditional_sniff_head(
+            client_stream,
+            first_buf,
             initial,
-            preconnected_direct: None,
-        });
+            None,
+            incomplete_head_timeout,
+            policy_rx,
+            &is_still_authorized,
+        )
+        .await;
     }
     if !is_still_authorized() {
         return Ok(PendingConditionalSniffOutcome::Revoked);
@@ -13088,6 +13180,7 @@ where
             client_stream,
             first_buf,
             initial_sniff_timeout,
+            incomplete_head_timeout,
             idle_sleep,
             policy_rx,
             &is_still_authorized,
@@ -13110,6 +13203,7 @@ where
                                 client_stream,
                                 first_buf,
                                 initial_sniff_timeout,
+                                incomplete_head_timeout,
                                 idle_sleep,
                                 policy_rx,
                                 &is_still_authorized,
@@ -13129,10 +13223,16 @@ where
                                 initial_sniff_timeout,
                             )
                             .await?;
-                            return Ok(PendingConditionalSniffOutcome::ClientDataReady {
-                                initial: finished,
-                                preconnected_direct: None,
-                            });
+                            return complete_pending_conditional_sniff_head(
+                                client_stream,
+                                first_buf,
+                                finished,
+                                None,
+                                incomplete_head_timeout,
+                                policy_rx,
+                                &is_still_authorized,
+                            )
+                            .await;
                         }
                         Err(e) => return Err(e.into()),
                     }
@@ -13163,10 +13263,16 @@ where
                             initial_sniff_timeout,
                         )
                         .await?;
-                        return Ok(PendingConditionalSniffOutcome::ClientDataReady {
-                            initial: finished,
-                            preconnected_direct: Some(upstream),
-                        });
+                        return complete_pending_conditional_sniff_head(
+                            client_stream,
+                            first_buf,
+                            finished,
+                            Some(upstream),
+                            incomplete_head_timeout,
+                            policy_rx,
+                            &is_still_authorized,
+                        )
+                        .await;
                     }
                     Err(e) => return Err(e.into()),
                 }
@@ -13179,6 +13285,7 @@ where
                             client_stream,
                             first_buf,
                             initial_sniff_timeout,
+                            incomplete_head_timeout,
                             idle_sleep,
                             policy_rx,
                             &is_still_authorized,
@@ -13700,6 +13807,7 @@ async fn handle_pending_conditional_sniff_tcp_flow(
         &mut first_buf,
         flow.orig_dst_port,
         PENDING_CONDITIONAL_INITIAL_SNIFF_TIMEOUT,
+        PENDING_CONDITIONAL_INCOMPLETE_HEAD_TIMEOUT,
         PENDING_CONDITIONAL_PRECONNECT_IDLE_TIMEOUT,
         &mut policy_rx,
         || is_tcp_flow_still_authorized(&state, &flow, orig_dst_ip),
@@ -32008,6 +32116,7 @@ mod tests {
             &mut buf,
             443,
             Duration::from_millis(60),
+            Duration::from_millis(500),
             Duration::from_secs(2),
             &mut rx,
             || true,
@@ -32051,6 +32160,7 @@ mod tests {
             &mut buf,
             9443,
             Duration::from_millis(60),
+            Duration::from_millis(500),
             Duration::from_secs(2),
             &mut rx,
             || true,
@@ -32090,6 +32200,7 @@ mod tests {
             &mut buf,
             22,
             Duration::from_millis(50),
+            Duration::from_millis(500),
             Duration::from_secs(2),
             &mut rx,
             || true,
@@ -32122,6 +32233,7 @@ mod tests {
             &mut buf,
             443,
             Duration::from_millis(40),
+            Duration::from_millis(500),
             Duration::from_secs(5),
             &mut rx,
             || authorized_cb.load(Ordering::Acquire),
@@ -32150,6 +32262,7 @@ mod tests {
             &mut buf,
             9443,
             Duration::from_millis(25),
+            Duration::from_millis(500),
             Duration::from_secs(2),
             &mut rx,
             || true,
@@ -32184,6 +32297,267 @@ mod tests {
             .unwrap();
         assert_eq!(res.sniffed, None);
         assert!(res.http_request_head_incomplete);
+        drop(client_w);
+    }
+
+    #[tokio::test]
+    async fn phase2b_incomplete_head_continuation_completes_slow_http_and_tls_and_bounds_truncation() {
+        let build_hello = |sni: &str| -> Vec<u8> {
+            let name = sni.as_bytes();
+            let mut ext = Vec::new();
+            let list_len = (1 + 2 + name.len()) as u16;
+            ext.extend_from_slice(&0x0000u16.to_be_bytes());
+            ext.extend_from_slice(&(list_len + 2).to_be_bytes());
+            ext.extend_from_slice(&list_len.to_be_bytes());
+            ext.push(0x00);
+            ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            ext.extend_from_slice(name);
+
+            let mut body = Vec::new();
+            body.extend_from_slice(&[0x03, 0x03]);
+            body.extend_from_slice(&[0x22; 32]);
+            body.push(0x00);
+            body.extend_from_slice(&2u16.to_be_bytes());
+            body.extend_from_slice(&[0x13, 0x01]);
+            body.push(0x01);
+            body.push(0x00);
+            body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+            body.extend_from_slice(&ext);
+
+            let mut hs = vec![0x01];
+            let hs_len = body.len() as u32;
+            hs.push(((hs_len >> 16) & 0xFF) as u8);
+            hs.push(((hs_len >> 8) & 0xFF) as u8);
+            hs.push((hs_len & 0xFF) as u8);
+            hs.extend_from_slice(&body);
+
+            let mut rec = vec![0x16, 0x03, 0x01];
+            rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+            rec.extend_from_slice(&hs);
+            rec
+        };
+
+        let state = make_forward_test_state();
+        let proxy_cfg = ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Mihomo".into(),
+            protocol: antlane_common::ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 17890,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        *state.mihomo_proxy.write().unwrap() = Some(proxy_cfg.clone());
+        let proxy_rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "ProxyOpenAI".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "app.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: None,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: Some(antlane_common::FlowTargetCriteria {
+                domains: vec!["+.openai.com".into()],
+                ..Default::default()
+            }),
+        };
+        let cfg = AppConfig {
+            engine_enabled: true,
+            proxies: vec![proxy_cfg],
+            rules: vec![proxy_rule.clone()],
+            ..AppConfig::default()
+        };
+        let resolved = ResolvedProcess {
+            pid: 9001,
+            exe_path: r"C:\Apps\app.exe".into(),
+            exe_name: "app.exe".into(),
+            root_process_name: None,
+            root_pid: Some(9001),
+            root_process_path: None,
+            shim_name: None,
+            inheritance_source: antlane_common::LineageInheritanceSource::DirectMatch,
+            creation_time: 100,
+            preset_id: None,
+            rule: proxy_rule.clone(),
+        };
+        let flow = NatFlowEntry {
+            flow_id: 99,
+            orig_dst_port: 443,
+            if_idx: 0,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id: proxy_rule.id,
+            rule_name: proxy_rule.name.clone(),
+            mihomo_target: None,
+            upstream_fingerprint: None,
+            rule_match_mode: proxy_rule.match_mode,
+            rule_pattern: "app.exe".into(),
+            pid: 9001,
+            process_name: "app.exe".into(),
+            process_path: r"C:\Apps\app.exe".into(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            is_conditional_direct_fake_ip: false,
+            pending_conditional_sniff: true,
+            matched_scope_domain: None,
+            preset_id: None,
+            process_creation_time: 100,
+            kill_switch: false,
+            ks_strict_epoch: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new()),
+        };
+
+        // 1. Segmented HTTP header spanning past the 120ms initial timeout
+        let (mut client_w, mut client_r) = tokio::io::duplex(4096);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let writer = tokio::spawn(async move {
+            client_w
+                .write_all(b"GET / HTTP/1.1\r\nHost: api.op")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            client_w.write_all(b"enai.com\r\n\r\n").await.unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            80,
+            PENDING_CONDITIONAL_INITIAL_SNIFF_TIMEOUT,
+            Duration::from_millis(800),
+            Duration::from_secs(2),
+            &mut rx,
+            || true,
+            || async {
+                let (u_a, _u_b) = tokio::io::duplex(1024);
+                Ok(u_a)
+            },
+        )
+        .await
+        .unwrap();
+        writer.await.unwrap();
+        match outcome {
+            PendingConditionalSniffOutcome::ClientDataReady { initial, .. } => {
+                assert!(!initial.http_request_head_incomplete);
+                let dom = initial.sniffed.as_ref().map(|s| s.domain.as_str());
+                assert_eq!(dom, Some("api.openai.com"));
+                assert!(matches!(
+                    decide_pending_conditional_tcp_flow_with_resolved(
+                        &state,
+                        &cfg,
+                        &flow,
+                        Ipv4Addr::new(104, 18, 2, 3),
+                        dom,
+                        Some(&resolved),
+                        true,
+                    ),
+                    PendingConditionalTcpDecision::Proxy { .. }
+                ));
+            }
+            _ => panic!("expected ClientDataReady for slow segmented HTTP"),
+        }
+
+        // 2. Segmented TLS ClientHello spanning past the 120ms initial timeout
+        let (mut client_w, mut client_r) = tokio::io::duplex(4096);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let hello = build_hello("api.openai.com");
+        let writer = tokio::spawn(async move {
+            client_w.write_all(&hello[..16]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            client_w.write_all(&hello[16..]).await.unwrap();
+        });
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            443,
+            PENDING_CONDITIONAL_INITIAL_SNIFF_TIMEOUT,
+            Duration::from_millis(800),
+            Duration::from_secs(2),
+            &mut rx,
+            || true,
+            || async {
+                let (u_a, _u_b) = tokio::io::duplex(1024);
+                Ok(u_a)
+            },
+        )
+        .await
+        .unwrap();
+        writer.await.unwrap();
+        match outcome {
+            PendingConditionalSniffOutcome::ClientDataReady { initial, .. } => {
+                assert!(!initial.tls_client_hello_incomplete);
+                let dom = initial.sniffed.as_ref().map(|s| s.domain.as_str());
+                assert_eq!(dom, Some("api.openai.com"));
+                assert!(matches!(
+                    decide_pending_conditional_tcp_flow_with_resolved(
+                        &state,
+                        &cfg,
+                        &flow,
+                        Ipv4Addr::new(104, 18, 2, 3),
+                        dom,
+                        Some(&resolved),
+                        true,
+                    ),
+                    PendingConditionalTcpDecision::Proxy { .. }
+                ));
+            }
+            _ => panic!("expected ClientDataReady for slow segmented TLS ClientHello"),
+        }
+
+        // 3. Permanently truncated HTTP Host times out after incomplete_head_timeout (never "api.op")
+        let (mut client_w, mut client_r) = tokio::io::duplex(4096);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        client_w
+            .write_all(b"GET / HTTP/1.1\r\nHost: api.op")
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; MAX_TLS_CLIENT_HELLO_SNIFF_LEN];
+        let start = Instant::now();
+        let outcome = sniff_pending_conditional_client_or_probe_direct(
+            &mut client_r,
+            &mut buf,
+            80,
+            Duration::from_millis(40),
+            Duration::from_millis(120),
+            Duration::from_secs(2),
+            &mut rx,
+            || true,
+            || async {
+                let (u_a, _u_b) = tokio::io::duplex(1024);
+                Ok(u_a)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        match outcome {
+            PendingConditionalSniffOutcome::ClientDataReady { initial, .. } => {
+                assert_eq!(initial.sniffed, None);
+                assert!(initial.http_request_head_incomplete);
+            }
+            _ => panic!("expected ClientDataReady after bounded truncation timeout"),
+        }
         drop(client_w);
     }
 }

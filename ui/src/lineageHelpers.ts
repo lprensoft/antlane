@@ -503,7 +503,7 @@ export function evaluateAppendTargetToScope(
     existingPorts.length === 1 &&
     existingPorts[0] === portStr
   ) {
-    return { status: "exact", appendHost: cleanHost };
+    return { status: "exact", appendHost: cleanHost, appendPort: port };
   }
 
   return { status: "semantic_conflict" };

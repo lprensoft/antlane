@@ -584,7 +584,7 @@ describe("conditional target scope & split-lane IP/port/block helpers", () => {
         "2.2.2.2",
         443,
       ),
-      { status: "exact", appendHost: "2.2.2.2" },
+      { status: "exact", appendHost: "2.2.2.2", appendPort: 443 },
     );
     assert.deepEqual(
       lineageHelpers.evaluateAppendTargetToScope(
@@ -649,7 +649,15 @@ describe("conditional target scope & split-lane IP/port/block helpers", () => {
     });
     assert.equal(appendSamePort.ruleId, "rule-ip-port");
     assert.equal(appendSamePort.appendTargetScopeHost, "203.0.113.5");
-    assert.equal(appendSamePort.appendTargetScopePort, undefined);
+    assert.equal(appendSamePort.appendTargetScopePort, 443);
+    assert.deepEqual(
+      lineageHelpers.evaluateAppendTargetToScope(
+        ipPortRule.target_scope,
+        appendSamePort.appendTargetScopeHost,
+        appendSamePort.appendTargetScopePort,
+      ),
+      { status: "exact", appendHost: "203.0.113.5", appendPort: 443 },
+    );
     assert.equal(
       lineageHelpers.buildAppendTargetScopeEditJump(ipPortRule, {
         domain_sni: null,
