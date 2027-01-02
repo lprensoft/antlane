@@ -11142,14 +11142,6 @@ html[data-palette-texture="on"] :where(
   white-space: nowrap;
 }
 
-@media (max-width: 680px) {
-  .rule-outbound-grid,
-  .rule-core-toggles-grid,
-  .rule-target-scope-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
 .rule-target-scope-panel {
   display: flex;
   flex-direction: column;
@@ -11165,6 +11157,65 @@ html[data-palette-texture="on"] :where(
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   align-items: start;
+}
+
+.rule-target-scope-layout {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-areas:
+    "hosts-input right-controls"
+    "hosts-hint ports-hint";
+  column-gap: 12px;
+  row-gap: 8px;
+  align-items: stretch;
+}
+
+.rule-target-scope-hosts-field {
+  grid-area: hosts-input;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.rule-target-scope-hosts-textarea {
+  flex: 1 1 auto;
+  min-height: 112px;
+  resize: vertical;
+}
+
+.rule-target-scope-right-col {
+  grid-area: right-controls;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.rule-target-scope-hosts-hint {
+  grid-area: hosts-hint;
+  margin-top: 0;
+}
+
+.rule-target-scope-ports-hint {
+  grid-area: ports-hint;
+  margin-top: 0;
+}
+
+@media (max-width: 680px) {
+  .rule-outbound-grid,
+  .rule-core-toggles-grid,
+  .rule-target-scope-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .rule-target-scope-layout {
+    grid-template-columns: 1fr;
+    grid-template-areas:
+      "hosts-input"
+      "hosts-hint"
+      "right-controls"
+      "ports-hint";
+  }
 }
 
 .rule-target-scope-presets {
