@@ -361,6 +361,44 @@ describe("rule multi-node group helpers", () => {
     assert.equal(pinnedActive.isPinned, true);
     assert.equal(pinnedActive.sourceLabel, "Sub A · Pinned");
     assert.equal(pinnedActive.delayMs, 40);
+
+    // Single-profile sticky mode keeps pinned active-profile entries visible even after deselecting the last pinned member
+    const stickySingle = helpers.buildCustomGroupMemberCatalog({
+      proxies: [],
+      customProxyGroups: [],
+      activeProfileId: activeId,
+      activeProfileLabel: "Active",
+      activePinnedTag: "Pinned",
+      dedicatedGroupLabel: "Dedicated",
+      groupsGroupLabel: "Groups",
+      allFilterLabel: "All",
+      selectedMembers: [],
+      keepActivePinnedEntries: true,
+      mihomoProxiesSnap: {
+        mode: "rule",
+        bindable_nodes: ["HK-01", "HK-02"],
+        nodes: {
+          "HK-01": { name: "HK-01", proxy_type: "ss", udp: true },
+          "HK-02": { name: "HK-02", proxy_type: "ss", udp: true },
+        },
+        groups: [],
+      },
+      profileBindableNodes: [
+        {
+          profile_id: activeId,
+          profile_name: "Sub A",
+          nodes: [
+            { name: "HK-01", proxy_type: "ss" },
+            { name: "HK-02", proxy_type: "ss" },
+          ],
+        },
+      ],
+    });
+    const pinnedHk02 = types.crossProfileNodeMihomoName(activeId, "HK-02");
+    assert.ok(
+      stickySingle.items.some((i) => i.value === pinnedHk02 && i.isPinned === true),
+      "pinned entries must stay available after unchecking the last pinned node in single-profile mode",
+    );
   });
 
   it("formatCustomProxyGroupCountSummary reports provider-only dynamic groups without 0 nodes", () => {
@@ -474,6 +512,7 @@ describe("rule multi-node group integration and i18n checks", () => {
       "customGroups.sharedEditNotice",
       "customGroups.referencedRenameLockedHint",
       "customGroups.duplicateAsNewBtn",
+      "customGroups.duplicateModeNotice",
       "customGroups.duplicateNameErr",
       "customGroups.nameConflictSubscriptionErr",
       "customGroups.sharedEditNoticeWithPresets",
@@ -506,6 +545,13 @@ describe("rule multi-node group integration and i18n checks", () => {
     assert.ok(!proxiesSrc.includes('className="custom-group-form"'));
     const modalSrc = fs.readFileSync(path.join(uiRoot, "src/components/CustomProxyGroupModal.tsx"), "utf8");
     assert.ok(modalSrc.includes("if (!open) {\n    return null;\n  }") || modalSrc.includes("if (!open) {\r\n    return null;\r\n  }"));
+    assert.ok(modalSrc.includes("keepActivePinnedEntries: stickyActivePinned"));
+    const dupStart = modalSrc.indexOf("const handleDuplicateAsNew =");
+    const dupEnd = modalSrc.indexOf("const parsedIntervalNum =", dupStart);
+    assert.ok(dupStart > -1 && dupEnd > dupStart);
+    const dupBlock = modalSrc.slice(dupStart, dupEnd);
+    assert.ok(dupBlock.includes("setDuplicatingAsNew(true)"));
+    assert.ok(!dupBlock.includes("api.saveCustomProxyGroup"));
 
     const rulesTagStart = appSrc.indexOf("<RulesPage");
     const rulesTagEnd = appSrc.indexOf("/>", rulesTagStart);

@@ -125,12 +125,15 @@ export function CustomProxyGroupModal({
     useState<LoadBalanceStrategy>("consistent_hashing");
   const [savingGroup, setSavingGroup] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [duplicatingAsNew, setDuplicatingAsNew] = useState(false);
+  const [stickyActivePinned, setStickyActivePinned] = useState(false);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
 
   const proxies = status?.config.proxies ?? [];
   const customProxyGroups = status?.config.custom_proxy_groups ?? [];
   const activeProfileId = status?.mihomo?.active_profile_id ?? null;
 
-  const isEditing = Boolean(editingGroup);
+  const isEditing = Boolean(editingGroup) && !duplicatingAsNew;
   const renameLocked = Boolean(
     isEditing && referenceInfo && referenceInfo.totalCount > 0,
   );
@@ -148,7 +151,20 @@ export function CustomProxyGroupModal({
     setPendingSourceIds([]);
     setShowSourcePreviewNodes(false);
     setBackendSourcesPreview(null);
+    setDuplicatingAsNew(false);
     previewReqSeqRef.current += 1;
+
+    const activePidLower = activeProfileId?.trim().toLowerCase() || null;
+    const pinnedActivePrefix = activePidLower
+      ? `antlane-xp-n-${activePidLower.replace(/-/g, "")}-`
+      : null;
+    const hasPinnedActive = (list: readonly string[]) =>
+      Boolean(
+        pinnedActivePrefix &&
+          list.some((m) =>
+            m.trim().toLowerCase().startsWith(pinnedActivePrefix),
+          ),
+      );
 
     if (editingGroup) {
       const normalizedSources: CustomProxyGroupSource[] = (
@@ -165,6 +181,7 @@ export function CustomProxyGroupModal({
       setGroupName(editingGroup.name);
       setGroupType(editingGroup.group_type);
       setGroupMembers([...editingGroup.members]);
+      setStickyActivePinned(hasPinnedActive(editingGroup.members));
       setGroupSources(normalizedSources);
       setGroupInterval(String(iv));
       setGroupTolerance(String(tol));
@@ -186,6 +203,7 @@ export function CustomProxyGroupModal({
         initialDraft?.groupType ?? (entryMode === "quick" ? "fallback" : "select"),
       );
       setGroupMembers(initialMembers);
+      setStickyActivePinned(hasPinnedActive(initialMembers));
       if (initialMembers.length > 0) {
         const pinnedIds = new Set<string>();
         for (const m of initialMembers) {
@@ -286,6 +304,7 @@ export function CustomProxyGroupModal({
       groupsGroupLabel: t("proxies.dialerProxyCustomGroupsGroup"),
       allFilterLabel: t("customGroups.sourceFilterAll"),
       selectedMembers: groupMembers,
+      keepActivePinnedEntries: stickyActivePinned,
       mihomoProxiesSnap,
       profileBindableNodes,
     });
@@ -298,6 +317,7 @@ export function CustomProxyGroupModal({
     editingGroup?.name,
     activeProfileId,
     groupMembers,
+    stickyActivePinned,
     mihomoProxiesSnap,
     profileBindableNodes,
     t,
@@ -699,7 +719,7 @@ export function CustomProxyGroupModal({
     }
   };
 
-  const handleDuplicateAsNew = async () => {
+  const handleDuplicateAsNew = () => {
     if (!editingGroup || savingGroup || serviceOffline) return;
     setFormError(null);
     const dupReserved = new Set(reservedNames.allTakenNamesCi);
@@ -711,21 +731,13 @@ export function CustomProxyGroupModal({
       existingGroups: customProxyGroups,
       reservedNames: dupReserved,
     });
-    const payload = buildValidatedPayload({
-      id: crypto.randomUUID(),
-      name: suggestedName,
+    setGroupId(crypto.randomUUID());
+    setGroupName(suggestedName);
+    setDuplicatingAsNew(true);
+    window.requestAnimationFrame(() => {
+      nameInputRef.current?.focus();
+      nameInputRef.current?.select();
     });
-    if (!payload) return;
-    setSavingGroup(true);
-    try {
-      await api.saveCustomProxyGroup(payload);
-      await onSaved(payload);
-      onClose();
-    } catch (err) {
-      setFormError(String(err));
-    } finally {
-      setSavingGroup(false);
-    }
   };
 
   const parsedIntervalNum = Number(groupInterval.trim());
@@ -815,6 +827,14 @@ export function CustomProxyGroupModal({
         className="custom-group-modal-form"
         onSubmit={handleSubmit}
       >
+        {duplicatingAsNew && editingGroup && (
+          <div className="inline-hint">
+            {t("customGroups.duplicateModeNotice", {
+              name: editingGroup.name,
+            })}
+          </div>
+        )}
+
         {hasOtherReferences && referenceInfo && (
           <div className="inline-hint warn">
             {(referenceInfo.otherPresetCount ?? 0) > 0
@@ -834,6 +854,7 @@ export function CustomProxyGroupModal({
               {t("customGroups.nameLabel")}
             </label>
             <input
+              ref={nameInputRef}
               id="custom-group-name"
               className="input"
               type="text"

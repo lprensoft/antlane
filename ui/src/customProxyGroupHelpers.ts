@@ -987,6 +987,7 @@ export interface BuildCustomGroupMemberCatalogParams {
   groupsGroupLabel: string;
   allFilterLabel: string;
   selectedMembers?: readonly string[];
+  keepActivePinnedEntries?: boolean;
   mihomoProxiesSnap?: MihomoProxiesSnapshot | null;
   profileBindableNodes: readonly ProfileBindableNodesEntry[];
 }
@@ -1010,6 +1011,7 @@ export function buildCustomGroupMemberCatalog({
   groupsGroupLabel,
   allFilterLabel,
   selectedMembers,
+  keepActivePinnedEntries,
   mihomoProxiesSnap,
   profileBindableNodes,
 }: BuildCustomGroupMemberCatalogParams): CustomGroupMemberCatalog {
@@ -1043,8 +1045,11 @@ export function buildCustomGroupMemberCatalog({
         m.trim().toLowerCase().startsWith(pinnedActivePrefix),
       ),
   );
-  const includeActivePinnedEntries =
-    profileBindableNodes.length >= 2 || hasSelectedPinnedActive;
+  const includeActivePinnedEntries = Boolean(
+    profileBindableNodes.length >= 2 ||
+      hasSelectedPinnedActive ||
+      keepActivePinnedEntries,
+  );
 
   // 1. Active profile bindable nodes (follow current active subscription)
   const liveBindable = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
