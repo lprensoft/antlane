@@ -4117,6 +4117,8 @@ export default function App() {
               locale={locale}
               t={t}
               onRefreshStatus={refreshStatus}
+              onRefreshMihomoProxies={refreshMihomoProxies}
+              onProxyMutated={invalidateExitIpCache}
               onSaveMihomoPatch={saveMihomoConfigPatch}
               mihomoPending={mihomoPending}
               ruleCoordinator={ruleCoordinatorRef.current}

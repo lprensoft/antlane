@@ -4502,6 +4502,26 @@ fn inject_custom_proxies_and_groups(
     )
 }
 
+fn extract_root_proxy_and_group_names_ci(root: &Mapping) -> (HashSet<String>, HashSet<String>) {
+    let extract = |key: &str| -> HashSet<String> {
+        mapping_get_ci(root, key)
+            .and_then(Value::as_sequence)
+            .map(|seq| {
+                seq.iter()
+                    .filter_map(|item| {
+                        item.as_mapping()
+                            .and_then(|m| mapping_get_ci(m, "name"))
+                            .and_then(yaml_mihomo_string)
+                            .map(|n| n.trim().to_ascii_lowercase())
+                            .filter(|n| !n.is_empty())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (extract("proxy-groups"), extract("proxies"))
+}
+
 fn inject_custom_proxies_and_groups_with_expanded(
     root: &mut Mapping,
     custom_proxies: &[ProxyServerConfig],
@@ -4511,32 +4531,7 @@ fn inject_custom_proxies_and_groups_with_expanded(
 ) -> (Vec<BrokenCustomProxyInfo>, Vec<CustomProxyGroupRuntimeStatus>) {
     strip_reserved_custom_proxies_from_root(root);
 
-    let root_group_names_ci: HashSet<String> = mapping_get_ci(root, "proxy-groups")
-        .and_then(Value::as_sequence)
-        .map(|seq| {
-            seq.iter()
-                .filter_map(|item| {
-                    item.as_mapping()
-                        .and_then(|m| mapping_get_ci(m, "name"))
-                        .and_then(yaml_mihomo_string)
-                        .map(|n| n.trim().to_ascii_lowercase())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let root_proxy_names_ci: HashSet<String> = mapping_get_ci(root, "proxies")
-        .and_then(Value::as_sequence)
-        .map(|seq| {
-            seq.iter()
-                .filter_map(|item| {
-                    item.as_mapping()
-                        .and_then(|m| mapping_get_ci(m, "name"))
-                        .and_then(yaml_mihomo_string)
-                        .map(|n| n.trim().to_ascii_lowercase())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let (root_group_names_ci, root_proxy_names_ci) = extract_root_proxy_and_group_names_ci(root);
 
     let mut broken_reasons: HashMap<Uuid, String> = HashMap::new();
     let mut order: Vec<Uuid> = Vec::new();
@@ -25352,6 +25347,22 @@ impl MihomoManager {
         *self.active_profile_bindable_names_cache.write().unwrap() =
             Some((active_id, stamp.0, stamp.1, names.clone()));
         names
+    }
+
+    pub fn active_profile_and_template_reserved_names_ci(&self) -> Result<HashSet<String>> {
+        let (effective_yaml, _) = self.read_effective_profile_yaml()?;
+        let Some(yaml_str) = effective_yaml else {
+            return Ok(HashSet::new());
+        };
+        let mut doc = serde_yaml::from_str::<Value>(&yaml_str)
+            .map_err(|e| anyhow!("无法解析当前订阅/路由模板 YAML 以校验名称冲突: {e}"))?;
+        apply_yaml_merge_recursive(&mut doc)?;
+        let root = doc
+            .as_mapping()
+            .ok_or_else(|| anyhow!("当前订阅/路由模板 YAML 根节点不是有效的映射对象"))?;
+        let (mut groups_ci, proxies_ci) = extract_root_proxy_and_group_names_ci(root);
+        groups_ci.extend(proxies_ci);
+        Ok(groups_ci)
     }
 
     pub fn list_all_profile_bindable_nodes(&self) -> Vec<ProfileBindableNodesEntry> {
@@ -95491,5 +95502,111 @@ proxy-providers:
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_profile_and_template_reserved_names_ci_collects_nodes_and_groups() {
+        let dir = std::env::temp_dir().join(format!("antlane-cpg-reserved-{}", Uuid::new_v4()));
+        let cfg_path = dir.join("config.json");
+        let home_dir = mihomo_home_dir(&cfg_path);
+        fs::create_dir_all(profiles_dir(&home_dir)).unwrap();
+        let prof_id = Uuid::new_v4();
+        let prof_yaml = r#"
+base_group: &base_group
+  name: "Cursor Group"
+  type: select
+  proxies:
+    - "HK Node 01"
+proxies:
+  - name: "HK Node 01"
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+  - name: 123
+    type: ss
+    server: 1.2.3.5
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: "Normal"
+    type: select
+    proxies:
+      - "HK Node 01"
+  - <<: *base_group
+"#;
+        fs::write(profile_file_path(&home_dir, prof_id), prof_yaml).unwrap();
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        // No active profile/template returns Ok(empty)
+        assert!(mgr.active_profile_and_template_reserved_names_ci().unwrap().is_empty());
+
+        {
+            let mut reg = mgr.profiles.write().unwrap();
+            reg.profiles = vec![MihomoProfile {
+                id: prof_id,
+                name: "SubA".into(),
+                source_type: ProfileSourceType::Local,
+                url: None,
+                user_agent: None,
+                update_interval_minutes: 0,
+                use_proxy_for_update: false,
+                updated_at_ms: 0,
+                subscription_info: None,
+                home_page: None,
+                last_error: None,
+            }];
+            reg.active_profile_id = Some(prof_id);
+            save_registry(&home_dir, &reg).unwrap();
+        }
+
+        // Without routing template: normal string, merge-key inherited group, and unquoted numeric scalar all detected
+        let reserved = mgr.active_profile_and_template_reserved_names_ci().unwrap();
+        assert!(reserved.contains("hk node 01"));
+        assert!(reserved.contains("normal"));
+        assert!(reserved.contains("cursor group"));
+        assert!(reserved.contains("123"));
+        assert!(!reserved.contains("nonexistent group"));
+
+        // With active routing template replacing proxy-groups: replaced subscription groups must NOT be falsely reserved
+        let tpl_id = Uuid::new_v4();
+        let tpl_yaml = r#"
+proxy-groups:
+  - name: "TemplateGroup"
+    type: select
+    proxies:
+      - "DIRECT"
+"#;
+        let tpl_path = template_file_path(&home_dir, tpl_id);
+        fs::create_dir_all(tpl_path.parent().unwrap()).unwrap();
+        fs::write(&tpl_path, tpl_yaml).unwrap();
+        {
+            let mut tpl_reg = mgr.routing_templates.write().unwrap();
+            tpl_reg.active_template_id = Some(tpl_id);
+            save_template_registry(&home_dir, &tpl_reg).unwrap();
+        }
+
+        let reserved_with_tpl = mgr.active_profile_and_template_reserved_names_ci().unwrap();
+        assert!(reserved_with_tpl.contains("hk node 01"));
+        assert!(reserved_with_tpl.contains("123"));
+        assert!(reserved_with_tpl.contains("templategroup"));
+        assert!(!reserved_with_tpl.contains("normal"));
+        assert!(!reserved_with_tpl.contains("cursor group"));
+
+        // Invalid YAML must return Err rather than silently returning an empty set
+        {
+            let mut tpl_reg = mgr.routing_templates.write().unwrap();
+            tpl_reg.active_template_id = None;
+            save_template_registry(&home_dir, &tpl_reg).unwrap();
+        }
+        fs::write(profile_file_path(&home_dir, prof_id), "proxy-groups: [unclosed").unwrap();
+        assert!(mgr.active_profile_and_template_reserved_names_ci().is_err());
+
+        // Missing active profile file must return Err
+        fs::remove_file(profile_file_path(&home_dir, prof_id)).unwrap();
+        assert!(mgr.active_profile_and_template_reserved_names_ci().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

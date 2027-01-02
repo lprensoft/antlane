@@ -39,7 +39,7 @@ test("ProxiesPage declares resolveDialerProxyLabel before dialerProxyOptions (no
 test("ProxiesPage includes saved custom proxy groups in dialerProxyOptions even when core is stopped", () => {
   const src = fs.readFileSync(pagePath, "utf8");
   const optionsIdx = src.indexOf("const dialerProxyOptions = useMemo");
-  const optionsEnd = src.indexOf("const groupMemberOptions = useMemo", optionsIdx);
+  const optionsEnd = src.indexOf("const resetProxyForm = () => {", optionsIdx);
   assert.ok(optionsIdx > -1 && optionsEnd > optionsIdx);
   const block = src.slice(optionsIdx, optionsEnd);
   assert.ok(
@@ -70,12 +70,12 @@ test("ProxiesPage renders custom proxy groups in dedicated groups sub-tab with c
   assert.ok(headerStart > -1 && headerEnd > headerStart, "expected groups header action branch");
   const headerBlock = src.slice(headerStart, headerEnd);
   assert.ok(
-    headerBlock.includes("!editingGroup ?"),
-    "groups header action must be hidden while editing an existing group",
+    headerBlock.includes("setEditingCustomGroup(null)"),
+    "groups header action must open shared modal in create mode",
   );
   assert.ok(
-    !headerBlock.includes("resetGroupForm("),
-    "collapsing/reopening groups form from header must preserve unsaved draft",
+    headerBlock.includes("setCustomGroupModalOpen(true)"),
+    "groups header action must open shared custom group modal",
   );
 
   const extStart = src.indexOf('{proxySubTab === "external" && (');
@@ -93,7 +93,7 @@ test("ProxiesPage renders custom proxy groups in dedicated groups sub-tab with c
   assert.ok(grpBlock.includes('t("customGroups.brokenBadge")'));
   assert.ok(grpBlock.includes('t("customGroups.privilegedBadge")'));
   assert.ok(src.includes("customProxyGroups={customProxyGroups}"));
-  assert.ok(src.includes("api.saveCustomProxyGroup("));
+  assert.ok(src.includes("<CustomProxyGroupModal"));
   assert.ok(src.includes("api.deleteCustomProxyGroup("));
 });
 
@@ -129,11 +129,12 @@ test("styles.css custom-group rules strictly follow rounded-rectangle geometry (
   );
 });
 
-test("ProxiesPage custom group form inputs use .input and match control heights", () => {
-  const src = fs.readFileSync(pagePath, "utf8");
-  const formStart = src.indexOf('className="custom-group-form"');
+test("CustomProxyGroupModal form inputs use .input and match control heights", () => {
+  const modalPath = path.resolve(__dirname, "../src/components/CustomProxyGroupModal.tsx");
+  const src = fs.readFileSync(modalPath, "utf8");
+  const formStart = src.indexOf('className="custom-group-modal-form"');
   const formEnd = src.indexOf("</form>", formStart);
-  assert.ok(formStart > -1 && formEnd > formStart, "expected custom-group-form block");
+  assert.ok(formStart > -1 && formEnd > formStart, "expected custom-group-modal-form block");
   const formBlock = src.slice(formStart, formEnd);
 
   assert.match(formBlock, /id="custom-group-name"\s+className="input"/);
@@ -146,15 +147,5 @@ test("ProxiesPage custom group form inputs use .input and match control heights"
   assert.ok(
     !segMatch[0].includes('size="sm"'),
     "groupType SegmentedControl must use default md height to match #custom-group-name input",
-  );
-
-  const pickerStart = formBlock.indexOf('className="custom-group-member-picker"');
-  const pickerEnd = formBlock.indexOf("</div>", pickerStart);
-  assert.ok(pickerStart > -1 && pickerEnd > pickerStart);
-  const pickerBlock = formBlock.slice(pickerStart, pickerEnd);
-  assert.ok(pickerBlock.includes("fullWidth"), "member picker CustomSelect should be fullWidth");
-  assert.ok(
-    !pickerBlock.includes('size="sm"'),
-    "member picker add Button must use default md height to match CustomSelect",
   );
 });

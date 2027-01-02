@@ -7,7 +7,14 @@ import {
   type FormEvent,
 } from "react";
 import { api } from "../api";
-import { buildCustomProxyGroupOptions } from "../customProxyGroupHelpers";
+import {
+  buildCustomProxyGroupOptions,
+  canSeedRuleTargetAsGroupMember,
+  collectCustomProxyGroupReferenceInfo,
+  collectCustomProxyGroupReservedNames,
+  formatCustomProxyGroupCountSummary,
+  suggestCustomProxyGroupName,
+} from "../customProxyGroupHelpers";
 import type { TranslationKey } from "../i18n";
 import {
   getAdminReadOnlyTooltip,
@@ -50,14 +57,18 @@ import {
   PASSWORD_MASK,
   crossProfileNodeMihomoName,
   customProxyMihomoName,
+  formatCrossProfileTargetDisplay,
   formatProxyProtocolLabel,
   isCrossProfileMihomoName,
   parseCrossProfileNodeMihomoName,
+  parseCrossProfileProviderNodeMihomoName,
   parseCustomProxyMihomoName,
   type AppRule,
   type AppSplitLaneRule,
   type CustomListenerConfig,
   type CustomListenerRuntimeStatus,
+  type CustomProxyGroupConfig,
+  type CustomProxyGroupType,
   type EngineStatus,
   type FlowTargetCriteria,
   type InboundListenScope,
@@ -135,6 +146,7 @@ import {
   FolderIcon,
   GlobeIcon,
   InfoIcon,
+  LayersIcon,
   LockIcon,
   PlusIcon,
   RefreshIcon,
@@ -158,6 +170,10 @@ import {
   isExitGuardDriftTriggered,
   type ExitGuardDraft,
 } from "../exitGuardHelpers";
+import {
+  CustomProxyGroupModal,
+  type CustomProxyGroupModalDraft,
+} from "../components/CustomProxyGroupModal";
 import { RuleAppIcon } from "../components/RuleAppIcon";
 import { RuleExitProbeBadge } from "../components/RuleExitProbeBadge";
 import { ShimsTabPanel } from "../components/ShimsTabPanel";
@@ -300,6 +316,8 @@ interface RulesPageProps {
   locale?: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshStatus: (force?: boolean) => Promise<void>;
+  onRefreshMihomoProxies?: (force?: boolean) => Promise<void>;
+  onProxyMutated?: () => void;
   onSaveMihomoPatch?: (patch: Partial<MihomoConfig>) => Promise<boolean>;
   mihomoPending?: boolean;
   ruleCoordinator: RuleMutationCoordinator;
@@ -364,6 +382,8 @@ export function RulesPage({
   locale = "zh-CN",
   t,
   onRefreshStatus,
+  onRefreshMihomoProxies,
+  onProxyMutated,
   onSaveMihomoPatch = async () => false,
   mihomoPending = false,
   ruleCoordinator,
@@ -483,6 +503,11 @@ export function RulesPage({
 
   // Shared Direct Bypass Policy state (Modal)
   const [directBypassModalOpen, setDirectBypassModalOpen] = useState(false);
+  const [customGroupModalOpen, setCustomGroupModalOpen] = useState(false);
+  const [customGroupModalEditing, setCustomGroupModalEditing] =
+    useState<CustomProxyGroupConfig | null>(null);
+  const [customGroupModalDraft, setCustomGroupModalDraft] =
+    useState<CustomProxyGroupModalDraft | null>(null);
   const [lanTargetsText, setLanTargetsText] = useState("");
   const [excludeDefaultGateway, setExcludeDefaultGateway] = useState(true);
   const [allowDuringKillSwitch, setAllowDuringKillSwitch] = useState(false);
@@ -1406,6 +1431,9 @@ export function RulesPage({
     setShowTargetMenu(false);
     setShowAdvancedNet(false);
     setTargetMissingError(false);
+    setCustomGroupModalOpen(false);
+    setCustomGroupModalEditing(null);
+    setCustomGroupModalDraft(null);
     closeAppPicker();
   };
 
@@ -3721,7 +3749,12 @@ export function RulesPage({
           <Modal
             open={ruleEditorOpen}
             onClose={closeRuleEditor}
-            preventClose={ruleSaving || showProcessPicker || directBypassModalOpen}
+            preventClose={
+              ruleSaving ||
+              showProcessPicker ||
+              directBypassModalOpen ||
+              customGroupModalOpen
+            }
             size="lg"
             cardClassName="rule-editor-modal"
             bodyClassName="rule-editor-modal-body"
@@ -4288,7 +4321,56 @@ export function RulesPage({
                             </div>
                           )}
                           <div className="field">
-                            <label>{t("rules.proxyTargetLabel")}</label>
+                            <div className="rule-target-label-row">
+                              <label>{t("rules.proxyTargetLabel")}</label>
+                              <button
+                                type="button"
+                                className="rule-multi-node-trigger"
+                                disabled={formDisabled || serviceOffline}
+                                title={t("rules.multiNodeBtnTip")}
+                                onClick={() => {
+                                  const baseLabel = isBatchMode
+                                    ? t("rules.customGroupBatchFallbackName")
+                                    : deriveTargetDisplayName(ruleName, matchMode, pattern);
+                                  const reserved =
+                                    collectCustomProxyGroupReservedNames({
+                                      customProxyGroups,
+                                      customGroupStatuses:
+                                        status?.mihomo
+                                          ?.custom_proxy_group_statuses,
+                                      mihomoProxiesSnap,
+                                      activeProfileId:
+                                        status?.mihomo?.active_profile_id ??
+                                        null,
+                                      profileBindableNodes,
+                                    });
+                                  const suggestedName = suggestCustomProxyGroupName({
+                                    baseName: baseLabel,
+                                    fallbackName: t("rules.customGroupFallbackName"),
+                                    suffix: t("rules.customGroupDefaultSuffix"),
+                                    existingGroups: customProxyGroups,
+                                    reservedNames: reserved.allTakenNamesCi,
+                                  });
+                                  const seededMembers =
+                                    canSeedRuleTargetAsGroupMember(
+                                      ruleMihomoTarget,
+                                      customGroupTargetOpts.nameSet,
+                                    )
+                                      ? [ruleMihomoTarget]
+                                      : [];
+                                  setCustomGroupModalEditing(null);
+                                  setCustomGroupModalDraft({
+                                    name: suggestedName,
+                                    groupType: "fallback",
+                                    members: seededMembers,
+                                  });
+                                  setCustomGroupModalOpen(true);
+                                }}
+                              >
+                                <LayersIcon width={13} height={13} />
+                                <span>{t("rules.multiNodeBtn")}</span>
+                              </button>
+                            </div>
                             <CustomSelect
                               fullWidth
                               searchable
@@ -4308,6 +4390,134 @@ export function RulesPage({
                               onChange={setRuleMihomoTarget}
                               options={targetOptions}
                             />
+                            {ruleTargetSource === "" &&
+                              (() => {
+                                const trimmedTarget = ruleMihomoTarget.trim();
+                                const matchedGroup = trimmedTarget
+                                  ? customProxyGroups.find((g) => g.name === trimmedTarget)
+                                  : undefined;
+                                if (!matchedGroup) return null;
+                                const refInfo = collectCustomProxyGroupReferenceInfo({
+                                  groupId: matchedGroup.id,
+                                  groupName: matchedGroup.name,
+                                  config: status?.config,
+                                  mihomoCustomRules: status?.mihomo?.config?.custom_rules,
+                                  backendRefs: status?.custom_proxy_group_refs,
+                                  excludeRuleId: editingRule ? ruleId : null,
+                                  excludeGroupId: matchedGroup.id,
+                                });
+                                const rt = (
+                                  status?.mihomo?.custom_proxy_group_statuses ?? []
+                                ).find(
+                                  (s) =>
+                                    s.id.toLowerCase() ===
+                                    matchedGroup.id.toLowerCase(),
+                                );
+                                const liveGroup = mihomoProxiesSnap?.groups.find(
+                                  (g) => g.name === matchedGroup.name,
+                                );
+                                const isPriv = (
+                                  status?.privileged_custom_proxy_group_ids ?? []
+                                ).some(
+                                  (id) =>
+                                    id.toLowerCase() ===
+                                    matchedGroup.id.toLowerCase(),
+                                );
+                                const editGroupLocked =
+                                  serviceOffline ||
+                                  (isPriv
+                                    ? adminUac
+                                      ? relaunchingAdmin
+                                      : adminUnavailable
+                                    : false);
+                                const modeLabel =
+                                  matchedGroup.group_type === "fallback"
+                                    ? t("customGroups.typeFallback")
+                                    : matchedGroup.group_type === "url_test"
+                                      ? t("customGroups.typeUrlTest")
+                                      : matchedGroup.group_type === "load_balance"
+                                        ? t("customGroups.typeLoadBalance")
+                                        : t("customGroups.typeSelect");
+                                const countSummary =
+                                  formatCustomProxyGroupCountSummary({
+                                    group: matchedGroup,
+                                    runtimeStatus: rt,
+                                    t,
+                                  });
+                                const resolveNodeName = (target: string) => {
+                                  const cid = parseCustomProxyMihomoName(target);
+                                  if (cid) {
+                                    return (
+                                      proxies.find(
+                                        (p) => p.id.toLowerCase() === cid.toLowerCase(),
+                                      )?.name ?? target
+                                    );
+                                  }
+                                  if (
+                                    parseCrossProfileNodeMihomoName(target) ||
+                                    parseCrossProfileProviderNodeMihomoName(target)
+                                  ) {
+                                    return (
+                                      formatCrossProfileTargetDisplay(target, profiles) ??
+                                      target
+                                    );
+                                  }
+                                  return target;
+                                };
+                                return (
+                                  <div className="rule-selected-group-strip">
+                                    <div className="rule-selected-group-meta">
+                                      <Badge tone="info">{modeLabel}</Badge>
+                                      <span>{countSummary}</span>
+                                      {liveGroup?.now && (
+                                        <span className="rule-selected-group-now">
+                                          {t("customGroups.activeNow", {
+                                            name: resolveNodeName(liveGroup.now),
+                                          })}
+                                        </span>
+                                      )}
+                                      {rt?.state === "degraded" && (
+                                        <Badge tone="warn">
+                                          {t("customGroups.degradedBadge")}
+                                        </Badge>
+                                      )}
+                                      {rt?.state === "broken" && (
+                                        <Badge tone="danger">
+                                          {t("customGroups.brokenBadge")}
+                                        </Badge>
+                                      )}
+                                      {refInfo.otherCount > 0 && (
+                                        <Badge tone="neutral">
+                                          {t("rules.customGroupSharedBadge", {
+                                            count: refInfo.totalCount,
+                                          })}
+                                        </Badge>
+                                      )}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className="custom-group-inline-link-btn"
+                                      disabled={editGroupLocked}
+                                      title={
+                                        adminLocked && isPriv
+                                          ? t("customGroups.privilegedTip")
+                                          : t("rules.editGroupNodesBtn")
+                                      }
+                                      onClick={() => {
+                                        if (adminUac && isPriv) {
+                                          onRelaunchAsAdmin();
+                                          return;
+                                        }
+                                        setCustomGroupModalEditing(matchedGroup);
+                                        setCustomGroupModalDraft(null);
+                                        setCustomGroupModalOpen(true);
+                                      }}
+                                    >
+                                      {t("rules.editGroupNodesBtn")}
+                                    </button>
+                                  </div>
+                                );
+                              })()}
                           </div>
                         </div>
                         {ruleTargetSource !== "" && (
@@ -8566,6 +8776,49 @@ export function RulesPage({
           </>
         )}
       </Modal>
+
+      {customGroupModalOpen && (
+        <CustomProxyGroupModal
+          open={true}
+          onClose={() => {
+            setCustomGroupModalOpen(false);
+            setCustomGroupModalEditing(null);
+            setCustomGroupModalDraft(null);
+          }}
+          entryMode="quick"
+          editingGroup={customGroupModalEditing}
+          initialDraft={customGroupModalDraft}
+          referenceInfo={
+            customGroupModalEditing
+              ? collectCustomProxyGroupReferenceInfo({
+                  groupId: customGroupModalEditing.id,
+                  groupName: customGroupModalEditing.name,
+                  config: status?.config,
+                  mihomoCustomRules: status?.mihomo?.config?.custom_rules,
+                  backendRefs: status?.custom_proxy_group_refs,
+                  excludeRuleId: editingRule ? ruleId : null,
+                  excludeGroupId: customGroupModalEditing.id,
+                })
+              : null
+          }
+          allowDuplicateAsNew={true}
+          status={status}
+          serviceOffline={serviceOffline}
+          mihomoProxiesSnap={mihomoProxiesSnap}
+          mihomoProfiles={profiles}
+          profileBindableNodes={profileBindableNodes}
+          t={t}
+          onSaved={async (savedGroup) => {
+            onProxyMutated?.();
+            await onRefreshStatus(true);
+            if (status?.mihomo?.running) {
+              await onRefreshMihomoProxies?.(true);
+            }
+            setRuleTargetSource("");
+            setRuleMihomoTarget(savedGroup.name);
+          }}
+        />
+      )}
     </>
   );
 }

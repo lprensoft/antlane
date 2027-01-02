@@ -56,7 +56,7 @@ use antlane_common::{
     AppConfig, AppRule, AutomationConfig, AutomationRuntimeSummary, BackupEnvelopeInfo,
     BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning, ConfigPreset,
     ConfigPresetInput, ConnectionEvent, CustomListenerConfig, CustomProxyGroupConfig,
-    CustomProxyGroupType, DefaultAppPolicy,
+    CustomProxyGroupReferenceSummary, CustomProxyGroupType, DefaultAppPolicy,
     DiagnosticsSnapshot, DirectBypassConfig, DnsProxyScope, EngineStatus, ExitGuardAction,
     ExitIpInfo, GeoAssetInfo, GroupSelectionsState, InboundListenScope, InboundListenerProtocol,
     LanGuardReason, LiveLaneOutboundKind, MatchMode, MihomoConfig, MihomoCoreChannel,
@@ -3305,6 +3305,7 @@ impl AntlaneEngine {
             active_default_policy,
             presets_count,
             automation,
+            custom_proxy_group_refs,
         ) = {
             let reg = self.presets.read().unwrap();
             let cfg = self.state.config.read().unwrap().clone();
@@ -3327,6 +3328,11 @@ impl AntlaneEngine {
             automation.lan_guard_active = mihomo.lan_guard_active;
             automation.lan_guard_reason = mihomo.lan_guard_reason;
             automation.lan_guard_apply_error = mihomo.lan_guard_apply_error.clone();
+            let group_refs = Self::collect_all_custom_proxy_group_reference_summaries(
+                &cfg,
+                &reg,
+                &mihomo.config,
+            );
             (
                 cfg,
                 reg.active_preset_id,
@@ -3335,6 +3341,7 @@ impl AntlaneEngine {
                 policy,
                 reg.presets.len(),
                 automation,
+                group_refs,
             )
         };
 
@@ -3453,6 +3460,7 @@ impl AntlaneEngine {
             total_blocked: Some(total_blocked),
             privileged_proxy_ids,
             privileged_custom_proxy_group_ids,
+            custom_proxy_group_refs,
             custom_listener_auth_ids,
             user_scoped: false,
             detected_default_gateways,
@@ -3520,6 +3528,7 @@ impl AntlaneEngine {
             active_default_policy,
             presets_count,
             automation,
+            custom_proxy_group_refs,
         ) = {
             let reg = self.presets.read().unwrap();
             let cfg = self.state.config.read().unwrap().clone();
@@ -3542,6 +3551,11 @@ impl AntlaneEngine {
             automation.lan_guard_active = mihomo.lan_guard_active;
             automation.lan_guard_reason = mihomo.lan_guard_reason;
             automation.lan_guard_apply_error = mihomo.lan_guard_apply_error.clone();
+            let group_refs = Self::collect_all_custom_proxy_group_reference_summaries(
+                &cfg,
+                &reg,
+                &mihomo.config,
+            );
             (
                 cfg,
                 reg.active_preset_id,
@@ -3550,6 +3564,7 @@ impl AntlaneEngine {
                 policy,
                 reg.presets.len(),
                 automation,
+                group_refs,
             )
         };
 
@@ -3585,6 +3600,7 @@ impl AntlaneEngine {
             .into_iter()
             .map(|g| {
                 let privileged_bound = privileged_group_ids.contains(&g.id);
+                let ref_summary = custom_proxy_group_refs.get(&g.id);
                 UserCustomProxyGroupInfo {
                     id: g.id,
                     name: g.name,
@@ -3595,6 +3611,10 @@ impl AntlaneEngine {
                     tolerance_ms: g.tolerance_ms,
                     strategy: g.strategy,
                     privileged_bound,
+                    reference_count: ref_summary.map(|s| s.total_count).unwrap_or(0),
+                    other_preset_reference_count: ref_summary
+                        .map(|s| s.other_preset_count)
+                        .unwrap_or(0),
                 }
             })
             .collect();
@@ -6395,6 +6415,125 @@ impl AntlaneEngine {
         Ok(())
     }
 
+    fn collect_all_custom_proxy_group_reference_summaries(
+        cfg: &AppConfig,
+        presets_reg: &PresetRegistry,
+        mihomo_cfg: &MihomoConfig,
+    ) -> HashMap<Uuid, CustomProxyGroupReferenceSummary> {
+        let mut out: HashMap<Uuid, CustomProxyGroupReferenceSummary> = HashMap::new();
+        if cfg.custom_proxy_groups.is_empty() {
+            return out;
+        }
+        let mut name_to_ids: HashMap<String, Vec<Uuid>> = HashMap::new();
+        for g in &cfg.custom_proxy_groups {
+            let key = g.name.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                name_to_ids.entry(key).or_default().push(g.id);
+            }
+            out.insert(g.id, CustomProxyGroupReferenceSummary::default());
+        }
+        let lookup = |target: Option<&str>| -> Option<&[Uuid]> {
+            let key = target?.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                return None;
+            }
+            name_to_ids.get(&key).map(Vec::as_slice)
+        };
+        let add_global = |out: &mut HashMap<Uuid, CustomProxyGroupReferenceSummary>,
+                          ids: Option<&[Uuid]>,
+                          exclude_gid: Option<Uuid>| {
+            let Some(ids) = ids else { return };
+            for &gid in ids {
+                if exclude_gid == Some(gid) {
+                    continue;
+                }
+                if let Some(entry) = out.get_mut(&gid) {
+                    entry.total_count += 1;
+                }
+            }
+        };
+        let add_active_rule = |out: &mut HashMap<Uuid, CustomProxyGroupReferenceSummary>,
+                               ids: Option<&[Uuid]>,
+                               rule_id: Uuid| {
+            let Some(ids) = ids else { return };
+            for &gid in ids {
+                if let Some(entry) = out.get_mut(&gid) {
+                    entry.total_count += 1;
+                    *entry.active_rule_ref_counts.entry(rule_id).or_insert(0) += 1;
+                }
+            }
+        };
+        let add_other_preset = |out: &mut HashMap<Uuid, CustomProxyGroupReferenceSummary>,
+                                ids: Option<&[Uuid]>| {
+            let Some(ids) = ids else { return };
+            for &gid in ids {
+                if let Some(entry) = out.get_mut(&gid) {
+                    entry.total_count += 1;
+                    entry.other_preset_count += 1;
+                }
+            }
+        };
+
+        if let DefaultAppPolicy::Proxy { ref mihomo_target, .. } = cfg.default_app_policy {
+            add_global(&mut out, lookup(mihomo_target.as_deref()), None);
+        }
+        for r in &cfg.rules {
+            add_active_rule(&mut out, lookup(r.mihomo_target.as_deref()), r.id);
+            for lane in &r.split_lanes {
+                if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
+                    add_active_rule(&mut out, lookup(Some(mihomo_target.as_str())), r.id);
+                }
+            }
+            if let Some(ref eg) = r.exit_guard {
+                if let ExitGuardAction::Failover { ref fallback_target, .. } = eg.action {
+                    add_active_rule(&mut out, lookup(Some(fallback_target.as_str())), r.id);
+                }
+            }
+        }
+        for preset in &presets_reg.presets {
+            if preset.id == presets_reg.active_preset_id {
+                continue;
+            }
+            if let DefaultAppPolicy::Proxy { ref mihomo_target, .. } = preset.default_app_policy {
+                add_other_preset(&mut out, lookup(mihomo_target.as_deref()));
+            }
+            for r in &preset.rules {
+                add_other_preset(&mut out, lookup(r.mihomo_target.as_deref()));
+                for lane in &r.split_lanes {
+                    if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
+                        add_other_preset(&mut out, lookup(Some(mihomo_target.as_str())));
+                    }
+                }
+                if let Some(ref eg) = r.exit_guard {
+                    if let ExitGuardAction::Failover { ref fallback_target, .. } = eg.action {
+                        add_other_preset(&mut out, lookup(Some(fallback_target.as_str())));
+                    }
+                }
+            }
+        }
+        for p in &cfg.proxies {
+            add_global(&mut out, lookup(p.dialer_proxy.as_deref()), None);
+        }
+        for g in &cfg.custom_proxy_groups {
+            for m in &g.members {
+                add_global(&mut out, lookup(Some(m.as_str())), Some(g.id));
+            }
+        }
+        for rule in &mihomo_cfg.custom_rules {
+            if let Some(target) = crate::mihomo::extract_custom_rule_target(rule) {
+                add_global(&mut out, lookup(Some(target)), None);
+            }
+        }
+        add_global(&mut out, lookup(cfg.system_updater.target_override.as_deref()), None);
+        add_global(&mut out, lookup(cfg.wsl_proxy.target_override.as_deref()), None);
+        for l in &cfg.custom_listeners {
+            if l.enabled {
+                add_global(&mut out, lookup(l.target_override.as_deref()), None);
+            }
+        }
+        out
+    }
+
     fn custom_proxy_group_reference_reason(
         cfg: &AppConfig,
         presets_reg: &PresetRegistry,
@@ -6747,6 +6886,17 @@ impl AntlaneEngine {
                     "已存在同名的自定义代理组「{}」（不区分大小写）",
                     group.name
                 ));
+            }
+            let is_create_or_rename = existing
+                .map_or(true, |prev_g| !prev_g.name.eq_ignore_ascii_case(&group.name));
+            if is_create_or_rename {
+                let reserved = self.mihomo.active_profile_and_template_reserved_names_ci()?;
+                if reserved.contains(&group.name.to_ascii_lowercase()) {
+                    return Err(anyhow!(
+                        "自定义代理组名称「{}」与当前订阅或路由模板中的节点/策略组冲突，请更换名称",
+                        group.name
+                    ));
+                }
             }
             let prev = cfg.custom_proxy_groups.clone();
             let mut next = prev.clone();
@@ -38787,5 +38937,149 @@ rules:
         assert!(has_split_direct_rules(&[ip_only_rule]));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn custom_proxy_group_reference_summaries_cross_preset_and_enabled_listeners() {
+        let g_id = Uuid::new_v4();
+        let g_other_id = Uuid::new_v4();
+        let rule_a_id = Uuid::new_v4();
+        let rule_b_id = Uuid::new_v4();
+        let preset_a_id = Uuid::new_v4();
+        let preset_b_id = Uuid::new_v4();
+
+        let make_rule = |id: Uuid, name: &str, target: &str| AppRule {
+            id,
+            name: name.into(),
+            enabled: true,
+            match_mode: MatchMode::ExecutablePath,
+            pattern: format!("{name}.exe"),
+            include_children: true,
+            kill_switch: false,
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some(target.into()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+            target_scope: None,
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.custom_proxy_groups = vec![
+            CustomProxyGroupConfig {
+                id: g_id,
+                name: "SharedPool".into(),
+                group_type: CustomProxyGroupType::Fallback,
+                members: vec!["SharedPool".into()], // self-reference ignored
+                sources: Vec::new(),
+                interval_secs: Some(300),
+                tolerance_ms: None,
+                strategy: None,
+            },
+            CustomProxyGroupConfig {
+                id: g_other_id,
+                name: "Wrapper".into(),
+                group_type: CustomProxyGroupType::Select,
+                members: vec!["sharedpool".into()],
+                sources: Vec::new(),
+                interval_secs: None,
+                tolerance_ms: None,
+                strategy: None,
+            },
+        ];
+        cfg.rules = vec![make_rule(rule_a_id, "Cursor", "SharedPool")];
+        cfg.custom_listeners = vec![
+            CustomListenerConfig {
+                id: Uuid::new_v4(),
+                name: "EnabledIn".into(),
+                enabled: true,
+                protocol: InboundListenerProtocol::Mixed,
+                port: 9001,
+                listen_scope: InboundListenScope::Loopback,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: Some("SharedPool".into()),
+                bypass_lan: true,
+                fail_closed: false,
+            },
+            CustomListenerConfig {
+                id: Uuid::new_v4(),
+                name: "DisabledIn".into(),
+                enabled: false,
+                protocol: InboundListenerProtocol::Mixed,
+                port: 9002,
+                listen_scope: InboundListenScope::Loopback,
+                udp: true,
+                username: None,
+                password: None,
+                target_override: Some("SharedPool".into()),
+                bypass_lan: true,
+                fail_closed: false,
+            },
+        ];
+
+        let presets_reg = PresetRegistry {
+            active_preset_id: preset_a_id,
+            revision: 1,
+            presets: vec![
+                ConfigPreset {
+                    id: preset_a_id,
+                    name: "Preset A".into(),
+                    default_app_policy: DefaultAppPolicy::Direct,
+                    rules: vec![make_rule(rule_a_id, "Cursor", "SharedPool")],
+                    active_profile_id: None,
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    group_selections: HashMap::new(),
+                    group_selections_state: GroupSelectionsState::FreshBlank,
+                    allow_standard_user_switch: false,
+                    pending_selection_caller_elevated: None,
+                    pending_unverified_groups: Vec::new(),
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                },
+                ConfigPreset {
+                    id: preset_b_id,
+                    name: "Preset B".into(),
+                    default_app_policy: DefaultAppPolicy::Proxy {
+                        mihomo_target: Some("sharedpool".into()),
+                        allow_quic: false,
+                    },
+                    rules: vec![make_rule(rule_b_id, "Claude", "SharedPool")],
+                    active_profile_id: None,
+                    active_routing_template_id: None,
+                    mihomo_mode: MihomoMode::Rule,
+                    group_selections: HashMap::new(),
+                    group_selections_state: GroupSelectionsState::FreshBlank,
+                    allow_standard_user_switch: false,
+                    pending_selection_caller_elevated: None,
+                    pending_unverified_groups: Vec::new(),
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                },
+            ],
+        };
+
+        let mut mihomo_cfg = MihomoConfig::default();
+        mihomo_cfg.custom_rules = vec!["DOMAIN-SUFFIX,example.com,SharedPool,no-resolve".into()];
+
+        let summaries = AntlaneEngine::collect_all_custom_proxy_group_reference_summaries(
+            &cfg,
+            &presets_reg,
+            &mihomo_cfg,
+        );
+        let s = summaries.get(&g_id).unwrap();
+        // 1 active rule + 2 preset B (default policy + rule B) + 1 wrapper group + 1 enabled listener + 1 custom rule = 6
+        // Disabled listener and self-membership must NOT be counted.
+        assert_eq!(s.total_count, 6);
+        assert_eq!(s.other_preset_count, 2);
+        assert_eq!(s.active_rule_ref_counts.get(&rule_a_id).copied(), Some(1));
+        assert!(!s.active_rule_ref_counts.contains_key(&rule_b_id));
     }
 }

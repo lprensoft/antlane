@@ -1385,6 +1385,12 @@ export interface LiveAppLane {
   outbound_kind?: LiveLaneOutboundKind | null;
 }
 
+export interface CustomProxyGroupReferenceSummary {
+  total_count: number;
+  other_preset_count: number;
+  active_rule_ref_counts?: Record<string, number>;
+}
+
 export interface EngineStatus {
   service_running: boolean;
   engine_enabled: boolean;
@@ -1409,6 +1415,7 @@ export interface EngineStatus {
   total_blocked?: number | null;
   privileged_proxy_ids?: string[];
   privileged_custom_proxy_group_ids?: string[];
+  custom_proxy_group_refs?: Record<string, CustomProxyGroupReferenceSummary>;
   custom_listener_auth_ids?: string[];
   detected_default_gateways?: string[];
   user_scoped?: boolean;
